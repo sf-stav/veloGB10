@@ -4,6 +4,30 @@
 
 use super::*;
 
+/// Host buffers the expert loader streams a whole pack through: allocated once, reused per layer.
+///
+/// A fresh allocation per layer/expert is first-touched by the read that fills it, and those page
+/// faults, not the disk, limited the load (a 125B pack streams ~94 GB through these buffers).
+#[derive(Default)]
+struct MoeScratch {
+    acc_a: Vec<u16>, acc_b: Vec<u16>, acc_c: Vec<u16>,
+    suh_a: Vec<u16>, svh_a: Vec<u16>,
+    suh_b: Vec<u16>, svh_b: Vec<u16>,
+    suh_c: Vec<u16>, svh_c: Vec<u16>,
+    rd_a: Vec<u16>, rd_b: Vec<u16>, rd_c: Vec<u16>,
+}
+
+impl MoeScratch {
+    /// Start a layer: every accumulator is emptied but keeps its capacity.
+    fn begin_layer(&mut self) {
+        for v in [&mut self.acc_a, &mut self.acc_b, &mut self.acc_c,
+                  &mut self.suh_a, &mut self.svh_a, &mut self.suh_b, &mut self.svh_b,
+                  &mut self.suh_c, &mut self.svh_c] {
+            v.clear();
+        }
+    }
+}
+
 impl FwdModel {
     pub fn load(pack_dir: &str, width: usize, max_pos: usize) -> Result<Arc<FwdModel>> {
         Self::load_tp(pack_dir, width, max_pos, None)
@@ -181,21 +205,36 @@ impl FwdModel {
             cfg.vocab_size
         );
 
+        // One fd per shard for the whole load, and reads that land in the destination as u16
+        // words. Every read below used to `open`+`close` its shard and build a `Vec<u8>` that was
+        // then converted element by element: 10.7 s of copying plus a syscall pair per tensor on
+        // the 125B pack.
+        let reader = crate::exl3::ShardReader::new(pack_dir);
+        // The expert path's host buffers, reused for the whole load (see MoeScratch).
+        let moe_scratch = std::cell::RefCell::new(MoeScratch::default());
+        // A plain tensor's words: F16 reads straight through (the bytes on disk ARE u16 words);
+        // BF16 / F32 genuinely convert and keep to_f16_bits.
+        let words_of = |t: &PlainTensor| -> Result<Vec<u16>> {
+            if t.dtype == "F16" { t.read_u16(&reader) }
+            else { to_f16_bits(&t.read(pack_dir)?, &t.dtype) }
+        };
+
         let get_plain_f16 = |name: &str| -> Result<CudaSlice<u16>> {
             let t = plain.get(name).with_context(|| format!("missing plain tensor {name}"))?;
             // FP4L: an MXFP8 tensor the trunk keeps as a plain f16 weight (GDN in_proj_a / in_proj_b)
             if let (Some(fp), "F8_E4M3") = (fxp.as_deref(), t.dtype.as_str()) {
                 return Ok(dev.htod_sync_copy(&fp4l_fwd::mx8_plain_f16(fp, name)?)?);
             }
-            let bits = to_f16_bits(&t.read(pack_dir)?, &t.dtype)?;
+            let bits = words_of(t)?;
             Ok(dev.htod_sync_copy(&bits)?)
         };
         // FP4L --fp4l-plain exact: a BF16 tensor's stored bits, uploaded as they are (no conversion).
         let get_plain_bf = |name: &str| -> Result<CudaSlice<u16>> {
             let t = plain.get(name).with_context(|| format!("missing plain tensor {name}"))?;
             anyhow::ensure!(t.dtype == "BF16", "FP4L --fp4l-plain exact: {name} is {} (the stored-bf16 path reads BF16)", t.dtype);
-            let raw = t.read(pack_dir)?;
-            Ok(dev.htod_sync_copy(&raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<u16>>())?)
+            // the stored bf16 BITS are uploaded as u16 words: the same bytes, no conversion
+            let bits = t.read_u16(&reader)?;
+            Ok(dev.htod_sync_copy(&bits)?)
         };
         // a trunk-held bf16 weight: the stored bits under --fp4l-plain exact, else the trunk's f16 copy
         let get_plain_w = |name: &str| -> Result<CudaSlice<u16>> {
@@ -207,7 +246,7 @@ impl FwdModel {
             if !fx_plain { return get_plain_f16(name); }
             let t = plain.get(name).with_context(|| format!("missing plain tensor {name}"))?;
             anyhow::ensure!(t.dtype == "BF16", "FP4L --fp4l-plain exact: {name} is {} (the stored-bf16 path reads BF16)", t.dtype);
-            let bits: Vec<u16> = t.read(pack_dir)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let bits: Vec<u16> = t.read_u16(&reader)?;
             anyhow::ensure!(bits.len() == n * k, "FP4L {name}: {} values, expected [{n}][{k}]", bits.len());
             Ok(dev.htod_sync_copy(&fp4l_fwd::bf16_frag(&bits, n, k))?)
         };
@@ -271,17 +310,12 @@ impl FwdModel {
             if let Some(q) = side_quad(name)? { return Ok(q); }
             if let Some(fp) = fxp.as_deref() { return fp4l_fwd::fx_quad(&dev, fp, name, None, None, false); }
             let m = modules.get(name).with_context(|| format!("missing quad module {name}"))?;
-            let tr: Vec<u16> = m
-                .trellis
-                .read_bytes(pack_dir)?
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
+            let tr: Vec<u16> = reader.read_u16_meta(&m.trellis)?;
             let (qk, qn) = (m.k as i32, m.n as i32);
             Ok(Quad {
                 tr: dev.htod_sync_copy(&tr)?,
-                suh: dev.htod_sync_copy(&le_f16_bits(&m.suh.read_bytes(pack_dir)?))?,
-                svh: dev.htod_sync_copy(&le_f16_bits(&m.svh.read_bytes(pack_dir)?))?,
+                suh: dev.htod_sync_copy(&reader.read_u16_meta(&m.suh)?)?,
+                svh: dev.htod_sync_copy(&reader.read_u16_meta(&m.svh)?)?,
                 bits: (m.k2 / 2) as i32, k2: m.k2 as i32,
                 k: qk,
                 n: qn,
@@ -328,10 +362,9 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             if rows.is_none() && cols.is_none() && !rowpar { if let Some(q) = side_quad(name)? { return Ok(q); } }
             if let Some(fp) = fxp.as_deref() { return fp4l_fwd::fx_quad(&dev, fp, name, rows, cols, rowpar); }
             let m = modules.get(name).with_context(|| format!("missing quad module {name}"))?;
-            let tr: Vec<u16> = m.trellis.read_bytes(pack_dir)?.chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-            let suh = le_f16_bits(&m.suh.read_bytes(pack_dir)?);
-            let svh = le_f16_bits(&m.svh.read_bytes(pack_dir)?);
+            let tr: Vec<u16> = reader.read_u16_meta(&m.trellis)?;
+            let suh = reader.read_u16_meta(&m.suh)?;
+            let svh = reader.read_u16_meta(&m.svh)?;
             let (kb, nb) = (m.k / 16, m.n / 16);
             anyhow::ensure!(tr.len() == kb * nb * 8 * m.k2 && suh.len() == m.k && svh.len() == m.n,
                 "{name}: trellis/suh/svh shapes do not match k={} n={} bits={}", m.k, m.n, m.k2 / 2);
@@ -365,7 +398,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             if let (Some(fp), "F8_E4M3") = (fxp.as_deref(), t.dtype.as_str()) {
                 return fp4l_fwd::mx8_plain_f16(fp, name); // FP4L: TP-sliced a / b rows
             }
-            to_f16_bits(&t.read(pack_dir)?, &t.dtype)
+            words_of(t)
         };
         let plain_f32_bf16 = |name: &str| -> Result<Vec<f32>> {
             let t = plain.get(name).with_context(|| format!("missing plain tensor {name}"))?;
@@ -504,10 +537,11 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                     }
                 }
                 let h = cfg.hidden_size;
-                let rd16 = |b: Vec<u8>| -> Vec<u16> { b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect() };
-                let (mut g_tr, mut u_tr, mut d_tr) = (Vec::new(), Vec::new(), Vec::new());
-                let (mut suh_g, mut suh_u, mut suh_d) = (Vec::with_capacity(ne * h), Vec::with_capacity(ne * h), Vec::with_capacity(ne * mi));
-                let (mut svh_g, mut svh_u, mut svh_d) = (Vec::with_capacity(ne * mi), Vec::with_capacity(ne * mi), Vec::with_capacity(ne * h));
+                // The layer's accumulators and the per-tensor read buffer come from the shared
+                // MoeScratch (capacity kept across layers/experts).
+                let mut sc_guard = moe_scratch.borrow_mut();
+                let sc = &mut *sc_guard;   // field-level borrows below (acc vs rd)
+                sc.begin_layer();
                 let (mut g_words, mut d_words, mut ebits, mut ek2) = (0u64, 0u64, 0usize, 0usize);
                 for &e in &local {
                     let q = |w: &str| -> Result<&ModuleMeta> {
@@ -524,32 +558,35 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                                     g.k2, u.k2, d.k2);
                     ebits = exl3_kernel_bits(g.k2);
                     ek2 = g.k2 as usize;
-                    g_tr.extend(rd16(g.trellis.read_bytes(pack_dir)?));
-                    u_tr.extend(rd16(u.trellis.read_bytes(pack_dir)?));
-                    d_tr.extend(rd16(d.trellis.read_bytes(pack_dir)?));
-                    suh_g.extend(le_f16_bits(&g.suh.read_bytes(pack_dir)?));
-                    suh_u.extend(le_f16_bits(&u.suh.read_bytes(pack_dir)?));
-                    suh_d.extend(le_f16_bits(&d.suh.read_bytes(pack_dir)?));
-                    svh_g.extend(le_f16_bits(&g.svh.read_bytes(pack_dir)?));
-                    svh_u.extend(le_f16_bits(&u.svh.read_bytes(pack_dir)?));
-                    svh_d.extend(le_f16_bits(&d.svh.read_bytes(pack_dir)?));
+                    reader.read_u16_into(&mut sc.rd_a, &g.trellis)?;
+                    sc.acc_a.extend_from_slice(&sc.rd_a);
+                    reader.read_u16_into(&mut sc.rd_b, &u.trellis)?;
+                    sc.acc_b.extend_from_slice(&sc.rd_b);
+                    reader.read_u16_into(&mut sc.rd_c, &d.trellis)?;
+                    sc.acc_c.extend_from_slice(&sc.rd_c);
+                    sc.suh_a.extend(reader.read_u16_meta(&g.suh)?);
+                    sc.suh_b.extend(reader.read_u16_meta(&u.suh)?);
+                    sc.suh_c.extend(reader.read_u16_meta(&d.suh)?);
+                    sc.svh_a.extend(reader.read_u16_meta(&g.svh)?);
+                    sc.svh_b.extend(reader.read_u16_meta(&u.svh)?);
+                    sc.svh_c.extend(reader.read_u16_meta(&d.svh)?);
                     g_words = ((h / 16) * (mi / 16) * 16 * g.k2 / 2) as u64;
                     d_words = ((mi / 16) * (h / 16) * 16 * d.k2 / 2) as u64;
                 }
                 let nl = local.len();
-                anyhow::ensure!(g_tr.len() == nl * g_words as usize && u_tr.len() == g_tr.len()
-                                && d_tr.len() == nl * d_words as usize, "expert trellis sizes @{tag}");
+                anyhow::ensure!(sc.acc_a.len() == nl * g_words as usize && sc.acc_b.len() == sc.acc_a.len()
+                                && sc.acc_c.len() == nl * d_words as usize, "expert trellis sizes @{tag}");
                 let offs_e: Vec<u64> = (0..nl as u64).map(|i| i * g_words).collect();
                 let offs_d: Vec<u64> = (0..nl as u64).map(|i| i * d_words).collect();
                 return Ok(MoeLayer {
                     router: get_plain_f16(&format!("{p}.gate.weight"))?,
                     sg: get_plain_f16(&format!("{p}.shared_expert_gate.weight"))?,
-                    gu_tr: dev.htod_sync_copy(&g_tr)?,
-                    d_tr: dev.htod_sync_copy(&d_tr)?,
-                    suh_gu: dev.htod_sync_copy(&suh_g)?,
-                    svh_gu: dev.htod_sync_copy(&svh_g)?,
-                    suh_d: dev.htod_sync_copy(&suh_d)?,
-                    svh_d: dev.htod_sync_copy(&svh_d)?,
+                    gu_tr: dev.htod_sync_copy(&sc.acc_a)?,
+                    d_tr: dev.htod_sync_copy(&sc.acc_c)?,
+                    suh_gu: dev.htod_sync_copy(&sc.suh_a)?,
+                    svh_gu: dev.htod_sync_copy(&sc.svh_a)?,
+                    suh_d: dev.htod_sync_copy(&sc.suh_c)?,
+                    svh_d: dev.htod_sync_copy(&sc.svh_c)?,
                     // TP-B: shared expert dealt on EP layers (gate/up col-slice, down row-slice);
                     // its partial needs NO extra reduce — each rank adds sgv * its own partial
                     // inside the EP combine (xtp::EpShard::shared_split; the FN pattern).
@@ -565,8 +602,8 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                     ep: match ep_rank {
                         Some((r, w)) => {
                             let mut e = xtp::EpShard::new(&dev, ne, r, w, &local, &tag,
-                                                          g_tr.len(), d_tr.len(), suh_g.len(), svh_g.len(),
-                                                          suh_d.len(), svh_d.len(), g_words, d_words,
+                                                          sc.acc_a.len(), sc.acc_c.len(), sc.suh_a.len(), sc.svh_a.len(),
+                                                          sc.suh_c.len(), sc.svh_c.len(), g_words, d_words,
                                                           cfg.hidden_size, mi, true)?;
                             e.shared_split = sh_split.is_some();
                             Some(e)
@@ -574,9 +611,9 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                         None => None,
                     },
                     split: Some(SplitGu {
-                        up_tr: dev.htod_sync_copy(&u_tr)?,
-                        suh_u: dev.htod_sync_copy(&suh_u)?,
-                        svh_u: dev.htod_sync_copy(&svh_u)?,
+                        up_tr: dev.htod_sync_copy(&sc.acc_b)?,
+                        suh_u: dev.htod_sync_copy(&sc.suh_b)?,
+                        svh_u: dev.htod_sync_copy(&sc.svh_b)?,
                         offs_e: dev.htod_sync_copy(&offs_e)?,
                         offs_d: dev.htod_sync_copy(&offs_d)?,
                     }),
@@ -643,12 +680,15 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             let mut gu_words = 0u64;
             let mut d_words = 0u64;
             let (mut ebits, mut ek2) = (0usize, 0usize);
-            let mut gu_tr_h: Vec<u16> = Vec::new();
-            let mut d_tr_h: Vec<u16> = Vec::new();
-            let mut suh_gu_h: Vec<u16> = Vec::with_capacity(ne * 2560);
-            let mut svh_gu_h: Vec<u16> = Vec::with_capacity(ne * mi * 2);
-            let mut suh_d_h: Vec<u16> = Vec::with_capacity(ne * mi);
-            let mut svh_d_h: Vec<u16> = Vec::with_capacity(ne * 2560);
+            // Whole-layer accumulators and per-tensor read buffers from the shared MoeScratch.
+            // The gate|up interleave is written in place: `extend_from_slice` in 1.9 KB slices
+            // measured 5.1 GB/s against 29 GB/s for the plain copy. `gu_len` / `d_len` are the
+            // words written and the Vec's len always equals them, so the length checks and
+            // `EpShard::new(.., acc_a.len(), acc_b.len(), ..)` keep their original meaning.
+            let mut sc_guard = moe_scratch.borrow_mut();
+            let sc = &mut *sc_guard;   // field-level borrows below (acc vs rd)
+            sc.begin_layer();
+            let (mut gu_len, mut d_len) = (0usize, 0usize);
             for &e in &local {
                 let gname = format!("{p}.experts.{e}.gate_proj");
                 let g = modules.get(gname.as_str()).with_context(|| format!("expert {e} gate ({gname}) missing @{tag}{shard_tag}"))?;
@@ -664,33 +704,40 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                 let gw = 16 * g.k2 / 2;
                 let kb = g.k / 16;
                 let gnb = g.n / 16;
-                let g_tr: Vec<u16> = g
-                    .trellis
-                    .read_bytes(pack_dir)?
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                    .collect();
-                let u_tr: Vec<u16> = u
-                    .trellis
-                    .read_bytes(pack_dir)?
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                    .collect();
-                for r in 0..kb {
-                    gu_tr_h.extend_from_slice(&g_tr[r * gnb * gw..(r + 1) * gnb * gw]);
-                    gu_tr_h.extend_from_slice(&u_tr[r * gnb * gw..(r + 1) * gnb * gw]);
+                let row = gnb * gw;                       // words per K block of one trellis
+                reader.read_u16_into(&mut sc.rd_a, &g.trellis)?;
+                reader.read_u16_into(&mut sc.rd_b, &u.trellis)?;
+                anyhow::ensure!(sc.rd_a.len() == kb * row && sc.rd_b.len() == sc.rd_a.len(),
+                    "expert {e} trellis sizes @{tag}: gate {} / up {} words, expected {}",
+                    sc.rd_a.len(), sc.rd_b.len(), kb * row);
+                let want = gu_len + 2 * kb * row;
+                if sc.acc_a.capacity() < want { sc.acc_a.reserve(want - gu_len); }
+                unsafe {
+                    // every word of [gu_len, want) is written below; rd_a / rd_b are separate
+                    // buffers, so no range overlaps the destination
+                    let (gp, up) = (sc.rd_a.as_ptr(), sc.rd_b.as_ptr());
+                    sc.acc_a.set_len(want);
+                    let dst = sc.acc_a.as_mut_ptr().add(gu_len);
+                    for r in 0..kb {
+                        std::ptr::copy_nonoverlapping(gp.add(r * row), dst.add(2 * r * row), row);
+                        std::ptr::copy_nonoverlapping(up.add(r * row), dst.add((2 * r + 1) * row), row);
+                    }
                 }
-                d_tr_h.extend(
-                    d.trellis
-                        .read_bytes(pack_dir)?
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]])),
-                );
-                suh_gu_h.extend(le_f16_bits(&g.suh.read_bytes(pack_dir)?));
-                svh_gu_h.extend(le_f16_bits(&g.svh.read_bytes(pack_dir)?));
-                svh_gu_h.extend(le_f16_bits(&u.svh.read_bytes(pack_dir)?));
-                suh_d_h.extend(le_f16_bits(&d.suh.read_bytes(pack_dir)?));
-                svh_d_h.extend(le_f16_bits(&d.svh.read_bytes(pack_dir)?));
+                gu_len = want;
+                reader.read_u16_into(&mut sc.rd_c, &d.trellis)?;
+                let dwant = d_len + sc.rd_c.len();
+                if sc.acc_b.capacity() < dwant { sc.acc_b.reserve(dwant - d_len); }
+                unsafe {
+                    let src = sc.rd_c.as_ptr();
+                    sc.acc_b.set_len(dwant);
+                    std::ptr::copy_nonoverlapping(src, sc.acc_b.as_mut_ptr().add(d_len), sc.rd_c.len());
+                }
+                d_len = dwant;
+                sc.suh_a.extend(reader.read_u16_meta(&g.suh)?);
+                sc.svh_a.extend(reader.read_u16_meta(&g.svh)?);
+                sc.svh_a.extend(reader.read_u16_meta(&u.svh)?);
+                sc.suh_b.extend(reader.read_u16_meta(&d.suh)?);
+                sc.svh_b.extend(reader.read_u16_meta(&d.svh)?);
                 gu_words = (kb * gnb * 2 * gw) as u64;
                 d_words = ((d.k / 16) * (d.n / 16) * 16 * d.k2 / 2) as u64;
                 // K35: compare k2, not k2 / 2 (K = 3 vs K = 3.5); mixed widths inside one layer are not served here.
@@ -703,12 +750,12 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             Ok(MoeLayer {
                 router: get_plain_f16(&format!("{p}.gate.weight"))?,
                 sg: get_plain_f16(&format!("{p}.shared_expert_gate.weight"))?,
-                gu_tr: dev.htod_sync_copy(&gu_tr_h)?,
-                d_tr: dev.htod_sync_copy(&d_tr_h)?,
-                suh_gu: dev.htod_sync_copy(&suh_gu_h)?,
-                svh_gu: dev.htod_sync_copy(&svh_gu_h)?,
-                suh_d: dev.htod_sync_copy(&suh_d_h)?,
-                svh_d: dev.htod_sync_copy(&svh_d_h)?,
+                gu_tr: dev.htod_sync_copy(&sc.acc_a)?,
+                d_tr: dev.htod_sync_copy(&sc.acc_b)?,
+                suh_gu: dev.htod_sync_copy(&sc.suh_a)?,
+                svh_gu: dev.htod_sync_copy(&sc.svh_a)?,
+                suh_d: dev.htod_sync_copy(&sc.suh_b)?,
+                svh_d: dev.htod_sync_copy(&sc.svh_b)?,
                 // TP-B: the shared expert's intermediate is dealt 384 | 256 (uneven 128-block, G-T1-0)
                 // on EP layers — gate/up column slices, down row slice. Its partial needs NO extra
                 // reduce: each rank adds sgv * its own partial inside the EP combine, and the MoE
@@ -734,8 +781,8 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                 ep: match ep_rank {
                     Some((r, w)) => {
                         let mut e = xtp::EpShard::new(&dev, ne, r, w, &local, &tag,
-                                                      gu_tr_h.len(), d_tr_h.len(), suh_gu_h.len(), svh_gu_h.len(),
-                                                      suh_d_h.len(), svh_d_h.len(), gu_words, d_words,
+                                                      sc.acc_a.len(), sc.acc_b.len(), sc.suh_a.len(), sc.svh_a.len(),
+                                                      sc.suh_b.len(), sc.svh_b.len(), gu_words, d_words,
                                                       cfg.hidden_size, mi, false)?;
                         e.shared_split = sh_split.is_some();
                         Some(e)
@@ -862,7 +909,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                         let f32_of = |name: &str| -> Result<CudaSlice<f32>> {
                             let t = plain.get(&format!("{p}.self_attn.indexer.{name}.weight"))
                                 .with_context(|| format!("indexer {name}"))?;
-                            let bits = to_f16_bits(&t.read(pack_dir)?, &t.dtype)?;
+                            let bits = words_of(t)?;
                             let v: Vec<f32> = bits.iter().map(|b| h16_to_f32(*b)).collect();
                             Ok(dev.htod_sync_copy(&v)?)
                         };
@@ -954,7 +1001,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             };
             let rd = |name: &str| -> Result<CudaSlice<u16>> {
                 let t = plain.get(name).context("mixer tensor")?;
-                let bits = to_f16_bits(&t.read(pack_dir)?, &t.dtype)?;
+                let bits = words_of(t)?;
                 Ok(dev.htod_sync_copy(&bits)?)
             };
             HcDev {
@@ -1025,7 +1072,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                     let f32_of = |name: &str| -> Result<CudaSlice<f32>> {
                         let t = plain.get(&format!("{hp}.self_attn.indexer.{name}.weight"))
                             .with_context(|| format!("mtp indexer {name}"))?;
-                        let bits = to_f16_bits(&t.read(pack_dir)?, &t.dtype)?;
+                        let bits = words_of(t)?;
                         let v: Vec<f32> = bits.iter().map(|b| h16_to_f32(*b)).collect();
                         Ok(dev.htod_sync_copy(&v)?)
                     };
@@ -1204,7 +1251,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                             let v = if t.dtype == "BF16" { bf16_to_f32(&raw) } else { plain_to_f32(&raw, &t.dtype)? };
                             normw.push(v.iter().map(|&x| half::f16::from_f32(x).to_bits()).collect());
                         } else {
-                        normw.push(to_f16_bits(&t.read(pack_dir)?, &t.dtype)?);
+                        normw.push(words_of(t)?);
                         }
                     }
                     let norm_key_w = { let mut d = dev.alloc_zeros::<u16>(10240)?; dev.htod_copy_into(normw.remove(0), &mut d)?; d };

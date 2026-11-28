@@ -59,6 +59,171 @@ pub struct TensorMeta {
     pub n_bytes: usize,
 }
 
+/// One open fd per shard, kept for the whole load, with an io_uring reader thread per shard.
+///
+/// `read_bytes` opened and closed the shard for every tensor; a 125B EXL3 pack is 304k tensors
+/// (median 5 KB), so that is ~300k open+close pairs. One pread at a time also leaves the device
+/// idle: measured 1.9 GB/s with one stream at the stock 128 KB read-ahead, 6.5 GB/s with several
+/// in flight. Each shard therefore gets a thread that streams it into the page cache with
+/// `PREFETCH_DEPTH` reads queued, far enough ahead that the loader's own 5 KB preads hit cache
+/// instead of competing for the device.
+pub struct ShardReader {
+    dir: String,
+    shards: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<ShardPf>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    threads: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+/// How far ahead of the loader a shard's reader thread may run. It has to be much larger than a
+/// queue: at 256 MB the loader kept catching up to the read-ahead and its misses took the device
+/// back (17.6 s for an 80 GB pack against 13.6 s here, where the device sustains 5.3 GB/s).
+const PREFETCH_WINDOW: u64 = 2048 << 20;
+/// Bytes of real tensor traffic before a shard is streamed: a sidecar the loader only reads a
+/// header from (ngram tables are shards too) must not pull its whole file into the page cache.
+const PREFETCH_START: u64 = 4 << 20;
+/// Size of one read in the shard's io_uring reader.
+const PREFETCH_CHUNK: usize = 4 << 20;
+/// Reads kept in flight per shard (queue depth). 26.5 s at 1, 17.6 s at 8, no further gain at 32.
+const PREFETCH_DEPTH: usize = 8;
+
+/// One shard's shared state: the fd and the loader's progress, which bounds the read-ahead.
+struct ShardPf {
+    file: std::fs::File,
+    len: u64,
+    /// Highest offset the loader has asked for.
+    read_pos: std::sync::atomic::AtomicU64,
+}
+
+impl Drop for ShardReader {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+        for t in threads.drain(..) { let _ = t.join(); }
+    }
+}
+
+impl ShardReader {
+    pub fn new(dir: &str) -> ShardReader {
+        ShardReader { dir: dir.trim_end_matches('/').to_string(),
+                      shards: std::sync::Mutex::new(std::collections::HashMap::new()),
+                      stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                      threads: std::sync::Mutex::new(Vec::new()) }
+    }
+
+    /// The open shard, opened (with its reader thread) on first use.
+    fn shard(&self, name: &str, what: &str) -> anyhow::Result<std::sync::Arc<ShardPf>> {
+        let mut shards = self.shards.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pf) = shards.get(name) { return Ok(pf.clone()); }
+        let pf = self.open_shard(name, what)?;
+        shards.insert(name.to_string(), pf.clone());
+        Ok(pf)
+    }
+
+    /// Open a shard, tell the kernel its reads are sequential, and start its reader thread.
+    fn open_shard(&self, shard: &str, what: &str) -> anyhow::Result<std::sync::Arc<ShardPf>> {
+        let path = format!("{}/{}", self.dir, shard);
+        let file = std::fs::File::open(&path)
+            .with_context(|| format!("open {path} for {what}"))?;
+        let len = file.metadata()?.len();
+        unsafe {
+            use std::os::unix::io::AsRawFd;
+            libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+        }
+        let pf = std::sync::Arc::new(ShardPf {
+            file, len,
+            read_pos: std::sync::atomic::AtomicU64::new(0),
+        });
+        let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let stop = self.stop.clone();
+            let file = pf.file.try_clone().expect("dup shard fd");
+            let arc = pf.clone();
+            threads.push(std::thread::spawn(move || {
+                use std::os::unix::io::AsRawFd;
+                let fd = file.as_raw_fd();
+                let mut ring = match crate::dsv41::engram::uring::Ring::new(PREFETCH_DEPTH as u32) {
+                    Ok(r) => r,
+                    Err(_) => return,          // no io_uring: the loader's own reads still work
+                };
+                let mut bufs: Vec<Vec<u8>> = (0..PREFETCH_DEPTH).map(|_| vec![0u8; PREFETCH_CHUNK]).collect();
+                let mut free: Vec<usize> = (0..PREFETCH_DEPTH).rev().collect();
+                let mut next = 0u64;
+                let mut inflight = 0usize;
+                let (len, read_pos) = (arc.len, &arc.read_pos);
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let read = read_pos.load(std::sync::atomic::Ordering::Relaxed);
+                    if read >= PREFETCH_START {
+                        let limit = read.saturating_add(PREFETCH_WINDOW);
+                        while let Some(slot) = free.pop() {
+                            if next >= len || next >= limit { free.push(slot); break; }
+                            let n = PREFETCH_CHUNK.min((len - next) as usize) as u32;
+                            if !ring.push_read(fd, bufs[slot].as_mut_ptr(), n, next, slot as u64) {
+                                free.push(slot);
+                                break;
+                            }
+                            next += n as u64;
+                            inflight += 1;
+                        }
+                    }
+                    if inflight == 0 {
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                        continue;
+                    }
+                    let _ = ring.submit_and_wait(1);
+                    while let Some((ud, _res)) = ring.pop() {
+                        inflight -= 1;
+                        free.push(ud as usize);
+                    }
+                }
+            }));
+        }
+        drop(threads);
+        Ok(pf)
+    }
+
+    /// `n_bytes` of `shard` at `offset` as little-endian u16 words. The bytes on disk are already
+    /// u16 words (trellis / suh / svh / F16 plains), so this is the same bytes
+    /// `rd16(read_bytes(..))` produces, without the second pass — and without the alignment
+    /// hazard `src/podread.rs` documents, because the 2-byte alignment comes from the `Vec<u16>`
+    /// allocation, never from a cast of file bytes.
+    pub fn read_u16_at(&self, shard: &str, offset: usize, n_bytes: usize,
+                       what: &str) -> anyhow::Result<Vec<u16>> {
+        anyhow::ensure!(n_bytes % 2 == 0,
+            "{what}: {n_bytes} bytes is not a whole number of u16 (shard {shard})");
+        use std::os::unix::fs::FileExt;
+        let mut v: Vec<u16> = vec![0u16; n_bytes / 2];
+        let pf = self.shard(shard, what)?;
+        pf.file.read_exact_at(bytemuck::cast_slice_mut(&mut v), offset as u64)
+            .with_context(|| format!("read {n_bytes} B @{offset} of {shard} for {what}"))?;
+        pf.read_pos.fetch_max(offset as u64 + n_bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(v)
+    }
+
+    /// [`TensorMeta::read_u16`] through this reader's shared fds.
+    pub fn read_u16_meta(&self, m: &TensorMeta) -> anyhow::Result<Vec<u16>> {
+        self.read_u16_at(&m.shard, m.offset, m.n_bytes, &m.name)
+    }
+
+    /// Read `m` into `dst`, reusing `dst`'s capacity (it becomes exactly `m`'s words long).
+    ///
+    /// Every fresh host buffer is first-touched by the read that fills it, and those page faults
+    /// cost more than the disk does: one buffer per role, kept across tensors, makes the fill a
+    /// memcpy into warm pages.
+    pub fn read_u16_into(&self, dst: &mut Vec<u16>, m: &TensorMeta) -> anyhow::Result<()> {
+        anyhow::ensure!(m.n_bytes % 2 == 0,
+            "{}: {} bytes is not a whole number of u16 (shard {})", m.name, m.n_bytes, m.shard);
+        let n = m.n_bytes / 2;
+        if dst.len() != n { dst.clear(); dst.resize(n, 0); }
+        use std::os::unix::fs::FileExt;
+        let pf = self.shard(&m.shard, &m.name)?;
+        pf.file.read_exact_at(bytemuck::cast_slice_mut(dst), m.offset as u64)
+            .with_context(|| format!("read {} B of {} from {}", m.n_bytes, m.name, m.shard))?;
+        pf.read_pos.fetch_max(m.offset as u64 + m.n_bytes as u64,
+                              std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 impl TensorMeta {
     /// Read the raw tensor bytes from its shard (little-endian on disk as stored).
     pub fn read_bytes(&self, dir: &str) -> anyhow::Result<Vec<u8>> {
@@ -72,6 +237,13 @@ impl TensorMeta {
         f.read_exact(&mut buf)
             .with_context(|| format!("read {} B of {} from {}", self.n_bytes, self.name, path))?;
         Ok(buf)
+    }
+
+    /// The tensor as little-endian u16 words, straight into the destination — the same bytes
+    /// `rd16(read_bytes(..))` produces, minus the `Vec<u8>` and the conversion pass. Use
+    /// [`ShardReader::read_u16_meta`] when reading many tensors (one fd per shard).
+    pub fn read_u16(&self, dir: &str) -> anyhow::Result<Vec<u16>> {
+        ShardReader::new(dir).read_u16_meta(self)
     }
 }
 
@@ -1197,4 +1369,49 @@ pub(crate) mod k35_wheel_golden {
 
     #[test]
     fn k25_268_down_host_decode_vs_wheel() { host_decode_matches("k35_golden_268_l4e7down_proj", 5); }
+
+    /// `read_u16` / `ShardReader` must produce exactly the bytes the old `rd16(read_bytes)` did,
+    /// including a tensor that is NOT 2-byte aligned in the file (the shape `src/podread.rs`
+    /// documents: a shard whose header length is not a multiple of 8 puts every tensor at an odd
+    /// offset), and an odd `n_bytes` must be refused rather than truncated.
+    #[test]
+    fn read_u16_is_byte_identical_to_the_read_bytes_path() {
+        let dir = std::env::temp_dir()
+            .join(format!("exl3-read-u16-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 1024 u16 words with a recognisable pattern
+        let payload: Vec<u8> = (0..1024u32)
+            .flat_map(|i| ((i.wrapping_mul(7).wrapping_add(3)) as u16).to_le_bytes())
+            .collect();
+        // Odd header length -> data starts at file offset 8 + 5 = 13 (odd).
+        let mut file_bytes = (5u64).to_le_bytes().to_vec();
+        file_bytes.extend_from_slice(b"     ");
+        let offset = file_bytes.len();
+        assert_eq!(offset % 2, 1, "the fixture must place the tensor at an odd offset");
+        file_bytes.extend_from_slice(&payload);
+        let path = dir.join("odd.safetensors");
+        std::fs::write(&path, &file_bytes).unwrap();
+
+        let m = TensorMeta {
+            name: "fixture.trellis".to_string(),
+            shard: "odd.safetensors".to_string(),
+            dtype: "I16".to_string(),
+            shape: vec![payload.len() / 2],
+            offset,
+            n_bytes: payload.len(),
+        };
+        let dir_s = dir.to_str().unwrap();
+        let old: Vec<u16> = m.read_bytes(dir_s).unwrap()
+            .chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(m.read_u16(dir_s).unwrap(), old);
+        assert_eq!(ShardReader::new(dir_s).read_u16_meta(&m).unwrap(), old);
+        // the payload itself survives (the copy must not shuffle words)
+        assert_eq!(m.read_u16(dir_s).unwrap()[5], (5u32 * 7 + 3) as u16);
+
+        // an odd byte count is a hard error, never a silent truncation
+        let bad = TensorMeta { n_bytes: 1023, ..m.clone() };
+        assert!(bad.read_u16(dir_s).is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
