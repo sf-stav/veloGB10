@@ -382,8 +382,8 @@ fn note(s: &str) {
     let _ = writeln!(std::io::stderr(), "{s}");
 }
 
-const NATIVE: &str = "/models/DeepSeek-V4.1-Flash-1017";
-const FIXTURES: [&str; 1] = ["/mnt/models/dsv41/ref/short_chat"];
+const NATIVE: &str = "/path/to/models/deepseek-ai/DeepSeek-V4.1-Flash-1017";
+const FIXTURES: [&str; 1] = ["/path/to/models/dsv41/ref/short_chat"];
 
 /// Run the probe on one layer set of the short_chat fixture; skip (pass) when this box lacks the
 /// fixture or the checkpoint.
@@ -420,8 +420,8 @@ fn fixture_tolerance_study_accepts_valid_order_rejects_mutations() {
         return;
     }
     let sets: Vec<(&str, Option<Vec<usize>>)> = vec![
-        ("/mnt/models/dsv41/ref/short_chat", None),
-        ("/mnt/models/dsv41/ref/agent_4k", Some(vec![0, 2, 3, 20, 21, 24])),
+        ("/path/to/models/dsv41/ref/short_chat", None),
+        ("/path/to/models/dsv41/ref/agent_4k", Some(vec![0, 2, 3, 20, 21, 24])),
     ];
     let mut bad = Vec::new();
     for (fx, layers) in &sets {

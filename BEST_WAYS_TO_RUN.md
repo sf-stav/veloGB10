@@ -1,149 +1,173 @@
-# Best ways to run — recommended launch recipes
+# Best ways to run — all supported models & recommended recipes
 
-Copy-paste launch lines for the models we have tuned on GB10. Each model gets a single-node
-command plus TP=2 and TP=4 variants. These are the settings we actually run, not a maximal flag
-list.
-
-For a full step-by-step bring-up (node preparation, what the logs should say, cache management),
-see [QWEN_27B_SETUP.md](QWEN_27B_SETUP.md) and [MANAGING_CACHE.md](MANAGING_CACHE.md).
-
-**Models referenced here:**
-
-| Role | Source |
-|---|---|
-| Qwen3.8 27B NVFP4 | [doth4580/Qwen3.8-27B-NVFP4-FULL](https://huggingface.co/doth4580/Qwen3.8-27B-NVFP4-FULL) |
-| Qwen3.8 27B FP8 | [Qwen/Qwen3.8-27B-FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) |
-| Qwen3.6 35B A3B NVFP4 | [doth4580/Qwen3.6-35B-A3B-NVFP4-FULL](https://huggingface.co/doth4580/Qwen3.6-35B-A3B-NVFP4-FULL) |
-| DFlash 2 draft for Qwen3.8 27B | [doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED](https://huggingface.co/doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED) |
-| DFlash draft for Qwen3.6 35B A3B | [z-lab/Qwen3.6-35B-A3B-DFlash](https://huggingface.co/z-lab/Qwen3.6-35B-A3B-DFlash) |
-
-## Before you start
-
-**TP=2 / TP=4 nodes.** On every machine that is not the head, start the node process first:
-
-```bash
-./gb10_inference --node --port 29500
-```
-
-**You do not need to copy models to the node machines.** The head ships the model, config, and
-calibration over the network at sync time, and only the shards a node actually needs. See
-[MANAGING_CACHE.md](MANAGING_CACHE.md) for the node-side cache.
-
-**Two settings shape every recipe below:**
-
-- **Every recipe here runs `--max-batch 1`** (one user, fastest speculation). Since v0.7.2
-  `--kv-cache k8v8` also works with `--max-batch` above 1 (earlier versions rejected it), so to serve
-  concurrent requests just raise `--max-batch` to the number of requests you want. Note that on the
-  NVFP4 models, above one request the lanes run as a plain batch (no per-request speculation).
-- **The draft model is passed with `--draft-dir`.** `--dflash-dir` still works as a deprecated
-  alias, but it prints a warning on startup.
-
-**Paths and addresses in these commands are examples.** Replace `~/models/...` with wherever you
-keep your models, and the `192.0.2.x` addresses with your own node addresses.
+Copy-paste launch recipes and verified Hugging Face sources for **every model family and target + drafter combination** supported on **veloGB10** (`gb10_inference`, single self-contained static binary — no external `src/ptx/` folder needed).
 
 ---
 
-## Qwen3.8 27B NVFP4
+## Complete Model Setup Index
 
-Model: [doth4580/Qwen3.8-27B-NVFP4-FULL](https://huggingface.co/doth4580/Qwen3.8-27B-NVFP4-FULL).
-Draft: [doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED](https://huggingface.co/doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED).
+| Model Family | Recommended Sources (Verified Public on Hugging Face) | Supported Topologies | Detailed Setup Guide |
+| :--- | :--- | :--- | :--- |
+| **DeepSeek-V4.1-Flash** *(EXL3 + Engram & Stock Native FP8/MXFP4)* | [doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram](https://huggingface.co/doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram) · [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) | TP=2/3/4/6/8 (EXL3) · TP=3/4/6/8 (Native) | [DEEPSEEK_V41_FLASH_SETUP.md](DEEPSEEK_V41_FLASH_SETUP.md) |
+| **Qwen3.8-Flash-Next EXL3** *(+ DotH-MTP / HermiHg-MTP / Lygodactylus)* | [doth4580/Qwen3.8-Flash-Next-EXL3-3.05bpw-DotH-MTP](https://huggingface.co/doth4580/Qwen3.8-Flash-Next-EXL3-3.05bpw-DotH-MTP) · [4.05bpw-DotH-MTP](https://huggingface.co/doth4580/Qwen3.8-Flash-Next-EXL3-4.05bpw-DotH-MTP) | TP=1, TP=2, TP=4, TP=6, TP=8 | [QWEN_38_FLASH_NEXT_SETUP.md](QWEN_38_FLASH_NEXT_SETUP.md) |
+| **Qwen3.8-Flash-Next FP4-Local** *(+ DotH-MTP Sidecar)* | [doth4580/Qwen3.8-Flash-Next-FP4-Local-DotH-MTP](https://huggingface.co/doth4580/Qwen3.8-Flash-Next-FP4-Local-DotH-MTP) · [nvidia/Qwen3.8-Flash-Next-FP4-Local](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) | TP=1, TP=2, TP=4, TP=6, TP=8 | [QWEN_38_FLASH_NEXT_FP4_LOCAL_SETUP.md](QWEN_38_FLASH_NEXT_FP4_LOCAL_SETUP.md) |
+| **Qwen3.8-27B** *(NVFP4 / FP8 / EXL3 + DFlash 2)* | [doth4580/Qwen3.8-27B-NVFP4-FULL](https://huggingface.co/doth4580/Qwen3.8-27B-NVFP4-FULL) · [Qwen/Qwen3.8-27B-FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) + [doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED](https://huggingface.co/doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED) | TP=1, TP=2, TP=4 | [QWEN_27B_SETUP.md](QWEN_27B_SETUP.md) |
+| **Qwen3.5 / Qwen3.6 & Drop-Ins** *(35B-A3B + DFlash, 122B, Ornith, KAT-Coder, VeriLoop)* | [doth4580/Qwen3.6-35B-A3B-NVFP4-FULL](https://huggingface.co/doth4580/Qwen3.6-35B-A3B-NVFP4-FULL) + [z-lab/Qwen3.6-35B-A3B-DFlash](https://huggingface.co/z-lab/Qwen3.6-35B-A3B-DFlash) · [Qwen3.5-0.8B..122B](https://huggingface.co/doth4580) | TP=1, TP=2, TP=4 | [QWEN_35_36_FAMILY_SETUP.md](QWEN_35_36_FAMILY_SETUP.md) |
+| **Inkling-2-Mini (+ DotH-DWarp-v1)** *(Preview)* | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) + [doth4580/Inkling-2-Mini-DotH-DWarp-v1](https://huggingface.co/doth4580/Inkling-2-Mini-DotH-DWarp-v1) | TP=1, TP=2, TP=3, TP=4, TP=6, TP=8 | [INKLING_2_MINI_SETUP.md](INKLING_2_MINI_SETUP.md) |
+| **Inkling-2-Small** *(Native NVFP4/MXFP8 & EXL3 `mul1`, Preview)* | [thinkingmachines/Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) · [0xSero/Inkling-2-Small-EXL3-3.48bpw](https://huggingface.co/0xSero/Inkling-2-Small-EXL3-3.48bpw) | TP=4/6/8 (Native) · TP=3/4/6/8 (EXL3) | [INKLING_2_SMALL_SETUP.md](INKLING_2_SMALL_SETUP.md) |
+| **Google Gemma 4** *(31B NVFP4/EXL3 & 26B-A4B MoE + DFlash / DFlash2, Preview)* | [RedHatAI/gemma-4-31B-it-NVFP4](https://huggingface.co/RedHatAI/gemma-4-31B-it-NVFP4) + [z-lab/gemma-4-31B-it-DFlash](https://huggingface.co/z-lab/gemma-4-31B-it-DFlash) · [RedHatAI/gemma-4-26B-A4B-it-NVFP4](https://huggingface.co/RedHatAI/gemma-4-26B-A4B-it-NVFP4) + [z-lab/gemma-4-26B-A4B-it-DFlash](https://huggingface.co/z-lab/gemma-4-26B-A4B-it-DFlash) | TP=1, TP=2, TP=3, TP=4, TP=6, TP=8 | [GEMMA_4_SETUP.md](GEMMA_4_SETUP.md) |
+| **Ling-3.2-Air** *(NVFP4 & Stock FP8, Preview)* | [timbuksu/Ling-3.2-Air-NVFP4](https://huggingface.co/timbuksu/Ling-3.2-Air-NVFP4) · [inclusionAI/Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air) | TP=1..8 (NVFP4) · TP=2..8 (FP8) | [LING_32_AIR_SETUP.md](LING_32_AIR_SETUP.md) |
+| **Naive-N0.5-Flash EXL3 (+ FP8 Draft)** *(Preview)* | [doth4580/Naive-N0.5-Flash-EXL3-3.5bpw](https://huggingface.co/doth4580/Naive-N0.5-Flash-EXL3-3.5bpw) + [NaiveAI/Naive-N0.5-Flash-FP8-Draft](https://huggingface.co/NaiveAI/Naive-N0.5-Flash-FP8-Draft) | TP=2, TP=3, TP=4, TP=6, TP=8 | [NAIVE_N0.5_FLASH_SETUP.md](NAIVE_N0.5_FLASH_SETUP.md) |
+| **Tencent Hy3 (295B-A21B NVFP4)** *(Preview)* | [doth4580/Tencent-Hy3-295B-A21B-NVFP4](https://huggingface.co/doth4580/Tencent-Hy3-295B-A21B-NVFP4) | TP=2 | [HY3_SETUP.md](HY3_SETUP.md) |
 
-### Single node
+---
+
+## Before You Start
+
+1. **Single static binary on every machine:** Copy the exact same `gb10_inference` binary to the head and every peer node. No separate `src/ptx/` folder is needed.
+2. **Start peer nodes once (multi-node only):**
+   ```bash
+   ./gb10_inference --node --port 29500
+   ```
+3. **Download models on the head only:** Use `hf download <repo> --local-dir ./<folder>`. You never copy models or drafters to peer nodes — the head ships each rank's required shards automatically into `~/.cache/gb10_tp` (see [MANAGING_CACHE.md](MANAGING_CACHE.md)).
+4. **Replace `192.0.2.x` example IPs** with your own peer node addresses.
+
+---
+
+## Special Highlight: `Inkling-2-Mini` + Our Custom `DotH-DWarp-v1` Drafter
+
+[`doth4580/Inkling-2-Mini-DotH-DWarp-v1`](https://huggingface.co/doth4580/Inkling-2-Mini-DotH-DWarp-v1) is our own open-weights, hardware-co-designed 419M-parameter speculative drafter trained specifically for `thinkingmachines/Inkling-2-Mini` on the **DWarp** framework. Using a 4-layer hybrid SWA+Global block-diffusion backbone (`B = 16`, up to 15 parallel draft tokens/pass) wrapped in `DynConv2`, a 32 KB L1-resident Top-64 Markov shortlist, plausibility-gated Carry-Over Edit (`q >= 0.05`), and a pre-quantized `4/6-MSE` NVFP4 backbone (`dwarp_nvfp4.safetensors`, auto-selected by default), it remains **100% mathematically lossless** under exact target verification while lifting median decode by **+29.6% to +37.7%** across TP=1/2/4 and eliminating creative-prose acceptance collapse. See the [**DWarp-v1 Hugging Face model card**](https://huggingface.co/doth4580/Inkling-2-Mini-DotH-DWarp-v1) and [INKLING_2_MINI_SETUP.md](INKLING_2_MINI_SETUP.md) for full details.
 
 ```bash
-./gb10_inference --server --model-dir ~/models/3.8-27b-nvfp4-full-all --kv-cache k8v8 --port 9000 --max-seq-len 262144 --max-batch 1 --max-tokens 65536 --prefix-cache on --default-presence-penalty 0.0 --mtp=auto --fp8-prefill on --reasoning-effort low --df2-block 16 --df2-round-shard on --spec-source dflash2 --draft-dir ~/models/maurienne-ai/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED
-```
+# TP=1 (single box, ~73.6 tok/s median)
+./gb10_inference --server --port 9000 \
+  --model-dir ./Inkling-2-Mini \
+  --spec-source dwarp --draft-dir ./Inkling-2-Mini-DotH-DWarp-v1 \
+  --max-batch 8 --max-seq-len 65536 --inkling2-expert-act native \
+  --prefix-cache on --thermal-guard off
 
-### TP=2
-
-```bash
-./gb10_inference --server --model-dir ~/models/3.8-27b-nvfp4-full-all --kv-cache k8v8 --tp 2 --nodes 192.0.2.12:29500 --port 9000 --max-seq-len 262144 --max-batch 1 --max-tokens 65536 --prefix-cache on --default-presence-penalty 0.0 --mtp=auto --fp8-prefill on --reasoning-effort low --df2-block 16 --df2-round-shard on --spec-source dflash2 --draft-dir ~/models/maurienne-ai/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED
-```
-
-### TP=4
-
-```bash
-./gb10_inference --server --model-dir ~/models/3.8-27b-nvfp4-full-all --kv-cache k8v8 --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 --port 9000 --max-seq-len 262144 --max-batch 1 --max-tokens 65536 --prefix-cache on --default-presence-penalty 0.0 --mtp=auto --fp8-prefill on --reasoning-effort low --df2-block 16 --df2-round-shard on --spec-source dflash2 --draft-dir ~/models/maurienne-ai/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED
+# TP=4 (head + 3 nodes, ~168 tok/s median / 233 tok/s c=4)
+./gb10_inference --server --port 9000 \
+  --model-dir ./Inkling-2-Mini \
+  --spec-source dwarp --draft-dir ./Inkling-2-Mini-DotH-DWarp-v1 \
+  --max-batch 8 --max-seq-len 65536 --inkling2-expert-act native \
+  --prefix-cache on --tp 4 \
+  --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
+  --thermal-guard off
 ```
 
 ---
 
-## Qwen3.8 27B FP8
+## Quick-Start Launch Recipes
 
-Model: [Qwen/Qwen3.8-27B-FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8).
-Same DFlash 2 draft as above.
-
-### Single node
+### DeepSeek-V4.1-Flash (EXL3 2.9 bpw + Engram — TP=4 / TP=8)
 
 ```bash
-./gb10_inference --server --model-dir ~/models/Qwen/Qwen3.8-27B-FP8 --kv-cache k8v8 --port 9000 --max-seq-len 262144 --max-batch 1 --max-tokens 65536 --prefix-cache on --default-presence-penalty 0.0 --mtp=auto --fp8-prefill on --reasoning-effort low --df2-block 16 --df2-round-shard off --spec-source dflash2 --draft-dir ~/models/maurienne-ai/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED
+./gb10_inference --server --port 9000 \
+  --model-dir ./DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram \
+  --max-batch 8 --max-seq-len 1048576 --max-tokens 131072 \
+  --prefix-cache on --tp 8 \
+  --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
+  --thermal-guard off
 ```
+*(For Stock Native `deepseek-ai/DeepSeek-V4.1-Flash-1017` at TP=3/4/6/8, point `--model-dir` at `./DeepSeek-V4.1-Flash-1017`; see [DEEPSEEK_V41_FLASH_SETUP.md](DEEPSEEK_V41_FLASH_SETUP.md).)*
 
-### TP=2
+### Qwen3.8-Flash-Next EXL3 3.05 bpw + DotH-MTP (TP=1 / TP=4)
 
 ```bash
-./gb10_inference --server --model-dir ~/models/Qwen/Qwen3.8-27B-FP8 --kv-cache k8v8 --tp 2 --nodes 192.0.2.12:29500 --port 9000 --max-seq-len 262144 --max-batch 1 --max-tokens 65536 --prefix-cache on --default-presence-penalty 0.0 --mtp=auto --fp8-prefill on --reasoning-effort low --df2-block 16 --df2-round-shard off --spec-source dflash2 --draft-dir ~/models/maurienne-ai/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED
+# TP=4 sweet spot (~127.7 tok/s greedy / 191.3 tok/s c=4)
+./gb10_inference --server --port 9000 \
+  --model-dir ./Qwen3.8-Flash-Next-EXL3-3.05bpw-DotH-MTP \
+  --max-batch 4 --max-seq-len 262144 --max-tokens 65536 \
+  --prefix-cache on --tp 4 \
+  --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
+  --thermal-guard off
 ```
+*(For FP4-Local, swap `--model-dir` to `./Qwen3.8-Flash-Next-FP4-Local-DotH-MTP`; see [QWEN_38_FLASH_NEXT_FP4_LOCAL_SETUP.md](QWEN_38_FLASH_NEXT_FP4_LOCAL_SETUP.md).)*
 
-### TP=4
+### Gemma 4 31B-it NVFP4 + DFlash (TP=1 / TP=8)
 
 ```bash
-./gb10_inference --server --model-dir ~/models/Qwen/Qwen3.8-27B-FP8 --kv-cache k8v8 --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 --port 9000 --max-seq-len 262144 --max-batch 1 --max-tokens 65536 --prefix-cache on --default-presence-penalty 0.0 --mtp=auto --fp8-prefill on --reasoning-effort low --df2-block 16 --df2-round-shard off --spec-source dflash2 --draft-dir ~/models/maurienne-ai/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED
+./gb10_inference --server --port 9000 \
+  --model-dir ./gemma-4-31B-it-NVFP4 \
+  --draft-dir ./gemma-4-31B-it-DFlash \
+  --max-batch 8 --max-seq-len 262144 --max-tokens 65536 \
+  --kv-cache bf12 --prefix-cache on --tp 8 \
+  --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
+  --thermal-guard off
 ```
+*(Works identically for **Gemma 4 26B-A4B-it MoE** with `./gemma-4-26B-A4B-it-NVFP4` + `./gemma-4-26B-A4B-it-DFlash`, reaching `240 tok/s` greedy and `1,106 tok/s` c=8 at TP=8!)*
 
----
-
-## Qwen3.6 35B A3B NVFP4
-
-Model: [doth4580/Qwen3.6-35B-A3B-NVFP4-FULL](https://huggingface.co/doth4580/Qwen3.6-35B-A3B-NVFP4-FULL).
-Draft: [z-lab/Qwen3.6-35B-A3B-DFlash](https://huggingface.co/z-lab/Qwen3.6-35B-A3B-DFlash).
-This is the DFlash v1 lane, selected with `--spec-source dflash`.
-
-### Single node
+### Ling-3.2-Air NVFP4 + Bundled NextN/MTP v2 (TP=1 / TP=8)
 
 ```bash
-./gb10_inference --server --kv-cache k8v8 --fp8-prefill off --port 9000 --max-seq-len 262144 --max-batch 1 --max-tokens 65536 --default-presence-penalty 0 --prefix-cache on --mtp=auto --df2-block 16 --df2-round-shard on --model-dir ~/models/3.6-35b-nvfp4-mixed --spec-source dflash --draft-dir ~/models/Qwen3.6-35B-A3B-DFlash
+./gb10_inference --server --port 9000 \
+  --model-dir ./Ling-3.2-Air-NVFP4 \
+  --max-batch 16 --max-seq-len 262144 --max-tokens 65536 \
+  --kv-cache bf12 --prefix-cache on --tp 8 \
+  --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
+  --thermal-guard off
 ```
 
-### TP=2
+### Inkling-2-Small Native NVFP4/MXFP8 (TP=8 — `16s` warm boot, up to 1M ctx)
 
 ```bash
-./gb10_inference --server --kv-cache k8v8 --fp8-prefill off --tp 2 --nodes 192.0.2.12:29500 --port 9000 --max-seq-len 262144 --max-batch 1 --max-tokens 65536 --default-presence-penalty 0 --prefix-cache on --mtp=auto --df2-block 16 --df2-round-shard on --model-dir ~/models/3.6-35b-nvfp4-mixed --spec-source dflash --draft-dir ~/models/Qwen3.6-35B-A3B-DFlash
+./gb10_inference --server --port 9000 \
+  --model-dir ./Inkling-2-Small \
+  --max-batch 8 --max-seq-len 524288 --max-tokens 65536 \
+  --mtp auto --inkling2-expert-act native --prefix-cache on --tp 8 \
+  --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
+  --thermal-guard off
 ```
 
-### TP=4
+### Naive-N0.5-Flash EXL3 3.5 bpw + FP8 Draft (TP=4 / TP=8)
 
 ```bash
-./gb10_inference --server --kv-cache k8v8 --fp8-prefill off --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 --port 9000 --max-seq-len 262144 --max-batch 1 --max-tokens 65536 --default-presence-penalty 0 --prefix-cache on --mtp=auto --df2-block 16 --df2-round-shard on --model-dir ~/models/3.6-35b-nvfp4-mixed --spec-source dflash --draft-dir ~/models/Qwen3.6-35B-A3B-DFlash
+./gb10_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./Naive-N0.5-Flash-EXL3-3.5bpw \
+  --draft-dir ./Naive-N0.5-Flash-FP8-Draft \
+  --tp 8 \
+  --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
+  --max-seq-len 262144 --max-batch 4 --max-tokens 65536 \
+  --prefix-cache on --thermal-guard off
 ```
 
----
+### Qwen3.8-27B NVFP4 + DFlash 2 (TP=1 / TP=2 / TP=4)
 
-## Confirming it came up
-
-The server is ready when you see:
-
+```bash
+./gb10_inference --server --port 9000 \
+  --model-dir ./Qwen3.8-27B-NVFP4-FULL \
+  --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
+  --kv-cache k8v8 --max-seq-len 262144 --max-batch 1 --max-tokens 65536 \
+  --prefix-cache on --default-presence-penalty 0.0 \
+  --mtp auto --fp8-prefill on --reasoning-effort low \
+  --df2-block 16 --df2-round-shard on \
+  --spec-source dflash2 --draft-dir ./Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED
 ```
-OpenAI-compatible server running on http://0.0.0.0:9000
-Serving model: <model-name>  (GET /v1/models)
-POST /v1/chat/completions   max_batch=1  default max_tokens=65536
+*(For official `Qwen/Qwen3.8-27B-FP8`, use `--model-dir ./Qwen3.8-27B-FP8` and `--df2-round-shard off`.)*
+
+### Qwen3.6-35B-A3B NVFP4 + DFlash (TP=1 / TP=2 / TP=4)
+
+```bash
+./gb10_inference --server --port 9000 \
+  --model-dir ./Qwen3.6-35B-A3B-NVFP4-FULL \
+  --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
+  --kv-cache k8v8 --fp8-prefill off \
+  --max-seq-len 262144 --max-batch 1 --max-tokens 65536 \
+  --default-presence-penalty 0.0 --prefix-cache on --mtp auto \
+  --df2-block 16 --df2-round-shard on \
+  --spec-source dflash --draft-dir ./Qwen3.6-35B-A3B-DFlash
 ```
 
-On TP runs, one `[head] <ip> (rank N) READY` line per node confirms the nodes are wired up
-correctly. The draft lane is live when you see `[df2] DFlash2 round RESIDENT`.
+### Multi-User Elastic Pool (`DP2 × TP4` / `DP4 × TP2` — Any Model Family on 4–8 Nodes)
 
-## Tuning the launch line
+Add `--exec-mode elastic-pool --pool-tp 4` (or `2` or `1`) on 8 nodes to split into independent TP sub-clusters behind a prefix-affinity streaming HTTP router — delivering **`+43–52%` higher `c=32` e2e throughput** and **`5.7×–10.5×` lower TTFT** than a single symmetric TP=8 group:
 
-- **Concurrency:** `--max-batch <n>` accepts `n` concurrent requests (`--kv-cache k8v8` is fine with
-  any `n` since v0.7.2). `--max-batch 1` with speculation is the fastest configuration for one user;
-  above one lane on the NVFP4 models, batching wins over speculation.
-- **Context:** `--max-seq-len` is the KV budget. Lower it if you need the memory back; the
-  recipes above use the full 256K the models advertise.
-- **Reasoning:** `--reasoning-effort` accepts `no_think | low | medium | high | xhigh`. `low`
-  shortens thinking on the Qwen3.8 templates; leave it unset to use the model's own default.
-- **Presence penalty:** `--default-presence-penalty 0.0` turns the penalty off. The engine's
-  built-in default is `1.5`, so the recipes above are explicitly overriding it; set a nonzero
-  value to keep the repetition-dampening.
-- **Draft block:** `--df2-block 16` drafts 16 tokens per round. `--df2-block 8` is the other
-  supported width. The baked NVFP4 draft artifact above is block-agnostic: both widths read the
-  same directory.
+```bash
+./gb10_inference --server --port 9000 \
+  --model-dir ./Ling-3.2-Air-NVFP4 \
+  --exec-mode elastic-pool --pool-tp 4 \
+  --max-batch 16 --max-seq-len 65536 --kv-cache bf12 --prefix-cache on \
+  --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
+  --thermal-guard off
+```

@@ -69,7 +69,24 @@ extern "C" __global__ void tp_gate_copy_signal_mb(tp_dev_ctx* c, const void* src
     unsigned char* slot = c->send_ring + (size_t)s * c->slot_stride;
     if (!s_ab) {
         const unsigned n16 = nbytes >> 4;
-        if (src_f16 & 4) {                              // f16 wire: a plain byte copy
+        if (src_f16 & 8) {                              // bf16 wire: fp32 src -> packed bf16 wire (2 B/elem, 8 elems / 16 B)
+            uint4* dst = (uint4*)slot;
+            const float4* sf = (const float4*)src;
+            for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += gridDim.x * blockDim.x) {
+                const float4 f0 = sf[2 * i + 0];
+                const float4 f1 = sf[2 * i + 1];
+                const __nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(f0.x, f0.y));
+                const __nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(f0.z, f0.w));
+                const __nv_bfloat162 b2 = __float22bfloat162_rn(make_float2(f1.x, f1.y));
+                const __nv_bfloat162 b3 = __float22bfloat162_rn(make_float2(f1.z, f1.w));
+                uint4 u;
+                u.x = *reinterpret_cast<const unsigned*>(&b0);
+                u.y = *reinterpret_cast<const unsigned*>(&b1);
+                u.z = *reinterpret_cast<const unsigned*>(&b2);
+                u.w = *reinterpret_cast<const unsigned*>(&b3);
+                dst[i] = u;
+            }
+        } else if (src_f16 & 4) {                       // f16 wire: a plain byte copy
             uint4* dst = (uint4*)slot;
             const uint4* s4 = (const uint4*)src;
             for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += gridDim.x * blockDim.x)
@@ -126,7 +143,7 @@ extern "C" __global__ void tp_wait_add_mb(tp_dev_ctx* c, void* out, const void* 
     const unsigned char* slot = tp_recv_slot_ptr(c, e);
     if (c->world > 2) {
         // R9: cpu_done is a per-partner WATERMARK — validate THIS epoch's slot tail by equality.
-        const unsigned wire = ((unsigned)n * ((io & 4) ? 2u : 4u) + 7u) & ~7u;
+        const unsigned wire = ((unsigned)n * ((io & 12) ? 2u : 4u) + 7u) & ~7u;
         __shared__ int s_tail;
         if (threadIdx.x == 0) {
             s_tail = 0;
@@ -166,7 +183,12 @@ extern "C" __global__ void tp_wait_add_mb(tp_dev_ctx* c, void* out, const void* 
             l4 = ((const float4*)local)[i];
         }
         float4 p4;
-        if (io & 4) {
+        if (io & 8) {
+            const uint2 u = ((const uint2*)slot)[i];
+            const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+            const float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+            p4 = make_float4(f01.x, f01.y, f23.x, f23.y);
+        } else if (io & 4) {
             const uint2 u = ((const uint2*)slot)[i];
             const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
             const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));

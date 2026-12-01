@@ -284,10 +284,36 @@ impl TpModel<'_> {
                     } else {
                         None
                     };
+                    let nat_front = nw > 0 && nq > 0 && my_n >= self.f.wide_min && {
+                        let lw = &self.layers[l].as_ref().unwrap().w;
+                        lw.lin(C::AttnWkv).is_ok_and(|w| w.1 == crate::dsv41::weights::BackendKind::Native)
+                            && lw.lin(C::AttnWqA).is_ok_and(|w| w.1 == crate::dsv41::weights::BackendKind::Native)
+                    };
+                    let ain_fp8 = if nat_front {
+                        let (aq, as_) = (self.f.b.take(my_n * d)?, self.f.b.take(my_n * (d / 32))?);
+                        crate::dsv41::weights::native::fp8::quantize(
+                            &self.f.g.l(),
+                            &crate::dsv41::fwd::dev::bf16(ain_own, my_n, d, d),
+                            crate::dsv41::weights::DevPtr(aq),
+                            crate::dsv41::weights::DevPtr(as_),
+                        )?;
+                        Some((aq, as_))
+                    } else {
+                        None
+                    };
                     let win_proj = if nw > 0 {
                         let raw = self.f.b.take(nw * hd * 2)?;
-                        let lw = &self.layers[l].as_ref().unwrap().w;
-                        self.f.lin_rows("attn.wkv", lw, C::AttnWkv, None, ain_own, d, d, my_n, raw + (r0 * hd * 2) as u64, hd, false)?;
+                        if let Some((aq, as_)) = ain_fp8 {
+                            let wkv = self.layers[l].as_ref().unwrap().w.lin(C::AttnWkv)?.clone();
+                            let yr = crate::dsv41::fwd::dev::bf16(raw + (r0 * hd * 2) as u64, my_n, hd, hd);
+                            crate::dsv41::weights::native::dense::dense_quantised_ld(
+                                &self.f.g.l(), &wkv.0, crate::dsv41::weights::DevPtr(aq), crate::dsv41::weights::DevPtr(as_),
+                                d, d / 32, my_n, &yr, crate::dsv41::weights::Accum::Overwrite,
+                            )?;
+                        } else {
+                            let lw = &self.layers[l].as_ref().unwrap().w;
+                            self.f.lin_rows("attn.wkv", lw, C::AttnWkv, None, ain_own, d, d, my_n, raw + (r0 * hd * 2) as u64, hd, false)?;
+                        }
                         front_gathers.push((raw, hd * 2));
                         Some((cr.w.0, raw))
                     } else {
@@ -312,7 +338,25 @@ impl TpModel<'_> {
                     let rec_a_own = self.f.b.take(my_n * 24 * 4)?;
                     self.mix_local_into(l, true, h + (r0 * hc * d * 2) as u64, my_n, rec_a_own)?;
                     let qr = self.f.b.take(nq * ql * 2)?;
-                    self.q_lora_into(l, ain_own, my_n, qr + (r0 * ql * 2) as u64)?;
+                    if let Some((aq, as_)) = ain_fp8 {
+                        let qa = self.f.b.take(my_n * ql * 2)?;
+                        let wqa = self.layers[l].as_ref().unwrap().w.lin(C::AttnWqA)?.clone();
+                        let yq = crate::dsv41::fwd::dev::bf16(qa, my_n, ql, ql);
+                        crate::dsv41::weights::native::dense::dense_quantised_ld(
+                            &self.f.g.l(), &wqa.0, crate::dsv41::weights::DevPtr(aq), crate::dsv41::weights::DevPtr(as_),
+                            d, d / 32, my_n, &yq, crate::dsv41::weights::Accum::Overwrite,
+                        )?;
+                        let lw = &self.layers[l].as_ref().unwrap().w;
+                        let w = lw.param(C::AttnQNorm)?;
+                        let a = crate::dsv41::gpu::mixers::RmsNormArgs {
+                            x: qa, x_ld: ql as i64, w: w.ptr.0, y: qr + (r0 * ql * 2) as u64, y_ld: ql as i64,
+                            w_fmt: crate::dsv41::fwd::layer::fmt_of(w)?, dim: ql as i32, rows: my_n as i32,
+                            eps: self.cfg.rms_eps as f32, inv_dim: 1.0 / ql as f32,
+                        };
+                        self.f.g.launch1("d41_rmsnorm", (my_n as u32, 1, 1), (256, 1, 1), 0, &a)?;
+                    } else {
+                        self.q_lora_into(l, ain_own, my_n, qr + (r0 * ql * 2) as u64)?;
+                    }
                     front_gathers.push((qr, ql * 2));
                     let wp_pre = if compressed && cfg.index_source_of(l) == Some(l) {
                         let wp = self.f.b.take(nq * ki::HEADS * 2)?;
@@ -349,11 +393,12 @@ impl TpModel<'_> {
                         sel = Some((sl + ((q0 - s0) * 512 * 4) as u64, 512usize, 512usize));
                     }
                     self.win_lo = cr.win_lo;
-                    let ao_own = self.f.b.take(my_n * d * 2)?;
+                    let xm_own = self.f.b.take(my_n * hc * d * 2)?;
                     let use_laga = laga_on && self.layers[l].as_ref().unwrap().w.lin(C::AttnWoB)
                         .is_ok_and(|w| matches!(w.0.shard, crate::dsv41::weights::Shard::Whole));
                     if use_laga {
                         // U6a (LAGA): 1-RTT BF16 All-to-All on `wo_a` output + local whole `wo_b` on `my_n` rows (TP2/TP3/TP4/TP6/TP8)
+                        let ao_own = self.f.b.take(my_n * d * 2)?;
                         let mid = self.attn_core_mid(l, qr, posq, nq, src, sel)?;
                         self.win_lo = 0;
                         let max_my_n = blocks.iter().map(|&(a, b)| b - a).max().unwrap_or(0);
@@ -370,14 +415,17 @@ impl TpModel<'_> {
                         super::xchg::laga_unpack_b16(self.cs.stream as u64, a2a_dst, mid_full, max_my_n, my_n, self.world, stride_cols, all_cols, cfg.o_lora_rank, grp)?;
                         self.wo_b_whole(l, mid_full, my_n, ao_own)?;
                         super::xchg::sp_laga_layer();
+                        self.hc_post_into(ao_own, h + (r0 * hc * d * 2) as u64, rec_a_own, my_n, xm_own)?;
                     } else {
                         self.attn_core(l, qr, posq, nq, src, sel, fa)?;
                         self.win_lo = 0;
-                        self.comm.sp_reduce_scatter(self.cs, fa, d, blocks)?;
-                        glue::add_round(self.f.g, fa + (r0 * d * 4) as u64, 0, ao_own, my_n, d)?;
+                        if d % 256 == 0 {
+                            self.comm.sp_reduce_scatter_bf16(self.cs, fa, d, blocks)?;
+                        } else {
+                            self.comm.sp_reduce_scatter(self.cs, fa, d, blocks)?;
+                        }
+                        self.hc_post_f32_into(fa + (r0 * d * 4) as u64, h + (r0 * hc * d * 2) as u64, rec_a_own, my_n, xm_own)?;
                     }
-                    let xm_own = self.f.b.take(my_n * hc * d * 2)?;
-                    self.hc_post_into(ao_own, h + (r0 * hc * d * 2) as u64, rec_a_own, my_n, xm_own)?;
                     let engram_next = cfg.engram_layers.contains(&(l + 1));
                     let extra = if engram_next { (hc + 1) * d } else { 0 };
                     let rec_f = self.f.b.take(nq * 24 * 4)?;
@@ -392,22 +440,28 @@ impl TpModel<'_> {
                     let b4 = sp_blocks_div4(blocks);
                     self.comm.sp_all_gather_multi(self.cs, &[(fin, 4 * d * 2), (rid, 16 * cfg.top_k), (rw, 16 * cfg.top_k)], &b4)?;
                     self.ffn_core(l, fin, nq, rid, rw, fb)?;
-                    self.comm.sp_reduce_scatter(self.cs, fb, d, blocks)?;
+                    if d % 256 == 0 {
+                        self.comm.sp_reduce_scatter_bf16(self.cs, fb, d, blocks)?;
+                    } else {
+                        self.comm.sp_reduce_scatter(self.cs, fb, d, blocks)?;
+                    }
                     if engram_next {
                         ensure!(q0 == c0, "an Engram layer inside a decoder cone");
                         let (e, stride) = erows.context("an Engram layer without the Engram runtime")?;
                         let li = cfg.engram_layers.iter().position(|&x| x == l + 1).unwrap();
                         let fb_eng = fb + (nq * (d + MIX_STRIDE) * 4) as u64;
                         self.engram_partial(l + 1, e + (li * stride) as u64, nq, fb_eng)?;
-                        self.comm.sp_reduce_scatter(self.cs, fb_eng, extra, blocks)?;
+                        if extra % 256 == 0 {
+                            self.comm.sp_reduce_scatter_bf16(self.cs, fb_eng, extra, blocks)?;
+                        } else {
+                            self.comm.sp_reduce_scatter(self.cs, fb_eng, extra, blocks)?;
+                        }
                         let kvb = self.f.b.take(nq * extra * 2)?;
                         glue::add_round(self.f.g, fb_eng + (r0 * extra * 4) as u64, 0, kvb + (r0 * extra * 2) as u64, my_n, extra)?;
                         kv_next = Some(kvb);
                     }
-                    let fo_own = self.f.b.take(my_n * d * 2)?;
-                    glue::add_round(self.f.g, fb + (r0 * d * 4) as u64, 0, fo_own, my_n, d)?;
                     let h_next = self.f.b.take(nq * hc * d * 2)?;
-                    self.hc_post_into(fo_own, xm_own, rec_f + (r0 * 24 * 4) as u64, my_n, h_next + (r0 * hc * d * 2) as u64)?;
+                    self.hc_post_f32_into(fb + (r0 * d * 4) as u64, xm_own, rec_f + (r0 * 24 * 4) as u64, my_n, h_next + (r0 * hc * d * 2) as u64)?;
                     h = h_next;
                     pre = rec_f;
                     hrow0 = q0;
@@ -485,9 +539,7 @@ impl TpModel<'_> {
                 self.win_lo = 0;
                 self.reduce_act(fa, nq * (d + MIX_STRIDE))?;
                 let rec_a = self.mix_finish(l, true, fa + (nq * d * 4) as u64, nq)?;
-                let ao = self.f.b.take(nq * d * 2)?;
-                glue::add_round(self.f.g, fa, 0, ao, nq, d)?;
-                let xm = self.f.hc_post(ao, hq, rec_a, nq)?;
+                let xm = self.hc_post_f32(fa, hq, rec_a, nq)?;
                 let engram_next = cfg.engram_layers.contains(&(l + 1));
                 let extra = if engram_next { (hc + 1) * d } else { 0 };
                 self.mix_partial(self.layers[l].as_ref().unwrap().mix_f, xm, nq, fb + (nq * d * 4) as u64)?;
@@ -516,9 +568,7 @@ impl TpModel<'_> {
                 }
                 self.reduce_act(fb, nq * (d + MIX_STRIDE + extra))?;
                 let rec_f = self.mix_finish(l, false, fb + (nq * d * 4) as u64, nq)?;
-                let fo = self.f.b.take(nq * d * 2)?;
-                glue::add_round(self.f.g, fb, 0, fo, nq, d)?;
-                h = self.f.hc_post(fo, xm, rec_f, nq)?;
+                h = self.hc_post_f32(fb, xm, rec_f, nq)?;
                 if engram_next {
                     let kvb = self.f.b.take(nq * extra * 2)?;
                     glue::add_round(self.f.g, fb + (nq * (d + MIX_STRIDE) * 4) as u64, 0, kvb, nq, extra)?;

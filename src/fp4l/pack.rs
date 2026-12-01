@@ -32,17 +32,17 @@ pub struct TRef {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Dt { Bf16, F16, F32, U8, U32, I64, F8e4m3 }
+pub enum Dt { Bf16, F16, F32, U8, I16, I32, U32, I64, F8e4m3 }
 
 impl Dt {
-    fn parse(s: &str) -> Result<Dt> {
+    pub fn parse(s: &str) -> Result<Dt> {
         Ok(match s {
-            "BF16" => Dt::Bf16, "F16" => Dt::F16, "F32" => Dt::F32, "U8" => Dt::U8, "U32" => Dt::U32,
-            "I64" => Dt::I64, "F8_E4M3" => Dt::F8e4m3,
+            "BF16" => Dt::Bf16, "F16" => Dt::F16, "F32" => Dt::F32, "U8" | "F8_E8M0" => Dt::U8, "I16" => Dt::I16,
+            "I32" => Dt::I32, "U32" => Dt::U32, "I64" => Dt::I64, "F8_E4M3" => Dt::F8e4m3,
             other => bail!("FP4L: unsupported safetensors dtype {other}"),
         })
     }
-    pub fn size(self) -> usize { match self { Dt::Bf16 | Dt::F16 => 2, Dt::F32 | Dt::U32 => 4, Dt::I64 => 8, Dt::U8 | Dt::F8e4m3 => 1 } }
+    pub fn size(self) -> usize { match self { Dt::Bf16 | Dt::F16 | Dt::I16 => 2, Dt::F32 | Dt::I32 | Dt::U32 => 4, Dt::I64 => 8, Dt::U8 | Dt::F8e4m3 => 1 } }
 }
 
 /// How a linear module is stored.
@@ -64,6 +64,9 @@ pub struct StDir {
     pub files: Vec<std::fs::File>,
     pub file_names: Vec<String>,
     pub t: HashMap<String, TRef>,
+    /// Persistent-fd + io_uring shard streamer (UMA-bounded 512 MiB window) shared across
+    /// FP4L, Ling-3.2-Air, and Inkling-2 loaders.
+    pub reader: crate::exl3::ShardReader,
 }
 
 impl StDir {
@@ -115,24 +118,94 @@ impl StDir {
                 ensure!(file_names[tr.file as usize] == f, "{name}: index says {f}, header found in {}", file_names[tr.file as usize]);
             }
         }
-        Ok(StDir { dir: dir.to_path_buf(), files, file_names, t })
+        let reader = crate::exl3::ShardReader::with_window(
+            dir.to_str().unwrap_or(""),
+            crate::exl3::PREFETCH_WINDOW_UMA,
+        );
+        Ok(StDir { dir: dir.to_path_buf(), files, file_names, t, reader })
     }
 
     pub fn has(&self, name: &str) -> bool { self.t.contains_key(name) }
     pub fn get(&self, name: &str) -> Result<&TRef> { self.t.get(name).with_context(|| format!("missing tensor {name}")) }
 
+    /// Stop background shard prefetch threads and drop Linux page-cache pages for every open
+    /// safetensors shard file (critical on GB10 128 GiB UMA so weight file pages do not
+    /// double-count alongside CUDA device allocations).
+    pub fn evict_page_cache(&self) {
+        self.reader.evict_all();
+        for f in &self.files {
+            crate::cluster::evict_file_cache(f, 0, 0);
+        }
+    }
+
     pub fn raw(&self, name: &str) -> Result<Vec<u8>> {
         let r = self.get(name)?;
-        let mut v = vec![0u8; r.len as usize];
-        self.files[r.file as usize].read_exact_at(&mut v, r.off).with_context(|| format!("read {name}"))?;
+        let fname = &self.file_names[r.file as usize];
+        let v = self.reader.read_bytes_at(fname, r.off, r.len as usize, name)?;
+        if r.len >= (4 << 20) {
+            self.reader.evict_range(fname, r.off as i64, r.len as i64);
+        }
         Ok(v)
     }
+
+    /// Read a tensor's raw bytes into a reusable buffer `dst` (resized to `r.len`).
+    pub fn raw_into(&self, name: &str, dst: &mut Vec<u8>) -> Result<()> {
+        let r = self.get(name)?;
+        let fname = &self.file_names[r.file as usize];
+        self.reader.read_bytes_into(dst, fname, r.off, r.len as usize, name)?;
+        if r.len >= (4 << 20) {
+            self.reader.evict_range(fname, r.off as i64, r.len as i64);
+        }
+        Ok(())
+    }
+
+    /// Read a tensor's raw bytes directly into a fixed-length caller slice `dst`.
+    pub fn raw_exact_into(&self, name: &str, dst: &mut [u8]) -> Result<()> {
+        let r = self.get(name)?;
+        ensure!(dst.len() as u64 == r.len, "{name}: expected {} bytes, got {}", r.len, dst.len());
+        let fname = &self.file_names[r.file as usize];
+        self.reader.read_exact_into(dst, fname, r.off, name)?;
+        if r.len >= (4 << 20) {
+            self.reader.evict_range(fname, r.off as i64, r.len as i64);
+        }
+        Ok(())
+    }
+
     /// Bytes `[a, b)` of a tensor's data (row slices of large tensors, PLE rows, one expert of a stack).
     pub fn raw_range(&self, name: &str, a: u64, b: u64) -> Result<Vec<u8>> {
         let r = self.get(name)?;
         ensure!(a <= b && b <= r.len, "{name}: range [{a}, {b}) outside {} bytes", r.len);
-        let mut v = vec![0u8; (b - a) as usize];
-        self.files[r.file as usize].read_exact_at(&mut v, r.off + a)?;
+        let len = b - a;
+        let fname = &self.file_names[r.file as usize];
+        let v = self.reader.read_bytes_at(fname, r.off + a, len as usize, name)?;
+        if len >= (4 << 20) {
+            self.reader.evict_range(fname, (r.off + a) as i64, len as i64);
+        }
+        Ok(v)
+    }
+
+    /// Bytes `[a, b)` of a tensor's data into a reusable buffer `dst`.
+    pub fn raw_range_into(&self, name: &str, a: u64, b: u64, dst: &mut Vec<u8>) -> Result<()> {
+        let r = self.get(name)?;
+        ensure!(a <= b && b <= r.len, "{name}: range [{a}, {b}) outside {} bytes", r.len);
+        let len = b - a;
+        let fname = &self.file_names[r.file as usize];
+        self.reader.read_bytes_into(dst, fname, r.off + a, len as usize, name)?;
+        if len >= (4 << 20) {
+            self.reader.evict_range(fname, (r.off + a) as i64, len as i64);
+        }
+        Ok(())
+    }
+
+    /// Direct aligned little-endian u16 read (BF16 / F16 / I16 tensors), eliminating the intermediate
+    /// `Vec<u8>` + conversion pass.
+    pub fn read_u16(&self, name: &str) -> Result<Vec<u16>> {
+        let r = self.get(name)?;
+        let fname = &self.file_names[r.file as usize];
+        let v = self.reader.read_u16_at_u64(fname, r.off, r.len as usize, name)?;
+        if r.len >= (4 << 20) {
+            self.reader.evict_range(fname, r.off as i64, r.len as i64);
+        }
         Ok(v)
     }
     /// A plain (BF16 / F16 / F32) tensor, or a byte range of one, as f32 values.
@@ -324,11 +397,56 @@ impl Fp4lPack {
         Ok(Nv4Host { packed: self.raw(&format!("{stem}.weight"))?, scales, gs, n, k })
     }
 
+    /// NVFP4 linear (csf or plain scales) read directly into caller-owned slices with reusable CSF
+    /// scratch buffers (zero per-expert heap allocations during multi-threaded MoE loading).
+    /// Returns `(n, k, gs)`.
+    pub fn nvfp4_into_slices(
+        &self,
+        stem: &str,
+        packed_dst: &mut [u8],
+        scales_dst: &mut [u8],
+        csf_fixed_scratch: &mut Vec<u8>,
+        csf_exc_scratch: &mut Vec<u8>,
+    ) -> Result<(usize, usize, f32)> {
+        let kind = self.lin_kind(stem)?;
+        let (n, k2) = self.shape2(&format!("{stem}.weight"))?;
+        let k = k2 * 2;
+        ensure!(k % 16 == 0, "FP4L: {stem}: K {k} not a multiple of 16");
+        ensure!(
+            packed_dst.len() == n * k2 && scales_dst.len() == n * (k / 16),
+            "FP4L: {stem}: dst buffers ({}, {}) do not match [{n}, {k}]",
+            packed_dst.len(), scales_dst.len()
+        );
+        match kind {
+            LinKind::Nvfp4Csf => {
+                let fname = format!("{stem}.weight_scale.nvfp4_csf_fixed");
+                let fr = self.get(&fname)?;
+                let (rows, cols) = csf::geometry(&fr.shape)?;
+                ensure!(rows == n && cols == k / 16, "FP4L: {stem}: csf plane {rows}x{cols} for weight [{n}, {k}]");
+                self.raw_into(&fname, csf_fixed_scratch)?;
+                self.raw_into(&format!("{stem}.weight_scale.nvfp4_csf_exceptions"), csf_exc_scratch)?;
+                csf::decode_into(csf_fixed_scratch, &fr.shape, csf_exc_scratch, scales_dst)
+                    .with_context(|| format!("FP4L: csf decode {stem}"))?;
+            }
+            LinKind::Nvfp4 => {
+                let (sn, sk) = self.shape2(&format!("{stem}.weight_scale"))?;
+                ensure!(sn == n && sk == k / 16, "FP4L: {stem}: scales [{sn}, {sk}] for weight [{n}, {k}]");
+                self.raw_exact_into(&format!("{stem}.weight_scale"), scales_dst)?;
+            }
+            other => bail!("FP4L: {stem} is {other:?}, not NVFP4"),
+        }
+        let gs = self.scalar_f32(&format!("{stem}.weight_scale_2"))?;
+        ensure!(gs.is_finite() && gs > 0.0, "FP4L: {stem}: weight_scale_2 {gs} is not a positive finite multiplier");
+        self.raw_exact_into(&format!("{stem}.weight"), packed_dst)?;
+        Ok((n, k, gs))
+    }
+
     pub fn scalar_f32(&self, name: &str) -> Result<f32> {
         let r = self.get(name)?;
         ensure!(r.dtype == Dt::F32 && r.len == 4, "FP4L: {name}: want one F32, got {:?} {:?}", r.dtype, r.shape);
-        let b = self.raw(name)?;
-        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        let mut b = [0u8; 4];
+        self.raw_exact_into(name, &mut b)?;
+        Ok(f32::from_le_bytes(b))
     }
 
     pub fn i64s(&self, name: &str) -> Result<Vec<i64>> {

@@ -72,7 +72,8 @@ impl VisionCfg {
         ensure!(!vc.get("projector_bias").and_then(|x| x.as_bool()).unwrap_or(false), "vision projector_bias=true is not served");
         ensure!(c.head_dim == 64 && c.hidden == 1024 && c.patch == 20 && c.merge == 2,
                 "vision tower shape {c:?}: this build serves hidden 1024 / head_dim 64 / patch 20 / merge 2 only");
-        ensure!(c.text_hidden == 2304 && c.proj_hidden == 4096, "vision merger {} -> {} (expected 4096 -> 2304)", c.proj_hidden, c.text_hidden);
+        ensure!((c.text_hidden == 2304 || c.text_hidden == 4608) && c.proj_hidden == 4096,
+                "vision merger {} -> {} (expected 4096 -> 2304 or 4608)", c.proj_hidden, c.text_hidden);
         Ok(c)
     }
     /// Pixels per side of one LM token tile (40).

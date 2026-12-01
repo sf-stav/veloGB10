@@ -77,6 +77,7 @@ impl BatchScheduler {
         // Adopt the accepted leaf's GDN checkpoint. The DFS scan ends at column n-1, so if leaf==n-1 the
         // slot already holds the right state; else restore from its checkpoint slot (ckpt+leaf).
         if leaf != n - 1 { self.gpu.copy_gdn_slot(&self.state, ckpt + leaf, phys); }
+        self.record_decode_ring_ckpts_path(phys, main_pos, &path, ckpt);
         // h_prev = hidden at the accepted leaf.
         self.gpu.copy_hidden_col(*self.mtp_h_prev[phys].device_ptr(), &vout, leaf);
         // Re-prime MTP over the accepted path: column 0 uses h_save + committed; column k uses
@@ -300,6 +301,7 @@ impl BatchScheduler {
             if nacc + 1 != l.n {
                 self.gpu.copy_gdn_slot(&self.state, snapshot + l.start + nacc, l.phys);
             }
+            self.record_decode_ring_ckpts(l.phys, l.main_pos, nacc, snapshot + l.start);
             // Re-prime this lane's MTP head over its accepted prefix (k=0 = pre-step h_prev, still intact;
             // k>=1 = the verify's real hidden vout[start+k-1]). Then advance h_prev to vout[start+nacc].
             let mtp_kc_ptr = *self.mtp_kc[l.phys].device_ptr();

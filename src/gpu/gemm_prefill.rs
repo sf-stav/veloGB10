@@ -283,14 +283,14 @@ impl GpuModel {
                                     .expect("v2det quant launch");
                                 st.pf_gemm2.clone().launch_on_stream(
                                     &self.stream,
-                                    LaunchConfig { grid_dim: (gx0, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 4 * 10752 },
+                                    LaunchConfig { grid_dim: (gx0, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 4 * 9216 },
                                     (aimg, sfaw, bq, sb, gsq, oq, outn as i32, rows0 as i32, inn as i32))
                                     .expect("v2det gemm launch");
                             };
                             let run_gemm = |bq: u64, sb: u64, oq: u64| {
                                 st.pf_gemm2.clone().launch_on_stream(
                                     &self.stream,
-                                    LaunchConfig { grid_dim: (gx0, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 4 * 10752 },
+                                    LaunchConfig { grid_dim: (gx0, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 4 * 9216 },
                                     (aimg, sfaw, bq, sb, gsq, oq, outn as i32, rows0 as i32, inn as i32))
                                     .expect("v2det gemm-only launch");
                             };
@@ -348,7 +348,7 @@ impl GpuModel {
                             let grid_x = (((tn + 7) / 8) * (tmg * 8)) as u32;
                             st.pf_gemm2.clone().launch_on_stream(
                                 &self.stream,
-                                LaunchConfig { grid_dim: (grid_x, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 4 * 10752 },
+                                LaunchConfig { grid_dim: (grid_x, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 4 * 9216 },
                                 (aimg, sfaw, bq, sb, gsq, oq + (off * outn * 2) as u64, outn as i32, rows as i32, inn as i32))
                                 .expect("mxfp4_gemm_prefill_v2_b launch");
                         }

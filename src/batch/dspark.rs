@@ -101,6 +101,7 @@ impl BatchScheduler {
         while nacc < drafts.len() && preds[nacc] == drafts[nacc] { nacc += 1; }
         let bonus = preds[nacc];
         if nacc + 1 != block { self.gpu.copy_gdn_slot(&self.state, snapshot + nacc, phys); }
+        self.record_decode_ring_ckpts(phys, main_pos, nacc, snapshot);
         // ---- 4. the verified span's taps are the next ctx append ----
         // The verify captured them into the POSITION-INDEPENDENT ring staging — its D2D lives inside
         // a captured CUDA graph, so it cannot address an absolute column (see the tap site in
@@ -312,6 +313,7 @@ impl BatchScheduler {
         if nacc + 1 != 8 {
             self.gpu.copy_gdn_slot(&self.state, snapshot + nacc, phys);
         }
+        self.record_decode_ring_ckpts(phys, main_pos, nacc, snapshot);
 
         // ---- Inject the accepted span's taps into the DSpark ring (the S5F3 live-staging copy
         // ---- then the inject; nprev = main_pos+nacc+1). ----
@@ -516,6 +518,7 @@ impl BatchScheduler {
         if nacc + 1 != 8 {
             self.gpu.copy_gdn_slot(&self.state, snapshot + nacc, phys);
         }
+        self.record_decode_ring_ckpts(phys, main_pos, nacc, snapshot);
         {
             let ds = self.dspark.as_mut().unwrap();
             ds.sync_staging_from_sink().expect("dspark sync staging");

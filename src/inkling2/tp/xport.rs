@@ -50,6 +50,7 @@ enum Kind {
 pub struct Xport {
     pub rank: usize,
     pub world: usize,
+    pub hidden: usize,
     kind: Kind,
     pub describe: String,
 }
@@ -58,6 +59,25 @@ unsafe impl Send for Xport {}
 
 static REDUCES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Opt-in BF16 wire compression for neural activation all-reduces (`wo`, `mo`, drafter backbone).
+/// Sampler / accept / logits reductions always stay exact FP32.
+static WIRE_BF16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn wire_bf16() -> bool { WIRE_BF16.load(std::sync::atomic::Ordering::Relaxed) }
+
+/// Parse `--inkling2-wire-bf16 on|off` (default `off`). Must be called before `Xport::attach_with_hidden`.
+pub fn set_wire_bf16_from_args(args: &[String]) -> Result<bool> {
+    let raw = crate::arg_value(args, "--inkling2-wire-bf16")
+        .or_else(|| args.iter().any(|a| a == "--inkling2-wire-bf16").then_some("on"));
+    let on = match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("off" | "0" | "false" | "no") => false,
+        Some("on" | "1" | "true" | "yes") => true,
+        Some(other) => anyhow::bail!("--inkling2-wire-bf16 {other}: expected on or off"),
+    };
+    WIRE_BF16.store(on, std::sync::atomic::Ordering::Relaxed);
+    Ok(on)
+}
+
 /// (reduces built, bytes) on this rank (graph replays re-run captured reduces without counting).
 pub fn counts() -> (u64, u64) {
     (REDUCES.load(std::sync::atomic::Ordering::Relaxed), BYTES.load(std::sync::atomic::Ordering::Relaxed))
@@ -65,11 +85,15 @@ pub fn counts() -> (u64, u64) {
 
 impl Xport {
     pub fn solo() -> Xport {
-        Xport { rank: 0, world: 1, kind: Kind::Solo, describe: "TP1 (no transport)".into() }
+        Xport { rank: 0, world: 1, hidden: 2304, kind: Kind::Solo, describe: "TP1 (no transport)".into() }
     }
 
     /// `world` loopback transports for `world` ranks on ONE device (the exchange simulation).
     pub fn loopback_group(world: usize) -> Vec<Xport> {
+        Self::loopback_group_with_hidden(world, 2304)
+    }
+
+    pub fn loopback_group_with_hidden(world: usize, hidden: usize) -> Vec<Xport> {
         let mut txs = Vec::new();
         let mut rxs = Vec::new();
         let mut a2a_txs = Vec::new();
@@ -86,6 +110,7 @@ impl Xport {
         rxs.into_iter().zip(a2a_rxs).enumerate().map(|(rank, (rx, a2a_rx))| Xport {
             rank,
             world,
+            hidden,
             kind: Kind::Loop {
                 txs: txs.clone(),
                 rx: std::sync::Mutex::new(rx),
@@ -99,20 +124,31 @@ impl Xport {
 
     /// Attach a brought-up link on the full `velo-fabric` multi-rail PDL / GPU-recv / RS+AG transport.
     pub fn attach(dev: &Arc<CudaDevice>, ctx: crate::tp::TpContext) -> Result<Xport> {
+        Self::attach_with_hidden(dev, ctx, 2304)
+    }
+
+    /// Attach a brought-up link sized for `hidden` fp32 elements per row (2304 Mini, 4608 Small).
+    pub fn attach_with_hidden(dev: &Arc<CudaDevice>, ctx: crate::tp::TpContext, hidden: usize) -> Result<Xport> {
         let rdma = crate::dsv41::tp::rdma::RdmaXport::attach_with_branch(
-            dev, ctx, 2304 * 4, &crate::tp::TpBranch::Inkling2,
+            dev, ctx, hidden * 4, &crate::tp::TpBranch::Inkling2,
         )?;
         let stream = crate::gpu::fork_blocking_stream(dev);
+        // Wave 1 (C38): isolate RDMA transport stream to REMOTE memory sync domain.
+        let _ = crate::l2_pin::set_stream_mem_sync_domain(stream.stream, true);
         let (rank, world) = (rdma.rank, rdma.world);
         let describe = format!("velo-fabric {}", rdma.describe);
-        let mut x = Xport { rank, world, kind: Kind::Rdma { rdma, stream }, describe };
+        let mut x = Xport { rank, world, hidden, kind: Kind::Rdma { rdma, stream }, describe };
+        let max_verify_rows = if x.can_graph_rows(48, hidden) { 48 } else { (SINGLE_CAP_BYTES / (hidden * 4)).min(48) };
         // Bit-exact boot self-test across every transport tier (also loads GPU_DSV41 PTX before graph capture):
-        //   world*2 (1-row vocab-parallel sampler record — tests non-16B-aligned 6 floats at TP3 too)
-        //   2,304 (1 row, 9 KiB: rail-1 PDL) | 8*2,304 (72 KiB: dual-rail PDL)
-        //   48*2,304 (432 KiB: dual-rail RS+AG) | 512*2,304 (4.5 MiB: 2-rail Pipe / wide RS+AG)
-        for &n in &[world * 2, 2304usize, 8 * 2304, 48 * 2304, 512 * 2304] {
+        for &n in &[world * 2, hidden, 8 * hidden, max_verify_rows * hidden, 512 * hidden] {
             let bad = x.self_test(dev, n)?;
             ensure!(bad == 0, "inkling2 TP: transport self-test ({n} floats): {bad} wrong floats (rank {rank}/{world})");
+        }
+        if wire_bf16() {
+            for &m_b16 in &[8usize, max_verify_rows] {
+                let bad_b16 = x.self_test_act(dev, m_b16 * hidden)?;
+                ensure!(bad_b16 == 0, "inkling2 TP: BF16-wire activation self-test ({} floats): {bad_b16} wrong floats (rank {rank}/{world})", m_b16 * hidden);
+            }
         }
         let ag_bad = x.self_test_all_gather(dev)?;
         ensure!(ag_bad == 0, "inkling2 TP: all_gather self-test: {ag_bad} wrong floats (rank {rank}/{world})");
@@ -124,22 +160,46 @@ impl Xport {
             let a2a_bad = x.self_test_all_to_all(dev)?;
             ensure!(a2a_bad == 0, "inkling2 TP: DeepSpeed-Ulysses all_to_all self-test: {a2a_bad} wrong values (rank {rank}/{world})");
         }
-        // Exchange ledger at attach: 1-row plain decode, 4-row, and 8-row MTP verify (200 reps each)
-        let us1 = x.time_frames(dev, 2304, 200)?;
-        let us4 = x.time_frames(dev, 4 * 2304, 200)?;
-        let us8 = x.time_frames(dev, 8 * 2304, 200)?;
+        // Exchange ledger at attach: 1 / 4 / 8 / 16 / 32 / 48-row activation all-reduce (fast 32-rep warm telemetry)
+        let us1 = x.time_frames_act(dev, hidden, 32)?;
+        let us4 = x.time_frames_act(dev, 4 * hidden, 32)?;
+        let us8 = x.time_frames_act(dev, 8 * hidden, 32)?;
+        let us16 = x.time_frames_act(dev, 16 * hidden, 24)?;
+        let us32 = x.time_frames_act(dev, 32 * hidden, 24)?;
+        let us48 = x.time_frames_act(dev, max_verify_rows * hidden, 24)?;
         let sp_tag = if x.sp_ready() {
             if matches!(world, 3 | 4 | 6 | 8) && x.a2a_ready() {
-                "; SP prefill: ON (1/W AttnRes+MsgGate+Norm+sconv+Router, DeepSpeed-Ulysses All-to-All Attn [arXiv:2309.14509], BF16/FP16 MoE AG)"
+                "; SP prefill: ON (1/W AttnRes+MsgGate+Norm+sconv+Router, DeepSpeed-Ulysses All-to-All Attn [arXiv:2309.14509], pre-quantized MoE AG)"
             } else {
                 "; SP prefill: ON (1/W AttnRes+MsgGate+Norm+sconv+Router, BF16/FP16 AG)"
             }
         } else { "" };
+        let wtag = if wire_bf16() { "; act-wire: BF16 (dual-rail PDL + C35 2-RTT Direct RS+AG)" } else { "" };
         x.describe = format!(
-            "{}{sp_tag}; measured at attach: {us1:.1} us/1-row, {us4:.1} us/4-row, {us8:.1} us/8-row (x 96 = {:.2} / {:.2} / {:.2} ms)",
-            x.describe, us1 * 96.0 / 1e3, us4 * 96.0 / 1e3, us8 * 96.0 / 1e3
+            "{}{sp_tag}{wtag}; verify_cap={max_verify_rows}; measured at attach: {us1:.1} / {us4:.1} / {us8:.1} / {us16:.1} / {us32:.1} / {us48:.1} us (1/4/8/16/32/{max_verify_rows}-row; x 96 = {:.2} / {:.2} / {:.2} / {:.2} / {:.2} / {:.2} ms)",
+            x.describe, us1 * 96.0 / 1e3, us4 * 96.0 / 1e3, us8 * 96.0 / 1e3, us16 * 96.0 / 1e3, us32 * 96.0 / 1e3, us48 * 96.0 / 1e3
         );
         Ok(x)
+    }
+
+    /// True when `rows * hidden` floats fits a CUDA-graph-capturable activation all-reduce path.
+    pub fn can_graph_rows(&self, rows: usize, hidden: usize) -> bool {
+        match &self.kind {
+            Kind::Solo | Kind::Loop { .. } => true,
+            Kind::Rdma { rdma, .. } => rdma.can_graph_all_reduce(rows * hidden, wire_bf16()),
+        }
+    }
+
+    /// Rank r fills n floats with `(r + 1) * (i % 7)`, reduces via `all_reduce_act`, checks within BF16 tolerance.
+    pub fn self_test_act(&self, dev: &Arc<CudaDevice>, n: usize) -> Result<usize> {
+        let w = self.world;
+        let mine: Vec<f32> = (0..n).map(|i| (self.rank as f32 + 1.0) * (i % 7) as f32).collect();
+        let want: Vec<f32> = (0..n).map(|i| (1..=w).map(|r| r as f32).sum::<f32>() * (i % 7) as f32).collect();
+        let buf = dev.htod_sync_copy(&mine)?;
+        self.all_reduce_act(dev, *buf.device_ptr(), n)?;
+        dev.synchronize()?;
+        let got = dev.dtoh_sync_copy(&buf)?;
+        Ok(got.iter().zip(&want).filter(|(a, b)| !a.is_finite() || (*a - *b).abs() > 1e-3).count())
     }
 
     /// Rank r fills n floats with `(r + 1) * (i % 7)`, reduces, checks the exact sum. Returns wrong count.
@@ -190,7 +250,7 @@ impl Xport {
         let w = self.world;
         if w <= 1 { return Ok(0); }
         let rows = w * 8;
-        let rl = 2304usize;
+        let rl = self.hidden;
         let blocks: Vec<(usize, usize)> = (0..w).map(|r| crate::tp_xport::row_block(rows, r, w)).collect();
         let (r0, r1) = blocks[self.rank];
         let mine: Vec<f32> = (0..rows * rl).map(|i| (self.rank as f32 + 1.0) * (i % 11) as f32).collect();
@@ -205,6 +265,19 @@ impl Xport {
                 let idx = row * rl + j;
                 let want = sum_r * (idx % 11) as f32;
                 if got[idx].to_bits() != want.to_bits() { bad += 1; }
+            }
+        }
+        // Also verify Q8_64 / BF16-wire SP reduce-scatter (tolerance <= 1% of peak)
+        let buf_q8 = dev.htod_sync_copy(&mine)?;
+        self.sp_reduce_scatter_bf16(dev, *buf_q8.device_ptr(), rl, &blocks)?;
+        dev.synchronize()?;
+        let got_q8 = dev.dtoh_sync_copy(&buf_q8)?;
+        let tol = 0.08 * sum_r;
+        for row in r0..r1 {
+            for j in 0..rl {
+                let idx = row * rl + j;
+                let want = sum_r * (idx % 11) as f32;
+                if (got_q8[idx] - want).abs() > tol || !got_q8[idx].is_finite() { bad += 1; }
             }
         }
         // 2-buffer multi all-gather (e.g. BF16 activation [rows][D] + routing ids [rows][8])
@@ -342,6 +415,41 @@ impl Xport {
         Ok(t.elapsed().as_secs_f64() * 1e6 / reps as f64)
     }
 
+    /// Mean microseconds per activation all-reduce (`all_reduce_act`) of `n` floats over `reps` back-to-back reduces.
+    pub fn time_frames_act(&self, dev: &Arc<CudaDevice>, n: usize, reps: usize) -> Result<f64> {
+        let mut buf = dev.alloc_zeros::<f32>(n)?;
+        dev.memset_zeros(&mut buf)?;
+        dev.synchronize()?;
+        let p = *buf.device_ptr();
+        for _ in 0..8 { self.all_reduce_act(dev, p, n)?; }
+        dev.synchronize()?;
+        let t = std::time::Instant::now();
+        for _ in 0..reps { self.all_reduce_act(dev, p, n)?; }
+        dev.synchronize()?;
+        self.check("timing the activation exchange")?;
+        Ok(t.elapsed().as_secs_f64() * 1e6 / reps as f64)
+    }
+
+    /// In-place activation all-reduce (`wo`, `mo`, drafter backbone): uses 1-RTT BF16-wire PDL when
+    /// `--inkling2-wire-bf16 on` and `n % 4 == 0`, otherwise exact FP32 (`all_reduce`).
+    pub fn all_reduce_act(&self, dev: &Arc<CudaDevice>, base: u64, n: usize) -> Result<()> {
+        if !wire_bf16() || n == 0 || n % 4 != 0 {
+            return self.all_reduce(dev, base, n);
+        }
+        REDUCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        BYTES.fetch_add((n * 2) as u64, std::sync::atomic::Ordering::Relaxed);
+        let raw_stream = crate::inkling2::gpu::Ink2Kernels::global(dev)?.stream.get();
+        unsafe { result::ctx::set_current(*dev.cu_primary_ctx()) }.map_err(|e| anyhow!("ctx bind: {e}"))?;
+        match &self.kind {
+            Kind::Solo => Ok(()),
+            Kind::Rdma { rdma, stream } => {
+                let wide_row_len = if n % self.hidden == 0 { Some(self.hidden) } else { None };
+                rdma.all_reduce_raw_b16(raw_stream, stream, base, n, wide_row_len)
+            }
+            Kind::Loop { .. } => self.all_reduce(dev, base, n),
+        }
+    }
+
     pub fn abort_code(&self) -> u64 {
         match &self.kind {
             Kind::Rdma { rdma, .. } => rdma.abort_code(),
@@ -371,7 +479,7 @@ impl Xport {
         match &self.kind {
             Kind::Solo => Ok(()),
             Kind::Rdma { rdma, stream } => {
-                let wide_row_len = if n % 2304 == 0 { Some(2304) } else { None };
+                let wide_row_len = if n % self.hidden == 0 { Some(self.hidden) } else { None };
                 rdma.all_reduce_raw(raw_stream, stream, base, n, wide_row_len)
             }
             Kind::Loop { txs, rx, barrier, .. } => {
@@ -416,6 +524,16 @@ impl Xport {
     /// Drop 2 (#2): in-place canonical FP32 row-block reduce-scatter across `blocks`.
     /// After completion, `base + blocks[self.rank].0 * row_len * 4` holds this rank's exact canonical sum rows.
     pub fn sp_reduce_scatter(&self, dev: &Arc<CudaDevice>, base: u64, row_len: usize, blocks: &[(usize, usize)]) -> Result<()> {
+        self.sp_reduce_scatter_impl(dev, base, row_len, blocks, false)
+    }
+
+    /// Pipelined 1-RTT `Q8_64` (world >= 3, `row_len % 256 == 0`) / BF16-wire SP reduce-scatter
+    /// (3.76× less RDMA wire than FP32 on Inkling-2-Mini `D=2304` and Inkling-2-Small `D=4608`).
+    pub fn sp_reduce_scatter_bf16(&self, dev: &Arc<CudaDevice>, base: u64, row_len: usize, blocks: &[(usize, usize)]) -> Result<()> {
+        self.sp_reduce_scatter_impl(dev, base, row_len, blocks, true)
+    }
+
+    fn sp_reduce_scatter_impl(&self, dev: &Arc<CudaDevice>, base: u64, row_len: usize, blocks: &[(usize, usize)], wire_bf16: bool) -> Result<()> {
         ensure!(blocks.len() == self.world, "inkling2 TP sp_reduce_scatter: {} blocks for world {}", blocks.len(), self.world);
         let raw_stream = crate::inkling2::gpu::Ink2Kernels::global(dev)?.stream.get();
         unsafe { result::ctx::set_current(*dev.cu_primary_ctx()) }.map_err(|e| anyhow!("ctx bind: {e}"))?;
@@ -423,8 +541,13 @@ impl Xport {
             Kind::Solo => Ok(()),
             Kind::Rdma { rdma, stream } => {
                 ensure!(raw_stream.is_null(), "inkling2 TP sp_reduce_scatter cannot run inside CUDA graph capture");
-                let wire = rdma.sp_reduce_scatter(stream, base, row_len, blocks)
-                    .context("inkling2 TP 2-rail sp_reduce_scatter")?;
+                let wire = if wire_bf16 {
+                    rdma.sp_reduce_scatter_bf16(stream, base, row_len, blocks)
+                        .context("inkling2 TP 2-rail sp_reduce_scatter_bf16")?
+                } else {
+                    rdma.sp_reduce_scatter(stream, base, row_len, blocks)
+                        .context("inkling2 TP 2-rail sp_reduce_scatter")?
+                };
                 REDUCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 BYTES.fetch_add(wire as u64, std::sync::atomic::Ordering::Relaxed);
                 Ok(())

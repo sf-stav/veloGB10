@@ -405,7 +405,7 @@ impl GpuModel {
             // (K1-only + tp_reduce_resnorm_b) when they are single-barrier; the FFN site needs the
             // fused-residual config too (§4 — its unfused add_residual_b + rmsnorm_b chain has a
             // different rounding placement, so a fused run with the unfused config is not bit-equal).
-            let reduce_fuse = Self::tp_reduce_fuse_on();
+            let reduce_fuse = self.tp_reduce_fuse_on();
             let mixer = match layer.layer_type {
                 LayerType::LinearAttention => {
                     let la = layer.la.as_ref().unwrap();
@@ -496,8 +496,8 @@ impl GpuModel {
                     let (b_ptr, a_ptr): (u64, u64) = match &fused_qkv {
                         Some(f) => (d(f) + ((conv_dim + value_dim + h0) as u64) * 2,
                                     d(f) + ((conv_dim + value_dim + nh_src + h0) as u64) * 2),
-                        None => (d(b.as_ref().expect("b")) + (self.tp_rank as usize * lin_nh * 2) as u64,
-                                 d(a.as_ref().expect("a")) + (self.tp_rank as usize * lin_nh * 2) as u64),
+                        None => (d(b.as_ref().expect("b")) + (h0 * 2) as u64,
+                                 d(a.as_ref().expect("a")) + (h0 * 2) as u64),
                     };
                     let ba_stride = if fused_qkv.is_some() { mtot } else { nh_src };
                     let stride_pack = ((conv_dim as u32) << 15) | (ba_stride as u32);

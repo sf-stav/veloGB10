@@ -158,14 +158,14 @@ pub fn run_engram(weights: &Store, tables: &Store, refd: &Path, layers: &[usize]
 mod tests {
     use super::*;
 
-    const SLICE: &str = "/mnt/models/dsv41/slices/native-fp8-L0-1-2-14-20-21-24-40-41-42";
-    const REF: &str = "/mnt/models/dsv41/ref/short_chat/prefill_exact";
+    const SLICE: &str = "/path/to/models/dsv41/slices/native-fp8-L0-1-2-14-20-21-24-40-41-42";
+    const REF: &str = "/path/to/models/dsv41/ref/short_chat/prefill_exact";
 
     /// Lab fixtures only: skips cleanly when the slice or the REFb dump is absent (public repo suite).
     #[test]
     fn moe_and_engram_match_the_refb_dump_on_short_chat() {
         if !Path::new(SLICE).join("model.safetensors.index.json").exists() || !Path::new(REF).join("L01.safetensors").exists() { return; }
-        let native = ["/models/DeepSeek-V4.1-Flash-1017", "/models/DeepSeek-V4.1-Flash-1017"]
+        let native = ["/path/to/models/deepseek-ai/DeepSeek-V4.1-Flash-1017", "/path/to/models/deepseek-ai/DeepSeek-V4.1-Flash-1017"]
             .iter().map(Path::new).find(|p| p.join("model.safetensors.index.json").exists());
         let Some(native) = native else { return; };
         let st = Store::open(Path::new(SLICE)).unwrap();

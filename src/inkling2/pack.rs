@@ -23,12 +23,19 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExpFmt { Nvfp4, Mxfp8 }
+pub enum ExpFmt {
+    Nvfp4,
+    Mxfp8,
+    /// Unfused per-expert EXL3 `mul1` quadruples (`experts.{e}.{gate_proj,up_proj,down_proj}.{trellis,suh,svh,mul1}`),
+    /// uniform within each layer (`k_gu` u16 words/tile for gate/up, `k_dn` for down; `40/48/56/64/80` = `2.5/3/3.5/4/5` bpw).
+    Exl3 { k_gu: usize, k_dn: usize },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class {
     ExpertsNvfp4,
     ExpertsMxfp8,
+    ExpertsExl3,
     EmbedUnembed,
     AttnRouterConvNorm,
     AttnResQueries,
@@ -43,12 +50,14 @@ pub struct Inkling2Pack {
     pub cfg: Inkling2Config,
     pub exp_fmt: Vec<ExpFmt>,
     pub quant_json: Option<serde_json::Value>,
+    /// Present when opened from an EP-sharded node directory (`gb10_shard.json`).
+    pub shard: Option<crate::shard_plan::ShardInfo>,
 }
 
 fn dt_parse(s: &str) -> Result<Dt> {
     Ok(match s {
-        "BF16" => Dt::Bf16, "F16" => Dt::F16, "F32" => Dt::F32, "U8" => Dt::U8, "U32" => Dt::U32,
-        "I64" => Dt::I64, "F8_E4M3" => Dt::F8e4m3,
+        "BF16" => Dt::Bf16, "F16" => Dt::F16, "F32" => Dt::F32, "U8" => Dt::U8, "I16" => Dt::I16,
+        "I32" => Dt::I32, "U32" => Dt::U32, "I64" => Dt::I64, "F8_E4M3" => Dt::F8e4m3,
         o => bail!("unsupported safetensors dtype {o}"),
     })
 }
@@ -73,11 +82,17 @@ pub fn open_single(path: &Path) -> Result<StDir> {
         ensure!(b - a == shape.iter().product::<usize>() as u64 * dtype.size() as u64, "{name}: byte length vs shape");
         t.insert(name.clone(), TRef { file: 0, dtype, shape, off: 8 + n + a, len: b - a });
     }
+    let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let reader = crate::exl3::ShardReader::with_window(
+        dir.to_str().unwrap_or(""),
+        crate::exl3::PREFETCH_WINDOW_UMA,
+    );
     Ok(StDir {
-        dir: path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+        dir,
         files: vec![fh],
         file_names: vec![path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()],
         t,
+        reader,
     })
 }
 
@@ -92,15 +107,86 @@ impl Inkling2Pack {
         let st = StDir::open(dir)?;
         let mp = dir.join("mtp.safetensors");
         let mtp = if mp.is_file() { Some(open_single(&mp)?) } else { None };
+        let sp = dir.join(crate::shard_plan::SHARD_FILE);
+        let shard: Option<crate::shard_plan::ShardInfo> = if sp.is_file() {
+            Some(serde_json::from_slice(&std::fs::read(&sp).with_context(|| format!("read {}", sp.display()))?)?)
+        } else {
+            None
+        };
+        let e_probe = if let Some(ref s) = shard {
+            if s.format == "inkling2" && s.deal == "ep_contig" && s.world >= 2 && cfg.n_experts % s.world == 0 {
+                s.rank * (cfg.n_experts / s.world)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let mut exp_fmt = Vec::with_capacity(cfg.layers);
         for l in 0..cfg.layers {
-            let base = format!("{P}layers.{l}.mlp.experts.w13_weight");
-            ensure!(st.has(&base), "missing {base}");
-            exp_fmt.push(if st.has(&format!("{base}_amax")) { ExpFmt::Nvfp4 } else { ExpFmt::Mxfp8 });
+            let stacked = format!("{P}layers.{l}.mlp.experts.w13_weight");
+            let exl3_gate = format!("{P}layers.{l}.mlp.experts.{e_probe}.gate_proj.trellis");
+            if st.has(&stacked) {
+                exp_fmt.push(if st.has(&format!("{stacked}_amax")) { ExpFmt::Nvfp4 } else { ExpFmt::Mxfp8 });
+            } else if st.has(&exl3_gate) {
+                let exl3_up = format!("{P}layers.{l}.mlp.experts.{e_probe}.up_proj.trellis");
+                let exl3_dn = format!("{P}layers.{l}.mlp.experts.{e_probe}.down_proj.trellis");
+                let tg = st.get(&exl3_gate)?;
+                let tu = st.get(&exl3_up)?;
+                let td = st.get(&exl3_dn)?;
+                ensure!(tg.shape.len() == 3 && tu.shape == tg.shape && td.shape.len() == 3,
+                        "layer {l} EXL3 expert {e_probe}: bad trellis shapes gate={:?} up={:?} down={:?}", tg.shape, tu.shape, td.shape);
+                let (k_gu, k_dn) = (tg.shape[2], td.shape[2]);
+                let _ = crate::naive::frac::BitsK::from_words(k_gu)
+                    .with_context(|| format!("layer {l} gate/up EXL3 trellis words {k_gu}"))?;
+                let _ = crate::naive::frac::BitsK::from_words(k_dn)
+                    .with_context(|| format!("layer {l} down EXL3 trellis words {k_dn}"))?;
+                let mul_name = format!("{P}layers.{l}.mlp.experts.{e_probe}.gate_proj.mul1");
+                ensure!(st.has(&mul_name), "layer {l} EXL3 expert {e_probe}: missing {mul_name} (only mul1 codebook is supported)");
+                exp_fmt.push(ExpFmt::Exl3 { k_gu, k_dn });
+            } else {
+                bail!("missing {stacked} (and no EXL3 {exl3_gate})");
+            }
         }
         let qp = dir.join("hf_quant_config.json");
         let quant_json = if qp.is_file() { Some(serde_json::from_slice(&std::fs::read(&qp)?)?) } else { None };
-        Ok(Inkling2Pack { st, mtp, cfg, exp_fmt, quant_json })
+        Ok(Inkling2Pack { st, mtp, cfg, exp_fmt, quant_json, shard })
+    }
+
+    pub fn is_exl3(&self) -> bool {
+        matches!(self.exp_fmt.first(), Some(ExpFmt::Exl3 { .. }))
+    }
+
+    /// Global expert range `[e0, e1)` present in this pack directory (`0..n_experts` on a full pack;
+    /// `[rank * E/W, (rank + 1) * E/W)` on an EP-sharded node directory).
+    pub fn expert_range(&self) -> (usize, usize) {
+        if let Some(ref s) = self.shard {
+            if s.format == "inkling2" && s.deal == "ep_contig" && s.world >= 2 && self.cfg.n_experts % s.world == 0 {
+                let per = self.cfg.n_experts / s.world;
+                return (s.rank * per, (s.rank + 1) * per);
+            }
+        }
+        (0, self.cfg.n_experts)
+    }
+
+    /// Inner-channel range `[c0, c1)` stored in this pack directory (`0..inter` on a full pack;
+    /// this rank's inner-TP band on an `inner_tp` presliced node shard directory).
+    pub fn inner_range(&self) -> (usize, usize) {
+        if let Some(ref s) = self.shard {
+            if s.format == "inkling2" && s.deal == "inner_tp" && s.world >= 2 {
+                if let Ok(r) = super::tp::shard::inner_range(self.cfg.inter, s.world, s.rank) {
+                    return r;
+                }
+            }
+        }
+        (0, self.cfg.inter)
+    }
+
+    /// True when `name` was shipped already sliced along `[c0, c1)` (`inner_tp` node shard directory).
+    pub fn is_inner_presliced(&self, name: &str) -> bool {
+        self.shard.as_ref().is_some_and(|s| {
+            s.format == "inkling2" && s.deal == "inner_tp" && s.presliced.iter().any(|p| p == name)
+        })
     }
 
     /// Every tensor the text model, the vision tower and the drafter must have, with dtype and shape.
@@ -150,19 +236,38 @@ impl Inkling2Pack {
                 }
             }
             let e = c.n_experts;
-            let (i2, ii) = (2 * c.inter, c.inter);
-            for (proj, n, kk) in [("w13", i2, d), ("w2", d, ii)] {
-                let b = format!("{p}mlp.experts.{proj}_weight");
-                match self.exp_fmt[l] {
-                    ExpFmt::Nvfp4 => {
-                        put(&mut w, b.clone(), Dt::U8, vec![e, n, kk / 2], ExpertsNvfp4);
-                        put(&mut w, format!("{b}_scale"), Dt::F8e4m3, vec![e, n, kk / 16], ExpertsNvfp4);
-                        put(&mut w, format!("{b}_amax"), Dt::F32, vec![e], ExpertsNvfp4);
-                        put(&mut w, format!("{b}_outer_scale_denominator"), Dt::F32, vec![1], ExpertsNvfp4);
+            let ii = c.inter;
+            match self.exp_fmt[l] {
+                ExpFmt::Nvfp4 | ExpFmt::Mxfp8 => {
+                    let (c0, c1) = self.inner_range();
+                    let inner_eff = c1 - c0;
+                    for (proj, n, kk) in [("w13", 2 * inner_eff, d), ("w2", d, inner_eff)] {
+                        let b = format!("{p}mlp.experts.{proj}_weight");
+                        match self.exp_fmt[l] {
+                            ExpFmt::Nvfp4 => {
+                                put(&mut w, b.clone(), Dt::U8, vec![e, n, kk / 2], ExpertsNvfp4);
+                                put(&mut w, format!("{b}_scale"), Dt::F8e4m3, vec![e, n, kk / 16], ExpertsNvfp4);
+                                put(&mut w, format!("{b}_amax"), Dt::F32, vec![e], ExpertsNvfp4);
+                                put(&mut w, format!("{b}_outer_scale_denominator"), Dt::F32, vec![1], ExpertsNvfp4);
+                            }
+                            ExpFmt::Mxfp8 => {
+                                put(&mut w, b.clone(), Dt::F8e4m3, vec![e, n, kk], ExpertsMxfp8);
+                                put(&mut w, format!("{b}_scale"), Dt::U8, vec![e, n, kk / 32], ExpertsMxfp8);
+                            }
+                            ExpFmt::Exl3 { .. } => unreachable!(),
+                        }
                     }
-                    ExpFmt::Mxfp8 => {
-                        put(&mut w, b.clone(), Dt::F8e4m3, vec![e, n, kk], ExpertsMxfp8);
-                        put(&mut w, format!("{b}_scale"), Dt::U8, vec![e, n, kk / 32], ExpertsMxfp8);
+                }
+                ExpFmt::Exl3 { k_gu, k_dn } => {
+                    let (e0, e1) = self.expert_range();
+                    for ex in e0..e1 {
+                        for (proj, kk, nn, kw) in [("gate_proj", d, ii, k_gu), ("up_proj", d, ii, k_gu), ("down_proj", ii, d, k_dn)] {
+                            let b = format!("{p}mlp.experts.{ex}.{proj}");
+                            put(&mut w, format!("{b}.trellis"), Dt::I16, vec![kk / 16, nn / 16, kw], ExpertsExl3);
+                            put(&mut w, format!("{b}.suh"), Dt::F16, vec![kk], ExpertsExl3);
+                            put(&mut w, format!("{b}.svh"), Dt::F16, vec![nn], ExpertsExl3);
+                            put(&mut w, format!("{b}.mul1"), Dt::I32, vec![], ExpertsExl3);
+                        }
                     }
                 }
             }
@@ -173,8 +278,10 @@ impl Inkling2Pack {
         }
         for i in 0..c.layers { put(&mut w, format!("{P}attn_res.mlp_queries.{i}"), Dt::F32, vec![d], Class::AttnResQueries); }
         put(&mut w, format!("{P}attn_res.output_query"), Dt::F32, vec![d], Class::AttnResQueries);
-        put(&mut w, format!("{P}middle_cycle_cross_pass_queries"), Dt::F32, vec![2 * c.loop_len(), d], Class::AttnResQueries);
-        put(&mut w, format!("{P}middle_cycle_cross_pass_kv_queries"), Dt::F32, vec![2 * c.loop_len(), d], Class::AttnResQueries);
+        if c.is_looped() {
+            put(&mut w, format!("{P}middle_cycle_cross_pass_queries"), Dt::F32, vec![2 * c.loop_len(), d], Class::AttnResQueries);
+            put(&mut w, format!("{P}middle_cycle_cross_pass_kv_queries"), Dt::F32, vec![2 * c.loop_len(), d], Class::AttnResQueries);
+        }
         put(&mut w, format!("{P}embed.weight"), bf, vec![c.vocab, d], Class::EmbedUnembed);
         put(&mut w, format!("{P}unembed.weight"), bf, vec![c.vocab, d], Class::EmbedUnembed);
         put(&mut w, format!("{P}embed_norm.weight"), bf, vec![d], Class::AttnRouterConvNorm);
@@ -277,12 +384,14 @@ impl Inkling2Pack {
                     if cd == "nvfp4" { nv.extend(names); } else if cd == "mxfp8" { mx.extend(names); }
                 }
                 for l in 0..self.cfg.layers {
+                    if matches!(self.exp_fmt[l], ExpFmt::Exl3 { .. }) { continue; }
                     for proj in ["w13", "w2"] {
                         let n = format!("{P}layers.{l}.mlp.experts.{proj}_weight");
                         let (inv, inm) = (nv.contains(&n), mx.contains(&n));
                         match self.exp_fmt[l] {
                             ExpFmt::Nvfp4 => ensure!(inv && !inm, "hf_quant_config: {n} is not in the nvfp4 group"),
                             ExpFmt::Mxfp8 => ensure!(inm && !inv, "hf_quant_config: {n} is not in the mxfp8 group"),
+                            ExpFmt::Exl3 { .. } => {}
                         }
                     }
                 }
@@ -291,9 +400,57 @@ impl Inkling2Pack {
         Ok((main, mtp))
     }
 
+    /// Dequantize one unfused EXL3 `mul1` linear (`stem.{trellis,suh,svh}`) to row-major `[n][k]` f32 (`y = x @ W^T`).
+    fn dequant_exl3_linear(&self, stem: &str, k: usize, n: usize, words: usize) -> Result<Vec<f32>> {
+        ensure!(k % 128 == 0 && n % 128 == 0, "{stem}: EXL3 dims must be 128-aligned (k={k}, n={n})");
+        let bits = crate::naive::frac::BitsK::from_words(words)?;
+        let raw = self.st.raw(&format!("{stem}.trellis"))?;
+        let tr: Vec<i16> = raw.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+        let fp16_bits = crate::naive::frac::decode_trellis_host(&tr, k / 16, n / 16, bits);
+        let mut w: Vec<f32> = fp16_bits.into_iter().map(|b| half::f16::from_bits(b).to_f32()).collect(); // [k, n]
+        let suh = self.st.plain_f32(&format!("{stem}.suh"))?;
+        let svh = self.st.plain_f32(&format!("{stem}.svh"))?;
+        ensure!(suh.len() == k && svh.len() == n, "{stem}: suh/svh len mismatch");
+        let mut col = [0f32; 128];
+        for c in 0..n {
+            for kb in (0..k).step_by(128) {
+                for i in 0..128 { col[i] = w[(kb + i) * n + c]; }
+                crate::naive::dequant::had128(&mut col);
+                for i in 0..128 { w[(kb + i) * n + c] = col[i] * suh[kb + i]; }
+            }
+        }
+        for r in 0..k {
+            let row = &mut w[r * n..(r + 1) * n];
+            for nb in (0..n).step_by(128) { crate::naive::dequant::had128(&mut row[nb..nb + 128]); }
+            for c in 0..n { row[c] *= svh[c]; }
+        }
+        // Transpose [k, n] -> [n, k] (nn.Linear layout)
+        let mut t = vec![0f32; n * k];
+        for r in 0..k { for c in 0..n { t[c * k + r] = w[r * n + c]; } }
+        Ok(t)
+    }
+
     /// Expert `e` of layer `l`, `proj` = "w13" or "w2", dequantized to f32, row-major `[n][k]`.
     /// `w13` is returned DE-INTERLEAVED (`[gate rows; up rows]`, the reference's `gate_up_proj`).
     pub fn expert_f32(&self, l: usize, e: usize, proj: &str) -> Result<(usize, usize, Vec<f32>)> {
+        if let ExpFmt::Exl3 { k_gu, k_dn } = self.exp_fmt[l] {
+            let (d, ii) = (self.cfg.hidden, self.cfg.inter);
+            ensure!(e < self.cfg.n_experts, "layer {l}: expert {e} >= {}", self.cfg.n_experts);
+            let p = format!("{P}layers.{l}.mlp.experts.{e}");
+            return match proj {
+                "w13" => {
+                    let mut g = self.dequant_exl3_linear(&format!("{p}.gate_proj"), d, ii, k_gu)?;
+                    let u = self.dequant_exl3_linear(&format!("{p}.up_proj"), d, ii, k_gu)?;
+                    g.extend_from_slice(&u);
+                    Ok((2 * ii, d, g))
+                }
+                "w2" => {
+                    let dn = self.dequant_exl3_linear(&format!("{p}.down_proj"), ii, d, k_dn)?;
+                    Ok((d, ii, dn))
+                }
+                o => bail!("unknown expert projection {o} (expected w13 or w2)"),
+            };
+        }
         let b = format!("{P}layers.{l}.mlp.experts.{proj}_weight");
         let t = self.st.get(&b)?;
         let (ne, n) = (t.shape[0], t.shape[1]);
@@ -332,6 +489,7 @@ impl Inkling2Pack {
                     }
                 }
             }
+            ExpFmt::Exl3 { .. } => unreachable!(),
         }
         if proj == "w13" { out = deinterleave_rows(&out, n, k); }
         Ok((n, k, out))

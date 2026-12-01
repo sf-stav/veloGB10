@@ -251,7 +251,7 @@ pub(crate) fn run_probe_dspark(args: &[String]) {
     use cudarc::driver::CudaDevice;
 
     let bundle = parse_arg(args, "--model-dir").expect("--probe-dspark requires --model-dir <bundle>");
-    // T5 (queue #13): default = the 0731-native regenerated fixture (old /mnt/models/dsv4-oracle-v2
+    // T5 (queue #13): default = the 0731-native regenerated fixture (old /path/to/models/dsv4-oracle-v2
     // was deleted with the obsolete model — a bare invocation must not trip on stale paths).
     let oracle_dir = parse_arg(args, "--oracle").unwrap_or("/tmp/dsv4-0731-ref");
     let cfg = dsv4_load::load_config(Path::new(bundle)).expect("load_config");

@@ -22,6 +22,58 @@ impl GpuModel {
         assert_eq!(draft_tokens.len(), n - 1, "draft_tokens must be length depth-1");
         assert_eq!(draft_qprobs.len(), n - 1, "draft_qprobs must be length depth-1");
         assert_eq!(seeds.len(), n, "seeds must be length depth");
+        assert!(n <= MAX_VERIFY, "verify width {} exceeds MAX_VERIFY {}", n, MAX_VERIFY);
+
+        let use_graph = t20_out.is_none()
+            && self.verify_mask_ptrs().is_none()
+            && crate::opts::var(crate::opt!("no-verify-graph")).is_err()
+            && self.decode_graphs_supported();
+        let gkey = (n, ckpt_slot.unwrap_or(usize::MAX), penalty.is_some(), false, state.graph_epoch);
+        if use_graph && self.verify_sample_graphs.lock().unwrap().contains_key(&gkey) {
+            let params = [pos_start as i32, slot as i32, n as i32, self.cfg.conv_kernel as i32];
+            let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+            let mut pf = vec![0.0f32; 3 * MAX_VERIFY];
+            let mut ki = vec![0i32; 2 * MAX_VERIFY];
+            for j in 0..n {
+                pf[j] = temp;
+                pf[MAX_VERIFY + j] = top_p;
+                ki[MAX_VERIFY + j] = crate::sampler::gpu_top_k(top_k);
+            }
+            for j in 0..n - 1 {
+                pf[2 * MAX_VERIFY + j] = draft_qprobs[j];
+                ki[j] = draft_tokens[j] as i32;
+            }
+            unsafe {
+                use cudarc::driver::sys::CUdeviceptr;
+                cudarc::driver::result::memcpy_htod_async(*self.verify_params.device_ptr() as CUdeviceptr, &params, self.stream.stream).expect("htod verify params");
+                cudarc::driver::result::memcpy_htod_async(*self.sc_tok.device_ptr() as CUdeviceptr, &toks_i32[..], self.stream.stream).expect("htod verify tokens");
+                cudarc::driver::result::memcpy_htod_async(*self.sv_pf.device_ptr() as CUdeviceptr, &pf[..], self.stream.stream).expect("htod pf");
+                cudarc::driver::result::memcpy_htod_async(*self.sv_ki.device_ptr() as CUdeviceptr, &ki[..], self.stream.stream).expect("htod ki");
+                cudarc::driver::result::memcpy_htod_async(*self.sv_sd.device_ptr() as CUdeviceptr, &seeds[..n], self.stream.stream).expect("htod sd");
+            }
+            {
+                let graphs = self.verify_sample_graphs.lock().unwrap();
+                graphs.get(&gkey).unwrap().launch();
+                VERIFY_GRAPH_REPLAYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.sync_stream();
+            let p_vec = self.dev.dtoh_sync_copy(&self.sv_p).unwrap();
+            let r_vec = self.dev.dtoh_sync_copy(&self.sv_r).unwrap();
+            let mw = self.mtp_hidden_width();
+            let vout = pool.get_bf16(mw * n);
+            unsafe {
+                cudarc::driver::result::memcpy_dtod_async(
+                    *vout.device_ptr() as cudarc::driver::sys::CUdeviceptr,
+                    *self.verify_resid.device_ptr() as cudarc::driver::sys::CUdeviceptr,
+                    mw * n * 2,
+                    self.stream.stream,
+                ).expect("dtod verify sample resid");
+            }
+            let p_of_draft: Vec<f32> = p_vec[..n - 1].to_vec();
+            let resid_tok: Vec<u32> = r_vec[..n - 1].iter().map(|&x| x as u32).collect();
+            let bonus_tok = r_vec[n - 1] as u32;
+            return (VerifySample { p_of_draft, resid_tok, bonus_tok }, vout);
+        }
 
         // hy_v3 (E21): the verify columns ARE the target distribution the rejection-sampling accept
         // loop judges against — keep them UNROUNDED fp32 (enable_lm_head_fp32) and run the f32 kernel
@@ -132,6 +184,11 @@ impl GpuModel {
         let p_of_draft: Vec<f32> = p_vec[..n - 1].to_vec();
         let resid_tok: Vec<u32> = r_vec[..n - 1].iter().map(|&x| x as u32).collect();
         let bonus_tok = r_vec[n - 1] as u32;
+        if use_graph {
+            if let Some(g) = self.capture_verify_sample_graph(pool, state, slot, kv_stride, pos_start, n, ckpt_slot, penalty.as_ref(), false) {
+                self.verify_sample_graphs.lock().unwrap().insert(gkey, g);
+            }
+        }
         (VerifySample { p_of_draft, resid_tok, bonus_tok }, residual)
     }
 
@@ -161,6 +218,64 @@ impl GpuModel {
         assert_eq!(cand_tok.len(), (n - 1) * 16, "cand_tok must be [depth-1][16]");
         assert_eq!(cand_q.len(), (n - 1) * 16, "cand_q must be [depth-1][16]");
         assert_eq!(seeds.len(), n, "seeds must be length depth");
+        assert!(n <= MAX_VERIFY, "verify width {} exceeds MAX_VERIFY {}", n, MAX_VERIFY);
+
+        let use_graph = t20_out.is_none()
+            && !cfg.lm_head_fp32
+            && self.verify_mask_ptrs().is_none()
+            && crate::opts::var(crate::opt!("no-verify-graph")).is_err()
+            && self.decode_graphs_supported();
+        let gkey = (n, ckpt_slot.unwrap_or(usize::MAX), penalty.is_some(), true, state.graph_epoch);
+        if use_graph && self.verify_sample_graphs.lock().unwrap().contains_key(&gkey) {
+            let params = [pos_start as i32, slot as i32, n as i32, self.cfg.conv_kernel as i32];
+            let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+            let mut pf = vec![0.0f32; 3 * MAX_VERIFY];
+            let mut ki = vec![0i32; 2 * MAX_VERIFY];
+            let mut cand = vec![0u64; MAX_VERIFY * 16];
+            for j in 0..n {
+                pf[j] = temp;
+                pf[MAX_VERIFY + j] = top_p;
+                ki[MAX_VERIFY + j] = crate::sampler::gpu_top_k(top_k);
+            }
+            for j in 0..n - 1 {
+                ki[j] = draft_tokens[j] as i32;
+                for k in 0..16 {
+                    let qbits = cand_q[j * 16 + k].to_bits() as u64;
+                    cand[j * 16 + k] = (qbits << 32) | cand_tok[j * 16 + k] as u64;
+                }
+            }
+            unsafe {
+                use cudarc::driver::sys::CUdeviceptr;
+                cudarc::driver::result::memcpy_htod_async(*self.verify_params.device_ptr() as CUdeviceptr, &params, self.stream.stream).expect("htod verify params");
+                cudarc::driver::result::memcpy_htod_async(*self.sc_tok.device_ptr() as CUdeviceptr, &toks_i32[..], self.stream.stream).expect("htod verify tokens");
+                cudarc::driver::result::memcpy_htod_async(*self.sv_pf.device_ptr() as CUdeviceptr, &pf[..], self.stream.stream).expect("htod pf");
+                cudarc::driver::result::memcpy_htod_async(*self.sv_ki.device_ptr() as CUdeviceptr, &ki[..], self.stream.stream).expect("htod ki");
+                cudarc::driver::result::memcpy_htod_async(*self.sv_cand.device_ptr() as CUdeviceptr, &cand[..], self.stream.stream).expect("htod cand");
+                cudarc::driver::result::memcpy_htod_async(*self.sv_sd.device_ptr() as CUdeviceptr, &seeds[..n], self.stream.stream).expect("htod sd");
+            }
+            {
+                let graphs = self.verify_sample_graphs.lock().unwrap();
+                graphs.get(&gkey).unwrap().launch();
+                VERIFY_GRAPH_REPLAYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.sync_stream();
+            let p_vec = self.dev.dtoh_sync_copy(&self.sv_p).unwrap();
+            let r_vec = self.dev.dtoh_sync_copy(&self.sv_r).unwrap();
+            let mw = self.mtp_hidden_width();
+            let vout = pool.get_bf16(mw * n);
+            unsafe {
+                cudarc::driver::result::memcpy_dtod_async(
+                    *vout.device_ptr() as cudarc::driver::sys::CUdeviceptr,
+                    *self.verify_resid.device_ptr() as cudarc::driver::sys::CUdeviceptr,
+                    mw * n * 2,
+                    self.stream.stream,
+                ).expect("dtod verify sample rq resid");
+            }
+            let p_of_draft: Vec<f32> = p_vec[..n - 1].to_vec();
+            let resid_tok: Vec<u32> = r_vec[..n - 1].iter().map(|&x| x as u32).collect();
+            let bonus_tok = r_vec[n - 1] as u32;
+            return (VerifySample { p_of_draft, resid_tok, bonus_tok }, vout);
+        }
 
         let (logits, residual) = self.verify_forward_core(pool, tokens, state, slot, kv_stride, pos_start, ckpt_slot, cfg.lm_head_fp32);
 
@@ -264,6 +379,11 @@ impl GpuModel {
         let p_of_draft: Vec<f32> = p_vec[..n - 1].to_vec();
         let resid_tok: Vec<u32> = r_vec[..n - 1].iter().map(|&x| x as u32).collect();
         let bonus_tok = r_vec[n - 1] as u32;
+        if use_graph {
+            if let Some(g) = self.capture_verify_sample_graph(pool, state, slot, kv_stride, pos_start, n, ckpt_slot, penalty.as_ref(), true) {
+                self.verify_sample_graphs.lock().unwrap().insert(gkey, g);
+            }
+        }
         (VerifySample { p_of_draft, resid_tok, bonus_tok }, residual)
     }
 }

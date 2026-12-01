@@ -107,12 +107,10 @@ pub fn parse_vp_sampled(v: Option<&str>) -> Result<u32> {
 /// `off` => OFF. Returns (code, note) where `note` is a banner line to print when the default was overridden.
 pub fn resolve_vp_sampled(world: u32, v: Option<&str>) -> Result<(u32, Option<&'static str>)> {
     let code = parse_vp_sampled(v)?;
-    if world <= 2 || world == 4 { return Ok((code, None)); }
+    if matches!(world, 0 | 1 | 2 | 3 | 4 | 6 | 8) { return Ok((code, None)); }
     match (v.is_some(), code) {
-        (true, 1) => anyhow::bail!("--tp-vp-sampled on is a world-2 / world-4 option (the row all-gather has kernels for those \
-                                    worlds only; world {world}). Leave it unset or pass --tp-vp-sampled off."),
-        (false, _) => Ok((0, Some("--tp-vp-sampled defaults to OFF at this world (the row all-gather has kernels at world 2 and \
-                                   4 only): sampled / penalized / ratio-rule rows take the replicated lm_head"))),
+        (true, 1) => anyhow::bail!("--tp-vp-sampled on is supported at worlds 2, 3, 4, 6, 8 (world {world}). Leave it unset or pass --tp-vp-sampled off."),
+        (false, _) => Ok((0, Some("--tp-vp-sampled defaults to OFF at this world: sampled / penalized / ratio-rule rows take the replicated lm_head"))),
         _ => Ok((0, None)),
     }
 }
@@ -178,16 +176,17 @@ pub(crate) struct SpRows {
     pub c: usize,
     pub world: usize,
     pub rank: usize,
-    /// every rank's row block (entries >= `world` are empty (c, c))
-    pub blocks: crate::tp_xport::Blocks4,
+    /// every rank's row block (entries >= `world` are empty (c, c); supports W ∈ {2, 3, 4, 6, 8})
+    pub blocks: crate::tp_xport::Blocks8,
 }
 
 impl SpRows {
-    /// The row split of a `c`-row chunk at `world` (2 or 4) for `rank`: `row_block(c, r, world)` for every rank.
+    /// The row split of a `c`-row chunk at `world` (2, 3, 4, 6, or 8) for `rank`: `row_block(c, r, world)` for every rank.
     pub(crate) fn new(c: usize, rank: usize, world: usize) -> SpRows {
-        let mut blocks = [(c, c); 4];
-        for r in 0..world.min(4) { blocks[r] = crate::tp_xport::row_block(c, r, world); }
-        SpRows { own: crate::tp_xport::row_block(c, rank, world), peer: crate::tp_xport::row_block(c, rank ^ 1, world),
+        let mut blocks = [(c, c); 8];
+        for r in 0..world.min(8) { blocks[r] = crate::tp_xport::row_block(c, r, world); }
+        let peer_r = if world.is_power_of_two() { rank ^ 1 } else { (rank + 1) % world };
+        SpRows { own: crate::tp_xport::row_block(c, rank, world), peer: crate::tp_xport::row_block(c, peer_r, world),
                  c, world, rank, blocks }
     }
 }
@@ -493,14 +492,15 @@ pub fn world_gt2_flag_refusals(world: i32) -> Result<()> {
     // discovery and the config ship, a node ahead of its link bring-up. (Runs at TP=1, TP=2 and TP=4.)
     lane_pack_world_refusal(world, crate::opts::var(crate::opt!("lane-pack")).ok().as_deref())?;
     if world <= 2 { return Ok(()); }
-    anyhow::ensure!(world == 4, "EXL3 TP: --tp 2 or --tp 4 only (got {world})");
+    anyhow::ensure!(matches!(world, 3 | 4 | 6 | 8), "EXL3 TP: --tp 2, 3, 4, 6, or 8 only (got {world})");
     anyhow::ensure!(!crate::opts::var(crate::opt!("tp-oneshot")).map_or(false, |v| v != "0"),
         "EXL3 TP world {world}: --tp-oneshot is refused on the EXL3 path (bf16 wire, no fp32 intermediate between \
          rounds; it wedged NVFP4 serving and measured at parity with the two-shot)");
     anyhow::ensure!(crate::opts::var(crate::opt!("tp-dec-grecv")).map_or(true, |v| v.trim() == "0"),
-        "EXL3 TP world {world}: --tp-dec-grecv is world 2 only (the N-way proxy's recv loop has no rx_done skip, so the \
-         GPU-side payload-tail receive can race it — TP-4F); leave the flag unset or pass --tp-dec-grecv 0");
-    ep_deal4::flag_refusal(&ep_deal_kind(), world)?; // --ep-deal freq: world 4 only (table validated here, pre-load)
+        "EXL3 TP world {world}: --tp-dec-grecv is world 2 only (Velo-Fabric manages GPU-validated receive automatically at world >= 3)");
+    if world == 4 {
+        ep_deal4::flag_refusal(&ep_deal_kind(), world)?; // --ep-deal freq: validate world-4 table pre-load (TP3/6/8 fall back cleanly to interleave)
+    }
     Ok(())
 }
 
@@ -525,8 +525,8 @@ pub(super) fn opts_refusals_with_sp(world: i32, opts: &XtpOpts, sp_on: bool) -> 
     if world <= 2 { return Ok(()); }
     // TP-4S: world 4 runs the sequence-parallel prefill, so the fault (the rank-identity gate's negative control)
     // is meaningful there when SP is on; above world 4 (or with SP off) the gate would pass as a silent negative control
-    anyhow::ensure!(opts.sp_fault.is_none() || (world == 4 && sp_on),
-        "EXL3 TP world {world}: --xtp-sp-fault needs a sequence-parallel schedule (world 2, or world 4 with --tp-seq-parallel \
+    anyhow::ensure!(opts.sp_fault.is_none() || (matches!(world, 3 | 4 | 6 | 8) && sp_on),
+        "EXL3 TP world {world}: --xtp-sp-fault needs a sequence-parallel schedule (world 2/3/4/6/8 with --tp-seq-parallel \
          on|hc|router); here the run is replicated and the gate would pass as a silent negative control");
     Ok(())
 }
@@ -543,16 +543,11 @@ pub fn world_gt2_overlap_refusal(world: i32, code: u32) -> Result<()> {
                   world.ilog2())
 }
 
-/// TP-4E / TP-4S: an EXPLICIT `--tp-seq-parallel <on|hc|router>` is honoured at world 2 and (TP-4S) world 4, where
-/// it runs the quarter-row sequence-parallel prefill (recursive-halving reduce-scatter + recursive-doubling
-/// all-gather over the world-4 doorbell rounds, `tp_xport::*_w4`). Above world 4 there is no SP schedule, so an
-/// explicit flag would be a silent no-op and is refused; `off` is always fine. (The DEFAULT, flag absent, stays ON
-/// in the config and yields at runtime (`sp_ready`) wherever no SP schedule exists.)
+/// TP-4E / TP-4S + Velo-Fabric: `--tp-seq-parallel <on|hc|router>` runs on all Velo-Fabric worlds (2, 3, 4, 6, 8).
 pub fn world_gt2_sp_refusal(world: i32, explicit: bool, code: u32) -> Result<()> {
-    if world <= 4 || !explicit || code == 0 { return Ok(()); }
+    if matches!(world, 1 | 2 | 3 | 4 | 6 | 8) || !explicit || code == 0 { return Ok(()); }
     anyhow::bail!("EXL3 TP world {world}: --tp-seq-parallel {} has no schedule at world {world} (sequence-parallel prefill exists at \
-                   world 2 (two-rank row exchange) and world 4 (TP-4S quarter rows); it would silently not run here) — drop the \
-                   flag (the replicated prefill runs) or pass off",
+                   worlds 2, 3, 4, 6, 8) — drop the flag or pass off",
                   seq_parallel_desc(code))
 }
 

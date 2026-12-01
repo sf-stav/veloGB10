@@ -59,12 +59,9 @@ __device__ __forceinline__ const unsigned char* xtp_recv_slot(tp_dev_ctx* c, uns
     return c->recv_ring + (size_t)(e & (TP_RING_SLOTS - 1)) * c->slot_stride;
 }
 
-// TP-4F2 (--tp-reduce single): the I3 reuse gate of the uniform one-shot ctx. Every epoch of that ctx is pushed
-// to ALL THREE peers, so the send slot's previous owner (epoch e-R) is free only when EVERY peer QP retired it:
-// warp 0, lane l < 3 polls tx_retired[rank ^ (l+1)] >= e-R (three independent host-memory loads in flight at
-// once, not three serial round trips on the critical path), the warp votes, same bounded deadline / abort
-// word / status 11 as the tree gate. Reached only when c->oneshot (the dedicated ctx; rails 1 and 2 have 0).
-// World 4 only (the host refuses the flag elsewhere). All threads call; returns 1 = aborted.
+// TP-4F2 / Velo-Fabric Phase 1c: the I3 reuse gate of the uniform one-shot ctx (arbitrary world 3..=8).
+// Warp 0 lane l < world checks tx_retired[l] >= e-R for every peer in qp_mask[tgt % TP_QPMASK_SLOTS]
+// (all independent host loads in flight at once), votes, same bounded deadline / abort / status 11.
 __device__ __forceinline__ int xtp_k1_gate_os(tp_dev_ctx* c, unsigned long long e) {
     __shared__ int s_ab_os;
     if (threadIdx.x < 32) {
@@ -72,7 +69,10 @@ __device__ __forceinline__ int xtp_k1_gate_os(tp_dev_ctx* c, unsigned long long 
         if (lane == 0) s_ab_os = 0;
         if (e > TP_RING_SLOTS) {
             const unsigned long long tgt = e - TP_RING_SLOTS;
-            const unsigned long long* ret = (lane < 3) ? xtp_nway(c, (int)c->rank ^ (lane + 1), TP_NWAY_TX_OFF) : nullptr;
+            const unsigned qmask = c->qp_mask ? c->qp_mask[tgt & (TP_QPMASK_SLOTS - 1)]
+                                              : (((1u << c->world) - 1u) & ~(1u << c->rank));
+            const unsigned long long* ret = (lane < (int)c->world && (qmask & (1u << lane)))
+                ? xtp_nway(c, lane, TP_NWAY_TX_OFF) : nullptr;
             const unsigned long long* ab = xtp_flag(c, TP_F_ABORT);
             auto retired = [&]() -> bool { return ret == nullptr || xtp_ld(ret) >= tgt; };
             bool ok = __all_sync(0xffffffffu, retired());
@@ -93,7 +93,7 @@ __device__ __forceinline__ int xtp_k1_gate_os(tp_dev_ctx* c, unsigned long long 
                     if (ns < cap) ns <<= 1;
                 }
             }
-            xtp_fence_acq();                        // every lane (no lane reads lane 0's shared flag mid-warp)
+            xtp_fence_acq();
         }
     }
     __syncthreads();
@@ -177,7 +177,9 @@ __device__ __forceinline__ void xtp_k1_last(tp_dev_ctx* c, unsigned* arrive, con
         *arrive = 0u;
         c->epoch = e;
         if (c->world > 2 && c->qp_mask)
-            c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = 1u << xtp_partner(c, e);
+            c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = c->oneshot
+                ? (((1u << c->world) - 1u) & ~(1u << c->rank))
+                : (1u << xtp_partner(c, e));
         if (!ab && !xtp_ld(xtp_flag(c, TP_F_ABORT))) {
             unsigned char* slot = xtp_send_slot(c, e);
             const unsigned wire = (nbytes + 7u) & ~7u;
@@ -186,6 +188,117 @@ __device__ __forceinline__ void xtp_k1_last(tp_dev_ctx* c, unsigned* arrive, con
             xtp_st_rel(xtp_flag(c, TP_F_GPU_READY), e);
         }
     }
+}
+
+// Phase 1c: single-rail or dual-rail last-block K1 publish for Velo-Fabric (world in {2,3,4,6,8}).
+// When c2 == nullptr, publishes [0, nb1) on c1; when c2 != nullptr, publishes [0, nb1) on c1 and [nb1, nb1+nb2) on c2.
+__device__ __forceinline__ void xtp_k1_pub_one(tp_dev_ctx* c, const unsigned char* src, unsigned nbytes) {
+    const unsigned long long e = c->epoch + 1;
+    const int ab = xtp_k1_gate(c, e);
+    if (!ab) {
+        uint4* dst = (uint4*)xtp_send_slot(c, e);
+        const uint4* s4 = (const uint4*)src;
+        const unsigned n16 = nbytes >> 4;
+        unsigned i = threadIdx.x;
+        for (; i + 3u * blockDim.x < n16; i += 4u * blockDim.x) {
+            const uint4 v0 = __ldcg(s4 + i), v1 = __ldcg(s4 + i + blockDim.x),
+                        v2 = __ldcg(s4 + i + 2u * blockDim.x), v3 = __ldcg(s4 + i + 3u * blockDim.x);
+            dst[i] = v0; dst[i + blockDim.x] = v1; dst[i + 2u * blockDim.x] = v2; dst[i + 3u * blockDim.x] = v3;
+        }
+        for (; i < n16; i += blockDim.x) dst[i] = __ldcg(s4 + i);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        c->epoch = e;
+        if (c->world > 2 && c->qp_mask)
+            c->qp_mask[e & (TP_QPMASK_SLOTS - 1)] = c->oneshot
+                ? (((1u << c->world) - 1u) & ~(1u << c->rank))
+                : (1u << xtp_partner(c, e));
+        if (!ab && !xtp_ld(xtp_flag(c, TP_F_ABORT))) {
+            unsigned char* slot = xtp_send_slot(c, e);
+            const unsigned wire = (nbytes + 7u) & ~7u;
+            *(unsigned long long*)(slot + wire) = e;
+            c->len_local[e & (TP_LEN_EPOCHS - 1)] = TP_LEN_TAG(e, wire);
+            xtp_st_rel(xtp_flag(c, TP_F_GPU_READY), e);
+        }
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ void xtp_k1_last_dual(tp_dev_ctx* c1, tp_dev_ctx* c2, unsigned* arrive,
+                                                 const float* part, unsigned nb1, unsigned nb2) {
+    __shared__ int s_last;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        const unsigned prev = atomicAdd(arrive, 1u);
+        s_last = (prev == gridDim.x * gridDim.y * gridDim.z - 1u);
+        if (s_last) { __threadfence(); *arrive = 0u; }
+    }
+    __syncthreads();
+    if (!s_last) return;
+    const unsigned char* base = (const unsigned char*)part;
+    xtp_k1_pub_one(c1, base, nb1);
+    if (c2 != nullptr && nb2 > 0u) {
+        xtp_k1_pub_one(c2, base + nb1, nb2);
+    }
+}
+
+extern "C" __global__ void xq_ks_combine_f32_k1d(tp_dev_ctx* c1, tp_dev_ctx* c2, unsigned nb1, unsigned nb2,
+                                                 const float* __restrict__ ws, float* __restrict__ out,
+                                                 int M, int N, int KS, unsigned* __restrict__ arrive) {
+    XQ_PDL_ENTRY();
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < M * N) {
+        const int m = idx / N;
+        const int n = idx - m * N;
+        float acc = 0.0f;
+        for (int s = 0; s < KS; ++s) acc += ws[((size_t)s * M + m) * N + n];
+        out[idx] = acc;
+    }
+    xtp_k1_last_dual(c1, c2, arrive, out, nb1, nb2);
+}
+
+extern "C" __global__ void xq_moe_combine_ep_k1d(tp_dev_ctx* c1, tp_dev_ctx* c2, unsigned nb1, unsigned nb2,
+                                                 float* __restrict__ out, const __half* __restrict__ y_d,
+                                                 const __half* __restrict__ y_sh,
+                                                 const int* __restrict__ ids, const float* __restrict__ wts,
+                                                 const int* __restrict__ slotmap, const __half* __restrict__ sg,
+                                                 const __half* __restrict__ x, int k, int h, int M,
+                                                 int add_shared, unsigned* __restrict__ arrive) {
+    XQ_PDL_ENTRY();
+    const int m = blockIdx.x;
+    extern __shared__ float sm[];
+    int tid = threadIdx.x, bs = blockDim.x;
+    float sgv = 0.0f;
+    if (add_shared) {
+        float part = 0.0f;
+        for (int cc = tid; cc < h; cc += bs) part += xq_h2f(sg[cc]) * xq_h2f(x[(long long)m * h + cc]);
+        sm[tid] = part; __syncthreads();
+        for (int s2 = bs / 2; s2 > 0; s2 >>= 1) { if (tid < s2) sm[tid] += sm[tid + s2]; __syncthreads(); }
+        sgv = xq_sig(sm[0]);
+    }
+    for (int i = tid; i < h; i += bs) {
+        float acc = add_shared ? __fmul_rn(sgv, xq_h2f(y_sh[(long long)m * h + i])) : 0.0f;
+        for (int j = 0; j < k; j++) {
+            int ee = ids[(long long)m * k + j];
+            int slot = slotmap[ee];
+            if (slot >= 0)
+                acc = __fmaf_rn(wts[(long long)m * k + j], xq_h2f(y_d[((long long)slot * M + m) * h + i]), acc);
+        }
+        out[(long long)m * h + i] = acc;
+    }
+    xtp_k1_last_dual(c1, c2, arrive, out, nb1, nb2);
+}
+
+extern "C" __global__ void xq_cvt_f16_f32_k1d(tp_dev_ctx* c1, tp_dev_ctx* c2, unsigned nb1, unsigned nb2,
+                                              float* __restrict__ out, const __half* __restrict__ in,
+                                              int n, unsigned* __restrict__ arrive) {
+    XQ_PDL_ENTRY();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __half2float(in[i]);
+    xtp_k1_last_dual(c1, c2, arrive, out, nb1, nb2);
 }
 
 extern "C" __global__ void xq_ks_combine_f32_k1l(tp_dev_ctx* c, const float* __restrict__ ws, float* __restrict__ out,

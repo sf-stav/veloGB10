@@ -130,9 +130,14 @@ fn call_json(id: &str, c: &ParsedCall) -> Value {
     v
 }
 
+fn chunk_sr(cid: &str, created: i64, model: &str, delta: Value, finish: Value, stop_reason: Option<&str>) -> String {
+    let mut choice = json!({"index": 0, "delta": delta, "finish_reason": finish});
+    if let Some(sr) = stop_reason { choice["stop_reason"] = json!(sr); }
+    json!({"id": cid, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [choice]}).to_string()
+}
+
 fn chunk(cid: &str, created: i64, model: &str, delta: Value, finish: Value) -> String {
-    json!({"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-           "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}).to_string()
+    chunk_sr(cid, created, model, delta, finish, None)
 }
 
 pub fn role_chunk(cid: &str, created: i64, model: &str) -> String { chunk(cid, created, model, json!({"role": "assistant"}), Value::Null) }
@@ -143,46 +148,70 @@ pub fn call_chunk(cid: &str, created: i64, model: &str, index: usize, call_id: &
     tc["index"] = json!(index);
     chunk(cid, created, model, json!({"tool_calls": [tc]}), Value::Null)
 }
-pub fn final_chunk(cid: &str, created: i64, model: &str, finish: &str) -> String { chunk(cid, created, model, json!({}), json!(finish)) }
+pub fn final_chunk(cid: &str, created: i64, model: &str, finish: &str) -> String { chunk_sr(cid, created, model, json!({}), json!(finish), None) }
+pub fn final_chunk_sr(cid: &str, created: i64, model: &str, finish: &str, stop_reason: Option<&str>) -> String {
+    chunk_sr(cid, created, model, json!({}), json!(finish), stop_reason)
+}
 pub fn usage_chunk(cid: &str, created: i64, model: &str, u: &Usage) -> String {
     json!({"id": cid, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": u.json()}).to_string()
 }
 
 // the `/v1/completions` shapes (`text_completion`): the same events, no role chunk and no deltas
-fn text_chunk(cid: &str, created: i64, model: &str, t: &str, finish: Value) -> String {
-    json!({"id": cid, "object": "text_completion", "created": created, "model": model,
-           "choices": [{"text": t, "index": 0, "logprobs": null, "finish_reason": finish}]}).to_string()
+fn text_chunk_sr(cid: &str, created: i64, model: &str, t: &str, finish: Value, stop_reason: Option<&str>) -> String {
+    let mut choice = json!({"text": t, "index": 0, "logprobs": null, "finish_reason": finish});
+    if let Some(sr) = stop_reason { choice["stop_reason"] = json!(sr); }
+    json!({"id": cid, "object": "text_completion", "created": created, "model": model, "choices": [choice]}).to_string()
 }
-pub fn text_delta_chunk(cid: &str, created: i64, model: &str, t: &str) -> String { text_chunk(cid, created, model, t, Value::Null) }
-pub fn text_final_chunk(cid: &str, created: i64, model: &str, finish: &str) -> String { text_chunk(cid, created, model, "", json!(finish)) }
+pub fn text_delta_chunk(cid: &str, created: i64, model: &str, t: &str) -> String { text_chunk_sr(cid, created, model, t, Value::Null, None) }
+pub fn text_final_chunk(cid: &str, created: i64, model: &str, finish: &str) -> String { text_chunk_sr(cid, created, model, "", json!(finish), None) }
+pub fn text_final_chunk_sr(cid: &str, created: i64, model: &str, finish: &str, stop_reason: Option<&str>) -> String {
+    text_chunk_sr(cid, created, model, "", json!(finish), stop_reason)
+}
 pub fn text_usage_chunk(cid: &str, created: i64, model: &str, u: &Usage) -> String {
     json!({"id": cid, "object": "text_completion", "created": created, "model": model, "choices": [], "usage": u.json()}).to_string()
 }
 /// The non-streaming `/v1/completions` body: `text` is the whole reply (the echoed prompt first when asked).
 pub fn text_completion_json(cid: &str, created: i64, model: &str, text: &str, finish: &str, u: &Usage) -> String {
-    json!({"id": cid, "object": "text_completion", "created": created, "model": model,
-           "choices": [{"text": text, "index": 0, "logprobs": null, "finish_reason": finish}], "usage": u.json()}).to_string()
+    text_completion_json_sr(cid, created, model, text, finish, None, u)
+}
+pub fn text_completion_json_sr(cid: &str, created: i64, model: &str, text: &str, finish: &str, stop_reason: Option<&str>, u: &Usage) -> String {
+    let mut choice = json!({"text": text, "index": 0, "logprobs": null, "finish_reason": finish});
+    if let Some(sr) = stop_reason { choice["stop_reason"] = json!(sr); }
+    json!({"id": cid, "object": "text_completion", "created": created, "model": model, "choices": [choice], "usage": u.json()}).to_string()
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct Usage { pub prompt: usize, pub completion: usize, pub cached: usize }
+pub struct Usage { pub prompt: usize, pub completion: usize, pub cached: usize, pub reasoning: usize }
 impl Usage {
     pub fn json(&self) -> Value {
-        json!({"prompt_tokens": self.prompt, "completion_tokens": self.completion, "total_tokens": self.prompt + self.completion,
-               "prompt_tokens_details": {"cached_tokens": self.cached}})
+        let mut u = serde_json::Map::new();
+        u.insert("prompt_tokens".into(), json!(self.prompt));
+        u.insert("completion_tokens".into(), json!(self.completion));
+        u.insert("total_tokens".into(), json!(self.prompt + self.completion));
+        u.insert("prompt_tokens_details".into(), json!({"cached_tokens": self.cached}));
+        if self.reasoning > 0 {
+            u.insert("completion_tokens_details".into(), json!({"reasoning_tokens": self.reasoning.min(self.completion)}));
+        }
+        Value::Object(u)
     }
 }
 
 /// The non-streaming response body.
 pub fn completion_json(cid: &str, created: i64, model: &str, a: &Assembler, call_ids: &[String], finish: &str, u: &Usage) -> String {
+    completion_json_sr(cid, created, model, a, call_ids, finish, None, u)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn completion_json_sr(cid: &str, created: i64, model: &str, a: &Assembler, call_ids: &[String], finish: &str, stop_reason: Option<&str>, u: &Usage) -> String {
     let mut msg = json!({"role": "assistant"});
     msg["content"] = if a.content.is_empty() && !a.calls.is_empty() { Value::Null } else { Value::String(a.content.clone()) };
     if !a.reasoning.is_empty() { msg["reasoning_content"] = Value::String(a.reasoning.clone()); }
     if !a.calls.is_empty() {
         msg["tool_calls"] = Value::Array(a.calls.iter().zip(call_ids).map(|(c, id)| call_json(id, c)).collect());
     }
-    json!({"id": cid, "object": "chat.completion", "created": created, "model": model,
-           "choices": [{"index": 0, "message": msg, "finish_reason": finish, "logprobs": null}], "usage": u.json()}).to_string()
+    let mut choice = json!({"index": 0, "message": msg, "finish_reason": finish, "logprobs": null});
+    if let Some(sr) = stop_reason { choice["stop_reason"] = json!(sr); }
+    json!({"id": cid, "object": "chat.completion", "created": created, "model": model, "choices": [choice], "usage": u.json()}).to_string()
 }
 
 #[cfg(test)]

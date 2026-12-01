@@ -64,12 +64,14 @@ impl FwdModel {
     /// `vp_greedy` for an explicit sampler state (S-B9-CF-PACK5: the packed graph FAMILIES are keyed
     /// and captured per state without mutating the packed scratch's shadows).
     pub(super) fn vp_greedy_st(&self, samp: bool, pen: bool, rq: bool, m: usize) -> bool {
-        self.lm_head_vp.is_some() && (1..=16).contains(&m) && !samp && !pen && !rq
+        let pow2_dec = self.tp.as_ref().is_some_and(|t| (t.world as usize).is_power_of_two() && t.dec.is_some());
+        pow2_dec && self.lm_head_vp.is_some() && (1..=16).contains(&m) && !samp && !pen && !rq
             && !GATE_VP_OFF.load(AtOrd::Relaxed) && !GATE_VP_GATHER.load(AtOrd::Relaxed)
     }
 
     /// TP-H2 (`--tp-vp-sampled`): the rows vp_greedy refuses (sampled / penalized / ratio-rule) take the
-    /// shard GEMM + row all-gather tail (vp_gather_rows) and then the unchanged pen / argmax / sampler.
+    /// shard GEMM + row all-gather tail (vp_gather_rows / vp_gather_rows_w4 / vp_gather_rows_fabric) and
+    /// then the unchanged pen / argmax / sampler.
     pub(super) fn vp_gather(&self, sc: &Scratch, m: usize) -> bool {
         self.vp_gather_st(sc.samp_live || sc.lp_live, sc.pen_live, sc.rq_live, m)
     }
@@ -77,12 +79,13 @@ impl FwdModel {
     /// `vp_gather` for an explicit sampler state (see `vp_greedy_st`).
     pub(super) fn vp_gather_st(&self, samp: bool, pen: bool, rq: bool, m: usize) -> bool {
         if self.lm_head_vp.is_none() || !(1..=16).contains(&m) || GATE_VP_OFF.load(AtOrd::Relaxed) { return false; }
-        // the row all-gather has kernels at world 2 (TP-H2: peer rank ^ 1) and world 4 (TP-4H2: recursive
-        // doubling) only — never live at another world, whatever the code says (resolve_vp_sampled resolves
-        // it OFF / refuses there; this is the structural backstop)
-        if self.tp.as_ref().map_or(true, |t| t.world != 2 && t.world != 4) { return false; }
+        let world = match self.tp.as_ref() {
+            Some(t) if matches!(t.world, 2 | 3 | 4 | 6 | 8) => t.world as usize,
+            _ => return false,
+        };
         if GATE_VP_GATHER.load(AtOrd::Relaxed) { return true; }
-        vp_sampled_on() && (samp || pen || rq)
+        // Non-pow2 worlds (TP3/TP6) also use Velo-Fabric 1-RTT vp_gather for greedy rows when vp_sampled is on.
+        vp_sampled_on() && (samp || pen || rq || !world.is_power_of_two())
     }
 
     /// Graph-key bits for the vp tails: bit 45 = the greedy key-exchange tail (TP-H #4), bit 46 = the
@@ -134,15 +137,92 @@ impl FwdModel {
         Ok(())
     }
 
-    /// TP-4H2: the row all-gather tail at either world that has kernels. World 2 = `vp_gather_rows` (TP-H2,
-    /// untouched: same launches, same arguments); world 4 = `vp_gather_rows_w4`. Both call sites (plain step
-    /// and verify) go through here.
+    /// Arbitrary-W vocab-parallel row all-gather tail (TP2/3/4/6/8):
+    /// World 2 = untouched `vp_gather_rows` (TP-H2, byte-exact pin);
+    /// Worlds 3, 4, 6, 8 = `vp_gather_rows_fabric` (1-RTT dual-rail GPU-validated Velo-Fabric all-gather + async 2D unpack;
+    /// supports both equal and uneven 128-aligned vocab shards).
     pub(super) fn vp_gather_tail(&self, l: &Launcher, sc: &mut Scratch, m: usize) -> Result<()> {
         match self.tp.as_ref().map(|t| t.world) {
             Some(2) => self.vp_gather_rows(l, sc, m),
-            Some(4) => self.vp_gather_rows_w4(l, sc, m),
-            w => anyhow::bail!("vp gather: world {w:?} has no row-gather kernels (2 or 4)"),
+            Some(3 | 4 | 6 | 8) => self.vp_gather_rows_fabric(l, sc, m),
+            w => anyhow::bail!("vp gather: unsupported world {w:?}"),
         }
+    }
+
+    /// Arbitrary-W (TP3/4/6/8) vocab-parallel row all-gather over Velo-Fabric (`all_gather_bytes_raw` + async 2D copy).
+    /// Supports both equal and uneven 128-aligned vocab shards (`split_128(V, W)`).
+    /// Produces bit-identical `sc.logits[0..m][0..V]` to the replicated head, 100% CUDA-graph capturable.
+    pub(super) fn vp_gather_rows_fabric(&self, l: &Launcher, sc: &mut Scratch, m: usize) -> Result<()> {
+        let vp = self.lm_head_vp.as_ref().context("vp_gather_rows_fabric without lm_head shard")?;
+        let tp = self.tp.as_ref().context("vp_gather_rows_fabric without TP attachment")?;
+        let w = tp.world as usize;
+        let rk = tp.rank as usize;
+        let v = self.cfg.vocab_size;
+        let n_sh = vp.n_sh as usize;
+        let (parts, _) = split_128(v, w).context("vp gather fabric: vocab not 128-splittable")?;
+        let col_spans: Vec<(usize, usize)> = (0..w).map(|r_idx| {
+            let (a16, b16) = parts[r_idx][0];
+            (a16 * 16, b16 * 16)
+        }).collect();
+        anyhow::ensure!(col_spans[rk] == (vp.base as usize, vp.base as usize + n_sh),
+                        "vp gather fabric: rank {rk} span {:?} != vp [{}, {})",
+                        col_spans[rk], vp.base, vp.base as usize + n_sh);
+        let gather_bytes = m * v * 2;
+        anyhow::ensure!(gather_bytes <= tp.part.len() * 4,
+                        "vp gather fabric: {gather_bytes} B exceeds tp.part ({} B)", tp.part.len() * 4);
+        anyhow::ensure!(m * n_sh <= sc.vp_rows.len() && m * v <= sc.logits.len(),
+                        "vp gather fabric: m {m} exceeds scratch (vp_rows {}, logits {})", sc.vp_rows.len(), sc.logits.len());
+        exl3_chain(l, &vp.q, &sc.x, &mut sc.chain_xh, &mut sc.chain_yraw, &mut sc.vp_rows, m, &sc.chain_ws)?;
+        anyhow::ensure!(v * m * 2 <= tp.part.len() * 4, "vp_gather_rows_fabric: {} B exceeds tp.part ({} B)", v * m * 2, tp.part.len() * 4);
+        let stage_base = tp.part_ptr();
+        let byte_spans: Vec<(usize, usize)> = col_spans.iter()
+            .map(|&(a, b)| (a * m * 2, (b - a) * m * 2))
+            .collect();
+        let (my_off, my_bytes) = byte_spans[rk];
+        let r = unsafe {
+            cudarc::driver::sys::cuMemcpyDtoDAsync_v2(
+                stage_base + my_off as u64,
+                *sc.vp_rows.device_ptr() as u64,
+                my_bytes,
+                l.stream.stream,
+            )
+        };
+        anyhow::ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "vp gather fabric stage copy: {r:?}");
+        tp.velo.all_gather_bytes_raw(l.stream.stream, l.stream, stage_base, &byte_spans)?;
+        let logits_base = *sc.logits.device_ptr() as u64;
+        if m == 1 {
+            let r = unsafe {
+                cudarc::driver::sys::cuMemcpyDtoDAsync_v2(logits_base, stage_base, v * 2, l.stream.stream)
+            };
+            anyhow::ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "vp gather fabric m=1 copy: {r:?}");
+        } else {
+            use cudarc::driver::sys::{cuMemcpy2DAsync_v2, CUDA_MEMCPY2D_st, CUmemorytype_enum::CU_MEMORYTYPE_DEVICE};
+            for r_idx in 0..w {
+                let (c0, c1) = col_spans[r_idx];
+                let width_b = (c1 - c0) * 2;
+                let desc = CUDA_MEMCPY2D_st {
+                    srcXInBytes: 0,
+                    srcY: 0,
+                    srcMemoryType: CU_MEMORYTYPE_DEVICE,
+                    srcHost: std::ptr::null(),
+                    srcDevice: stage_base + byte_spans[r_idx].0 as u64,
+                    srcArray: std::ptr::null_mut(),
+                    srcPitch: width_b,
+                    dstXInBytes: c0 * 2,
+                    dstY: 0,
+                    dstMemoryType: CU_MEMORYTYPE_DEVICE,
+                    dstHost: std::ptr::null_mut(),
+                    dstDevice: logits_base,
+                    dstArray: std::ptr::null_mut(),
+                    dstPitch: v * 2,
+                    WidthInBytes: width_b,
+                    Height: m,
+                };
+                let res = unsafe { cuMemcpy2DAsync_v2(&desc, l.stream.stream) };
+                anyhow::ensure!(res == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "vp gather fabric 2D unpack rank {r_idx}: {res:?}");
+            }
+        }
+        Ok(())
     }
 
     /// TP-4H2: the WORLD-4 row all-gather. The shard GEMM writes sc.vp_rows [m][n_sh] (n_sh = V / 4, this
@@ -241,6 +321,13 @@ impl FwdModel {
                       topk as i32, h as i32, m as i32, (ep.shared_split || ep.rank == 0) as i32, arrive))?;
             let mo = *sc.moe_out.device_ptr() as u64;
             return tp.dec_sum_finish(l, d, mo, part, n);
+        }
+        if let Some((c1, c2, arrive, nb1, nb2)) = tp.vf_dec_plan(n) {
+            xqlaunch_raw!(l, "xq_moe_combine_ep_k1d", (m as u32, 1, 1), (1024, 1, 1), 4096,
+                     (c1, c2, nb1, nb2, part, &sc.yd, &sc.ysh, &sc.ids, &sc.wts, &sc.slotmap, &moe.sg, gx,
+                      topk as i32, h as i32, m as i32, (ep.shared_split || ep.rank == 0) as i32, arrive))?;
+            let mo = *sc.moe_out.device_ptr() as u64;
+            return tp.vf_dec_collect_f16(l, mo, part, n);
         }
         xqlaunch!(l, "xq_moe_combine_ep", (m as u32, 1, 1), (1024, 1, 1), 4096,
                  (part, &sc.yd, &sc.ysh, &sc.ids, &sc.wts, &sc.slotmap, &moe.sg, gx,

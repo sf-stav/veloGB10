@@ -1,7 +1,7 @@
 //! DSV4 CPU reference model (Lane B owns this file).
 //!
 //! Plain-Rust reimplementation of the bundle reference forward
-//! (`/mnt/models/DeepSeek-V4-Flash-DSpark/inference/model.py`) following
+//! (`/path/to/models/DeepSeek-V4-Flash-DSpark/inference/model.py`) following
 //! DEEPSEEK_V4_PORT.md §B exactly, feeding on `crate::dsv4_load` (Lane A's loader).
 //! Replays the oracle npz inputs and emits per-piece outputs for
 //! `scripts/dsv4_diff.py` (Lane C).

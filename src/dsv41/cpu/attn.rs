@@ -67,7 +67,7 @@ pub fn parse_layers(s: &str) -> Result<Option<Vec<usize>>> {
 pub fn probe_cli(args: &[String]) -> Result<()> {
     let model = crate::arg_value(args, "--model-dir").map(PathBuf::from).context("--model-dir <native checkpoint> is required")?;
     let dump = crate::opts::lookup("dsv41-dump-ref").and_then(crate::opts::get).map(PathBuf::from)
-        .context("--dsv41-dump-ref <REFb fixture dir> is required (e.g. /mnt/models/dsv41/ref/short_chat)")?;
+        .context("--dsv41-dump-ref <REFb fixture dir> is required (e.g. /path/to/models/dsv41/ref/short_chat)")?;
     let layers = match crate::arg_value(args, "--layers") { Some(s) => parse_layers(s)?, None => None };
     let r = fixture::probe(&model, &dump, layers)?;
     for l in &r.lines {

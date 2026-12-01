@@ -2,27 +2,72 @@
 //! rank's head width (`nq` query heads; `nq == 24` = the TP1 kernels of k1.rs, unchanged) and the vocab-parallel
 //! sampler. Every launch goes through `Ink2Kernels::launch` (the module's stream: graph-capturable).
 
-use crate::inkling2::gpu::k1::{attn_smem, attn_split, AttnArgs, AttnSplit, PrepArgs, ATTN_MR, ATTN_SP, ATTN_TC2_SMEM, ATTN_TC2_SP_SMEM, LANES_MAXS};
+use crate::inkling2::gpu::k1::{attn_smem, attn_split, AttnArgs, AttnSplit, PrepArgs, ATTN_MR, ATTN_MR_TC_SMEM, ATTN_SP, ATTN_TC2_SMEM, ATTN_TC2_SP_SMEM, LANES_MAXS};
 use crate::inkling2::gpu::{Ink2Kernels, KArgs};
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Result};
+use std::sync::atomic::{AtomicU8, Ordering};
 
-/// Head widths the TP copies are built for (24 = TP1; 12 = TP2; 9 = TP3; 6 = TP3/TP4/TP6; 3 = TP6/TP8).
+/// Wave 2 (C22): Blackwell Tensor-Core 6Q multi-row verify dynamic SMEM (`101,120 B <= 101,376 B` GB10 cap).
+pub const IKP6_MR_TC_SMEM: usize = 2 * 64 * 136 * 2 * 2 + 80 * 24 * 2 + 3 * 16 * 80 * 4 + 3 * 16 * 128 * 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MrTcMode {
+    Off = 0,
+    Auto = 1,
+    On = 2,
+}
+
+static MR_TC_MODE: AtomicU8 = AtomicU8::new(MrTcMode::Auto as u8);
+thread_local! {
+    /// Active per-call switch set by `GpuModel::verify_lanes` (encoded in the CUDA graph cache key).
+    pub static MR_TC_ACTIVE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+pub fn mr_tc_mode() -> MrTcMode {
+    match MR_TC_MODE.load(Ordering::Relaxed) {
+        0 => MrTcMode::Off,
+        2 => MrTcMode::On,
+        _ => MrTcMode::Auto,
+    }
+}
+pub fn mr_tc_active() -> bool {
+    MR_TC_ACTIVE.with(|c| c.get()).unwrap_or_else(|| mr_tc_mode() == MrTcMode::On)
+}
+pub fn set_mr_tc_mode(m: MrTcMode) { MR_TC_MODE.store(m as u8, Ordering::Relaxed); }
+pub fn set_mr_tc_from_args(args: &[String]) -> Result<MrTcMode> {
+    let raw = crate::opt_or_arg(args, "--inkling2-mr-tc").map(|s| s.trim().to_ascii_lowercase());
+    let mode = match raw.as_deref() {
+        None | Some("auto") => MrTcMode::Auto,
+        Some("on" | "1" | "true") => MrTcMode::On,
+        Some("off" | "0" | "false") => MrTcMode::Off,
+        Some(other) => bail!("--inkling2-mr-tc {other}: expected auto (default), on, or off"),
+    };
+    set_mr_tc_mode(mode);
+    Ok(mode)
+}
+
+/// Head widths the TP copies are built for:
+///   * Mini GQA-3 (`24Q/8KV`): 24 (TP1), 12 (TP2), 9 (TP3), 6 (TP3/TP4/TP6), 3 (TP6/TP8).
+///   * Small GQA-6 (`48Q/8KV`): 48 (TP1), 24 (TP2), 18 (TP3), 12 (TP3/TP4/TP6), 6 (TP6/TP8).
 pub const WIDTHS: [usize; 5] = [24, 12, 9, 6, 3];
-const KINDS: [&str; 9] = ["attn_prep", "attn", "attn_combine", "attn_tc2", "attn_tc2_sp", "attn_prep_lanes", "attn_lanes", "attn_combine_lanes", "attn_lanes_mr"];
+pub const WIDTHS_GQA6: [usize; 5] = [48, 24, 18, 12, 6];
+const KINDS: [&str; 10] = ["attn_prep", "attn", "attn_combine", "attn_tc2", "attn_tc2_sp", "attn_prep_lanes", "attn_lanes", "attn_combine_lanes", "attn_lanes_mr", "attn_lanes_mr_tc"];
 
 /// Every TP entry (loaded with the module: `gpu::FNS` + this list).
 pub fn fns() -> Vec<String> {
     let mut v: Vec<String> = WIDTHS.iter().flat_map(|n| KINDS.iter().map(move |k| format!("ink_tp{n}_{k}"))).collect();
+    v.extend(WIDTHS_GQA6.iter().flat_map(|n| KINDS.iter().map(move |k| format!("ink_tp6g_{n}_{k}"))));
     v.extend([
         "ink_tp_gumbel_part", "ink_tp_gumbel_rec", "ink_tp_rank_pick",
         "ink_tp_logits_place", "ink_tp_logits_pack", "ink_tp_logits_unpack",
         "ink_tp_mtp_step_pack", "ink_tp_mtp_step_fin",
+        "ink_tp_gumbel_part_batch", "ink_tp_mtp_step_pack_batch", "ink_tp_mtp_step_fin_batch",
         "ink_tp_accept_pack", "ink_tp_accept_decide", "ink6_tp_final_part",
         "ink_sconv_sp",
         "ink_ulysses_y_pack", "ink_ulysses_y_unpack",
         "ink_ulysses_att_pack", "ink_ulysses_att_unpack",
         "ink_ulysses_y_pack_b16", "ink_ulysses_y_unpack_b16",
         "ink_ulysses_att_pack_b16", "ink_ulysses_att_unpack_b16",
+        "ink2_vp_topk128", "ink2_gather_ids_f32",
     ].map(String::from));
     v
 }
@@ -35,6 +80,15 @@ pub fn smem_optins() -> Vec<(String, i32)> {
         v.push((format!("ink_tp{n}_attn_lanes"), attn_smem(1) as i32));
         v.push((format!("ink_tp{n}_attn_tc2_sp"), ATTN_TC2_SP_SMEM as i32));
         v.push((format!("ink_tp{n}_attn_lanes_mr"), attn_smem(16) as i32));
+        v.push((format!("ink_tp{n}_attn_lanes_mr_tc"), ATTN_MR_TC_SMEM as i32));
+    }
+    for n in WIDTHS_GQA6 {
+        v.push((format!("ink_tp6g_{n}_attn"), attn_smem(16) as i32));
+        v.push((format!("ink_tp6g_{n}_attn_tc2"), ATTN_TC2_SMEM as i32));
+        v.push((format!("ink_tp6g_{n}_attn_lanes"), attn_smem(2) as i32));
+        v.push((format!("ink_tp6g_{n}_attn_tc2_sp"), ATTN_TC2_SP_SMEM as i32));
+        v.push((format!("ink_tp6g_{n}_attn_lanes_mr"), attn_smem(16) as i32));
+        v.push((format!("ink_tp6g_{n}_attn_lanes_mr_tc"), IKP6_MR_TC_SMEM as i32));
     }
     v
 }
@@ -92,14 +146,101 @@ pub fn attn_lanes(k: &Ink2Kernels, nq: usize, a: &AttnArgs, tab: u64, slot: usiz
     let runs = runs && ATTN_MR.with(|c| c.get());
     let mut a = *a;
     a.c0 = if runs { 0 } else { 1 };
-    k.launch(&name(nq, "attn_lanes")?, (LANES_MAXS as u32, (nq / 3) as u32, n as u32), (256, 1, 1), attn_smem(1) as u32,
+    a.chunk = crate::inkling2::gpu::k1::lanes_zcap(n, nq / 3, runs);
+    let max_s = if a.chunk > 0 { (a.chunk as u32 + 2).min(LANES_MAXS as u32) } else { LANES_MAXS as u32 };
+    k.launch(&name(nq, "attn_lanes")?, (max_s, (nq / 3) as u32, n as u32), (256, 1, 1), attn_smem(1) as u32,
              KArgs::new().v(a).v(tab).v(slot as i32).v(nslots as i32).v(rinfo))?;
     if runs {
-        k.launch(&name(nq, "attn_lanes_mr")?, (LANES_MAXS as u32 + 1, (nq / 3) as u32, n as u32), (256, 1, 1), attn_smem(16) as u32,
-                 KArgs::new().v(a).v(tab).v(slot as i32).v(nslots as i32).v(rinfo))?;
+        if mr_tc_active() {
+            k.launch(&name(nq, "attn_lanes_mr_tc")?, (LANES_MAXS as u32 + 1, (nq / 3) as u32, n as u32), (96, 1, 1), ATTN_MR_TC_SMEM as u32,
+                     KArgs::new().v(a).v(tab).v(slot as i32).v(nslots as i32).v(rinfo))?;
+        } else {
+            k.launch(&name(nq, "attn_lanes_mr")?, (LANES_MAXS as u32 + 1, (nq / 3) as u32, n as u32), (256, 1, 1), attn_smem(16) as u32,
+                     KArgs::new().v(a).v(tab).v(slot as i32).v(nslots as i32).v(rinfo))?;
+        }
     }
     let a = &a;
     k.launch(&name(nq, "attn_combine_lanes")?, (n as u32, nq as u32, 1), (128, 1, 1), 0, KArgs::new().v(*a).v(rinfo))
+}
+
+fn name_gqa6(nq: usize, k: &str) -> Result<String> {
+    ensure!(WIDTHS_GQA6.contains(&nq), "inkling2 GQA-6: no attention kernels for {nq} heads per rank");
+    Ok(format!("ink_tp6g_{nq}_{k}"))
+}
+fn prep_threads_gqa6(nq: usize) -> u32 { (((nq + nq / 6) * 32).min(1024)) as u32 }
+
+/// GQA-aware `attn_prep` (`gqa == 3` delegates to Mini's `attn_prep`; `gqa == 6` uses `d2_tp_attn_gqa6.cuh`).
+pub fn attn_prep_gqa(k: &Ink2Kernels, nq: usize, gqa: usize, a: &PrepArgs) -> Result<()> {
+    if gqa == 3 { return attn_prep(k, nq, a); }
+    ensure!(gqa == 6, "inkling2 attention: unsupported GQA group {gqa}");
+    k.launch(&name_gqa6(nq, "attn_prep")?, (a.m as u32, 1, 1), (prep_threads_gqa6(nq), 1, 1), 0, KArgs::new().v(*a))
+}
+
+/// GQA-aware `attn` (`gqa == 6` launches `grid.y = (nq / 6) * 2` so each CTA runs the exact 3-Q-head geometry).
+pub fn attn_gqa(k: &Ink2Kernels, nq: usize, gqa: usize, a: &AttnArgs, prefill: bool, tc: bool) -> Result<AttnSplit> {
+    if gqa == 3 { return attn(k, nq, a, prefill, tc); }
+    ensure!(gqa == 6, "inkling2 attention: unsupported GQA group {gqa}");
+    let m = a.m as usize;
+    let gy = (nq / 6) * 2;
+    let mut a = *a;
+    let sp = if prefill || m > 16 { AttnSplit { chunk: 1 << 30, c0: 0, nsplit: 1 } } else { attn_split(a.p0 as usize, m, a.window as usize) };
+    a.chunk = sp.chunk as i32;
+    a.c0 = sp.c0 as i32;
+    if tc && sp.nsplit == 1 && m > 16 {
+        let (kind, sm) = if ATTN_SP.with(|c| c.get()) { ("attn_tc2_sp", ATTN_TC2_SP_SMEM) } else { ("attn_tc2", ATTN_TC2_SMEM) };
+        k.launch(&name_gqa6(nq, kind)?, (1, gy as u32, m.div_ceil(32) as u32), (192, 1, 1), sm as u32, KArgs::new().v(a))?;
+    } else {
+        ensure!(!tc || m <= 16, "inkling2 GQA-6 attention: one-tile tc kernel not built (m {m})");
+        k.launch(&name_gqa6(nq, "attn")?, (sp.nsplit as u32, gy as u32, m.div_ceil(16) as u32), (256, 1, 1), attn_smem(m) as u32, KArgs::new().v(a))?;
+    }
+    if sp.nsplit > 1 {
+        k.launch(&name_gqa6(nq, "attn_combine")?, (m as u32, nq as u32, 1), (128, 1, 1), 0, KArgs::new().v(a).v(sp.nsplit as i32))?;
+    }
+    Ok(sp)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn attn_prep_lanes_gqa(k: &Ink2Kernels, nq: usize, gqa: usize, a: &PrepArgs, tab: u64, slot: usize, nslots: usize, rinfo: u64, n: usize) -> Result<()> {
+    if gqa == 3 { return attn_prep_lanes(k, nq, a, tab, slot, nslots, rinfo, n); }
+    ensure!(gqa == 6, "inkling2 attention: unsupported GQA group {gqa}");
+    k.launch(&name_gqa6(nq, "attn_prep_lanes")?, (n as u32, 1, 1), (prep_threads_gqa6(nq), 1, 1), 0,
+             KArgs::new().v(*a).v(tab).v(slot as i32).v(nslots as i32).v(rinfo))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn attn_lanes_gqa(k: &Ink2Kernels, nq: usize, gqa: usize, a: &AttnArgs, tab: u64, slot: usize, nslots: usize, rinfo: u64, n: usize, runs: bool) -> Result<()> {
+    if gqa == 3 { return attn_lanes(k, nq, a, tab, slot, nslots, rinfo, n, runs); }
+    ensure!(gqa == 6, "inkling2 attention: unsupported GQA group {gqa}");
+    let runs = runs && ATTN_MR.with(|c| c.get());
+    // 6Q-fused single-CTA decode/verify: grid.y = nkv (each CTA serves all 6 Q heads sharing one KV read!).
+    let nkv = nq / 6;
+    let mut a = *a;
+    a.c0 = if runs { 0 } else { 1 };
+    // Saturate all 48 SMs on GB10 at long context (e.g. 495K TP8 nkv=1: 48 splits x 1 KV = 48 CTAs;
+    // TP4 nkv=2: 24 splits x 2 KV = 48 CTAs), preserving exact 1-row decode == verify bit-identity for n <= 16.
+    a.chunk = if n <= 16 && (runs || n == 1) {
+        match nkv {
+            1 => 48,
+            2 => 24,
+            _ => 0,
+        }
+    } else {
+        crate::inkling2::gpu::k1::lanes_zcap(n, nkv, runs)
+    };
+    let max_s = if a.chunk > 0 { (a.chunk as u32 + 2).min(50) } else { LANES_MAXS as u32 };
+    k.launch(&name_gqa6(nq, "attn_lanes")?, (max_s, nkv as u32, n as u32), (256, 1, 1), attn_smem(2) as u32,
+             KArgs::new().v(a).v(tab).v(slot as i32).v(nslots as i32).v(rinfo))?;
+    if runs {
+        if mr_tc_active() {
+            k.launch(&name_gqa6(nq, "attn_lanes_mr_tc")?, ((max_s + 1).min(51), nkv as u32, n as u32), (96, 1, 1), IKP6_MR_TC_SMEM as u32,
+                     KArgs::new().v(a).v(tab).v(slot as i32).v(nslots as i32).v(rinfo))?;
+        } else {
+            k.launch(&name_gqa6(nq, "attn_lanes_mr")?, ((max_s + 1).min(51), nkv as u32, n as u32), (256, 1, 1), attn_smem(16) as u32,
+                     KArgs::new().v(a).v(tab).v(slot as i32).v(nslots as i32).v(rinfo))?;
+        }
+    }
+    let a = &a;
+    k.launch(&name_gqa6(nq, "attn_combine_lanes")?, (n as u32, nq as u32, 1), (128, 1, 1), 0, KArgs::new().v(*a).v(rinfo))
 }
 
 /// The vocab-parallel sampler, stage 1: per row the rank's best (perturbed score, global id) into its slot of `rec`
@@ -114,8 +255,26 @@ pub fn gumbel_rec(k: &Ink2Kernels, logits: u64, ld: usize, n: usize, voff: usize
 }
 /// Stage 2 (after the all-reduce of `rec`): the winning id of every row into `out` [m] i32.
 pub fn rank_pick(k: &Ink2Kernels, rec: u64, world: usize, m: usize, out: u64) -> Result<()> {
-    ensure!(m <= 32);
-    k.launch("ink_tp_rank_pick", (1, 1, 1), (32, 1, 1), 0, KArgs::new().v(rec).v(world as i32).v(m as i32).v(out))
+    ensure!(m <= 48);
+    k.launch("ink_tp_rank_pick", (1, 1, 1), (64, 1, 1), 0, KArgs::new().v(rec).v(world as i32).v(m as i32).v(out))
+}
+
+/// Exact 3-stage ordered-FP32 radix top-128 + local `(max, sumexp)` per row over `[v0, v0 + vn)`.
+#[allow(clippy::too_many_arguments)]
+pub fn vp_topk128(k: &Ink2Kernels, logits: u64, ldl: usize, vn: usize, v0: usize, inv_t: u64,
+                  out_val: u64, out_id: u64, out_lse: u64, m: usize) -> Result<()> {
+    k.launch("ink2_vp_topk128", (m as u32, 1, 1), (256, 1, 1), 0,
+             KArgs::new().v(logits).v(ldl as i32).v(vn as i32).v(v0 as i32)
+                 .v(inv_t).v(out_val).v(out_id).v(out_lse).v(m as i32))
+}
+
+/// Sparse gather of `ids[rows, k_stride]` from `[rows, vn]` (global offset `v0`) into `out[rows, k_stride]` (0 outside rank).
+#[allow(clippy::too_many_arguments)]
+pub fn gather_ids_f32(k: &Ink2Kernels, src: u64, lds: usize, vn: usize, v0: usize,
+                      ids: u64, k_stride: usize, out: u64, rows: usize) -> Result<()> {
+    k.launch("ink2_gather_ids_f32", (rows as u32, 1, 1), (128, 1, 1), 0,
+             KArgs::new().v(src).v(lds as i32).v(vn as i32).v(v0 as i32)
+                 .v(ids).v(k_stride as i32).v(out))
 }
 /// This rank's logits rows into a zeroed full-vocabulary buffer `full` [m][v] at column `voff`.
 pub fn logits_place(k: &Ink2Kernels, logits: u64, ld: usize, n: usize, voff: usize, full: u64, v: usize, m: usize) -> Result<()> {
@@ -231,10 +390,16 @@ pub struct InkUlyHeads {
 
 impl InkUlyHeads {
     pub fn for_world(world: usize, inner: usize, vocab: usize) -> Result<(Self, usize, usize)> {
+        Self::for_geom(world, super::shard::QH, super::shard::KVH, 128, inner, vocab, false)
+    }
+    pub fn for_cfg_world(world: usize, cfg: &crate::inkling2::config::Inkling2Config, ep_experts: bool) -> Result<(Self, usize, usize)> {
+        Self::for_geom(world, cfg.heads, cfg.kv_heads, cfg.n_experts, cfg.inter, cfg.unpadded_vocab, ep_experts)
+    }
+    pub fn for_geom(world: usize, qh: usize, kvh: usize, n_experts: usize, inner: usize, vocab: usize, ep_experts: bool) -> Result<(Self, usize, usize)> {
         let mut out = Self::default();
         let (mut max_nq, mut max_nkv) = (0usize, 0usize);
         for p in 0..world.min(8) {
-            let r = super::shard::Rank::new(p, world, inner, vocab)?;
+            let r = super::shard::Rank::with_geom(p, world, qh, kvh, n_experts, inner, vocab, ep_experts)?;
             out.h0[p] = r.h0 as i32;
             out.nq[p] = r.nq as i32;
             out.g0[p] = r.g0 as i32;
@@ -349,16 +514,18 @@ mod tests {
 
     #[test]
     fn ulysses_heads_partition_all_topologies() {
+        // Default shard balance is LightHead (C24): rank 0 stays light; KV remainders take
+        // ranks 1..=rem. Uniform (legacy) would be TP3 [3,3,2] / TP6 [2,2,1,1,1,1].
         for (w, exp_nq, exp_nkv) in [
             (2usize, vec![12, 12], vec![4, 4]),
-            (3, vec![9, 9, 6], vec![3, 3, 2]),
+            (3, vec![6, 9, 9], vec![2, 3, 3]),
             (4, vec![6, 6, 6, 6], vec![2, 2, 2, 2]),
-            (6, vec![6, 6, 3, 3, 3, 3], vec![2, 2, 1, 1, 1, 1]),
+            (6, vec![3, 6, 6, 3, 3, 3], vec![1, 2, 2, 1, 1, 1]),
             (8, vec![3; 8], vec![1; 8]),
         ] {
             let (h, max_nq, max_nkv) = InkUlyHeads::for_world(w, 1152, 131072).unwrap();
-            assert_eq!(max_nq, exp_nq[0] as usize);
-            assert_eq!(max_nkv, exp_nkv[0] as usize);
+            assert_eq!(max_nq, exp_nq.iter().map(|&v| v as usize).max().unwrap());
+            assert_eq!(max_nkv, exp_nkv.iter().map(|&v| v as usize).max().unwrap());
             let (mut h0, mut g0) = (0i32, 0i32);
             for p in 0..w {
                 assert_eq!(h.h0[p], h0);

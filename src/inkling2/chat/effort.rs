@@ -46,11 +46,38 @@ fn one(v: &Value) -> Result<(Value, f64, Option<String>), String> {
     }
 }
 
+/// Parse OpenAI `thinking` / `enable_thinking` switch: bool, `"on"|"off"|"enabled"|"disabled"`,
+/// or `{"type": "enabled" | "disabled"}`.
+pub fn parse_thinking(v: Option<&Value>) -> Result<Option<bool>, String> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "enabled" | "1" => Ok(Some(true)),
+            "off" | "false" | "disabled" | "0" | "none" => Ok(Some(false)),
+            _ => Err("'thinking' must be a boolean or {\"type\": \"enabled\" | \"disabled\"}".into()),
+        },
+        Some(Value::Object(o)) => match o.get("type").and_then(Value::as_str) {
+            Some("enabled") => Ok(Some(true)),
+            Some("disabled") => Ok(Some(false)),
+            _ => Err("'thinking.type' must be \"enabled\" or \"disabled\"".into()),
+        },
+        Some(_) => Err("'thinking' must be a boolean or {\"type\": \"enabled\" | \"disabled\"}".into()),
+    }
+}
+
 /// Precedence, most specific first: `chat_template_kwargs.reasoning_effort`, the request's `reasoning_effort`,
-/// `chat_template_kwargs.enable_thinking == false` (no-think), the server's `--reasoning-effort`, nothing (the template's 0.9).
-pub fn resolve(kwargs: Option<&Value>, request: Option<&Value>, server: Option<&str>) -> Result<Effort, String> {
+/// `thinking` / `enable_thinking` (`false` / `{"type":"disabled"}` -> `"none"`), `chat_template_kwargs.enable_thinking == false`,
+/// the server's `--reasoning-effort`, nothing (the template's 0.9).
+pub fn resolve_with_thinking(
+    kwargs: Option<&Value>,
+    request: Option<&Value>,
+    thinking: Option<&Value>,
+    server: Option<&str>,
+) -> Result<Effort, String> {
     let kw_effort = kwargs.and_then(|k| k.get("reasoning_effort")).filter(|v| !v.is_null());
     let req = request.filter(|v| !v.is_null());
+    let think_sw = parse_thinking(thinking)?;
     let no_think_kw = kwargs.and_then(|k| k.get("enable_thinking")).and_then(|v| v.as_bool()) == Some(false);
     let server_v = server.map(|s| Value::String(s.to_string()));
     let pick = kw_effort.or(req);
@@ -58,13 +85,29 @@ pub fn resolve(kwargs: Option<&Value>, request: Option<&Value>, server: Option<&
         let (val, level, mapped) = one(v)?;
         return Ok(Effort { value: Some(val), level, mapped });
     }
+    if think_sw == Some(false) {
+        return Ok(Effort {
+            value: Some(Value::String("none".into())),
+            level: 0.0,
+            mapped: Some("thinking=disabled mapped to reasoning_effort \"none\"".into()),
+        });
+    }
     if no_think_kw {
         return Ok(Effort { value: Some(Value::String("none".into())), level: 0.0,
                            mapped: Some("chat_template_kwargs.enable_thinking=false: this template has no such switch; rendered with reasoning_effort \"none\"".into()) });
+    }
+    if think_sw == Some(true) {
+        return Ok(Effort { value: None, level: 0.9, mapped: None });
     }
     if let Some(v) = server_v.as_ref() {
         let (val, level, mapped) = one(v).map_err(|e| format!("--reasoning-effort: {e}"))?;
         return Ok(Effort { value: Some(val), level, mapped });
     }
     Ok(Effort { value: None, level: 0.9, mapped: None })
+}
+
+/// Precedence, most specific first: `chat_template_kwargs.reasoning_effort`, the request's `reasoning_effort`,
+/// `chat_template_kwargs.enable_thinking == false` (no-think), the server's `--reasoning-effort`, nothing (the template's 0.9).
+pub fn resolve(kwargs: Option<&Value>, request: Option<&Value>, server: Option<&str>) -> Result<Effort, String> {
+    resolve_with_thinking(kwargs, request, None, server)
 }

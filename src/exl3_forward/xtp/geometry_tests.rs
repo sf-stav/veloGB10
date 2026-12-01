@@ -18,17 +18,18 @@
         assert!(world_gt2_flag_refusals(2).is_ok() && world_gt2_flag_refusals(1).is_ok());
         assert!(world_gt2_opts_refusals(2, &sp).is_ok() && world_gt2_opts_refusals(1, &sp).is_ok());
         assert!(world_gt2_opts_refusals(4, &XtpOpts::default()).is_ok());
-        // TP-4S: the fault is the W=4 SP gate's negative control, so it is admitted at world 4 with SP on and refused
-        // everywhere no SP run exists (world 4 with SP off, worlds above 4)
-        assert!(opts_refusals_with_sp(4, &sp, true).is_ok() && opts_refusals_with_sp(4, &XtpOpts::default(), false).is_ok());
-        for (w, on) in [(4, false), (8, true), (8, false)] {
-            let e = opts_refusals_with_sp(w, &sp, on).unwrap_err().to_string();
+        // Velo-Fabric SP: fault admitted on supported worlds {2,3,4,6,8} with SP on; refused when SP off or unsupported world
+        for w in [3, 4, 6, 8] {
+            assert!(opts_refusals_with_sp(w, &sp, true).is_ok() && opts_refusals_with_sp(w, &XtpOpts::default(), false).is_ok(), "world {w}");
+            let e = opts_refusals_with_sp(w, &sp, false).unwrap_err().to_string();
             assert!(e.contains("--xtp-sp-fault") && e.contains(&format!("world {w}")) && e.contains("silent negative control"), "{e}");
         }
-        for w in [3, 5, 8] { assert!(world_gt2_flag_refusals(w).is_err(), "world {w}"); }
-        // TP-4E: the DEFAULT dual-rail prefill transport is admitted at world 4 (its second rail is an N-way link)
-        assert!(world_gt2_flag_refusals(4).is_ok(), "the default posture must be admitted at world 4: {:?}",
-                world_gt2_flag_refusals(4).err());
+        for w in [5, 7] { assert!(world_gt2_flag_refusals(w).is_err(), "world {w}"); }
+        // Velo-Fabric: default posture is admitted at worlds 3, 4, 6, 8
+        for w in [3, 4, 6, 8] {
+            assert!(world_gt2_flag_refusals(w).is_ok(), "the default posture must be admitted at world {w}: {:?}",
+                    world_gt2_flag_refusals(w).err());
+        }
     }
 
     /// PACK4-REVIEW B1: `--lane-pack on` is refused by the SAME pre-network hook the other flag
@@ -79,16 +80,17 @@
         }
         let e = world_gt2_overlap_refusal(4, fold).unwrap_err().to_string();
         assert!(e.contains("fold") && e.contains("world 4") && e.contains("world-2"), "{e}");
-        // SP: world 2 untouched; world 4 (TP-4S) admits explicit on/hc/router; above world 4 an explicit on/hc/router is
-        // refused (no schedule), default and off always fine
+        // SP: Velo-Fabric admits explicit on/hc/router at worlds 2, 3, 4, 6, 8; unsupported worlds (e.g. 5, 7) refuse explicit on
         for code in [0, SP_HC, SP_HC | SP_ROUTER] {
-            for ex in [false, true] { assert!(world_gt2_sp_refusal(2, ex, code).is_ok()); assert!(world_gt2_sp_refusal(4, ex, code).is_ok()); }
+            for w in [2, 3, 4, 6, 8] {
+                for ex in [false, true] { assert!(world_gt2_sp_refusal(w, ex, code).is_ok(), "w={w} ex={ex}"); }
+            }
         }
-        assert!(world_gt2_sp_refusal(8, false, SEQ_PAR_DEFAULT).is_ok(), "the default ON yields at runtime, it is not a refusal");
-        assert!(world_gt2_sp_refusal(8, true, 0).is_ok(), "an explicit off is fine");
+        assert!(world_gt2_sp_refusal(5, false, SEQ_PAR_DEFAULT).is_ok(), "the default ON yields at runtime, it is not a refusal");
+        assert!(world_gt2_sp_refusal(5, true, 0).is_ok(), "an explicit off is fine");
         for code in [SP_HC, SP_HC | SP_ROUTER] {
-            let e = world_gt2_sp_refusal(8, true, code).unwrap_err().to_string();
-            assert!(e.contains("--tp-seq-parallel") && e.contains("world 8") && e.contains("no schedule"), "{e}");
+            let e = world_gt2_sp_refusal(5, true, code).unwrap_err().to_string();
+            assert!(e.contains("--tp-seq-parallel") && e.contains("world 5") && e.contains("no schedule"), "{e}");
         }
     }
 
@@ -305,20 +307,22 @@
             }
         }
         for w in [1u32, 2, 4] { assert!(resolve_vp_sampled(w, Some("maybe")).is_err(), "garbage is refused at world {w}"); }
-        // world 4 (TP-4H2, D-TP4-3): absent -> ON (no note); explicit on -> ON; explicit off / 0 -> OFF quietly
-        assert_eq!(resolve_vp_sampled(4, None).unwrap(), (1, None));
-        assert_eq!(resolve_vp_sampled(4, Some("on")).unwrap(), (1, None));
-        assert_eq!(resolve_vp_sampled(4, Some("1")).unwrap(), (1, None));
-        assert_eq!(resolve_vp_sampled(4, Some("off")).unwrap(), (0, None));
-        assert_eq!(resolve_vp_sampled(4, Some("0")).unwrap(), (0, None));
-        // any other world > 2: no kernels -> absent = OFF with a banner note, off quiet, explicit on refused loudly
-        for w in [3u32, 8] {
+        // Velo-Fabric worlds (3, 4, 6, 8): absent -> ON (no note); explicit on -> ON; explicit off / 0 -> OFF quietly
+        for w in [3u32, 4, 6, 8] {
+            assert_eq!(resolve_vp_sampled(w, None).unwrap(), (1, None), "world {w}");
+            assert_eq!(resolve_vp_sampled(w, Some("on")).unwrap(), (1, None), "world {w}");
+            assert_eq!(resolve_vp_sampled(w, Some("1")).unwrap(), (1, None), "world {w}");
+            assert_eq!(resolve_vp_sampled(w, Some("off")).unwrap(), (0, None), "world {w}");
+            assert_eq!(resolve_vp_sampled(w, Some("0")).unwrap(), (0, None), "world {w}");
+        }
+        // any unsupported world > 2 (e.g. 5, 7): absent = OFF with a banner note, off quiet, explicit on refused loudly
+        for w in [5u32, 7] {
             let (code, note) = resolve_vp_sampled(w, None).unwrap();
             assert_eq!(code, 0, "world {w}");
             assert!(note.map_or(false, |n| n.contains("defaults to OFF")), "world {w}");
             assert_eq!(resolve_vp_sampled(w, Some("off")).unwrap(), (0, None), "world {w}");
             let e = resolve_vp_sampled(w, Some("on")).unwrap_err().to_string();
-            assert!(e.contains("world-2 / world-4") && e.contains(&format!("world {w}")), "{e}");
+            assert!(e.contains("world {w}") || e.contains(&format!("world {w}")), "{e}");
         }
     }
 
@@ -471,12 +475,34 @@
         assert_eq!(sh(2), [(0, 384), (384, 640)], "the W=2 384|256 deal is unchanged");
         assert_eq!(sh(4), [(0, 256), (256, 384), (384, 512), (512, 640)], "640 = 5 x 128 -> 2/1/1/1 blocks at W=4");
         for kind in ["interleave", "contig"] {
-            for w in [2usize, 4] {
+            for w in [2usize, 4, 6, 8] {
                 let mut per = vec![0usize; w];
                 for e in 0..c.num_experts { per[ep_owner(e, c.num_experts, w, kind)] += 1; }
-                assert!(per.iter().all(|&n| n == c.num_experts / w), "{kind} world {w}: {per:?}");
+                let lo = c.num_experts / w;
+                let hi = c.num_experts.div_ceil(w);
+                assert!(per.iter().all(|&n| n == lo || n == hi), "{kind} w={w}: {per:?}");
+                assert_eq!(per.iter().sum::<usize>(), c.num_experts);
             }
         }
+        // TP=6 and TP=8 on Flash-Next (24Q/2KV, 16K/48V, 512E, V=248320):
+        for w in [6usize, 8] {
+            let mut k_sum = 0;
+            let mut v_sum = 0;
+            for r in 0..w {
+                let t = trunk_cfg_rank(&c, r, w).unwrap();
+                assert_eq!(t.num_heads, 24 / w);
+                assert_eq!(t.num_kv_heads, 1);
+                k_sum += t.lin_num_k_heads;
+                v_sum += t.lin_num_v_heads;
+                assert_eq!(t.lin_num_v_heads, t.lin_num_k_heads * 3);
+            }
+            assert_eq!((k_sum, v_sum), (16, 48));
+            let (vp_parts, _) = split_128(c.vocab_size, w).unwrap();
+            let v_tot: usize = vp_parts.iter().map(|p| (p[0].1 - p[0].0) * 16).sum();
+            assert_eq!(v_tot, c.vocab_size);
+        }
+        // shared_inter=640 at TP=8 is not 128-splittable -> falls back cleanly to replicated
+        assert!(TrunkSplit { rank: 0, world: 8 }.shared(640).is_err());
         assert_eq!(c.num_experts / 4, 128);
         assert_eq!((c.vocab_size / 4, c.vocab_size / 4 / 128), (62080, 485), "vocab shard at W=4");
     }

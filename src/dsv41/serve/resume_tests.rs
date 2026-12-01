@@ -29,7 +29,7 @@ const TAP: usize = crate::dsv41::tp::spec::TAP_ROWS;
 type Log = Arc<Mutex<Vec<String>>>;
 
 fn cfg() -> Option<Dsv41Config> {
-    let d = std::path::Path::new("/models/DeepSeek-V4.1-Flash-1017");
+    let d = std::path::Path::new("/path/to/models/deepseek-ai/DeepSeek-V4.1-Flash-1017");
     if !d.join("config.json").exists() { return None; }
     Dsv41Config::load(d).ok()
 }

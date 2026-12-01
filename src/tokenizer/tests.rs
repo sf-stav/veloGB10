@@ -132,7 +132,7 @@
     /// must tolerate the kwarg (was: "too many arguments" → HTTP 500 on the tool-result turn).
     #[test]
     fn render_tool_call_with_numeric_arguments() {
-        let tok = match QwenTokenizer::from_file("/mnt/models/hy3-nvfp4/tokenizer.json") {
+        let tok = match QwenTokenizer::from_file("/path/to/models/hy3-nvfp4/tokenizer.json") {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("skip: hy3 tokenizer not present ({})", e);

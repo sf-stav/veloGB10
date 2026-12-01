@@ -11,7 +11,14 @@ use super::forward::{End, Forward, Job, NotBuilt};
 use super::http::{App, Settings};
 use crate::tokenizer::QwenTokenizer;
 
-const PACK: &str = "/models/thinkingmachines/Inkling-2-Mini";
+fn pack_dir() -> Option<String> {
+    if let Ok(d) = std::env::var("GB10_TEST_MODEL_DIR") {
+        if std::path::Path::new(&format!("{d}/tokenizer.json")).exists() { return Some(d); }
+    }
+    let home = std::env::var("HOME").ok()?;
+    let d = format!("{home}/models/thinkingmachines/Inkling-2-Mini");
+    if std::path::Path::new(&format!("{d}/tokenizer.json")).exists() { Some(d) } else { None }
+}
 
 struct Scripted(Vec<u32>);
 impl Forward for Scripted {
@@ -23,18 +30,31 @@ impl Forward for Scripted {
 }
 
 fn tok() -> Option<Arc<QwenTokenizer>> {
-    let p = format!("{PACK}/tokenizer.json");
-    if !std::path::Path::new(&p).exists() { eprintln!("SKIP: {p} not on this box"); return None; }
-    Some(Arc::new(QwenTokenizer::from_file(&p).unwrap()))
+    let Some(dir) = pack_dir() else { eprintln!("SKIP: Inkling-2-Mini pack not on this box"); return None; };
+    Some(Arc::new(QwenTokenizer::from_file(&format!("{dir}/tokenizer.json")).unwrap()))
 }
 
-async fn server(fwd: Arc<dyn Forward>, tok: Arc<QwenTokenizer>) -> std::net::SocketAddr {
-    let settings = Settings { model_name: "ink2-test".into(), max_seq_len: 8192, default_max_tokens: None, temperature: 1.0, top_p: 1.0, top_k: 0, effort: None, image_max_tokens: 4096 };
+async fn server_with_loop(fwd: Arc<dyn Forward>, tok: Arc<QwenTokenizer>, loop_detect: Option<(usize, usize)>) -> std::net::SocketAddr {
+    let settings = Settings {
+        model_name: "ink2-test".into(),
+        max_seq_len: 8192,
+        default_max_tokens: None,
+        temperature: 1.0,
+        top_p: 1.0,
+        top_k: 0,
+        effort: None,
+        image_max_tokens: 4096,
+        loop_detect,
+    };
     let app = Arc::new(App { settings, tok, forward: fwd, created: 1 });
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { let _ = super::serve_on(l, app).await; });
     addr
+}
+
+async fn server(fwd: Arc<dyn Forward>, tok: Arc<QwenTokenizer>) -> std::net::SocketAddr {
+    server_with_loop(fwd, tok, Some((300, 3))).await
 }
 
 async fn http(addr: std::net::SocketAddr, method: &str, path: &str, body: Option<&Value>) -> (u16, String, String) {
@@ -255,4 +275,121 @@ async fn tokenize_and_detokenize_match_shared_server_contract() {
     assert_eq!(s, 400);
     let (s, _, _) = http(addr, "POST", "/v1/detokenize", Some(&json!({"model": "other", "tokens": [1]}))).await;
     assert_eq!(s, 400);
+}
+
+#[tokio::test]
+async fn stop_sequences_thinking_alias_completions_and_wp08_loop_detect() {
+    let Some(tok) = tok() else { return };
+
+    // 1. Live stop sequences never leak in streaming or non-streaming, plus reasoning_tokens reported
+    let scripted = "<|message_model|><|content_thinking|>plan<|end_message|><|message_model|><|content_text|>1, 2, 3, 4, 5, 6, 7, 8, 9<|end_message|><|content_model_end_sampling|>";
+    let addr = server(reply(&tok, scripted), tok.clone()).await;
+    let (s, _, b) = http(addr, "POST", "/v1/chat/completions", Some(&json!({
+        "messages": user("count"),
+        "stop": ["7"],
+        "thinking": {"type": "disabled"}
+    }))).await;
+    assert_eq!(s, 200, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "1, 2, 3, 4, 5, 6, ");
+    assert_eq!(v["choices"][0]["finish_reason"], "stop");
+    assert!(v["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap() > 0);
+
+    // Streaming stop check
+    let (s, _, b) = http(addr, "POST", "/v1/chat/completions", Some(&json!({
+        "messages": user("count"),
+        "stop": "7",
+        "stream": true
+    }))).await;
+    assert_eq!(s, 200);
+    let frames: Vec<Value> = b.split("\n\n").filter_map(|f| f.strip_prefix("data: ")).filter(|d| *d != "[DONE]").map(|d| serde_json::from_str(d).unwrap()).collect();
+    let content: String = frames.iter().filter_map(|j| j["choices"].get(0)?.get("delta")?.get("content")?.as_str()).collect();
+    assert_eq!(content, "1, 2, 3, 4, 5, 6, ");
+
+    // 2. /v1/completions streaming + non-streaming with stop & echo
+    let comp_addr = server(reply(&tok, "alpha beta STOP gamma"), tok.clone()).await;
+    let (s, _, b) = http(comp_addr, "POST", "/v1/completions", Some(&json!({
+        "prompt": "PRE: ",
+        "echo": true,
+        "stop": ["STOP"]
+    }))).await;
+    assert_eq!(s, 200, "{b}");
+    let cv: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(cv["object"], "text_completion");
+    assert_eq!(cv["choices"][0]["text"], "PRE: alpha beta ");
+    assert_eq!(cv["choices"][0]["finish_reason"], "stop");
+
+    // 3. WP08 LoopDetector cuts a repeating token stream with finish_reason="stop", stop_reason="loop_detected"
+    let mut rep = tok.encode("<|message_model|><|content_text|>", false).unwrap();
+    let pat = tok.encode("loop ", false).unwrap();
+    for _ in 0..40 { rep.extend_from_slice(&pat); }
+    let loop_addr = server_with_loop(Arc::new(Scripted(rep)), tok.clone(), Some((18, 3))).await;
+    for stream in [false, true] {
+        let (s, _, b) = http(loop_addr, "POST", "/v1/chat/completions", Some(&json!({
+            "messages": user("repeat"),
+            "stream": stream
+        }))).await;
+        assert_eq!(s, 200, "stream={stream} body={b}");
+        if !stream {
+            let lv: Value = serde_json::from_str(&b).unwrap();
+            assert_eq!(lv["choices"][0]["finish_reason"], "stop");
+            assert_eq!(lv["choices"][0]["stop_reason"], "loop_detected");
+        } else {
+            let lfs: Vec<Value> = b.split("\n\n").filter_map(|f| f.strip_prefix("data: ")).filter(|d| *d != "[DONE]").map(|d| serde_json::from_str(d).unwrap()).collect();
+            let fin = lfs.iter().find(|j| j["choices"].get(0).and_then(|c| c.get("finish_reason")).map_or(false, |v| !v.is_null())).unwrap();
+            assert_eq!(fin["choices"][0]["finish_reason"], "stop");
+            assert_eq!(fin["choices"][0]["stop_reason"], "loop_detected");
+        }
+    }
+}
+
+#[test]
+fn dwarp_uses_uniform_spec_source_and_draft_dir() {
+    use crate::batch::SpecSource;
+    assert_eq!(SpecSource::from_cli("dwarp"), Some(SpecSource::Dwarp));
+    assert_eq!(SpecSource::from_cli("dwarp-v1"), Some(SpecSource::Dwarp));
+    assert_eq!(SpecSource::Dwarp.cli_name(), "dwarp");
+
+    let base = std::env::temp_dir().join(format!("ink2_dwarp_cli_test_{}", std::process::id()));
+    let model_dir = base.join("model");
+    let dwarp_dir = base.join("dwarp_copy");
+    let df2_dir = base.join("df2_copy");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&model_dir).unwrap();
+    std::fs::create_dir_all(&dwarp_dir).unwrap();
+    std::fs::create_dir_all(&df2_dir).unwrap();
+    std::fs::write(model_dir.join("mtp.safetensors"), b"").unwrap();
+    std::fs::write(dwarp_dir.join("dwarp_nvfp4.safetensors"), b"").unwrap();
+    std::fs::write(df2_dir.join("model.safetensors"), b"").unwrap();
+
+    let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let dw_s = dwarp_dir.to_string_lossy().to_string();
+    let df2_s = df2_dir.to_string_lossy().to_string();
+
+    // 1. Default (no --spec-source, no --draft-dir) -> bundled DSpark (dwarp=None, draft_dir=None)
+    let def = super::spec_opts(&s(&[]), "auto", &model_dir).unwrap();
+    assert!(def.dwarp.is_none() && def.draft_dir.is_none());
+
+    // 2. Explicit --spec-source dwarp --draft-dir <dir>
+    let exp = super::spec_opts(&s(&["--spec-source", "dwarp", "--draft-dir", &dw_s]), "auto", &model_dir).unwrap();
+    assert_eq!(exp.dwarp.as_ref().unwrap().dir, dwarp_dir);
+    assert!(exp.draft_dir.is_none());
+
+    // 3. Auto-detect DWarp when --draft-dir points to a DWarp artifact dir and --spec-source is omitted
+    let auto_dw = super::spec_opts(&s(&["--draft-dir", &dw_s]), "auto", &model_dir).unwrap();
+    assert_eq!(auto_dw.dwarp.as_ref().unwrap().dir, dwarp_dir);
+
+    // 4. --draft-dir pointing to a DFlash2 dir keeps DFlash2 (dwarp=None, draft_dir=Some)
+    let df2 = super::spec_opts(&s(&["--draft-dir", &df2_s]), "auto", &model_dir).unwrap();
+    assert!(df2.dwarp.is_none());
+    assert_eq!(df2.draft_dir.as_deref(), Some(df2_dir.as_path()));
+
+    // 5. --spec-source dspark ignores --draft-dir and uses bundled mtp.safetensors
+    let ds = super::spec_opts(&s(&["--spec-source", "dspark", "--draft-dir", &dw_s]), "auto", &model_dir).unwrap();
+    assert!(ds.dwarp.is_none() && ds.draft_dir.is_none());
+
+    // 6. --spec-source none disables speculation completely
+    assert!(super::spec_opts(&s(&["--spec-source", "none", "--draft-dir", &dw_s]), "auto", &model_dir).is_none());
+
+    let _ = std::fs::remove_dir_all(&base);
 }

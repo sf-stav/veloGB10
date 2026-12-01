@@ -368,7 +368,7 @@ mod tests {
     use std::path::Path;
 
     fn cfg() -> Option<Dsv41Config> {
-        let d = Path::new("/models/DeepSeek-V4.1-Flash-1017");
+        let d = Path::new("/path/to/models/deepseek-ai/DeepSeek-V4.1-Flash-1017");
         if !d.join("config.json").exists() { return None; }
         Dsv41Config::load(d).ok()
     }

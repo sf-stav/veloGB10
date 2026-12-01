@@ -173,7 +173,15 @@ pub fn default_engram_cache_mib(world: usize) -> u64 { if world == 2 { 1024 } el
 pub fn resolve_engram_cache_mib(dir: &std::path::Path, world: usize, lanes: usize, ctx: usize, chunk: usize,
                                 explicit_mib: Option<u64>, ram_gib: Option<&str>) -> u64 {
     if let Some(m) = explicit_mib { return m; }
-    let def = default_engram_cache_mib(world);
+    let mut def = default_engram_cache_mib(world);
+    // Stock native FP8/MXFP4 at TP3 (~100.8 GiB weights on Rank 0, same UMA regime as EXL3 TP2):
+    // default to 1024 MiB (+1.16 GiB Rank 0 UMA margin for KV / prefix pool / vision).
+    if def > 1024 && world == 3 {
+        if let Ok(c) = super::ship::census_of(dir) {
+            let native = !c.modules.iter().any(|m| matches!(m.format, crate::dsv41::census::LinearFormat::Exl3 { .. }));
+            if native { def = 1024; }
+        }
+    }
     let Some(spec) = ram_gib.map(str::trim).filter(|s| !s.is_empty() && *s != "unset" && *s != "off") else {
         return def;
     };

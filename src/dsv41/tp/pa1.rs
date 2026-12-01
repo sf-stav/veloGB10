@@ -39,18 +39,19 @@ pub fn hc_side_for(world: usize) -> bool {
     let v = opt("dsv41-hc-side").unwrap_or_else(|| "auto".into());
     match v.as_str() {
         "off" => false,
-        "on" if matches!(world, 1 | 2 | 4 | 8) => true,
+        // Tier 2 #11: d41_mix_finish replicates canonical sum order across TP1/2/3/4/6/8
+        "on" if matches!(world, 1 | 2 | 3 | 4 | 6 | 8) => true,
         "on" => {
             static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| crate::logq::send(false, format!("[dsv41] --dsv41-hc-side on at TP{world}: the hc mix stays on the sublayer reduce (the world-{world} reduce's add order is not replicated locally; TP1 / TP2 / TP4 / TP8 only)")));
+            SAID.call_once(|| crate::logq::send(false, format!("[dsv41] --dsv41-hc-side on at TP{world}: unsupported world (TP1 / TP2 / TP3 / TP4 / TP6 / TP8 only)")));
             FALLBACK.store(1, Relaxed);
             false
         }
         _ => matches!(world, 1 | 2),
     }
 }
-/// The load plan holds hc_fn whole on every rank (TP2 / TP4 / TP8 with the side stream: all ranks' K slices are computed locally).
-pub fn hc_whole_for(world: usize) -> bool { matches!(world, 2 | 4 | 8) && hc_side_for(world) }
+/// The load plan holds hc_fn whole on every rank (TP2 / TP3 / TP4 / TP6 / TP8 with the side stream).
+pub fn hc_whole_for(world: usize) -> bool { matches!(world, 2 | 3 | 4 | 6 | 8) && hc_side_for(world) }
 
 pub struct Pa1 {
     pub fuse: bool,
@@ -92,7 +93,7 @@ impl Pa1 {
         // INT12 (owner rule: fall back gracefully, never refuse): a rank whose shard holds the hc_fn K slice only (a shard / stage
         // built before the plan held hc_fn whole) cannot take the side path; it says so here, and the cluster then agrees in
         // `TpModel::pa1_agree` (every rank must take the same path: the ranks' reduce sizes differ between the two paths)
-        let side = asked && (!matches!(world, 2 | 4 | 8) || whole);
+        let side = asked && (!matches!(world, 2 | 3 | 4 | 6 | 8) || whole);
         let (mut st, mut e1, mut e2): (sys::CUstream, sys::CUevent, sys::CUevent) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
         let mut cnt = None;
         if asked {
@@ -184,7 +185,7 @@ impl TpModel<'_> {
     /// turns the side stream OFF for the whole cluster with one line and `velogb10_dsv41_fw_pa1_hc_side_kslice_fallback` 1.
     /// Called once on every rank (SPMD) right after the first boot barrier (the ranks load at different speeds), before any forward.
     pub fn pa1_agree(&mut self) -> Result<()> {
-        if !matches!(self.world, 2 | 4 | 8) || !self.pa1.asked { return Ok(()); }
+        if !matches!(self.world, 2 | 3 | 4 | 6 | 8) || !self.pa1.asked { return Ok(()); }
         let t = self.tiny.ptr();
         self.f.g.memset(t, 64, 0)?;
         let mut mine = [0f32; 8];
@@ -292,7 +293,7 @@ impl TpModel<'_> {
     /// window write is `d41fw_swa_rows`). Returns false when it does not apply (the caller launches normrot alone).
     pub(super) fn pa1_qkv(&mut self, l: usize, nr: &crate::dsv41::weights::exl3::dense_dec::NormRotArgs, rows: usize) -> Result<bool> {
         self.pa1.swa_done = None;
-        if !self.pa1.fuse || !self.gm { return Ok(false); }
+        if l >= self.cfg.layers || !self.pa1.fuse || !self.gm { return Ok(false); }
         let Some(raw) = self.pd1.kv_raw.filter(|&(ll, _)| ll == l).map(|(_, p)| p) else { return Ok(false) };
         if !self.segs.iter().all(|sg| sg.n <= super::fwd::graph_seg_max(self.cfg)) { return Ok(false); }
         let compressed = self.cfg.ratio(l) > 0;
@@ -304,6 +305,26 @@ impl TpModel<'_> {
         let a = QkvArgs { nr: *nr, sw };
         crate::dsv41::gpu::launch_args("d41_q_kv_norm", (rows as u32, 2, 1), (256, 1, 1), 0, self.f.g.stream, &a)?;
         receipts::kernel("tp.q_norm + kv.swa_write (PA1: one launch, + wq_b / idx wq_b rotated rows)", "d41_q_kv_norm", rows);
+        QKV.fetch_add(1, Relaxed);
+        self.pa1.swa_done = Some(l);
+        Ok(true)
+    }
+
+    /// Native FP8 counterpart to [`Self::pa1_qkv`]: q_norm + FP8 act_quant AND window K/V write in ONE launch (`d41_q_kv_norm_fp8`).
+    pub(super) fn pa1_qkv_fp8(&mut self, l: usize, nr: &km::RmsNormFp8Args, rows: usize) -> Result<bool> {
+        self.pa1.swa_done = None;
+        if l >= self.cfg.layers || !self.pa1.fuse || !self.gm { return Ok(false); }
+        let Some(raw) = self.pd1.kv_raw.filter(|&(ll, _)| ll == l).map(|(_, p)| p) else { return Ok(false) };
+        if !self.segs.iter().all(|sg| sg.n <= super::fwd::graph_seg_max(self.cfg)) { return Ok(false); }
+        let compressed = self.cfg.ratio(l) > 0;
+        let sw = self.swa_args(l, raw, rows, compressed)?;
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct QkvFp8Args { nr: km::RmsNormFp8Args, sw: super::tpk::SwaRowsArgs }
+        const _: () = assert!(std::mem::size_of::<QkvFp8Args>() == 96 + 64);
+        let a = QkvFp8Args { nr: *nr, sw };
+        crate::dsv41::gpu::launch_args("d41_q_kv_norm_fp8", (rows as u32, 2, 1), (256, 1, 1), 0, self.f.g.stream, &a)?;
+        receipts::kernel("tp.q_norm + kv.swa_write (PA1 native FP8: one launch, + qr act_quant)", "d41_q_kv_norm_fp8", rows);
         QKV.fetch_add(1, Relaxed);
         self.pa1.swa_done = Some(l);
         Ok(true)

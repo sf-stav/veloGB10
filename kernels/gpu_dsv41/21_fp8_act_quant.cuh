@@ -57,3 +57,32 @@ extern "C" __global__ void d41_fp8_act_quant_inplace_bf16(const __nv_bfloat16* _
     d41_act_quant_group(v, s, e, qq, lane);
     y[(long long)r * ldy + kb * 32 + lane] = __float2bfloat16_rn(d41_e4m3(qq) * s);
 }
+
+// Fused shared-expert SwiGLU + FP8 act_quant: computes the exact bf16 output of d41f_swiglu(g, u, limit)
+// and quantizes each 32-element group to (q, sc) in the same warp without writing/reading bf16 act.
+struct d41_fp8_swiglu_quant_args {
+    const __nv_bfloat16* g;    // [rows][ldg] w1 output
+    const __nv_bfloat16* u;    // [rows][ldu] w3 output
+    unsigned char* q;          // [rows][ldq] e4m3
+    unsigned char* sc;         // [rows][lds] e8m0
+    long long ldg, ldu, ldq, lds;
+    int rows, n;
+    float limit;
+    int _pad;
+};
+extern "C" __global__ void __launch_bounds__(256) d41_fp8_swiglu_quant(const d41_fp8_swiglu_quant_args a) {
+    D41_PDL_ENTRY();
+    const int KB = a.n >> 5, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const long long gi = (long long)blockIdx.x * (blockDim.x >> 5) + warp;
+    if (gi >= (long long)a.rows * KB) return;
+    const int r = (int)(gi / KB), kb = (int)(gi % KB), c = kb * 32 + lane;
+    float gate = __bfloat162float(a.g[(long long)r * a.ldg + c]);
+    float up = __bfloat162float(a.u[(long long)r * a.ldu + c]);
+    if (a.limit > 0.f) { up = fminf(fmaxf(up, -a.limit), a.limit); gate = fminf(gate, a.limit); }
+    const float silu = __fdiv_rn(gate, __fadd_rn(1.0f, expf(-gate)));
+    const float v = __bfloat162float(__float2bfloat16_rn(__fmul_rn(silu, up)));
+    float s; unsigned e; unsigned char qq;
+    d41_act_quant_group(v, s, e, qq, lane);
+    a.q[(long long)r * a.ldq + c] = qq;
+    if (lane == 0) a.sc[(long long)r * a.lds + kb] = (unsigned char)e;
+}

@@ -112,35 +112,104 @@ pub fn list_cached_models() -> Result<()> {
     Ok(())
 }
 
-/// Match a model id by exact name or unique prefix (a 4-char floor, like the old blob op).
-fn resolve_model(id: &str) -> Result<String> {
-    let mdir = cache_root().join("models");
-    let mut matches: Vec<String> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&mdir) {
-        for e in rd.flatten() {
-            let mid = e.file_name().to_string_lossy().to_string();
-            if e.file_type().map(|ft| ft.is_dir()).unwrap_or(false)
-                && (mid == id || mid.starts_with(id)) { matches.push(mid); }
+fn is_glob(s: &str) -> bool { s.contains('*') || s.contains('?') }
+
+/// Standard glob matcher (`*` = 0+ chars, `?` = 1 char), case-sensitive.
+pub(super) fn glob_match(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
         }
     }
+    while pi < p.len() && p[pi] == '*' { pi += 1; }
+    pi == p.len()
+}
+
+/// Match cached model dir(s) by exact name, unique prefix (4-char floor), or glob wildcard (`*`, `?`).
+fn resolve_models(id: &str) -> Result<Vec<String>> {
+    let mdir = cache_root().join("models");
+    let mut all: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&mdir) {
+        for e in rd.flatten() {
+            if e.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                all.push(e.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
+    all.sort();
+    if is_glob(id) {
+        if !id.chars().any(|c| c != '*' && c != '?') {
+            bail!("refusing wildcard-only pattern '{id}' — use --cached-models-remove-all to clear the whole cache");
+        }
+        let matches: Vec<String> = all.iter().filter(|m| glob_match(id, m)).cloned().collect();
+        if matches.is_empty() {
+            let pat_lc = id.to_ascii_lowercase();
+            let ci: Vec<&String> = all.iter().filter(|m| glob_match(&pat_lc, &m.to_ascii_lowercase())).collect();
+            if !ci.is_empty() {
+                let sample = ci.iter().take(3).map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
+                bail!("no cached model matching '{id}' in {} (matching is case-sensitive; {} case-insensitive match(es), e.g. {sample})",
+                      mdir.display(), ci.len());
+            }
+            bail!("no cached model matching '{id}' in {}", mdir.display());
+        }
+        return Ok(matches);
+    }
+    if id.len() < 4 { bail!("refusing to match an id shorter than 4 characters"); }
+    if all.iter().any(|m| m == id) {
+        return Ok(vec![id.to_string()]);
+    }
+    let matches: Vec<String> = all.into_iter().filter(|m| m.starts_with(id)).collect();
     match matches.len() {
-        1 => Ok(matches.pop().unwrap()),
+        1 => Ok(matches),
         0 => bail!("no cached model matching '{id}' in {}", mdir.display()),
-        n => bail!("'{id}' matches {n} models — give a longer prefix"),
+        n => bail!("'{id}' matches {n} models — give a longer prefix or use a wildcard (e.g. '{id}*')"),
     }
 }
 
-/// `--cached-models-remove <id>`: remove ONE cached MODEL — its assembled dir plus the blobs
-/// referenced by NO other model (shared blobs stay). Interrupted-fetch partials are never
-/// referenced and are reclaimed here too. Other models are untouched.
+/// `--cached-models-remove <id|glob>...`: remove one or more cached MODELs — their assembled dir(s)
+/// plus the blobs referenced by NO remaining model (shared blobs with remaining models stay;
+/// blobs shared only among the removed models are reclaimed). Other models, unrelated orphans,
+/// and in-flight `tmp.*` partials are untouched.
 pub fn remove_cached_model(id: &str) -> Result<()> {
-    if id.len() < 4 { bail!("refusing to match an id shorter than 4 characters"); }
-    let mid = resolve_model(id)?;
-    let hashes = model_blob_hashes(&mid);
-    let mdir = cache_root().join("models").join(&mid);
-    std::fs::remove_dir_all(&mdir).with_context(|| format!("remove model dir {mdir:?}"))?;
-    // Delete THIS model's blobs that no remaining model references (B32: only its own — other models'
-    // orphans and in-flight tmp.* partials of a running fetch are left to --cached-models-remove-all).
+    remove_cached_models(&[id])
+}
+
+/// Remove all cached models matching one or more exact ids, unique prefixes, or glob patterns (`*`, `?`).
+pub fn remove_cached_models<S: AsRef<str>>(patterns: &[S]) -> Result<()> {
+    anyhow::ensure!(!patterns.is_empty(), "at least one model id or glob pattern is required");
+    let mut mids: Vec<String> = Vec::new();
+    for pat in patterns {
+        mids.extend(resolve_models(pat.as_ref())?);
+    }
+    mids.sort();
+    mids.dedup();
+    let mut hashes: Vec<String> = Vec::new();
+    for mid in &mids {
+        hashes.extend(model_blob_hashes(mid));
+    }
+    hashes.sort();
+    hashes.dedup();
+    for mid in &mids {
+        let mdir = cache_root().join("models").join(mid);
+        std::fs::remove_dir_all(&mdir).with_context(|| format!("remove model dir {mdir:?}"))?;
+    }
+    // Delete the removed model(s)' blobs that no remaining model references (B32: only theirs —
+    // other models' orphans and in-flight tmp.* partials of a running fetch are left to --cached-models-remove-all).
     let mut refs: std::collections::HashSet<String> = std::collections::HashSet::new();
     walk_model_links(|_m, _p, t| {
         if let Some(h) = t.file_name() { refs.insert(h.to_string_lossy().to_string()); }
@@ -156,9 +225,18 @@ pub fn remove_cached_model(id: &str) -> Result<()> {
         }
     }
     let kept = hashes.iter().filter(|h| blob_path(h).exists()).count();
-    println!("removed model {mid} — {n_removed} unreferenced blob(s) reclaimed, {}",
-             fmt_gib(removed));
-    println!("  {kept} of its blob(s) still referenced by other models were kept");
+    if mids.len() == 1 {
+        println!("removed model {} — {n_removed} unreferenced blob(s) reclaimed, {}",
+                 mids[0], fmt_gib(removed));
+        println!("  {kept} of its blob(s) still referenced by other models were kept");
+    } else {
+        println!("removed {} model(s):", mids.len());
+        for mid in &mids {
+            println!("  {mid}");
+        }
+        println!("reclaimed {n_removed} unreferenced blob(s), {} ({kept} blob(s) still referenced by other models were kept)",
+                 fmt_gib(removed));
+    }
     Ok(())
 }
 

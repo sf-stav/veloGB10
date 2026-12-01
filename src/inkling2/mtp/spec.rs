@@ -7,7 +7,7 @@
 use super::gpu::{Draft, DraftReq, MtpBatch, MtpDev, MtpLane, MtpWork, GMAX};
 use super::policy::Policy;
 use super::super::gpu::dp;
-use super::super::model::{GpuModel, Lane, Seg, Work, CHUNK, D};
+use super::super::model::{GpuModel, Lane, Seg, Work, CHUNK};
 use anyhow::{ensure, Result};
 
 pub struct Spec {
@@ -38,11 +38,12 @@ impl Spec {
         let dev = MtpDev::load(g, pack)?;
         let w = (0..lanes).map(|_| dev.new_work(&g.dev)).collect::<Result<Vec<_>>>()?;
         let ls = (0..lanes).map(|_| dev.new_lane(&g.dev, max_ctx)).collect::<Result<Vec<_>>>()?;
-        let mut t = g.dev.alloc_zeros::<u16>(CHUNK * 4 * D)?;
+        let mut t = g.dev.alloc_zeros::<u16>(CHUNK * dev.ntaps * dev.hidden)?;
         g.dev.memset_zeros(&mut t)?;
         ws.taps = Some(t);
         ws.tap_visits = dev.tap_visits();
-        let batch = dev.new_batch(&g.dev)?;
+        let mut batch = dev.new_batch(&g.dev)?;
+        dev.bind_batch_lanes(&g.dev, &mut batch, &w, &ls)?;
         Ok(Spec { dev, w, lanes: ls, batch })
     }
 

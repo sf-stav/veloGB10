@@ -126,7 +126,7 @@ impl GpuModel {
         // records launches without executing them, so the device epoch must not move here; if it and the
         // published watermark disagree, a barrier is in flight and the graph would inherit a torn epoch.
         // Cheap, permanent, and the only thing standing between us and a very hard bug.
-        if self.tp_world == 2 {
+        if self.tp_world == 2 && self.tp_fabric.is_none() {
             // I8/Q4 tripwire (TP=2 only): the barrier protocol must be QUIESCED at capture time.
             // The ready watermark is published ASYNCHRONOUSLY (K1 posts the epoch, the gate/ready
             // release follows) — at mxfp4=on the warmup's last all-reduce can leave the watermark
@@ -219,7 +219,7 @@ impl GpuModel {
         let stream = self.stream.stream;
 
         // I8/Q4 tripwire (TP=2): the barrier protocol must be QUIESCED at capture time.
-        if self.tp_world == 2 {
+        if self.tp_world == 2 && self.tp_fabric.is_none() {
             let mut epoch = crate::net::traced_device_epoch();
             let mut ready = crate::net::traced_gpu_ready();
             for _ in 0..10_000 {
@@ -296,6 +296,105 @@ impl GpuModel {
         unsafe { sys::cuGraphDestroy(graph); }
         if r != sys::CUresult::CUDA_SUCCESS {
             crate::metrics::graph_capture_lost("nvfp4-verify", &format!("verify graph, slot {slot}"), &format!("instantiate {r:?}")); // S-B9-REL-INTEG C1
+            return None;
+        }
+        Some(CudaGraph { exec, stream, frac_rounds: [0; crate::metrics::EXL3_WIDTH_SLOTS] })
+    }
+
+    /// Capture the sampled chain-verify GPU sequence (`spec_verify_b` / `spec_verify_f32_b` / `spec_verify_realq_b`)
+    /// as a CUDA graph. Mirrors `capture_verify_graph`: all host-varying inputs (`verify_params`, `sc_tok`, `sv_pf`,
+    /// `sv_ki`, `sv_cand`, `sv_sd`) live in persistent device buffers uploaded via `memcpy_htod_async` before replay;
+    /// outputs land in `sv_p`, `sv_r`, and `verify_resid`. Eliminates eager host launch jitter on sampled DFlash2 & MTP.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn capture_verify_sample_graph(&self, pool: &mut Pool, state: &mut BatchGpuState, slot: usize,
+                                              kv_stride: usize, pos_start: usize, n: usize, ckpt_slot: Option<usize>,
+                                              penalty: Option<&VerifyPenalty>, is_rq: bool) -> Option<CudaGraph> {
+        let _xchain_guard = XchainCaptureGuard::new();
+        use cudarc::driver::sys;
+        let stream = self.stream.stream;
+
+        if self.tp_world == 2 && self.tp_fabric.is_none() {
+            let mut epoch = crate::net::traced_device_epoch();
+            let mut ready = crate::net::traced_gpu_ready();
+            for _ in 0..10_000 {
+                if epoch == ready { break; }
+                std::thread::sleep(std::time::Duration::from_micros(50));
+                epoch = crate::net::traced_device_epoch();
+                ready = crate::net::traced_gpu_ready();
+            }
+            assert_eq!(epoch, ready, "verify sample graph capture with TP barrier in flight");
+        }
+
+        let warm = pool.get_bf16(1);
+        pool.release_bf16(warm, 1);
+
+        let r = unsafe { sys::cuStreamBeginCapture_v2(stream, sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) };
+        if r != sys::CUresult::CUDA_SUCCESS {
+            crate::metrics::graph_capture_lost("nvfp4-verify-sample", &format!("verify sample graph, slot {slot}"), &format!("BeginCapture {r:?}"));
+            return None;
+        }
+        pool.capturing.set(true);
+
+        let (logits, discard) = self.verify_forward_core_topo(
+            pool, &vec![0u32; n], state, slot, kv_stride, pos_start, ckpt_slot, None, self.cfg.lm_head_fp32, true);
+        pool.release_bf16(discard, 1);
+
+        let vocab = self.cfg.vocab_size;
+        if let Some(p) = penalty {
+            match &logits {
+                VerifyLogits::F32(l) => self.pen_apply_verify(p, d(l), true, n),
+                VerifyLogits::B16(l) => self.pen_apply_verify(p, d(l), false, n),
+            }
+        }
+        let dptr = |s: &cudarc::driver::CudaSlice<f32>| *s.device_ptr() as u64;
+        let temps_ptr  = dptr(&self.sv_pf);
+        let topp_ptr   = temps_ptr + (MAX_VERIFY * 4) as u64;
+        let qprob_ptr  = temps_ptr + (2 * MAX_VERIFY * 4) as u64;
+        let dtok_ptr   = *self.sv_ki.device_ptr() as u64;
+        let topk_ptr   = dtok_ptr + (MAX_VERIFY * 4) as u64;
+        let cand_ptr   = *self.sv_cand.device_ptr() as u64;
+        let smem = ((2 * 64usize + 2 * 256usize) * 4) as u32;
+
+        match logits {
+            VerifyLogits::F32(l) => {
+                assert!(!is_rq, "capture_verify_sample_graph: f32 rq not wired");
+                blaunch!(self, "spec_verify_f32_b", (n as u32,1,1), (256,1,1), smem,
+                    (*self.sv_p.device_ptr() as u64, *self.sv_r.device_ptr() as u64,
+                     d(&l), dtok_ptr, qprob_ptr,
+                     temps_ptr, topk_ptr, topp_ptr, *self.sv_sd.device_ptr() as u64,
+                     vocab as i32, n as i32));
+                pool.release(l, vocab * n);
+            }
+            VerifyLogits::B16(l) => {
+                if is_rq {
+                    blaunch!(self, "spec_verify_realq_b", (n as u32,1,1), (256,1,1), smem,
+                        (*self.sv_p.device_ptr() as u64, *self.sv_r.device_ptr() as u64,
+                         d(&l), dtok_ptr, qprob_ptr, cand_ptr,
+                         temps_ptr, topk_ptr, topp_ptr, *self.sv_sd.device_ptr() as u64,
+                         vocab as i32, n as i32));
+                } else {
+                    blaunch!(self, "spec_verify_b", (n as u32,1,1), (256,1,1), smem,
+                        (*self.sv_p.device_ptr() as u64, *self.sv_r.device_ptr() as u64,
+                         d(&l), dtok_ptr, qprob_ptr,
+                         temps_ptr, topk_ptr, topp_ptr, *self.sv_sd.device_ptr() as u64,
+                         vocab as i32, n as i32));
+                }
+                pool.release_bf16(l, vocab * n);
+            }
+        }
+
+        let mut graph: sys::CUgraph = std::ptr::null_mut();
+        let r = unsafe { sys::cuStreamEndCapture(stream, &mut graph) };
+        pool.capturing.set(false);
+        if r != sys::CUresult::CUDA_SUCCESS {
+            crate::metrics::graph_capture_lost("nvfp4-verify-sample", &format!("verify sample graph, slot {slot}"), &format!("{r:?}"));
+            return None;
+        }
+        let mut exec: sys::CUgraphExec = std::ptr::null_mut();
+        let r = unsafe { sys::cuGraphInstantiate_v2(&mut exec, graph, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+        unsafe { sys::cuGraphDestroy(graph); }
+        if r != sys::CUresult::CUDA_SUCCESS {
+            crate::metrics::graph_capture_lost("nvfp4-verify-sample", &format!("verify sample graph, slot {slot}"), &format!("instantiate {r:?}"));
             return None;
         }
         Some(CudaGraph { exec, stream, frac_rounds: [0; crate::metrics::EXL3_WIDTH_SLOTS] })

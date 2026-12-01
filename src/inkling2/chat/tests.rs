@@ -268,11 +268,15 @@ fn effort_names_numbers_and_graceful_mapping() {
 }
 
 // ------------------------------------------------------------------------------------------------ the pack (skipped where it is not on this box)
-const PACK: &str = "/models/Inkling-2-Mini";
-const REF: &str = "/models/Inkling-2-Mini/tok_cases.json";
+fn pack_path() -> String {
+    std::env::var("HOME").map(|h| format!("{h}/models/thinkingmachines/Inkling-2-Mini")).unwrap_or_default()
+}
+fn ref_path() -> String {
+    std::env::var("HOME").map(|h| format!("{h}/extref/ink2_ref/tok_ref/tok_cases.json")).unwrap_or_default()
+}
 
 fn pack_tok() -> Option<crate::tokenizer::QwenTokenizer> {
-    let p = format!("{PACK}/tokenizer.json");
+    let p = format!("{}/tokenizer.json", pack_path());
     if !std::path::Path::new(&p).exists() { eprintln!("SKIP: {p} not on this box"); return None; }
     Some(crate::tokenizer::QwenTokenizer::from_file(&p).unwrap())
 }
@@ -290,7 +294,8 @@ fn special_ids_match_the_pack_tokenizer() {
 #[test]
 fn template_renders_the_seven_reference_prompts_through_the_request_path() {
     let Some(tok) = pack_tok() else { return };
-    let Ok(raw) = std::fs::read(REF) else { eprintln!("SKIP: {REF} not on this box"); return };
+    let ref_p = ref_path();
+    let Ok(raw) = std::fs::read(&ref_p) else { eprintln!("SKIP: {ref_p} not on this box"); return };
     let cases: serde_json::Value = serde_json::from_slice(&raw).unwrap();
     let mut n = 0;
     for c in cases.as_array().unwrap() {
@@ -306,8 +311,15 @@ fn template_renders_the_seven_reference_prompts_through_the_request_path() {
         if let Some(e) = c.get("reasoning_effort") { body["reasoning_effort"] = e.clone(); }
         if let Some(k) = c.get("chat_template_kwargs") { body["chat_template_kwargs"] = k.clone(); }
         let r = super::request::render(&body, &Default::default(), &tok).unwrap_or_else(|e| panic!("{name}: {}", e.message));
-        assert_eq!(r.prompt_text, c["text"].as_str().unwrap(), "{name}: text");
-        let want: Vec<u32> = c["ids"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect();
+        let mut want_text = c["text"].as_str().unwrap().to_string();
+        let mut want: Vec<u32> = c["ids"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect();
+        if name == "effort_none" {
+            // Item 4.2: effort==0 without tools appends `<|message_model|><|content_text|>` and starts parser in Body(Text).
+            want_text.push_str("<|message_model|><|content_text|>");
+            want.extend_from_slice(&[sp::MESSAGE_MODEL, sp::CONTENT_TEXT]);
+            assert!(r.parse.start_in_text, "effort_none must start parser in Body(Text)");
+        }
+        assert_eq!(r.prompt_text, want_text, "{name}: text");
         assert_eq!(r.prompt_ids, want, "{name}: ids");
         if name == "image_user" { assert_eq!((r.n_images, r.image_splices.len()), (1, 1)); }
         n += 1;
@@ -345,4 +357,122 @@ fn request_render_handles_effort_number_images_tool_choice_and_errors() {
     // a developer message is a system message
     let r = super::request::render(&json!({"messages":[{"role":"developer","content":"be terse"},{"role":"user","content":"hi"}]}), &d, &tok).unwrap();
     assert!(r.prompt_text.starts_with("<|message_system|><|content_text|>be terse<|end_message|>"));
+}
+
+#[test]
+fn state_header_guard_flushes_newline_and_overlong_prose_as_content() {
+    // 4.1 (Strata #6620): `<|message_model|>` followed directly by prose with newline (omitting `<|content_text|>`)
+    let (r, st) = parse_all(
+        toks(&["<|message_model|>", "Hello\nworld", "<|end_message|>", END]),
+        Catalogue::default(),
+        ParseOptions::default(),
+        Finish::Stop,
+    ).unwrap();
+    assert_eq!(r.content, "Hello\nworld");
+    assert_eq!(st.headerless_text, 1);
+
+    // >128 bytes without newline also flushes immediately as unframed text
+    let long_prose = "a".repeat(140);
+    let (r2, st2) = parse_all(
+        vec![Tok::Special(sp::MESSAGE_MODEL), Tok::Text(&long_prose), Tok::Special(sp::EOS)],
+        Catalogue::default(),
+        ParseOptions::default(),
+        Finish::Stop,
+    ).unwrap();
+    assert_eq!(r2.content, long_prose);
+    assert_eq!(st2.headerless_text, 1);
+
+    // Normal short tool header is untouched
+    let p = flat(vec![call(r#"{"name":"lookup","args":{"id":7}}"#, true), vec![END.into()]]);
+    let (r3, st3) = run(&p, lookup_cat());
+    assert_eq!(r3.calls.len(), 1);
+    assert_eq!(st3.headerless_text, 0);
+
+    // start_in_text=true parses raw text directly as Content without needing `<|message_model|><|content_text|>`
+    let (r4, _) = parse_all(
+        toks(&["Paris.", "<|end_message|>", END]),
+        Catalogue::default(),
+        ParseOptions { start_in_text: true, ..Default::default() },
+        Finish::Stop,
+    ).unwrap();
+    assert_eq!(r4.content, "Paris.");
+    assert!(r4.reasoning.is_empty());
+}
+
+#[test]
+fn effort_none_opener_tool_prefix_preservation_and_effort_end() {
+    let Some(tok) = pack_tok() else { return };
+    let d = super::request::Defaults { effort: None, max_seq_len: 4096 };
+    let tools = json!([{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]);
+
+    // 4.2 without tools: Turn 1 ends with `<|message_model|><|content_text|>` and Turn 2 starts_with Turn 1!
+    let t1 = super::request::render(&json!({
+        "messages": [{"role":"user","content":"Capital of France?"}],
+        "reasoning_effort": "none"
+    }), &d, &tok).unwrap();
+    assert!(t1.prompt_text.ends_with("<|message_model|><|content_text|>"));
+    assert!(t1.parse.start_in_text);
+    let t2 = super::request::render(&json!({
+        "messages": [
+            {"role":"user","content":"Capital of France?"},
+            {"role":"assistant","content":"Paris."},
+            {"role":"user","content":"And Spain?"}
+        ],
+        "reasoning_effort": "none"
+    }), &d, &tok).unwrap();
+    assert!(t2.prompt_ids.starts_with(&t1.prompt_ids), "effort=none no-tool Turn 2 must preserve Turn 1 KV prefix!");
+
+    // 4.2 + 4.3 with tools: Turn 1 ends with `<|message_model|><|content_thinking|><|end_message|>` and Turn 2
+    // (with OpenAI string arguments, including empty/malformed string edge case) preserves 100% of Turn 1 prefix!
+    let mt1 = super::request::render(&json!({
+        "messages": [{"role":"user","content":"Read /etc/hostname"}],
+        "tools": tools,
+        "reasoning_effort": "none"
+    }), &d, &tok).unwrap();
+    assert!(mt1.prompt_text.ends_with("<|message_model|><|content_thinking|><|end_message|>"));
+    assert!(!mt1.parse.start_in_text);
+    let mt2 = super::request::render(&json!({
+        "messages": [
+            {"role":"user","content":"Read /etc/hostname"},
+            {"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"/etc/hostname\"}"}}]},
+            {"role":"tool","tool_call_id":"c1","name":"read_file","content":"gx10"}
+        ],
+        "tools": tools,
+        "reasoning_effort": "none"
+    }), &d, &tok).unwrap();
+    assert!(mt2.prompt_ids.starts_with(&mt1.prompt_ids), "effort=none tool-loop Turn 2 must preserve Turn 1 KV prefix!");
+
+    // 4.3 malformed/empty string arguments canonicalized to `{}` instead of template exception
+    let mt_bad_args = super::request::render(&json!({
+        "messages": [
+            {"role":"user","content":"Read /etc/hostname"},
+            {"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":""}}]},
+            {"role":"tool","tool_call_id":"c1","name":"read_file","content":"gx10"}
+        ],
+        "tools": tools,
+        "reasoning_effort": "low"
+    }), &d, &tok).unwrap();
+    assert!(mt_bad_args.prompt_text.contains("\"args\":{}"));
+
+    // 4.4 effort_position="end": changing reasoning_effort mid-conversation preserves the early KV prefix!
+    let e_low = super::request::render(&json!({
+        "messages": [{"role":"system","content":"You are a coding assistant."},{"role":"user","content":"Write a parser."}],
+        "reasoning_effort": "low",
+        "effort_position": "end"
+    }), &d, &tok).unwrap();
+    let e_high = super::request::render(&json!({
+        "messages": [
+            {"role":"system","content":"You are a coding assistant."},
+            {"role":"user","content":"Write a parser."},
+            {"role":"assistant","content":"Done."},
+            {"role":"user","content":"Now prove its complexity."}
+        ],
+        "reasoning_effort": "high",
+        "effort_position": "end"
+    }), &d, &tok).unwrap();
+    assert!(e_low.prompt_text.ends_with("<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>"));
+    assert!(e_high.prompt_text.ends_with("<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"));
+    // The entire prefix before the trailing effort override is identical!
+    let body_low = e_low.prompt_text.rsplit_once("<|message_system|><|content_text|>Thinking effort level:").unwrap().0;
+    assert!(e_high.prompt_text.starts_with(body_low), "effort_position=end must preserve system+history KV prefix across effort changes!");
 }

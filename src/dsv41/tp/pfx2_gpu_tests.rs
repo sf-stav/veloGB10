@@ -27,7 +27,7 @@ use crate::dsv41::serve::sampler::Sampling;
 
 const CANDIDATE_SLICES: [&str; 2] = [
     "/tmp/dsv41-pfx2-slice",
-    "/mnt/models/dsv41/slices/exl3-eaq-v1-2.9-L0-1-2-14-20-21-24-40-41-42",
+    "/path/to/models/dsv41/slices/exl3-eaq-v1-2.9-L0-1-2-14-20-21-24-40-41-42",
 ];
 
 fn find_slice() -> Option<PathBuf> {
@@ -92,7 +92,7 @@ fn state_hashes(m: &TpModel, lane: usize, p: usize) -> Vec<(String, u64)> {
 #[test]
 #[ignore = "GPU"]
 fn dsv41_pfx2_gpu_slice_short_and_long_tail_resumes_are_bit_identical() {
-    let slice_dir = find_slice().expect("slice pack not found in /tmp/dsv41-pfx2-slice or /mnt/models/dsv41/slices/...");
+    let slice_dir = find_slice().expect("slice pack not found in /tmp/dsv41-pfx2-slice or /path/to/models/dsv41/slices/...");
     crate::rprintln!("[pfx2-gpu] loading slice from {}", slice_dir.display());
 
     // 1. Verify EngramHasher rollback state_at == cold hash_chunk on all odd/even short & long positions

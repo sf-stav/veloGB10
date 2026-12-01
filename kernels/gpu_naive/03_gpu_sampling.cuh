@@ -34,15 +34,15 @@ __device__ __forceinline__ unsigned long long nv_splitmix(unsigned long long x) 
 // [v0, v0 + Vl). Every cross-rank value travels in the exchange buffer xb as ZERO-PADDED SLOTS: a
 // rank writes its own slot and zeros the others, the fp32 sum all-reduce (exact: adding zeros) leaves
 // every rank with every slot = an all-gather on the doorbell transport. World 1: xb holds the one
-// slot and no reduce runs. Slot layouts (W = world, r = rank):
+// slot and no reduce runs. Slot layouts (W <= 8, r = rank; 32-float stride per phase so W=6 and W=8 never overlap):
 //   XB_STATS  [4r + 0..3] = (local max, local Z relative to the local max, cancel flag (rank 0), 0)
 //   XB_TRY(t) [4r + 0..3] = (gumbel argmax value, its GLOBAL index, its scaled logit s, 0)
 //   XB_MASS(t)[4r + 0..3] = (mass above the candidate, count above, 0, 0)
 //   XB_CAND   [2 * (r * CANDL + j) + 0..1] = (s, global index) of the rank's exact top-CANDL (the fallback)
 #define XB_STATS 0
-#define XB_TRY(t) (16 + 16 * (t))
-#define XB_MASS(t) (64 + 16 * (t))
-#define XB_CAND 128
+#define XB_TRY(t) (32 + 32 * (t))
+#define XB_MASS(t) (128 + 32 * (t))
+#define XB_CAND 224
 #define XB_FLOATS (XB_CAND + 2 * 1024)
 extern "C" __global__ void __launch_bounds__(SMP_T)
 nv_smp_prep(float* __restrict__ out, float* __restrict__ bmax, const __half* __restrict__ logits,
@@ -458,4 +458,168 @@ extern "C" __global__ void nv_smp_count(int* __restrict__ counts, const int* __r
     NV_PDL_ENTRY();
     const int i = threadIdx.x;
     if (i < n) atomicAdd(&counts[toks[i]], 1);
+}
+
+// =============================================================================
+// Wave 4A: 100% Bit-Exact 3-RTT Sampler Collapse (8 -> 3 RDMA exchanges on m=1/m=7,
+// 32 -> 3 RDMA exchanges on concurrent_c4 multilane!).
+// All 3 Gumbel draws (t = 0, 1, 2) are independent of global (max, Z) and of each other,
+// so XB_STATS + XB_TRY(0..3) ride ONE 128-float exchange, and XB_MASS(0..3) ride ONE 96-float exchange.
+// =============================================================================
+extern "C" __global__ void __launch_bounds__(SMP_T)
+nv_smp_gumbel3(const float* __restrict__ out, const float* __restrict__ sp, const unsigned long long* __restrict__ rng,
+               float* __restrict__ bval, int* __restrict__ bidx, int Vl, int v0, int nb) {
+    NV_PDL_ENTRY();
+    __shared__ float rv[SMP_T];
+    __shared__ int ri[SMP_T];
+    const int tid = threadIdx.x, v = blockIdx.x * SMP_T + tid;
+    const float T = sp[0];
+    const unsigned long long seed = rng[0], step = rng[1];
+    const float base = (v < Vl) ? out[v] : -INFINITY;
+    const int gid = v0 + v;
+    float vals[3];
+    if (T > 0.f && v < Vl) {
+        vals[0] = base + nv_gumbel(seed, step, 0, gid);
+        vals[1] = base + nv_gumbel(seed, step, 1, gid);
+        vals[2] = base + nv_gumbel(seed, step, 2, gid);
+    } else {
+        vals[0] = base; vals[1] = base; vals[2] = base;
+    }
+    const int n_t = (T > 0.f) ? 3 : 1;
+    for (int t = 0; t < n_t; ++t) {
+        rv[tid] = vals[t]; ri[tid] = gid; __syncthreads();
+        for (int o = SMP_T / 2; o > 0; o >>= 1) {
+            if (tid < o) {
+                const float a = rv[tid], b = rv[tid + o];
+                if (b > a || (b == a && ri[tid + o] < ri[tid])) { rv[tid] = b; ri[tid] = ri[tid + o]; }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            bval[(size_t)t * nb + blockIdx.x] = rv[0];
+            bidx[(size_t)t * nb + blockIdx.x] = ri[0];
+            if (n_t == 1) {
+                bval[(size_t)1 * nb + blockIdx.x] = rv[0]; bidx[(size_t)1 * nb + blockIdx.x] = ri[0];
+                bval[(size_t)2 * nb + blockIdx.x] = rv[0]; bidx[(size_t)2 * nb + blockIdx.x] = ri[0];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(SMP_T)
+nv_smp_pick3(const float* __restrict__ bval, const int* __restrict__ bidx, int nb, const float* __restrict__ out,
+             int v0, float* __restrict__ xb, int rank, int world) {
+    NV_PDL_ENTRY();
+    __shared__ float rv[SMP_T];
+    __shared__ int ri[SMP_T];
+    const int tid = threadIdx.x;
+    if (tid < 96) xb[XB_TRY(0) + tid] = 0.f;
+    __syncthreads();
+    for (int t = 0; t < 3; ++t) {
+        float val = -INFINITY; int idx = 0x7fffffff;
+        const float* bv = bval + (size_t)t * nb;
+        const int* bi = bidx + (size_t)t * nb;
+        for (int b = tid; b < nb; b += SMP_T) {
+            const float x = bv[b]; const int i = bi[b];
+            if (x > val || (x == val && i < idx)) { val = x; idx = i; }
+        }
+        rv[tid] = val; ri[tid] = idx; __syncthreads();
+        for (int o = SMP_T / 2; o > 0; o >>= 1) {
+            if (tid < o) {
+                const float a = rv[tid], b = rv[tid + o];
+                if (b > a || (b == a && ri[tid + o] < ri[tid])) { rv[tid] = b; ri[tid] = ri[tid + o]; }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            xb[XB_TRY(t) + 4 * rank + 0] = rv[0];
+            xb[XB_TRY(t) + 4 * rank + 1] = (float)ri[0];
+            xb[XB_TRY(t) + 4 * rank + 2] = out[ri[0] - v0];
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(SMP_T)
+nv_smp_mass3(const float* __restrict__ out, const float* __restrict__ xb, const float* __restrict__ sp,
+             int world, float* __restrict__ bmass, int* __restrict__ bcnt, int Vl, int nb) {
+    NV_PDL_ENTRY();
+    if (sp[0] <= 0.f) return;
+    __shared__ float red[SMP_T];
+    __shared__ int cnt[SMP_T];
+    const int tid = threadIdx.x, v = blockIdx.x * SMP_T + tid;
+    float mx, z; nv_smp_global_stats(xb, world, mx, z);
+    int ci0, ci1, ci2; float sc0, sc1, sc2;
+    nv_smp_global_cand(xb, 0, world, ci0, sc0);
+    nv_smp_global_cand(xb, 1, world, ci1, sc1);
+    nv_smp_global_cand(xb, 2, world, ci2, sc2);
+    const float sc_min = fminf(sc0, fminf(sc1, sc2));
+    const float l = (v < Vl) ? out[v] : -INFINITY;
+    const float p = (v < Vl && l > sc_min) ? (__expf(l - mx) / z) : 0.f;
+    const float scs[3] = {sc0, sc1, sc2};
+    for (int t = 0; t < 3; ++t) {
+        const bool gt = (v < Vl && l > scs[t]);
+        red[tid] = gt ? p : 0.f;
+        cnt[tid] = gt ? 1 : 0;
+        __syncthreads();
+        for (int o = SMP_T / 2; o > 0; o >>= 1) {
+            if (tid < o) { red[tid] += red[tid + o]; cnt[tid] += cnt[tid + o]; }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            bmass[(size_t)t * nb + blockIdx.x] = red[0];
+            bcnt[(size_t)t * nb + blockIdx.x] = cnt[0];
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(SMP_T)
+nv_smp_mass3_reduce(const float* __restrict__ bmass, const int* __restrict__ bcnt, int nb,
+                    const float* __restrict__ sp, float* __restrict__ xb, int rank, int world) {
+    NV_PDL_ENTRY();
+    const int tid = threadIdx.x;
+    if (tid < 96) xb[XB_MASS(0) + tid] = 0.f;
+    if (sp[0] <= 0.f) return;
+    __shared__ float red[SMP_T];
+    __shared__ int cnt[SMP_T];
+    __syncthreads();
+    for (int t = 0; t < 3; ++t) {
+        const float* bm = bmass + (size_t)t * nb;
+        const int* bc = bcnt + (size_t)t * nb;
+        float m = 0.f; int c = 0;
+        for (int b = tid; b < nb; b += SMP_T) { m += bm[b]; c += bc[b]; }
+        red[tid] = m; cnt[tid] = c; __syncthreads();
+        for (int o = SMP_T / 2; o > 0; o >>= 1) {
+            if (tid < o) { red[tid] += red[tid + o]; cnt[tid] += cnt[tid + o]; }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            xb[XB_MASS(t) + 4 * rank + 0] = red[0];
+            xb[XB_MASS(t) + 4 * rank + 1] = (float)cnt[0];
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void nv_smp_accept3(const float* __restrict__ xb, int world, const float* __restrict__ sp,
+                                          int* __restrict__ tok, int* __restrict__ acc) {
+    NV_PDL_ENTRY();
+    if (threadIdx.x != 0 || acc[0]) return;
+    float mx, z; nv_smp_global_stats(xb, world, mx, z);
+    const float T = sp[0], top_p = sp[1], min_p = sp[3];
+    const int top_k = (int)sp[2];
+    for (int t = 0; t < 3; ++t) {
+        int ci; float sc; nv_smp_global_cand(xb, t, world, ci, sc);
+        bool ok = true;
+        if (T > 0.f) {
+            float mass = 0.f; int cnt = 0;
+            for (int r = 0; r < world; ++r) { mass += xb[XB_MASS(t) + 4 * r]; cnt += (int)xb[XB_MASS(t) + 4 * r + 1]; }
+            if (top_p > 0.f && top_p < 1.f && mass >= top_p) ok = false;
+            if (top_k > 0 && cnt >= top_k) ok = false;
+            if (min_p > 0.f) { const float pc = __expf(sc - mx) / z; if (pc < min_p / z) ok = false; }
+        }
+        if (ok) { tok[0] = ci; acc[0] = 1; return; }
+    }
 }

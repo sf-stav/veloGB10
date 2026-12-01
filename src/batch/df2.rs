@@ -199,6 +199,7 @@ impl BatchScheduler {
         }
         // ---- Adopt the leaf's GDN checkpoint (the topo verify wrote per-column ckpts).
         if leaf != n - 1 { self.gpu.copy_gdn_slot(&self.state, ckpt + leaf, phys); }
+        self.record_decode_ring_ckpts_path(phys, main_pos, &path, ckpt);
 
         // ---- Ring: gather the accepted path's taps (wide tree sink -> ring order), then the
         // ---- standing inject. nacc+1 <= BLOCK always (one branch's depth).
@@ -372,6 +373,7 @@ impl BatchScheduler {
         if nacc + 1 != crate::dflash2::block() {
             self.gpu.copy_gdn_slot(&self.state, snapshot + nacc, phys);
         }
+        self.record_decode_ring_ckpts(phys, main_pos, nacc, snapshot);
 
         // ---- PLAN/25 Phase 0: the LOGGING-ONLY MTP chain (coverage capture, dump-only). ----
         // Runs the MTP head over the SAME committed prefix this step's DF2 round drafted from,
@@ -667,6 +669,7 @@ impl BatchScheduler {
         if nacc + 1 != crate::dflash2::block() {
             self.gpu.copy_gdn_slot(&self.state, snapshot + nacc, phys);
         }
+        self.record_decode_ring_ckpts(phys, main_pos, nacc, snapshot);
         // ---- Inject the accepted span's taps (same as the greedy lane). ----
         {
             let df2 = self.df2.as_mut().unwrap();
@@ -893,6 +896,7 @@ impl BatchScheduler {
         if nacc + 1 != crate::dflash2::block() {
             self.gpu.copy_gdn_slot(&self.state, snapshot + nacc, phys);
         }
+        self.record_decode_ring_ckpts(phys, main_pos, nacc, snapshot);
         // ---- Inject the accepted span's taps (same as the other lanes). ----
         {
             let df2 = self.df2.as_mut().unwrap();

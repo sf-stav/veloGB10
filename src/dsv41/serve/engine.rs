@@ -185,6 +185,8 @@ fn suppress_eos_now(job: &Job, gen: usize) -> bool { job.ignore_eos || gen < job
 fn terminal(cfg: &EngineCfg, job: &Job, gen: usize, t: u32) -> bool { !suppress_eos_now(job, gen) && cfg.stop_ids.contains(&t) }
 
 fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: Arc<AtomicUsize>, preparing: Arc<AtomicUsize>) {
+    // Pin GPU engine loop to Cluster 0 Cortex-X925 (core 5): fast launch latency, off hot Cluster 1 & RDMA proxy cores.
+    crate::net::pin_thread(5);
     let mut cfg = cfg;
     if fwd.rounds() {
         // a rounds forward (TP + DSpark) cannot hold a token for a sink verdict

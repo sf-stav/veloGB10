@@ -50,22 +50,23 @@
 
     #[test]
     fn factors_replicate_when_not_divisible() {
-        // kv_heads=2 → attention factor must be 1 at world>2 (the binding constraint).
+        // kv_heads=2 with 32Q → KV-head replication shards at world=4/8/16; world=3 (neither divisible nor nkv>=w) replicates.
         let c = cfg(17408, 32, 2, 16, 48, 248320, 256, 1536);
-        for world in [4usize, 8, 16] {
-            assert_eq!(attn_shard_factor_for(&c, world, true), 1, "attn world {world}");
+        for world in [2usize, 4, 8, 16] {
+            assert_eq!(attn_shard_factor_for(&c, world, true), world, "attn world {world}");
         }
-        assert_eq!(attn_shard_factor_for(&c, 2, true), 2, "attn world 2");
+        assert_eq!(attn_shard_factor_for(&c, 3, true), 1, "attn kv=2 world 3 replicates");
 
-        // kv_heads=4 → attention divides up to 4, then replicates.
+        // kv_heads=4 with 32Q → shards at world=4 and world=8 (KV replication); world=6 replicates.
         let c4 = cfg(17408, 32, 4, 16, 48, 248320, 256, 1536);
         assert_eq!(attn_shard_factor_for(&c4, 4, true), 4, "attn kv=4 world 4");
-        assert_eq!(attn_shard_factor_for(&c4, 8, true), 1, "attn kv=4 world 8");
+        assert_eq!(attn_shard_factor_for(&c4, 8, true), 8, "attn kv=4 world 8 (KV replication)");
+        assert_eq!(attn_shard_factor_for(&c4, 6, true), 1, "attn kv=4 world 6 replicates");
 
-        // GDN heads 16/48 → divide up to 16; a non-divisible pair replicates.
+        // GDN heads 16/48 → divide up to 16; non-multiple nv/nk replicates.
         assert_eq!(gdn_shard_factor_for(&c, 16, true), 16, "gdn world 16");
         let c_gdn = cfg(17408, 32, 2, 15, 48, 248320, 256, 1536);
-        assert_eq!(gdn_shard_factor_for(&c_gdn, 2, true), 1, "gdn lin_k=15 world 2");
+        assert_eq!(gdn_shard_factor_for(&c_gdn, 2, true), 1, "gdn lin_k=15 lin_v=48 (nv%nk!=0) replicates");
 
         // FFN intermediate must divide 16·world for the col shard (dense only, mixers-independent).
         let c_ffn = cfg(48, 32, 2, 16, 48, 248320, 256, 1536);
@@ -93,4 +94,55 @@
         assert_eq!(experts_shard_factor_for(&c, 16, false), 1, "experts mixers off");
         assert_eq!(vocab_shard_factor_for(&c, 16, false), 1, "vocab mixers off");
         assert_eq!(ffn_shard_factor_for(&c, 8, false), 8, "ffn independent of mixers");
+    }
+
+    #[test]
+    fn topology_spans_partition_27b_across_tp2_3_4_6_8() {
+        let mut c = cfg(17408, 24, 4, 16, 48, 248320, 0, 0);
+        c.head_dim = 256;
+        for w in [2usize, 3, 4, 6, 8] {
+            assert_eq!(ffn_shard_factor_for(&c, w, true), w);
+            let mut off = 0;
+            for r in 0..w {
+                let (o, cnt) = ffn_span_for(&c, r, w);
+                assert_eq!(o, off);
+                assert_eq!(cnt % 128, 0);
+                off += cnt;
+            }
+            assert_eq!(off, c.intermediate_size);
+            assert_eq!(gdn_shard_factor_for(&c, w, true), w);
+            let (mut ko, mut vo) = (0, 0);
+            for r in 0..w {
+                let (k0, kc) = gdn_k_span_for(&c, r, w, true);
+                let (v0, vc) = gdn_v_span_for(&c, r, w, true);
+                assert_eq!((k0, v0), (ko, vo));
+                assert_eq!(vc, kc * 3);
+                ko += kc;
+                vo += vc;
+            }
+            assert_eq!((ko, vo), (16, 48));
+            assert_eq!(vocab_shard_factor_for(&c, w, true), w);
+            let mut voff = 0;
+            for r in 0..w {
+                let (o, cnt) = vocab_span_for(&c, r, w, true);
+                assert_eq!(o, voff);
+                assert_eq!(cnt % 16, 0);
+                voff += cnt;
+            }
+            assert_eq!(voff, c.vocab_size);
+        }
+        for w in [2usize, 3, 4, 8] {
+            assert_eq!(attn_shard_factor_for(&c, w, true), w);
+            let mut qoff = 0;
+            for r in 0..w {
+                let ((q0, qc), (kv0, kvc)) = attn_span_for(&c, r, w, true);
+                assert_eq!(q0, qoff);
+                assert!(kvc >= 1 && kv0 + kvc <= 4);
+                qoff += qc;
+            }
+            assert_eq!(qoff, 24);
+        }
+        assert_eq!(attn_span_for(&c, 7, 8, true), ((21, 3), (3, 1)));
+        assert_eq!(attn_span_for(&c, 0, 3, true), ((0, 12), (0, 2)));
+        assert_eq!(attn_span_for(&c, 2, 3, true), ((18, 6), (3, 1)));
     }

@@ -39,7 +39,7 @@ impl ModelOpts {
         let run: Vec<String> = opt("dsv41-tp-run").unwrap_or_else(|| "gate,nll,gen,time".into()).split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         for r in &run { if !matches!(r.as_str(), "gate" | "nll" | "gen" | "time" | "q1score" | "lanes" | "spec" | "accept" | "bench" | "ced" | "graphs" | "width" | "sq1") {
             bail!("--dsv41-tp-run: unknown part {r:?} (gate, nll, gen, time, q1score, lanes, spec, accept, bench, ced, graphs, width, sq1)"); } }
-        let fixtures = opt("dsv41-tp-fixtures").unwrap_or_else(|| "/mnt/models/dsv41/ref/short_chat/prefill_exact,/mnt/models/dsv41/ref/agent_4k/prefill_exact".into())
+        let fixtures = opt("dsv41-tp-fixtures").unwrap_or_default()
             .split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).map(PathBuf::from).collect();
         let prompt = opt("dsv41-tp-prompt").unwrap_or_else(|| DEFAULT_PROMPT.into());
         let num = |n: &str, d: usize| opt(n).and_then(|v| v.parse::<usize>().ok()).unwrap_or(d);

@@ -226,6 +226,8 @@ static int post_range_oneshot(NetCtx* c, uint64_t e) {
     uint64_t tag = len_local[e & (TP_LEN_EPOCHS - 1)];
     uint64_t len = TP_LEN_TAG_BYTES(tag);
     const int is_a2a = TP_LEN_TAG_IS_A2A(tag);
+    const int is_hier1 = TP_LEN_TAG_IS_HIER1(tag);
+    const int is_hier2 = TP_LEN_TAG_IS_HIER2(tag);
     const uint64_t a2a_stride = (len + TP_TAIL_BYTES + TP_CL - 1) & ~(uint64_t)(TP_CL - 1);
     const int len_bad = is_a2a
         ? (len == 0 || (uint64_t)c->world * a2a_stride > c->slot_stride)
@@ -235,18 +237,25 @@ static int post_range_oneshot(NetCtx* c, uint64_t e) {
         tp_set_abort(c, 9);
         return -1;
     }
-    TpCommit16 cm = { e, tag & ~TP_LEN_FLAG_A2A };
+    TpCommit16 cm = { e, tag & ~TP_LEN_FLAGS_MASK };
     const int invert = c->tail_drill && (e % 4096 == 0);
     const unsigned pay_len = (unsigned)(len + TP_TAIL_BYTES);
     const int pay_inline = (pay_len <= c->max_inline);
 
-    for (int p = 0; p < c->world; p++) {
-        if (p == c->rank) continue;
+    // Collision-free cyclic shift order: at step k, rank r posts to (r + k) % W so every rank receives
+    // from exactly ONE sender at a time instead of all W-1 peers hammering rank 0 simultaneously!
+    // Phase 1d (#10): TP8 2x4 hierarchical epochs filter to partner rank^2 (HIER1: 1F) or 4-group rank&2 (HIER2: 3F).
+    for (int step = 1; step < c->world; step++) {
+        const int p = (c->rank + step) % c->world;
+        if (is_hier1 && c->world == 8 && p != (c->rank ^ 2)) continue;
+        if (is_hier2 && c->world == 8 && (p & 2) != (c->rank & 2)) continue;
         PeerLink* pl = &c->peers[p];
         void* sptr = is_a2a ? ((char*)send_slot(c, e) + (size_t)p * a2a_stride) : send_slot(c, e);
         // Phase 1C: per-QP S=4 signaling on oneshot_uniform (R=8 >= S=4, so I3/I4 always hold and CQE DMA
-        // traffic drops 4x; keep S=1 on mixed primary links and under tail_drill).
-        const int sig = (c->oneshot_uniform && !invert)
+        // traffic drops 4x). On world==8, TP8 2x4 hierarchical epochs (HIER1/HIER2) post only to a peer subset,
+        // so leaving unsignaled WRs on skipped QPs from an earlier full-world epoch would starve tx_retired[p]
+        // at e0+R; force S=1 at world==8 (zero extra wire packets — RC ACKs are already hardware-sent per WR).
+        const int sig = (c->oneshot_uniform && c->world != 8 && !invert && !is_hier1 && !is_hier2)
             ? (((++c->qp_posted[p]) & (TP_SIGNAL_EVERY - 1)) == 0)
             : 1;
         int first_on_qp = (c->posted_epochs == 0) || (c->last_posted_peer != p) ? 1 : 0;
@@ -711,7 +720,7 @@ static void net_proxy_loop_nway(NetCtx* c, int core) {
     // every posted epoch is owed by SOME peer and the round schedule is symmetric across ranks.
     uint64_t wdog_since = 0;
     unsigned  wdog_ticks = 0;
-    ProxyIdle idle; proxy_idle_init(&idle, c->recv_gpu ? 1 : 0);   // CPUIDLE: park after --proxy-idle-us with nothing owed; owed park only with GPU receive
+    ProxyIdle idle; proxy_idle_init(&idle, c->recv_gpu ? 1 : 2);   // C37: WFET owed-wait on GPU_READY (v2) or missing peer's commit line (v1)
 
     while (!c->aborted && !__atomic_load_n(flagp(c, TP_F_ABORT), __ATOMIC_ACQUIRE)) {
         int did_work = 0;
@@ -819,29 +828,39 @@ static void net_proxy_loop_nway(NetCtx* c, int core) {
         //    NAIVE lever 1b: under the v2 receive mode (net_set_recv_mode gpu=1) this stage is SKIPPED like the
         //    world-2 and tree receives below: the K2 (tp_wait_add_4way_f32g) validates every peer's tail itself and
         //    publishes rx_done; the watchdog above already keys on rx_done in that mode.
+        int missing_p = -1;
         if (c->oneshot_uniform && !c->recv_gpu) {
             uint64_t e = next_release;
             uint64_t advanced = 0;
+            volatile uint64_t* ll_rx = (volatile uint64_t*)((char*)c->hbuf + TP_LEN_LOCAL_OFF);
             while (!c->aborted && !*flagp(c, TP_F_ABORT)) {
+                uint64_t ltag = ll_rx[e & (TP_LEN_EPOCHS - 1)];
+                if (TP_LEN_TAG_EPOCH(ltag) != e) break;
+                const int r_h1 = (c->world == 8) && TP_LEN_TAG_IS_HIER1(ltag);
+                const int r_h2 = (c->world == 8) && TP_LEN_TAG_IS_HIER2(ltag);
                 int all = 1;
                 for (int p = 0; p < c->world; p++) {
                     if (p == c->rank) continue;
-                    if (*peer_committed_flagp(c, p) < e) { all = 0; break; }
+                    if (r_h1 && p != (c->rank ^ 2)) continue;
+                    if (r_h2 && (p & 2) != (c->rank & 2)) continue;
+                    if (*peer_committed_flagp(c, p) < e) { all = 0; missing_p = p; break; }
                 }
                 if (!all) break;
                 int ok = 1;
                 for (int p = 0; p < c->world; p++) {
                     if (p == c->rank) continue;
+                    if (r_h1 && p != (c->rank ^ 2)) continue;
+                    if (r_h2 && (p & 2) != (c->rank & 2)) continue;
                     if (nway_recv_slot_at(c, e, p, oneshot_recv_slot_ptr(c, p, e)) <= 0) { ok = 0; break; }
                 }
                 if (!ok) break;
                 __atomic_thread_fence(__ATOMIC_SEQ_CST);
                 for (int p = 0; p < c->world; p++) {
                     if (p == c->rank) continue;
+                    if (r_h1 && p != (c->rank ^ 2)) continue;
+                    if (r_h2 && (p & 2) != (c->rank & 2)) continue;
                     __atomic_store_n(cpu_done_flagp(c, p), e, __ATOMIC_RELEASE);
                 }
-                // Phase 1A: publish one shared release watermark for oneshot_uniform (all world-1 peers
-                // were validated above under one fence) so GPU collects poll 1 C2C line instead of world-1.
                 __atomic_store_n(flagp(c, TP_F_CPU_DONE), e, __ATOMIC_RELEASE);
                 advanced = e;
                 e++;
@@ -862,7 +881,7 @@ static void net_proxy_loop_nway(NetCtx* c, int core) {
             while (!c->aborted && !*flagp(c, TP_F_ABORT)) {
                 int p = partner_rank_of(c, e);
                 uint64_t pc = *peer_committed_flagp(c, p);
-                if (pc < e) break;
+                if (pc < e) { missing_p = p; break; }
                 // Tail-epoch guard (same discipline as world==2): the payload was posted before the
                 // commit on this QP; bounded-wait for the commit tag + slot tail.
                 if (nway_recv_slot(c, e, p) <= 0) break;
@@ -900,8 +919,10 @@ recv_out:
             uint64_t rxd = c->recv_gpu ? *flagp(c, TP_F_RX_DONE) : 0;
             uint64_t m = c->recv_gpu ? (next_release > rxd + 1 ? next_release : rxd + 1)
                                      : (next_release > rxd ? next_release : rxd);
-            proxy_idle_step(&idle, 0, next_to_post > m, flagp(c, TP_F_GPU_READY), next_to_post,
-                            c->recv_gpu ? flagp(c, TP_F_GPU_READY) : NULL, next_to_post);   // owed: v2 waits for the GPU's next post; the v1 commits land on per-peer lines (spin)
+            volatile uint64_t* ow = c->recv_gpu ? flagp(c, TP_F_GPU_READY)
+                                  : (missing_p >= 0 ? peer_committed_flagp(c, missing_p) : NULL);
+            uint64_t os = c->recv_gpu ? next_to_post : next_release;
+            proxy_idle_step(&idle, 0, next_to_post > m, flagp(c, TP_F_GPU_READY), next_to_post, ow, os);
         }
     }
     if (idle.parked) __atomic_fetch_add(&g_proxy_park_ns, now_ns() - idle.park_t0, __ATOMIC_RELAXED);

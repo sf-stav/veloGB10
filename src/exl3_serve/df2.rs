@@ -42,7 +42,7 @@ pub fn resolve_spec_source_exl3(args: &[String]) -> crate::batch::SpecSource {
         Some(s) => match SpecSource::from_cli(&s) {
             Some(src) => src,
             None => {
-                eprintln!("--spec-source must be mtp|dspark|dflash2|dflash2-rq|dflash2-auto|dflash2-tree|none (got {s:?})");
+                eprintln!("--spec-source must be mtp|dspark|dwarp|dflash2|dflash2-rq|dflash2-auto|dflash2-tree|dflash|none (got {s:?})");
                 std::process::exit(1);
             }
         },

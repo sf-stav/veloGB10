@@ -1,7 +1,7 @@
 //! DSV4 (DeepSeek-V4-Flash-DSpark) loader v0 — LOADING CONTRACT (DEEPSEEK_V4_PORT.md §A/§D/§F).
 //!
 //! This module is the single source of truth for how the 48-shard bundle at
-//! `/mnt/models/DeepSeek-V4-Flash-DSpark` becomes host-side Rust tensors for the G1
+//! `/path/to/models/DeepSeek-V4-Flash-DSpark` becomes host-side Rust tensors for the G1
 //! CPU-model fidelity gate. Semantics mirror `scripts/dsv4_ref.py`
 //! (`load_weight_map` / `stream_tensors` / `cast_rule` / `build_state_dict` /
 //! `dequant_wo_a`) — when in doubt, the Python oracle runner is the reference.

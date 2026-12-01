@@ -71,8 +71,16 @@ pub const A2AD_COLLECT: &str = "d41x_a2ad_collect";
 pub const A2A2_COLLECT: &str = "d41x_a2a2_collect";
 pub const RSN_COLLECT: &str = "d41x_rsn_collect";
 pub const RSND_COLLECT: &str = "d41x_rsnd_collect";
+pub const RSN_COLLECT_B16: &str = "d41x_rsn_collect_b16";
+pub const RSND_COLLECT_B16: &str = "d41x_rsnd_collect_b16";
+pub const RSN_COLLECT_Q8: &str = "d41x_rsn_collect_q8";
+pub const RSND_COLLECT_Q8: &str = "d41x_rsnd_collect_q8";
 pub const A2A_VAR_STAGE: &str = "d41x_a2a_var_stage";
 pub const A2AD_VAR_STAGE: &str = "d41x_a2ad_var_stage";
+pub const A2A_VAR_STAGE_B16: &str = "d41x_a2a_var_stage_b16";
+pub const A2AD_VAR_STAGE_B16: &str = "d41x_a2ad_var_stage_b16";
+pub const A2A_VAR_STAGE_Q8: &str = "d41x_a2a_var_stage_q8";
+pub const A2AD_VAR_STAGE_Q8: &str = "d41x_a2ad_var_stage_q8";
 pub const AG_VAR_STAGE: &str = "d41x_ag_var_stage";
 pub const AGD_VAR_STAGE: &str = "d41x_agd_var_stage";
 pub const AG_VAR_COLLECT: &str = "d41x_ag_var_collect";
@@ -80,6 +88,34 @@ pub const AGD_VAR_COLLECT: &str = "d41x_agd_var_collect";
 /// U6a: DSV4.1 LAGA BF16 attention-output All-to-All pack / unpack
 pub const LAGA_PACK_B16: &str = "d41x_laga_pack_b16";
 pub const LAGA_UNPACK_B16: &str = "d41x_laga_unpack_b16";
+/// Phase 1b: Native BF16-direct collect, consumer-fused Collect+ResNorm, and EXL3 FP16+L2-prefetch collect
+pub const COLLECT_BF16_IO: &str = "d41x_xc_collect_bf16_io";
+pub const COLLECTD_BF16_IO: &str = "d41x_xcd_collect_bf16_io";
+pub const COLLECT_RESNORM: &str = "d41x_xc_collect_resnorm";
+pub const COLLECT_F16_PF: &str = "d41x_xc_collect_f16_pf";
+pub const COLLECTD_F16_PF: &str = "d41x_xcd_collect_f16_pf";
+/// Phase 1d: TP8 2x4 hierarchical medium-frame (#10) & consumer-fused DSV4.1 Collect+mHC Post (#9)
+pub const HIER8_STAGE: &str = "d41x_xc8_hier_stage";
+pub const HIER8D_STAGE: &str = "d41x_xc8d_hier_stage";
+pub const HIER8_COLLECT: &str = "d41x_xc8_hier_collect";
+pub const HIER8D_COLLECT: &str = "d41x_xc8d_hier_collect";
+pub const COLLECT_HC_POST: &str = "d41x_xc_collect_hc_post";
+/// Wave 7 (C31): Consumer-fused Velo-Fabric collect for Ling-3.2-Air (`ling32_res_add_rmsnorm`) & Gemma 4 (`g4_post_norm_add_scalar`)
+pub const COLLECT_LING32_RESNORM: &str = "d41x_xc_collect_ling32_resnorm";
+pub const COLLECT_G4_POSTNORM: &str = "d41x_xc_collect_g4_postnorm";
+/// Wave 1 (C35): Universal 2-RTT GPU-Recv Direct RS+AG (fused 3-kernel PDL chain, BF16 & FP32, W in {3,4,6,8})
+pub const RSAG_STAGE_B16: &str = "d41x_rsag_stage_b16";
+pub const RSAGD_STAGE_B16: &str = "d41x_rsagd_stage_b16";
+pub const RSAG_COLLECT_STAGE_B16: &str = "d41x_rsag_collect_stage_b16";
+pub const RSAGD_COLLECT_STAGE_B16: &str = "d41x_rsagd_collect_stage_b16";
+pub const RSAG_GATHER_B16: &str = "d41x_rsag_gather_b16";
+pub const RSAGD_GATHER_B16: &str = "d41x_rsagd_gather_b16";
+pub const RSAG_STAGE_F32: &str = "d41x_rsag_stage_f32";
+pub const RSAGD_STAGE_F32: &str = "d41x_rsagd_stage_f32";
+pub const RSAG_COLLECT_STAGE_F32: &str = "d41x_rsag_collect_stage_f32";
+pub const RSAGD_COLLECT_STAGE_F32: &str = "d41x_rsagd_collect_stage_f32";
+pub const RSAG_GATHER_F32: &str = "d41x_rsag_gather_f32";
+pub const RSAGD_GATHER_F32: &str = "d41x_rsagd_gather_f32";
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -179,6 +215,25 @@ pub fn dual_rsag8_split(n: usize) -> Option<(usize, usize)> {
     if ha == 0 || ha >= n { None } else { Some((ha, n - ha)) }
 }
 
+/// Wave 1 (C35): split an `n`-float frame into two halves `(ha, hb)` each divisible by `4 * world`
+/// so both rails execute 2-RTT Direct RS+AG with float4-aligned per-rank chunks (`chunk = h / world`).
+pub fn dual_direct_rsag_split(n: usize, world: usize) -> Option<(usize, usize)> {
+    if world < 3 || world > 8 { return None; }
+    let g = 4 * world;
+    if n % g != 0 || n < 2 * g { return None; }
+    let ha = ((n / g) / 2) * g;
+    if ha == 0 || ha >= n { None } else { Some((ha, n - ha)) }
+}
+
+/// Slot capacity check for 1-rail 2-RTT Direct RS+AG (`eb` = 2 for BF16, 4 for FP32).
+pub fn direct_rsag_fits(n: usize, world: usize, eb: usize, slot_cap: usize) -> bool {
+    if world < 3 || world > 8 || n == 0 || n % (4 * world) != 0 { return false; }
+    let chunk = n / world;
+    let wire = (chunk * eb + 7) & !7;
+    let a2a_stride = (wire + 8 + 63) & !63;
+    world * a2a_stride <= slot_cap && wire + 64 <= slot_cap
+}
+
 /// Involution mapping world-8 rank `p` to its contiguous eighth slot in RS+AG (swaps bit 1 and bit 2).
 #[inline]
 pub fn slot_w8(p: usize) -> usize { ((p & 2) << 1) | ((p & 4) >> 1) | (p & 1) }
@@ -259,6 +314,12 @@ pub fn dual_built() -> u64 { DUAL.load(std::sync::atomic::Ordering::Relaxed) }
 pub fn dual_split(n: usize) -> Option<(usize, usize)> {
     if n % 4 != 0 { return None; }
     let ha = (n / 4 / 2) * 4;
+    if ha == 0 || ha >= n { None } else { Some((ha, n - ha)) }
+}
+/// Split `n` BF16 elements (2 B/elem) into two 16 B-aligned (8-element) halves for native BF16 dual-rail exchange.
+pub fn dual_split_b16(n: usize) -> Option<(usize, usize)> {
+    if n % 8 != 0 { return None; }
+    let ha = (n / 8 / 2) * 8;
     if ha == 0 || ha >= n { None } else { Some((ha, n - ha)) }
 }
 static RSAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -382,6 +443,10 @@ impl Xchg {
     pub fn exchange_act(&self, stream: u64, ctx: u64, base: u64, n: usize) -> Result<()> {
         self.exchange_impl(stream, ctx, base, n, self.wire_bf16)
     }
+    /// Stage + collect of `n` floats at `base` using BF16 wire compression (2 B/elem on wire, canonical FP32 sum).
+    pub fn exchange_b16(&self, stream: u64, ctx: u64, base: u64, n: usize) -> Result<()> {
+        self.exchange_impl(stream, ctx, base, n, true)
+    }
     fn exchange_impl(&self, stream: u64, ctx: u64, base: u64, n: usize, use_bf16: bool) -> Result<()> {
         ensure!(n > 0 && (n % 4 == 0 || (!self.world.is_power_of_two() && !use_bf16)),
                 "dsv41 xchg: {n} floats is not a positive 16 B multiple");
@@ -445,6 +510,10 @@ impl Xchg {
     }
     pub fn exchange_dual_act(&self, stream: u64, ctx: u64, ctx2: u64, base: u64, n: usize) -> Result<()> {
         self.exchange_dual_impl(stream, ctx, ctx2, base, n, self.wire_bf16)
+    }
+    /// Dual-rail stage + collect of `n` floats at `base` using BF16 wire compression (2 B/elem on wire, canonical FP32 sum).
+    pub fn exchange_dual_b16(&self, stream: u64, ctx: u64, ctx2: u64, base: u64, n: usize) -> Result<()> {
+        self.exchange_dual_impl(stream, ctx, ctx2, base, n, true)
     }
     fn exchange_dual_impl(&self, stream: u64, ctx: u64, ctx2: u64, base: u64, n: usize, use_bf16: bool) -> Result<()> {
         let (ha, hb) = dual_split(n).with_context(|| format!("dsv41 dual-rail xchg: {n} floats cannot be split in two 16 B halves"))?;
@@ -544,6 +613,401 @@ impl Xchg {
         Ok(())
     }
 
+    /// Phase 1b: native BF16-in / BF16-out all-reduce (no bf16<->f32 scratch conversions; reuses raw byte-copy stage).
+    pub fn exchange_bf16_io(&self, stream: u64, ctx: u64, base_bf16: u64, n: usize) -> Result<()> {
+        ensure!(n > 0 && n % 8 == 0, "velo-fabric bf16_io: {n} bf16 elems not a positive 16 B multiple");
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let tr = self.trace.as_ref().map_or(0u64, |t| t.dev_ptr());
+        let stage = if self.world == 2 { STAGE } else { STAGE4 };
+        let cblocks = match self.world {
+            2 => collect_blocks(n),
+            4 => collect4_blocks(n),
+            _ => collect8_blocks(n),
+        };
+        let (mut c, mut src, mut nb, mut arr, mut trv) = (ctx, base_bf16, (n * 2) as u32, *self.arrive.device_ptr(), tr);
+        let mut p = [&mut c as *mut u64 as *mut std::ffi::c_void, &mut src as *mut u64 as *mut _,
+                     &mut nb as *mut u32 as *mut _, &mut arr as *mut u64 as *mut _, &mut trv as *mut u64 as *mut _];
+        crate::dsv41::gpu::launch_raw(stage, (stage_blocks(n / 2), 1, 1), (256, 1, 1), 0, stream, pdl, &mut p)
+            .context("velo-fabric bf16_io stage")?;
+        let (mut c2, mut buf, mut nn, mut gr, mut trv2, mut relp) =
+            (ctx, base_bf16, n as i32, i32::from(self.gpu_recv), tr, *self.rel.device_ptr());
+        let mut q = [&mut c2 as *mut u64 as *mut std::ffi::c_void, &mut buf as *mut u64 as *mut _,
+                     &mut nn as *mut i32 as *mut _, &mut gr as *mut i32 as *mut _,
+                     &mut trv2 as *mut u64 as *mut _, &mut relp as *mut u64 as *mut _];
+        crate::dsv41::gpu::launch_raw(COLLECT_BF16_IO, (cblocks, 1, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q)
+            .context("velo-fabric bf16_io collect")?;
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Phase 1b: dual-rail native BF16-in / BF16-out all-reduce across ALL worlds {2, 3, 4, 6, 8}.
+    pub fn exchange_dual_bf16_io(&self, stream: u64, ctx: u64, ctx2: u64, base_bf16: u64, n: usize) -> Result<()> {
+        let (ha, hb) = dual_split_b16(n).with_context(|| format!("velo-fabric dual bf16_io: {n} not 16 B splittable"))?;
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let arr = *self.arrive.device_ptr();
+        let rel_base = *self.rel.device_ptr();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let stage_d = if self.world == 2 { STAGE2D } else { STAGE4D };
+        let cblocks = match self.world {
+            2 => collect_blocks(hb.max(ha)),
+            4 => collect4_blocks(hb.max(ha)),
+            _ => collect8_blocks(hb.max(ha)),
+        };
+        let (mut c1, mut c2, mut s1, mut s2) = (ctx, ctx2, base_bf16, base_bf16 + (ha * 2) as u64);
+        let (mut nb1, mut nb2, mut a, mut tr) = ((ha * 2) as u32, (hb * 2) as u32, arr, 0u64);
+        let mut p = [ptr(&mut c1), ptr(&mut c2), ptr(&mut s1), ptr(&mut s2),
+                     &mut nb1 as *mut u32 as *mut _, &mut nb2 as *mut u32 as *mut _, ptr(&mut a), ptr(&mut tr)];
+        crate::dsv41::gpu::launch_raw(stage_d, (stage_blocks(hb.max(ha) / 2), 2, 1), (256, 1, 1), 0, stream, pdl, &mut p)
+            .context("velo-fabric dual bf16_io stage")?;
+        let (mut d1, mut d2, mut b1, mut b2) = (ctx, ctx2, base_bf16, base_bf16 + (ha * 2) as u64);
+        let (mut n1, mut n2, mut gr, mut tr2, mut rel2) = (ha as i32, hb as i32, i32::from(self.gpu_recv), 0u64, rel_base);
+        let mut q = [ptr(&mut d1), ptr(&mut d2), ptr(&mut b1), ptr(&mut b2),
+                     &mut n1 as *mut i32 as *mut _, &mut n2 as *mut i32 as *mut _,
+                     &mut gr as *mut i32 as *mut _, ptr(&mut tr2), ptr(&mut rel2)];
+        crate::dsv41::gpu::launch_raw(COLLECTD_BF16_IO, (cblocks, 2, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q)
+            .context("velo-fabric dual bf16_io collect")?;
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        DUAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Phase 1b (#9): Stage-only K1 for a consumer-fused collect (`d41x_xc_collect_resnorm`).
+    pub fn stage_only_raw_bytes(&self, stream: u64, ctx1: u64, ctx2: Option<u64>, src: u64, nb1: usize, nb2: usize) -> Result<()> {
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let arr = *self.arrive.device_ptr();
+        let tr = self.trace.as_ref().map_or(0u64, |t| t.dev_ptr());
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        if let Some(c2) = ctx2 {
+            let stage_d = if self.world == 2 { STAGE2D } else { STAGE4D };
+            let (mut ca, mut cb, mut s1, mut s2) = (ctx1, c2, src, src + nb1 as u64);
+            let (mut b1, mut b2, mut a, mut trv) = (nb1 as u32, nb2 as u32, arr, 0u64);
+            let mut p = [ptr(&mut ca), ptr(&mut cb), ptr(&mut s1), ptr(&mut s2),
+                         &mut b1 as *mut u32 as *mut _, &mut b2 as *mut u32 as *mut _, ptr(&mut a), ptr(&mut trv)];
+            crate::dsv41::gpu::launch_raw(stage_d, (stage_blocks(nb1.max(nb2) / 4), 2, 1), (256, 1, 1), 0, stream, pdl, &mut p)
+                .context("velo-fabric stage_only dual")?;
+            DUAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            let stage = if self.world == 2 { STAGE } else { STAGE4 };
+            let (mut ca, mut s1, mut b1, mut a, mut trv) = (ctx1, src, nb1 as u32, arr, tr);
+            let mut p = [ptr(&mut ca), ptr(&mut s1), &mut b1 as *mut u32 as *mut _, ptr(&mut a), ptr(&mut trv)];
+            crate::dsv41::gpu::launch_raw(stage, (stage_blocks(nb1 / 4), 1, 1), (256, 1, 1), 0, stream, pdl, &mut p)
+                .context("velo-fabric stage_only")?;
+        }
+        Ok(())
+    }
+
+    /// Phase 1b (#9): Consumer-fused Collect + ResidualAdd + RMSNorm (flavor 0 = S, 1 = Q; mode 0 = bf16, 1 = fp32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn collect_resnorm(
+        &self, stream: u64, ctx1: u64, ctx2: u64, ha: usize, hb: usize,
+        normed: u64, residual: u64, local: u64, w_norm: u64,
+        h: usize, batch: usize, eps: f32, mode: i32, flavor: i32,
+    ) -> Result<()> {
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let (mut c1, mut c2, mut ha_i, mut hb_i) = (ctx1, ctx2, ha as i32, hb as i32);
+        let (mut np, mut rp, mut lp, mut wp) = (normed, residual, local, w_norm);
+        let (mut hi, mut bi, mut ep, mut md, mut fl, mut gr, mut relp) =
+            (h as i32, batch as i32, eps, mode, flavor, i32::from(self.gpu_recv), *self.rel.device_ptr());
+        let mut p = [
+            ptr(&mut c1), ptr(&mut c2), &mut ha_i as *mut i32 as *mut _, &mut hb_i as *mut i32 as *mut _,
+            ptr(&mut np), ptr(&mut rp), ptr(&mut lp), ptr(&mut wp),
+            &mut hi as *mut i32 as *mut _, &mut bi as *mut i32 as *mut _, &mut ep as *mut f32 as *mut _,
+            &mut md as *mut i32 as *mut _, &mut fl as *mut i32 as *mut _, &mut gr as *mut i32 as *mut _,
+            ptr(&mut relp),
+        ];
+        crate::dsv41::gpu::launch_raw(COLLECT_RESNORM, (batch as u32, 1, 1), (256, 1, 1), 0, stream, pdl, &mut p)
+            .context("velo-fabric collect_resnorm")?;
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Phase 1b (Frontier 7 #2) + 1c: EXL3 FP32-wire -> FP16 collect with L2 run-ahead weight prefetch during RDMA wait.
+    #[allow(clippy::too_many_arguments)]
+    pub fn collect_f16_pf(
+        &self, stream: u64, ctx1: u64, ctx2: Option<u64>, out_f16: u64, local_f32: u64,
+        ha: usize, hb: usize, pf: [u64; 4],
+    ) -> Result<()> {
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let rel_base = *self.rel.device_ptr();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let cblocks = |m: usize| match self.world {
+            2 => collect_blocks(m),
+            4 => collect4_blocks(m),
+            _ => collect8_blocks(m),
+        };
+        if let Some(c2) = ctx2 {
+            let (mut ca, mut cb) = (ctx1, c2);
+            let (mut o1, mut o2) = (out_f16, out_f16 + (ha * 2) as u64);
+            let (mut l1, mut l2) = (local_f32, local_f32 + (ha * 4) as u64);
+            let (mut n1, mut n2, mut gr) = (ha as i32, hb as i32, i32::from(self.gpu_recv));
+            let (mut p0, mut pn0, mut p1, mut pn1, mut rel2) = (pf[0], pf[1] as u32, pf[2], pf[3] as u32, rel_base);
+            let mut q = [
+                ptr(&mut ca), ptr(&mut cb), ptr(&mut o1), ptr(&mut o2), ptr(&mut l1), ptr(&mut l2),
+                &mut n1 as *mut i32 as *mut _, &mut n2 as *mut i32 as *mut _, &mut gr as *mut i32 as *mut _,
+                ptr(&mut p0), &mut pn0 as *mut u32 as *mut _, ptr(&mut p1), &mut pn1 as *mut u32 as *mut _, ptr(&mut rel2),
+            ];
+            crate::dsv41::gpu::launch_raw(COLLECTD_F16_PF, (cblocks(ha.max(hb)), 2, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q)
+                .context("velo-fabric dual collect_f16_pf")?;
+            DUAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            let (mut ca, mut o1, mut l1) = (ctx1, out_f16, local_f32);
+            let (mut n1, mut gr) = (ha as i32, i32::from(self.gpu_recv));
+            let (mut p0, mut pn0, mut p1, mut pn1, mut relp) = (pf[0], pf[1] as u32, pf[2], pf[3] as u32, rel_base);
+            let mut q = [
+                ptr(&mut ca), ptr(&mut o1), ptr(&mut l1),
+                &mut n1 as *mut i32 as *mut _, &mut gr as *mut i32 as *mut _,
+                ptr(&mut p0), &mut pn0 as *mut u32 as *mut _, ptr(&mut p1), &mut pn1 as *mut u32 as *mut _, ptr(&mut relp),
+            ];
+            crate::dsv41::gpu::launch_raw(COLLECT_F16_PF, (cblocks(ha), 1, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q)
+                .context("velo-fabric collect_f16_pf")?;
+        }
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Phase 1d (#10): TP=8 2x4 hierarchical FP32 all-reduce (Hop 1 rank^2 = 1F, Hop 2 4-group rank&2 = 3F; total 4F vs 7F).
+    /// Bitwise identical to 1-stage & 3-round tree: `((p0+p2)+(p4+p6)) + ((p1+p3)+(p5+p7))`.
+    pub fn hier2x4(&self, stream: u64, ctx: u64, base: u64, n: usize) -> Result<()> {
+        ensure!(self.world == 8 && n > 0 && n % 4 == 0, "hier2x4 requires world 8 and 16 B aligned n");
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let arr = *self.arrive.device_ptr();
+        let rel = *self.rel.device_ptr();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let sb = stage_blocks(n);
+        let cb1 = collect_blocks(n);
+        let cb2 = collect4_blocks(n);
+        for (hop, cb) in [(1i32, cb1), (2i32, cb2)] {
+            let (mut c, mut src, mut nb, mut a, mut h) = (ctx, base, (n * 4) as u32, arr, hop);
+            let mut p = [ptr(&mut c), ptr(&mut src), &mut nb as *mut u32 as *mut _, ptr(&mut a), &mut h as *mut i32 as *mut _];
+            crate::dsv41::gpu::launch_raw(HIER8_STAGE, (sb, 1, 1), (256, 1, 1), 0, stream, pdl, &mut p)
+                .with_context(|| format!("velo-fabric hier2x4 stage hop {hop}"))?;
+            let (mut c2, mut buf, mut nn, mut h2, mut gr, mut rp) = (ctx, base, n as i32, hop, i32::from(self.gpu_recv), rel);
+            let mut q = [ptr(&mut c2), ptr(&mut buf), &mut nn as *mut i32 as *mut _, &mut h2 as *mut i32 as *mut _,
+                         &mut gr as *mut i32 as *mut _, ptr(&mut rp)];
+            crate::dsv41::gpu::launch_raw(HIER8_COLLECT, (cb, 1, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q)
+                .with_context(|| format!("velo-fabric hier2x4 collect hop {hop}"))?;
+        }
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Phase 1d (#10): Dual-rail TP=8 2x4 hierarchical FP32 all-reduce (2F/rail vs 3.5F/rail, 2 RTTs).
+    pub fn hier2x4_dual(&self, stream: u64, ctx1: u64, ctx2: u64, base: u64, n: usize) -> Result<()> {
+        ensure!(self.world == 8, "hier2x4_dual requires world 8");
+        let (ha, hb) = dual_split(n).with_context(|| format!("hier2x4_dual: {n} not 16 B splittable"))?;
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let arr = *self.arrive.device_ptr();
+        let rel2 = *self.rel.device_ptr();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let sb = stage_blocks(ha.max(hb));
+        let cb1 = collect_blocks(ha.max(hb));
+        let cb2 = collect4_blocks(ha.max(hb));
+        let base_b = base + (ha * 4) as u64;
+        for (hop, cb) in [(1i32, cb1), (2i32, cb2)] {
+            let (mut ca, mut cb_ctx, mut s1, mut s2) = (ctx1, ctx2, base, base_b);
+            let (mut nb1, mut nb2, mut a, mut h) = ((ha * 4) as u32, (hb * 4) as u32, arr, hop);
+            let mut p = [ptr(&mut ca), ptr(&mut cb_ctx), ptr(&mut s1), ptr(&mut s2),
+                         &mut nb1 as *mut u32 as *mut _, &mut nb2 as *mut u32 as *mut _, ptr(&mut a), &mut h as *mut i32 as *mut _];
+            crate::dsv41::gpu::launch_raw(HIER8D_STAGE, (sb, 2, 1), (256, 1, 1), 0, stream, pdl, &mut p)
+                .with_context(|| format!("velo-fabric hier2x4_dual stage hop {hop}"))?;
+            let (mut d1, mut d2, mut b1, mut b2) = (ctx1, ctx2, base, base_b);
+            let (mut n1, mut n2, mut h2, mut gr, mut rp) = (ha as i32, hb as i32, hop, i32::from(self.gpu_recv), rel2);
+            let mut q = [ptr(&mut d1), ptr(&mut d2), ptr(&mut b1), ptr(&mut b2),
+                         &mut n1 as *mut i32 as *mut _, &mut n2 as *mut i32 as *mut _,
+                         &mut h2 as *mut i32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut rp)];
+            crate::dsv41::gpu::launch_raw(HIER8D_COLLECT, (cb, 2, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q)
+                .with_context(|| format!("velo-fabric hier2x4_dual collect hop {hop}"))?;
+        }
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        DUAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Wave 1 (C35): Single-rail 2-RTT GPU-Recv Direct RS+AG (fused 3-kernel PDL chain, BF16 or exact FP32).
+    /// Works across ALL worlds {3, 4, 6, 8}; cuts wire to 2*(W-1)/W * F (1.75F at W=8, 1.67F at W=6, 1.5F at W=4).
+    pub fn direct_rsag(&self, stream: u64, ctx: u64, base: u64, n: usize, use_bf16: bool) -> Result<()> {
+        ensure!(self.world >= 3 && self.world <= 8 && n > 0 && n % (4 * self.world) == 0,
+                "direct_rsag: world {} n {} not aligned to 4*world", self.world, n);
+        let chunk = n / self.world;
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let arr = *self.arrive.device_ptr();
+        let rel = *self.rel.device_ptr();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let (k_stg, k_cs, k_gat) = if use_bf16 {
+            (RSAG_STAGE_B16, RSAG_COLLECT_STAGE_B16, RSAG_GATHER_B16)
+        } else {
+            (RSAG_STAGE_F32, RSAG_COLLECT_STAGE_F32, RSAG_GATHER_F32)
+        };
+        let sb = stage_blocks(n);
+        let csb = match self.world { 4 => collect4_blocks(chunk), _ => collect8_blocks(chunk) };
+        let gb = collect_blocks((self.world - 1) * chunk);
+        let (mut c1, mut s1, mut ch1, mut a1) = (ctx, base, chunk as u32, arr);
+        let mut p1 = [ptr(&mut c1), ptr(&mut s1), &mut ch1 as *mut u32 as *mut _, ptr(&mut a1)];
+        crate::dsv41::gpu::launch_raw(k_stg, (sb, 1, 1), (256, 1, 1), 0, stream, pdl, &mut p1)
+            .context("velo-fabric direct_rsag stage")?;
+        let (mut c2, mut b2, mut ch2, mut gr2, mut a2, mut r2) = (ctx, base, chunk as u32, i32::from(self.gpu_recv), arr, rel);
+        let mut p2 = [ptr(&mut c2), ptr(&mut b2), &mut ch2 as *mut u32 as *mut _, &mut gr2 as *mut i32 as *mut _, ptr(&mut a2), ptr(&mut r2)];
+        crate::dsv41::gpu::launch_raw(k_cs, (csb, 1, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut p2)
+            .context("velo-fabric direct_rsag collect+stage")?;
+        let (mut c3, mut b3, mut ch3, mut gr3, mut r3) = (ctx, base, chunk as u32, i32::from(self.gpu_recv), rel);
+        let mut p3 = [ptr(&mut c3), ptr(&mut b3), &mut ch3 as *mut u32 as *mut _, &mut gr3 as *mut i32 as *mut _, ptr(&mut r3)];
+        crate::dsv41::gpu::launch_raw(k_gat, (gb, 1, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut p3)
+            .context("velo-fabric direct_rsag gather")?;
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        RSAG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Wave 1 (C35): Dual-rail 2-RTT GPU-Recv Direct RS+AG (`grid.y = rail`, fused 3-kernel PDL chain, BF16 or exact FP32).
+    /// 0.875F/rail at W=8 (4x less wire than 1-stage), 0.833F/rail at W=6 (3x less wire), 0.75F/rail at W=4, 100% CUDA-graph capturable!
+    pub fn direct_rsag_dual(&self, stream: u64, ctx1: u64, ctx2: u64, base: u64, n: usize, use_bf16: bool) -> Result<()> {
+        let (ha, hb) = dual_direct_rsag_split(n, self.world)
+            .with_context(|| format!("direct_rsag_dual: world {} n {} cannot split into two 4*W halves", self.world, n))?;
+        let (ch_a, ch_b) = (ha / self.world, hb / self.world);
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let arr = *self.arrive.device_ptr();
+        let rel2 = *self.rel.device_ptr();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let (k_stg, k_cs, k_gat) = if use_bf16 {
+            (RSAGD_STAGE_B16, RSAGD_COLLECT_STAGE_B16, RSAGD_GATHER_B16)
+        } else {
+            (RSAGD_STAGE_F32, RSAGD_COLLECT_STAGE_F32, RSAGD_GATHER_F32)
+        };
+        let ch_max = ch_a.max(ch_b);
+        let sb = stage_blocks(ha.max(hb));
+        let csb = match self.world { 4 => collect4_blocks(ch_max), _ => collect8_blocks(ch_max) };
+        let gb = collect_blocks((self.world - 1) * ch_max);
+        let base_b = base + (ha * 4) as u64;
+        let (mut ca1, mut cb1, mut s1, mut s2) = (ctx1, ctx2, base, base_b);
+        let (mut c1a, mut c1b, mut a1) = (ch_a as u32, ch_b as u32, arr);
+        let mut p1 = [ptr(&mut ca1), ptr(&mut cb1), ptr(&mut s1), ptr(&mut s2),
+                      &mut c1a as *mut u32 as *mut _, &mut c1b as *mut u32 as *mut _, ptr(&mut a1)];
+        crate::dsv41::gpu::launch_raw(k_stg, (sb, 2, 1), (256, 1, 1), 0, stream, pdl, &mut p1)
+            .context("velo-fabric direct_rsag_dual stage")?;
+        let (mut ca2, mut cb2, mut b1, mut b2) = (ctx1, ctx2, base, base_b);
+        let (mut c2a, mut c2b, mut gr2, mut a2, mut r2) = (ch_a as u32, ch_b as u32, i32::from(self.gpu_recv), arr, rel2);
+        let mut p2 = [ptr(&mut ca2), ptr(&mut cb2), ptr(&mut b1), ptr(&mut b2),
+                      &mut c2a as *mut u32 as *mut _, &mut c2b as *mut u32 as *mut _,
+                      &mut gr2 as *mut i32 as *mut _, ptr(&mut a2), ptr(&mut r2)];
+        crate::dsv41::gpu::launch_raw(k_cs, (csb, 2, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut p2)
+            .context("velo-fabric direct_rsag_dual collect+stage")?;
+        let (mut ca3, mut cb3, mut g1, mut g2) = (ctx1, ctx2, base, base_b);
+        let (mut c3a, mut c3b, mut gr3, mut r3) = (ch_a as u32, ch_b as u32, i32::from(self.gpu_recv), rel2);
+        let mut p3 = [ptr(&mut ca3), ptr(&mut cb3), ptr(&mut g1), ptr(&mut g2),
+                      &mut c3a as *mut u32 as *mut _, &mut c3b as *mut u32 as *mut _,
+                      &mut gr3 as *mut i32 as *mut _, ptr(&mut r3)];
+        crate::dsv41::gpu::launch_raw(k_gat, (gb, 2, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut p3)
+            .context("velo-fabric direct_rsag_dual gather")?;
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        RSAG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        DUAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Phase 1d (Tier 2 #9): Stage-only K1 for DSV4.1 consumer-fused `collect_hc_post` (FP32 or BF16 wire).
+    pub fn stage_only_act_f32(&self, stream: u64, ctx1: u64, ctx2: Option<u64>, src: u64, ha: usize, hb: usize) -> Result<()> {
+        if !self.wire_bf16 {
+            return self.stage_only_raw_bytes(stream, ctx1, ctx2, src, ha * 4, hb * 4);
+        }
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let arr = *self.arrive.device_ptr();
+        let tr = self.trace.as_ref().map_or(0u64, |t| t.dev_ptr());
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        if let Some(c2) = ctx2 {
+            let stage_d = if self.world == 2 { STAGE2D_B16 } else { STAGE4D_B16 };
+            let (mut ca, mut cb, mut s1, mut s2) = (ctx1, c2, src, src + (ha * 4) as u64);
+            let (mut nf1, mut nf2, mut a, mut trv) = (ha as u32, hb as u32, arr, 0u64);
+            let mut p = [ptr(&mut ca), ptr(&mut cb), ptr(&mut s1), ptr(&mut s2),
+                         &mut nf1 as *mut u32 as *mut _, &mut nf2 as *mut u32 as *mut _, ptr(&mut a), ptr(&mut trv)];
+            crate::dsv41::gpu::launch_raw(stage_d, (stage_blocks(ha.max(hb)), 2, 1), (256, 1, 1), 0, stream, pdl, &mut p)
+                .context("velo-fabric stage_only_act dual b16")?;
+            DUAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            let stage = if self.world == 2 { STAGE_B16 } else { STAGE4_B16 };
+            let (mut ca, mut s1, mut nf, mut a, mut trv) = (ctx1, src, ha as u32, arr, tr);
+            let mut p = [ptr(&mut ca), ptr(&mut s1), &mut nf as *mut u32 as *mut _, ptr(&mut a), ptr(&mut trv)];
+            crate::dsv41::gpu::launch_raw(stage, (stage_blocks(ha), 1, 1), (256, 1, 1), 0, stream, pdl, &mut p)
+                .context("velo-fabric stage_only_act b16")?;
+        }
+        Ok(())
+    }
+
+    /// Phase 1d (Tier 2 #9): Consumer-fused DSV4.1 Collect + mHC Post (`d41_hc_post_f32`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn collect_hc_post(
+        &self, stream: u64, ctx1: u64, ctx2: u64, ha: usize, hb: usize,
+        local: u64, resid: u64, post: u64, comb: u64, out: u64, dim: usize, rows: usize,
+    ) -> Result<()> {
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let (mut c1, mut c2, mut ha_i, mut hb_i) = (ctx1, ctx2, ha as i32, hb as i32);
+        let (mut lp, mut rp, mut pp, mut cp, mut op) = (local, resid, post, comb, out);
+        let (mut di, mut ri, mut wb, mut gr, mut relp) =
+            (dim as i32, rows as i32, i32::from(self.wire_bf16), i32::from(self.gpu_recv), *self.rel.device_ptr());
+        let mut p = [
+            ptr(&mut c1), ptr(&mut c2), &mut ha_i as *mut i32 as *mut _, &mut hb_i as *mut i32 as *mut _,
+            ptr(&mut lp), ptr(&mut rp), ptr(&mut pp), ptr(&mut cp), ptr(&mut op),
+            &mut di as *mut i32 as *mut _, &mut ri as *mut i32 as *mut _,
+            &mut wb as *mut i32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut relp),
+        ];
+        crate::dsv41::gpu::launch_raw(
+            COLLECT_HC_POST, ((dim as u32).div_ceil(1024), rows as u32, 1), (256, 1, 1), 0, stream, pdl, &mut p,
+        ).context("velo-fabric collect_hc_post")?;
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Wave 7 (C31): Consumer-fused Velo-Fabric Collect + Ling-3.2 ResidualAdd + RMSNorm (dual BF16/FP16 outputs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn collect_ling32_resnorm(
+        &self, stream: u64, ctx1: u64, ctx2: u64, ha: usize, hb: usize,
+        h_inout: u64, local: u64, w_norm: u64, y_bf16: u64, y_f16: u64,
+        dim: usize, batch: usize, eps: f32,
+    ) -> Result<()> {
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let (mut c1, mut c2, mut ha_i, mut hb_i) = (ctx1, ctx2, ha as i32, hb as i32);
+        let (mut hp, mut lp, mut wp, mut ybp, mut yfp) = (h_inout, local, w_norm, y_bf16, y_f16);
+        let (mut di, mut bi, mut ep, mut wb, mut gr, mut relp) =
+            (dim as i32, batch as i32, eps, i32::from(self.wire_bf16), i32::from(self.gpu_recv), *self.rel.device_ptr());
+        let mut p = [
+            ptr(&mut c1), ptr(&mut c2), &mut ha_i as *mut i32 as *mut _, &mut hb_i as *mut i32 as *mut _,
+            ptr(&mut hp), ptr(&mut lp), ptr(&mut wp), ptr(&mut ybp), ptr(&mut yfp),
+            &mut di as *mut i32 as *mut _, &mut bi as *mut i32 as *mut _, &mut ep as *mut f32 as *mut _,
+            &mut wb as *mut i32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut relp),
+        ];
+        crate::dsv41::gpu::launch_raw(COLLECT_LING32_RESNORM, (batch as u32, 1, 1), (256, 1, 1), 0, stream, pdl, &mut p)
+            .context("velo-fabric collect_ling32_resnorm")?;
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Wave 7 (C31): Consumer-fused Velo-Fabric Collect + Gemma 4 PostNorm + ResidualAdd * layer_scalar.
+    #[allow(clippy::too_many_arguments)]
+    pub fn collect_g4_postnorm(
+        &self, stream: u64, ctx1: u64, ctx2: u64, ha: usize, hb: usize,
+        res: u64, local: u64, w_norm: u64, dim: usize, batch: usize, eps: f32, layer_scalar: f32,
+    ) -> Result<()> {
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let (mut c1, mut c2, mut ha_i, mut hb_i) = (ctx1, ctx2, ha as i32, hb as i32);
+        let (mut rp, mut lp, mut wp) = (res, local, w_norm);
+        let (mut di, mut bi, mut ep, mut sc, mut wb, mut gr, mut relp) =
+            (dim as i32, batch as i32, eps, layer_scalar, i32::from(self.wire_bf16), i32::from(self.gpu_recv), *self.rel.device_ptr());
+        let mut p = [
+            ptr(&mut c1), ptr(&mut c2), &mut ha_i as *mut i32 as *mut _, &mut hb_i as *mut i32 as *mut _,
+            ptr(&mut rp), ptr(&mut lp), ptr(&mut wp),
+            &mut di as *mut i32 as *mut _, &mut bi as *mut i32 as *mut _, &mut ep as *mut f32 as *mut _,
+            &mut sc as *mut f32 as *mut _, &mut wb as *mut i32 as *mut _, &mut gr as *mut i32 as *mut _,
+            ptr(&mut relp),
+        ];
+        crate::dsv41::gpu::launch_raw(COLLECT_G4_POSTNORM, (batch as u32, 1, 1), (256, 1, 1), 0, stream, pdl, &mut p)
+            .context("velo-fabric collect_g4_postnorm")?;
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
     /// the stages' arrival counter (the probe drives the kernels itself)
     pub fn arrive_ptr(&self) -> u64 { *self.arrive.device_ptr() }
     /// the collects' per-rail device-L2 release flags (the probe drives the kernels itself)
@@ -622,40 +1086,89 @@ impl Xchg {
             return Ok(());
         }
         // World >= 3 (TP3 / TP4 / TP6 / TP8): 1-RTT per-peer RDMA_WRITE via TP_LEN_FLAG_A2A
+        // Multi-chunk prefill frames (> 192 KiB/slice) pipeline with lookahead=3 (matching direct_ag_rows_multi),
+        // keeping 3 RDMA chunks in flight simultaneously on the 16-slot ring while single-chunk decode/verify
+        // keeps lookahead=1 + PDL zero-bubble execution.
         let max_ch = ((slot_cap / self.world).saturating_sub(64)) & !15;
         ensure!(max_ch >= 16, "velo-fabric all_to_all: slot_cap {slot_cap} too small for world {}", self.world);
+        struct A2aOp { off: usize, ha: usize, hb: usize, dual: bool }
+        let mut ops = Vec::new();
         let mut off = 0usize;
         while off < slice_bytes {
             let rem = slice_bytes - off;
             let use_dual = ctx2.is_some() && rem * self.world >= dual_min_bytes && rem >= 32;
             if use_dual {
-                let c2 = ctx2.unwrap();
                 let ch = rem.min(max_ch * 2);
                 let ha = ((ch / 16) / 2) * 16;
                 let hb = ch - ha;
-                let (mut ca, mut cb, mut sbuf) = (ctx1, c2, src);
-                let (mut ds1, mut ds2) = (dst + (self.rank as u64) * peer_stride + off as u64, dst + (self.rank as u64) * peer_stride + (off + ha) as u64);
-                let (mut ps, mut o1, mut o2, mut ch1, mut ch2, mut a) = (peer_stride, off as u64, (off + ha) as u64, ha as u32, hb as u32, arr);
-                let mut p = [ptr(&mut ca), ptr(&mut cb), ptr(&mut sbuf), ptr(&mut ds1), ptr(&mut ds2), ptr(&mut ps), ptr(&mut o1), ptr(&mut o2), &mut ch1 as *mut u32 as *mut _, &mut ch2 as *mut u32 as *mut _, ptr(&mut a)];
-                let sb = stage_blocks((hb.max(ha) * self.world) / 4);
-                crate::dsv41::gpu::launch_raw(A2AD_STAGE, (sb, 2, 1), (256, 1, 1), 0, stream, pdl, &mut p).context("a2a dual stage")?;
-                let (mut ca2, mut cb2, mut dbuf) = (ctx1, c2, dst);
-                let (mut ps2, mut co1, mut co2, mut cch1, mut cch2, mut gr, mut rel2) = (peer_stride, off as u64, (off + ha) as u64, ha as u32, hb as u32, i32::from(self.gpu_recv), rel_base);
-                let mut q = [ptr(&mut ca2), ptr(&mut cb2), ptr(&mut dbuf), ptr(&mut ps2), ptr(&mut co1), ptr(&mut co2), &mut cch1 as *mut u32 as *mut _, &mut cch2 as *mut u32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut rel2)];
-                let cb_blks = collect8_blocks((hb.max(ha) * self.world) / 4);
-                crate::dsv41::gpu::launch_raw(A2AD_COLLECT, (cb_blks, 2, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q).context("a2a dual collect")?;
+                ops.push(A2aOp { off, ha, hb, dual: true });
                 off += ch;
             } else {
                 let ch = rem.min(max_ch);
-                let (mut ca, mut sbuf, mut ds, mut ps, mut o1, mut ch1, mut a) =
-                    (ctx1, src, dst + (self.rank as u64) * peer_stride + off as u64, peer_stride, off as u64, ch as u32, arr);
-                let mut p = [ptr(&mut ca), ptr(&mut sbuf), ptr(&mut ds), ptr(&mut ps), ptr(&mut o1), &mut ch1 as *mut u32 as *mut _, ptr(&mut a)];
-                crate::dsv41::gpu::launch_raw(A2A_STAGE, (stage_blocks((ch * self.world) / 4), 1, 1), (256, 1, 1), 0, stream, pdl, &mut p).context("a2a stage")?;
-                let (mut ca2, mut dbuf, mut ps2, mut co1, mut cch1, mut gr, mut relp) =
-                    (ctx1, dst, peer_stride, off as u64, ch as u32, i32::from(self.gpu_recv), rel_base);
-                let mut q = [ptr(&mut ca2), ptr(&mut dbuf), ptr(&mut ps2), ptr(&mut co1), &mut cch1 as *mut u32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut relp)];
-                crate::dsv41::gpu::launch_raw(A2A_COLLECT, (collect8_blocks((ch * self.world) / 4), 1, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q).context("a2a collect")?;
+                ops.push(A2aOp { off, ha: ch, hb: 0, dual: false });
                 off += ch;
+            }
+        }
+        let n_ops = ops.len();
+        let all_dual = ops.iter().all(|o| o.dual);
+        let all_single = ops.iter().all(|o| !o.dual);
+        let lookahead: usize = if n_ops > 1 && (all_dual || all_single) { 3 } else { 1 };
+        let op_pdl = if lookahead > 1 { false } else { pdl };
+
+        let launch_stage = |o: &A2aOp| -> Result<()> {
+            if o.dual {
+                let c2 = ctx2.unwrap();
+                let (mut ca, mut cb, mut sbuf) = (ctx1, c2, src);
+                let (mut ds1, mut ds2) = (
+                    dst + (self.rank as u64) * peer_stride + o.off as u64,
+                    dst + (self.rank as u64) * peer_stride + (o.off + o.ha) as u64,
+                );
+                let (mut ps, mut o1, mut o2, mut ch1, mut ch2, mut a) =
+                    (peer_stride, o.off as u64, (o.off + o.ha) as u64, o.ha as u32, o.hb as u32, arr);
+                let mut p = [ptr(&mut ca), ptr(&mut cb), ptr(&mut sbuf), ptr(&mut ds1), ptr(&mut ds2), ptr(&mut ps), ptr(&mut o1), ptr(&mut o2), &mut ch1 as *mut u32 as *mut _, &mut ch2 as *mut u32 as *mut _, ptr(&mut a)];
+                let sb = stage_blocks((o.hb.max(o.ha) * self.world) / 4);
+                crate::dsv41::gpu::launch_raw(A2AD_STAGE, (sb, 2, 1), (256, 1, 1), 0, stream, op_pdl, &mut p).context("a2a dual stage")
+            } else {
+                let (mut ca, mut sbuf, mut ds, mut ps, mut o1, mut ch1, mut a) =
+                    (ctx1, src, dst + (self.rank as u64) * peer_stride + o.off as u64, peer_stride, o.off as u64, o.ha as u32, arr);
+                let mut p = [ptr(&mut ca), ptr(&mut sbuf), ptr(&mut ds), ptr(&mut ps), ptr(&mut o1), &mut ch1 as *mut u32 as *mut _, ptr(&mut a)];
+                crate::dsv41::gpu::launch_raw(A2A_STAGE, (stage_blocks((o.ha * self.world) / 4), 1, 1), (256, 1, 1), 0, stream, op_pdl, &mut p).context("a2a stage")
+            }
+        };
+        let launch_collect = |o: &A2aOp, lag: u32| -> Result<()> {
+            if o.dual {
+                let c2 = ctx2.unwrap();
+                let (mut ca2, mut cb2, mut dbuf) = (ctx1, c2, dst);
+                let (mut ps2, mut co1, mut co2, mut cch1, mut cch2, mut gr, mut rel2, mut lg) =
+                    (peer_stride, o.off as u64, (o.off + o.ha) as u64, o.ha as u32, o.hb as u32, i32::from(self.gpu_recv), rel_base, lag);
+                let mut q = [ptr(&mut ca2), ptr(&mut cb2), ptr(&mut dbuf), ptr(&mut ps2), ptr(&mut co1), ptr(&mut co2), &mut cch1 as *mut u32 as *mut _, &mut cch2 as *mut u32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut rel2), &mut lg as *mut u32 as *mut _];
+                let cb_blks = collect8_blocks((o.hb.max(o.ha) * self.world) / 4);
+                crate::dsv41::gpu::launch_raw(A2AD_COLLECT, (cb_blks, 2, 1), (C_THREADS as u32, 1, 1), 0, stream, op_pdl, &mut q).context("a2a dual collect")
+            } else {
+                let (mut ca2, mut dbuf, mut ps2, mut co1, mut cch1, mut gr, mut relp, mut lg) =
+                    (ctx1, dst, peer_stride, o.off as u64, o.ha as u32, i32::from(self.gpu_recv), rel_base, lag);
+                let mut q = [ptr(&mut ca2), ptr(&mut dbuf), ptr(&mut ps2), ptr(&mut co1), &mut cch1 as *mut u32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut relp), &mut lg as *mut u32 as *mut _];
+                crate::dsv41::gpu::launch_raw(A2A_COLLECT, (collect8_blocks((o.ha * self.world) / 4), 1, 1), (C_THREADS as u32, 1, 1), 0, stream, op_pdl, &mut q).context("a2a collect")
+            }
+        };
+
+        if lookahead == 1 {
+            for o in &ops {
+                launch_stage(o)?;
+                launch_collect(o, 0)?;
+            }
+        } else {
+            let mut staged = 0usize;
+            for t in 0..n_ops + lookahead {
+                if t >= lookahead {
+                    let j = t - lookahead;
+                    let lag = (staged - 1 - j) as u32;
+                    launch_collect(&ops[j], lag)?;
+                }
+                if t < n_ops {
+                    launch_stage(&ops[t])?;
+                    staged += 1;
+                }
             }
         }
         BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -731,7 +1244,243 @@ impl Xchg {
         Ok((self.world - 1) * max_bytes)
     }
 
-    /// 1-RTT Direct All-Gather for arbitrary `world >= 3` (TP3 / TP6) over variable row blocks `blocks`.
+    /// 1-RTT Direct BF16-wire Reduce-Scatter for ANY `world in 3..=8` (TP3 / TP4 / TP6 / TP8):
+    /// pipelined with lookahead G=3 (`2*G = 6 < R = 8`) over BOTH 200 Gbps rails + GPU-recv +
+    /// collision-free cyclic-shift send order (ZERO stop-and-wait RTT bubbles!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn direct_rs_rows_bf16(
+        &self,
+        stream: u64,
+        ctx1: u64,
+        ctx2: Option<u64>,
+        base: u64,
+        row_len: usize,
+        blocks: &[(usize, usize)],
+        slot_cap: usize,
+        dual_min_bytes: usize,
+    ) -> Result<usize> {
+        ensure!(blocks.len() == self.world && self.world >= 3 && self.world <= 8, "direct_rs_rows_bf16: bad world {}", self.world);
+        let row_bytes_b16 = row_len * 2;
+        ensure!(row_bytes_b16 % 16 == 0, "direct_rs_rows_bf16: row_bytes_b16 {row_bytes_b16} must be 16 B aligned");
+        let mut spn = TpSpan8::default();
+        let mut max_bytes = 0usize;
+        for (p, &(r0, r1)) in blocks.iter().enumerate() {
+            let b = (r1 - r0) * row_bytes_b16;
+            spn.off[p] = (r0 * row_bytes_b16) as u64;
+            spn.len[p] = b as u32;
+            if b > max_bytes { max_bytes = b; }
+        }
+        if max_bytes == 0 { return Ok(0); }
+        let arr = *self.arrive.device_ptr();
+        let rel_base = *self.rel.device_ptr();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let max_ch = ((slot_cap / self.world).saturating_sub(64)) & !15;
+        let my_off_b16 = spn.off[self.rank];
+        let my_len_b16 = spn.len[self.rank] as usize;
+
+        // Pre-plan chunks (each chunk is either dual-rail (c1+c2) or single-rail (c1)).
+        // Note: c1 and c2 advance epochs together ONLY on dual-rail chunks, so track per-chunk rail mode.
+        struct Chunk { sub: usize, ha: usize, hb: usize, dual: bool }
+        let mut chunks = Vec::new();
+        let mut sub = 0usize;
+        while sub < max_bytes {
+            let rem = max_bytes - sub;
+            let use_dual = ctx2.is_some() && rem * self.world >= dual_min_bytes && rem >= 32;
+            if use_dual {
+                let ch = rem.min(max_ch * 2);
+                let ha = ((ch / 16) / 2) * 16;
+                let hb = ch - ha;
+                chunks.push(Chunk { sub, ha, hb, dual: true });
+                sub += ch;
+            } else {
+                let ch = rem.min(max_ch);
+                chunks.push(Chunk { sub, ha: ch, hb: 0, dual: false });
+                sub += ch;
+            }
+        }
+
+        // Pipeline the contiguous dual-rail prefix with lookahead G=3 (`2*G = 6 < R = 8`, strict stream order `pdl = false`),
+        // then run any single-rail tail (or all-single chunks) cleanly!
+        let dual_end = chunks.iter().take_while(|c| c.dual).count();
+        let run_range = |slice: &[Chunk]| -> Result<()> {
+            let n = slice.len();
+            if n == 0 { return Ok(()); }
+            let g: usize = if n > 1 { 3 } else { 1 };
+            let pdl = if g > 1 { false } else { crate::dsv41::gpu::pdl_on() };
+            let launch_stage = |c: &Chunk| -> Result<()> {
+                if c.dual {
+                    let c2 = ctx2.unwrap();
+                    let (mut ca, mut cb, mut sbuf) = (ctx1, c2, base);
+                    let (mut sp_arg, mut sub1, mut sub2, mut ch1, mut ch2, mut a) =
+                        (spn, c.sub as u32, (c.sub + c.ha) as u32, c.ha as u32, c.hb as u32, arr);
+                    let mut p = [ptr(&mut ca), ptr(&mut cb), ptr(&mut sbuf), &mut sp_arg as *mut TpSpan8 as *mut _, &mut sub1 as *mut u32 as *mut _, &mut sub2 as *mut u32 as *mut _, &mut ch1 as *mut u32 as *mut _, &mut ch2 as *mut u32 as *mut _, ptr(&mut a)];
+                    crate::dsv41::gpu::launch_raw(A2AD_VAR_STAGE_B16, (stage_blocks((c.hb.max(c.ha) * self.world) / 2), 2, 1), (256, 1, 1), 0, stream, pdl, &mut p).context("direct_rs_b16 dual stage")
+                } else {
+                    let (mut ca, mut sbuf, mut sp_arg, mut sub1, mut ch1, mut a) = (ctx1, base, spn, c.sub as u32, c.ha as u32, arr);
+                    let mut p = [ptr(&mut ca), ptr(&mut sbuf), &mut sp_arg as *mut TpSpan8 as *mut _, &mut sub1 as *mut u32 as *mut _, &mut ch1 as *mut u32 as *mut _, ptr(&mut a)];
+                    crate::dsv41::gpu::launch_raw(A2A_VAR_STAGE_B16, (stage_blocks((c.ha * self.world) / 2), 1, 1), (256, 1, 1), 0, stream, pdl, &mut p).context("direct_rs_b16 stage")
+                }
+            };
+            let launch_collect = |c: &Chunk, lag: u32| -> Result<()> {
+                if c.dual {
+                    let c2 = ctx2.unwrap();
+                    let n1 = (my_len_b16.saturating_sub(c.sub).min(c.ha)) / 2;
+                    let n2 = (my_len_b16.saturating_sub(c.sub + c.ha).min(c.hb)) / 2;
+                    let (mut ca2, mut cb2, mut d1, mut d2) = (ctx1, c2, base + (my_off_b16 + c.sub as u64) * 2, base + (my_off_b16 + (c.sub + c.ha) as u64) * 2);
+                    let (mut nn1, mut nn2, mut w1, mut w2, mut gr, mut rel2, mut lg) = (n1 as i32, n2 as i32, ((c.ha + 7) & !7) as u32, ((c.hb + 7) & !7) as u32, i32::from(self.gpu_recv), rel_base, lag);
+                    let mut q = [ptr(&mut ca2), ptr(&mut cb2), ptr(&mut d1), ptr(&mut d2), &mut nn1 as *mut i32 as *mut _, &mut nn2 as *mut i32 as *mut _, &mut w1 as *mut u32 as *mut _, &mut w2 as *mut u32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut rel2), &mut lg as *mut u32 as *mut _];
+                    crate::dsv41::gpu::launch_raw(RSND_COLLECT_B16, (collect8_blocks(n1.max(n2).max(4)), 2, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q).context("direct_rs_b16 dual collect")
+                } else {
+                    let n1 = (my_len_b16.saturating_sub(c.sub).min(c.ha)) / 2;
+                    let (mut ca2, mut d1, mut nn1, mut w1, mut gr, mut relp, mut lg) = (ctx1, base + (my_off_b16 + c.sub as u64) * 2, n1 as i32, ((c.ha + 7) & !7) as u32, i32::from(self.gpu_recv), rel_base, lag);
+                    let mut q = [ptr(&mut ca2), ptr(&mut d1), &mut nn1 as *mut i32 as *mut _, &mut w1 as *mut u32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut relp), &mut lg as *mut u32 as *mut _];
+                    crate::dsv41::gpu::launch_raw(RSN_COLLECT_B16, (collect8_blocks(n1.max(4)), 1, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q).context("direct_rs_b16 collect")
+                }
+            };
+            if g == 1 {
+                for c in slice { launch_stage(c)?; launch_collect(c, 0)?; }
+            } else {
+                let mut staged = 0usize;
+                for t in 0..n + g {
+                    if t >= g {
+                        let j = t - g;
+                        let lag = (staged - 1 - j) as u32;
+                        launch_collect(&slice[j], lag)?;
+                    }
+                    if t < n {
+                        launch_stage(&slice[t])?;
+                        staged += 1;
+                    }
+                }
+            }
+            Ok(())
+        };
+        run_range(&chunks[..dual_end])?;
+        run_range(&chunks[dual_end..])?;
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok((self.world - 1) * max_bytes)
+    }
+
+    /// 1-RTT Direct Q8_64 Block-Scaled INT8 Reduce-Scatter (`272 B / 256 floats` = **1.88x smaller wire than BF16**,
+    /// full 7-bit mantissa = BF16 precision!) for ANY `world in 3..=8`, pipelined G=3 across BOTH 200 Gbps rails + GPU-recv!
+    #[allow(clippy::too_many_arguments)]
+    pub fn direct_rs_rows_q8(
+        &self,
+        stream: u64,
+        ctx1: u64,
+        ctx2: Option<u64>,
+        base: u64,
+        row_len: usize,
+        blocks: &[(usize, usize)],
+        slot_cap: usize,
+        dual_min_bytes: usize,
+    ) -> Result<usize> {
+        const Q8_BLK_BYTES: usize = 272;
+        ensure!(blocks.len() == self.world && self.world >= 3 && self.world <= 8, "direct_rs_rows_q8: bad world {}", self.world);
+        ensure!(row_len % 256 == 0, "direct_rs_rows_q8: row_len {row_len} must be a multiple of 256");
+        let blks_per_row = row_len / 256;
+        let mut spn = TpSpan8::default();
+        let mut max_blks = 0usize;
+        for (p, &(r0, r1)) in blocks.iter().enumerate() {
+            let nb = (r1 - r0) * blks_per_row;
+            spn.off[p] = (r0 * blks_per_row) as u64;
+            spn.len[p] = nb as u32;
+            if nb > max_blks { max_blks = nb; }
+        }
+        if max_blks == 0 { return Ok(0); }
+        let arr = *self.arrive.device_ptr();
+        let rel_base = *self.rel.device_ptr();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let max_ch_blks = ((slot_cap / self.world).saturating_sub(64)) / Q8_BLK_BYTES;
+        ensure!(max_ch_blks >= 1, "direct_rs_rows_q8: slot_cap {slot_cap} too small for world {}", self.world);
+        let my_off_blk = spn.off[self.rank];
+        let my_len_blk = spn.len[self.rank] as usize;
+
+        struct QChunk { sub: usize, ba: usize, bb: usize, dual: bool }
+        let mut chunks = Vec::new();
+        let mut sub = 0usize;
+        while sub < max_blks {
+            let rem = max_blks - sub;
+            let use_dual = ctx2.is_some() && rem * Q8_BLK_BYTES * self.world >= dual_min_bytes && rem >= 2;
+            if use_dual {
+                let ch = rem.min(max_ch_blks * 2);
+                let ba = ch / 2;
+                let bb = ch - ba;
+                chunks.push(QChunk { sub, ba, bb, dual: true });
+                sub += ch;
+            } else {
+                let ch = rem.min(max_ch_blks);
+                chunks.push(QChunk { sub, ba: ch, bb: 0, dual: false });
+                sub += ch;
+            }
+        }
+
+        let dual_end = chunks.iter().take_while(|c| c.dual).count();
+        let run_range = |slice: &[QChunk]| -> Result<()> {
+            let n = slice.len();
+            if n == 0 { return Ok(()); }
+            let g: usize = if n > 1 { 3 } else { 1 };
+            let pdl = if g > 1 { false } else { crate::dsv41::gpu::pdl_on() };
+            let launch_stage = |c: &QChunk| -> Result<()> {
+                if c.dual {
+                    let c2 = ctx2.unwrap();
+                    let (mut ca, mut cb, mut sbuf) = (ctx1, c2, base);
+                    let (mut sp_arg, mut sub1, mut sub2, mut b1, mut b2, mut a) =
+                        (spn, c.sub as u32, (c.sub + c.ba) as u32, c.ba as u32, c.bb as u32, arr);
+                    let mut p = [ptr(&mut ca), ptr(&mut cb), ptr(&mut sbuf), &mut sp_arg as *mut TpSpan8 as *mut _, &mut sub1 as *mut u32 as *mut _, &mut sub2 as *mut u32 as *mut _, &mut b1 as *mut u32 as *mut _, &mut b2 as *mut u32 as *mut _, ptr(&mut a)];
+                    let sb = ((c.bb.max(c.ba)).div_ceil(8)).clamp(1, 32) as u32;
+                    crate::dsv41::gpu::launch_raw(A2AD_VAR_STAGE_Q8, (sb, 2, 1), (256, 1, 1), 0, stream, pdl, &mut p).context("direct_rs_q8 dual stage")
+                } else {
+                    let (mut ca, mut sbuf, mut sp_arg, mut sub1, mut b1, mut a) = (ctx1, base, spn, c.sub as u32, c.ba as u32, arr);
+                    let mut p = [ptr(&mut ca), ptr(&mut sbuf), &mut sp_arg as *mut TpSpan8 as *mut _, &mut sub1 as *mut u32 as *mut _, &mut b1 as *mut u32 as *mut _, ptr(&mut a)];
+                    let sb = (c.ba.div_ceil(8)).clamp(1, 32) as u32;
+                    crate::dsv41::gpu::launch_raw(A2A_VAR_STAGE_Q8, (sb, 1, 1), (256, 1, 1), 0, stream, pdl, &mut p).context("direct_rs_q8 stage")
+                }
+            };
+            let launch_collect = |c: &QChunk, lag: u32| -> Result<()> {
+                if c.dual {
+                    let c2 = ctx2.unwrap();
+                    let nb1 = my_len_blk.saturating_sub(c.sub).min(c.ba);
+                    let nb2 = my_len_blk.saturating_sub(c.sub + c.ba).min(c.bb);
+                    let (mut ca2, mut cb2, mut d1, mut d2) = (ctx1, c2, base + (my_off_blk + c.sub as u64) * 1024, base + (my_off_blk + (c.sub + c.ba) as u64) * 1024);
+                    let (mut n1, mut n2, mut w1, mut w2, mut gr, mut rel2, mut lg) = (nb1 as u32, nb2 as u32, ((c.ba * Q8_BLK_BYTES + 7) & !7) as u32, ((c.bb * Q8_BLK_BYTES + 7) & !7) as u32, i32::from(self.gpu_recv), rel_base, lag);
+                    let mut q = [ptr(&mut ca2), ptr(&mut cb2), ptr(&mut d1), ptr(&mut d2), &mut n1 as *mut u32 as *mut _, &mut n2 as *mut u32 as *mut _, &mut w1 as *mut u32 as *mut _, &mut w2 as *mut u32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut rel2), &mut lg as *mut u32 as *mut _];
+                    let cb = ((nb1.max(nb2).max(1)).div_ceil(8)).clamp(1, 32) as u32;
+                    crate::dsv41::gpu::launch_raw(RSND_COLLECT_Q8, (cb, 2, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q).context("direct_rs_q8 dual collect")
+                } else {
+                    let nb1 = my_len_blk.saturating_sub(c.sub).min(c.ba);
+                    let (mut ca2, mut d1, mut n1, mut w1, mut gr, mut relp, mut lg) = (ctx1, base + (my_off_blk + c.sub as u64) * 1024, nb1 as u32, ((c.ba * Q8_BLK_BYTES + 7) & !7) as u32, i32::from(self.gpu_recv), rel_base, lag);
+                    let mut q = [ptr(&mut ca2), ptr(&mut d1), &mut n1 as *mut u32 as *mut _, &mut w1 as *mut u32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut relp), &mut lg as *mut u32 as *mut _];
+                    let cb = (nb1.max(1).div_ceil(8)).clamp(1, 32) as u32;
+                    crate::dsv41::gpu::launch_raw(RSN_COLLECT_Q8, (cb, 1, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q).context("direct_rs_q8 collect")
+                }
+            };
+            if g == 1 {
+                for c in slice { launch_stage(c)?; launch_collect(c, 0)?; }
+            } else {
+                let mut staged = 0usize;
+                for t in 0..n + g {
+                    if t >= g {
+                        let j = t - g;
+                        let lag = (staged - 1 - j) as u32;
+                        launch_collect(&slice[j], lag)?;
+                    }
+                    if t < n {
+                        launch_stage(&slice[t])?;
+                        staged += 1;
+                    }
+                }
+            }
+            Ok(())
+        };
+        run_range(&chunks[..dual_end])?;
+        run_range(&chunks[dual_end..])?;
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok((self.world - 1) * max_blks * Q8_BLK_BYTES)
+    }
+
+    /// 1-RTT Direct All-Gather for ANY `world in 3..=8` over variable row blocks `blocks`,
+    /// pipelined across all chunks & buffers with lookahead G=3 on BOTH 200 Gbps rails + GPU-recv!
     #[allow(clippy::too_many_arguments)]
     pub fn direct_ag_rows_multi(
         &self,
@@ -744,12 +1493,14 @@ impl Xchg {
         dual_min_bytes: usize,
     ) -> Result<usize> {
         ensure!(blocks.len() == self.world && self.world >= 3 && self.world <= 8, "direct_ag_rows_multi: bad world {}", self.world);
-        let pdl = crate::dsv41::gpu::pdl_on();
         let arr = *self.arrive.device_ptr();
         let rel_base = *self.rel.device_ptr();
         let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
         let max_ch = (slot_cap.saturating_sub(64)) & !15;
         let mut total_wire = 0usize;
+
+        struct AgOp { base: u64, spn: TpSpan8, my_off: u64, my_len: usize, sub: usize, ha: usize, hb: usize, dual: bool }
+        let mut ops = Vec::new();
         for &(base, row_bytes) in bufs {
             ensure!(row_bytes % 16 == 0, "direct_ag_rows_multi: row_bytes {row_bytes} must be 16 B aligned");
             let mut spn = TpSpan8::default();
@@ -768,37 +1519,138 @@ impl Xchg {
                 let rem = max_bytes - sub;
                 let use_dual = ctx2.is_some() && rem >= dual_min_bytes.max(32);
                 if use_dual {
-                    let c2 = ctx2.unwrap();
                     let ch = rem.min(max_ch * 2);
                     let ha = ((ch / 16) / 2) * 16;
                     let hb = ch - ha;
-                    let av1 = my_len.saturating_sub(sub).min(ha);
-                    let av2 = my_len.saturating_sub(sub + ha).min(hb);
-                    let (mut ca, mut cb, mut s1, mut s2) = (ctx1, c2, base + my_off + sub as u64, base + my_off + (sub + ha) as u64);
-                    let (mut a1, mut a2, mut ch1, mut ch2, mut ar) = (av1 as u32, av2 as u32, ha as u32, hb as u32, arr);
-                    let mut p = [ptr(&mut ca), ptr(&mut cb), ptr(&mut s1), ptr(&mut s2), &mut a1 as *mut u32 as *mut _, &mut a2 as *mut u32 as *mut _, &mut ch1 as *mut u32 as *mut _, &mut ch2 as *mut u32 as *mut _, ptr(&mut ar)];
-                    crate::dsv41::gpu::launch_raw(AGD_VAR_STAGE, (stage_blocks(hb.max(ha) / 4), 2, 1), (256, 1, 1), 0, stream, pdl, &mut p).context("direct_ag dual stage")?;
-                    let (mut ca2, mut cb2, mut dbuf, mut sp_arg) = (ctx1, c2, base, spn);
-                    let (mut sub1, mut sub2, mut cch1, mut cch2, mut gr, mut rel2) = (sub as u32, (sub + ha) as u32, ha as u32, hb as u32, i32::from(self.gpu_recv), rel_base);
-                    let mut q = [ptr(&mut ca2), ptr(&mut cb2), ptr(&mut dbuf), &mut sp_arg as *mut TpSpan8 as *mut _, &mut sub1 as *mut u32 as *mut _, &mut sub2 as *mut u32 as *mut _, &mut cch1 as *mut u32 as *mut _, &mut cch2 as *mut u32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut rel2)];
-                    crate::dsv41::gpu::launch_raw(AGD_VAR_COLLECT, (collect8_blocks((hb.max(ha) * self.world) / 4), 2, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q).context("direct_ag dual collect")?;
+                    ops.push(AgOp { base, spn, my_off, my_len, sub, ha, hb, dual: true });
                     sub += ch;
                 } else {
                     let ch = rem.min(max_ch);
-                    let av1 = my_len.saturating_sub(sub).min(ch);
-                    let (mut ca, mut s1, mut a1, mut ch1, mut ar) = (ctx1, base + my_off + sub as u64, av1 as u32, ch as u32, arr);
-                    let mut p = [ptr(&mut ca), ptr(&mut s1), &mut a1 as *mut u32 as *mut _, &mut ch1 as *mut u32 as *mut _, ptr(&mut ar)];
-                    crate::dsv41::gpu::launch_raw(AG_VAR_STAGE, (stage_blocks(ch / 4), 1, 1), (256, 1, 1), 0, stream, pdl, &mut p).context("direct_ag stage")?;
-                    let (mut ca2, mut dbuf, mut sp_arg, mut sub1, mut cch1, mut gr, mut relp) = (ctx1, base, spn, sub as u32, ch as u32, i32::from(self.gpu_recv), rel_base);
-                    let mut q = [ptr(&mut ca2), ptr(&mut dbuf), &mut sp_arg as *mut TpSpan8 as *mut _, &mut sub1 as *mut u32 as *mut _, &mut cch1 as *mut u32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut relp)];
-                    crate::dsv41::gpu::launch_raw(AG_VAR_COLLECT, (collect8_blocks((ch * self.world) / 4), 1, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q).context("direct_ag collect")?;
+                    ops.push(AgOp { base, spn, my_off, my_len, sub, ha: ch, hb: 0, dual: false });
                     sub += ch;
                 }
             }
             total_wire += (self.world - 1) * max_bytes;
         }
+        if ops.is_empty() { return Ok(0); }
+
+        let n_ops = ops.len();
+        let all_dual = ops.iter().all(|o| o.dual);
+        let all_single = ops.iter().all(|o| !o.dual);
+        let lookahead: usize = if n_ops > 1 && (all_dual || all_single) { 3 } else { 1 };
+        let pdl = if lookahead > 1 { false } else { crate::dsv41::gpu::pdl_on() };
+
+        let launch_stage = |o: &AgOp| -> Result<()> {
+            if o.dual {
+                let c2 = ctx2.unwrap();
+                let av1 = o.my_len.saturating_sub(o.sub).min(o.ha);
+                let av2 = o.my_len.saturating_sub(o.sub + o.ha).min(o.hb);
+                let (mut ca, mut cb, mut s1, mut s2) = (ctx1, c2, o.base + o.my_off + o.sub as u64, o.base + o.my_off + (o.sub + o.ha) as u64);
+                let (mut a1, mut a2, mut ch1, mut ch2, mut ar) = (av1 as u32, av2 as u32, o.ha as u32, o.hb as u32, arr);
+                let mut p = [ptr(&mut ca), ptr(&mut cb), ptr(&mut s1), ptr(&mut s2), &mut a1 as *mut u32 as *mut _, &mut a2 as *mut u32 as *mut _, &mut ch1 as *mut u32 as *mut _, &mut ch2 as *mut u32 as *mut _, ptr(&mut ar)];
+                crate::dsv41::gpu::launch_raw(AGD_VAR_STAGE, (stage_blocks(o.hb.max(o.ha) / 4), 2, 1), (256, 1, 1), 0, stream, pdl, &mut p).context("direct_ag dual stage")
+            } else {
+                let av1 = o.my_len.saturating_sub(o.sub).min(o.ha);
+                let (mut ca, mut s1, mut a1, mut ch1, mut ar) = (ctx1, o.base + o.my_off + o.sub as u64, av1 as u32, o.ha as u32, arr);
+                let mut p = [ptr(&mut ca), ptr(&mut s1), &mut a1 as *mut u32 as *mut _, &mut ch1 as *mut u32 as *mut _, ptr(&mut ar)];
+                crate::dsv41::gpu::launch_raw(AG_VAR_STAGE, (stage_blocks(o.ha / 4), 1, 1), (256, 1, 1), 0, stream, pdl, &mut p).context("direct_ag stage")
+            }
+        };
+        let launch_collect = |o: &AgOp, lag: u32| -> Result<()> {
+            if o.dual {
+                let c2 = ctx2.unwrap();
+                let (mut ca2, mut cb2, mut dbuf, mut sp_arg) = (ctx1, c2, o.base, o.spn);
+                let (mut sub1, mut sub2, mut cch1, mut cch2, mut gr, mut rel2, mut lg) = (o.sub as u32, (o.sub + o.ha) as u32, o.ha as u32, o.hb as u32, i32::from(self.gpu_recv), rel_base, lag);
+                let mut q = [ptr(&mut ca2), ptr(&mut cb2), ptr(&mut dbuf), &mut sp_arg as *mut TpSpan8 as *mut _, &mut sub1 as *mut u32 as *mut _, &mut sub2 as *mut u32 as *mut _, &mut cch1 as *mut u32 as *mut _, &mut cch2 as *mut u32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut rel2), &mut lg as *mut u32 as *mut _];
+                crate::dsv41::gpu::launch_raw(AGD_VAR_COLLECT, (collect8_blocks((o.hb.max(o.ha) * self.world) / 4), 2, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q).context("direct_ag dual collect")
+            } else {
+                let (mut ca2, mut dbuf, mut sp_arg, mut sub1, mut cch1, mut gr, mut relp, mut lg) = (ctx1, o.base, o.spn, o.sub as u32, o.ha as u32, i32::from(self.gpu_recv), rel_base, lag);
+                let mut q = [ptr(&mut ca2), ptr(&mut dbuf), &mut sp_arg as *mut TpSpan8 as *mut _, &mut sub1 as *mut u32 as *mut _, &mut cch1 as *mut u32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut relp), &mut lg as *mut u32 as *mut _];
+                crate::dsv41::gpu::launch_raw(AG_VAR_COLLECT, (collect8_blocks((o.ha * self.world) / 4), 1, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q).context("direct_ag collect")
+            }
+        };
+
+        if lookahead == 1 {
+            for o in &ops {
+                launch_stage(o)?;
+                launch_collect(o, 0)?;
+            }
+        } else {
+            let mut staged = 0usize;
+            for t in 0..n_ops + lookahead {
+                if t >= lookahead {
+                    let j = t - lookahead;
+                    let lag = (staged - 1 - j) as u32;
+                    launch_collect(&ops[j], lag)?;
+                }
+                if t < n_ops {
+                    launch_stage(&ops[t])?;
+                    staged += 1;
+                }
+            }
+        }
         BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(total_wire)
+    }
+
+    /// 1-RTT Direct All-Gather for `world == 2` (single- or dual-rail, GPU-recv, 100% CUDA-graph capturable).
+    /// Rank `self.rank` holds its own data at `base + own_off` (`len` bytes, 16 B aligned) and receives the peer's
+    /// equal-sized slice directly into `base + peer_off` without overwriting its own slice.
+    #[allow(clippy::too_many_arguments)]
+    pub fn direct_ag_w2(
+        &self,
+        stream: u64,
+        ctx1: u64,
+        ctx2: Option<u64>,
+        base: u64,
+        own_off: usize,
+        peer_off: usize,
+        slice_bytes: usize,
+        slot_cap: usize,
+        dual_min_bytes: usize,
+    ) -> Result<usize> {
+        ensure!(self.world == 2, "direct_ag_w2: world {}", self.world);
+        ensure!(slice_bytes > 0 && slice_bytes % 16 == 0, "direct_ag_w2: slice_bytes {slice_bytes} must be 16 B aligned");
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let arr = *self.arrive.device_ptr();
+        let rel_base = *self.rel.device_ptr();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let max_ch = (slot_cap.saturating_sub(64)) & !15;
+        let mut off = 0usize;
+        while off < slice_bytes {
+            let rem = slice_bytes - off;
+            let use_dual = ctx2.is_some() && rem >= dual_min_bytes.max(32);
+            if use_dual {
+                let c2 = ctx2.unwrap();
+                let ch = rem.min(max_ch * 2);
+                let ha = ((ch / 16) / 2) * 16;
+                let hb = ch - ha;
+                let s1 = base + (own_off + off) as u64;
+                let s2 = s1 + ha as u64;
+                let d1 = base + (peer_off + off) as u64;
+                let d2 = d1 + ha as u64;
+                let (mut ca, mut cb, mut sp1, mut sp2) = (ctx1, c2, s1, s2);
+                let (mut nb1, mut nb2, mut a, mut tr) = (ha as u32, hb as u32, arr, 0u64);
+                let mut p = [ptr(&mut ca), ptr(&mut cb), ptr(&mut sp1), ptr(&mut sp2), &mut nb1 as *mut u32 as *mut _, &mut nb2 as *mut u32 as *mut _, ptr(&mut a), ptr(&mut tr)];
+                crate::dsv41::gpu::launch_raw(STAGE2D, (stage_blocks(hb.max(ha) / 4), 2, 1), (256, 1, 1), 0, stream, pdl, &mut p).context("direct_ag_w2 dual stage")?;
+                let (mut ca2, mut cb2, mut dp1, mut dp2) = (ctx1, c2, d1, d2);
+                let (mut nb1b, mut nb2b, mut gr, mut rr) = (ha as u32, hb as u32, i32::from(self.gpu_recv), rel_base);
+                let mut q = [ptr(&mut ca2), ptr(&mut cb2), ptr(&mut dp1), ptr(&mut dp2), &mut nb1b as *mut u32 as *mut _, &mut nb2b as *mut u32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut rr)];
+                crate::dsv41::gpu::launch_raw(A2A2D_COLLECT, (collect_blocks(hb.max(ha) / 4), 2, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q).context("direct_ag_w2 dual collect")?;
+                off += ch;
+            } else {
+                let ch = rem.min(max_ch);
+                let (mut cc, mut ssp, mut nb, mut aa, mut tr) = (ctx1, base + (own_off + off) as u64, ch as u32, arr, 0u64);
+                let mut p = [ptr(&mut cc), ptr(&mut ssp), &mut nb as *mut u32 as *mut _, ptr(&mut aa), ptr(&mut tr)];
+                crate::dsv41::gpu::launch_raw(STAGE, (stage_blocks(ch / 4), 1, 1), (256, 1, 1), 0, stream, pdl, &mut p).context("direct_ag_w2 stage")?;
+                let (mut c2, mut ddp, mut nb2, mut gr, mut rr) = (ctx1, base + (peer_off + off) as u64, ch as u32, i32::from(self.gpu_recv), rel_base);
+                let mut q = [ptr(&mut c2), ptr(&mut ddp), &mut nb2 as *mut u32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut rr)];
+                crate::dsv41::gpu::launch_raw(A2A2_COLLECT, (collect_blocks(ch / 4), 1, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q).context("direct_ag_w2 collect")?;
+                off += ch;
+            }
+        }
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(slice_bytes)
     }
 
     /// 2-RTT Direct Wide All-Reduce (RS + AG) for arbitrary `world >= 3` (TP3 / TP6) when `n * 4 > single_cap`.

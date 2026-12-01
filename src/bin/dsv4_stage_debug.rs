@@ -27,7 +27,7 @@ fn dump(out: &Path, key: &str, shape: &[usize], data: &[f32]) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let mut bundle = PathBuf::from("/mnt/models/DeepSeek-V4-Flash-DSpark");
+    let mut bundle = PathBuf::from("/path/to/models/DeepSeek-V4-Flash-DSpark");
     let mut dir_in = PathBuf::from("/tmp/dsv4_in/swa");
     let mut dir_out = PathBuf::from("/tmp/dsv4_stage/rust");
     let mut layer_id = 0usize;

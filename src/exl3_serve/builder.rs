@@ -593,7 +593,7 @@ the free memory that matters is the 'after the boot' figure of the PLE line belo
     // WP16: intermediate recurrent checkpoints — memory accounting at boot (allocated lazily).
     let wp16 = {
         let lay = model.ckpt_layout();
-        let per = lay.bytes() as u64;
+        let per = model.pool_policy_ckpt_bytes();
         let cap_bytes = (wp16_gb * (1u64 << 30) as f64) as u64;
         let cap = if per > 0 { (cap_bytes / per) as usize } else { 0 };
         if !prefix_on {
@@ -930,7 +930,7 @@ the free memory that matters is the 'after the boot' figure of the PLE line belo
         schema_defer: true,
         // PR #30 / #31 ports: logprobs at TP=1 and (owner 2026-11-02) TP=2 / 4 (the full-rows tail is the row
         // gather); the vocabulary mask at TP=1 only (the TP head serves it unconstrained, said once, counted)
-        logprobs_ok: tp_rank.is_none() || matches!(tp_world, 2 | 4),
+        logprobs_ok: tp_rank.is_none() || matches!(tp_world, 2 | 3 | 4 | 6 | 8),
         schema_ok: tp_rank.is_none(),
         vision_tower,
         vision_gpu,

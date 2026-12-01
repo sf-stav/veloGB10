@@ -16,15 +16,18 @@ pub(super) async fn completions(
         Ok(n) => logprobs_gate(n, &state, req.stream),
         Err(msg) => return bad_param(msg),
     };
-    let prompt_tokens: Vec<u32> = match req.prompt.as_ref() {
+    let (prompt_tokens, echo_text): (Vec<u32>, Option<String>) = match req.prompt.as_ref() {
         Some(serde_json::Value::String(t)) => match encode_off_thread(&state.tokenizer, t, true).await {
-            Ok(v) => v,
+            Ok(v) => (v, if req.echo { Some(t.clone()) } else { None }),
             Err(e) => return (StatusCode::BAD_REQUEST, format!("tokenize failed: {e}")).into_response(),
         },
         // ISSUES 129: every element must be an integer in [0, vocab) — no element dropped, none truncated to u32
         // (an out-of-range id used to reach the GPU embedding gather unchecked)
         Some(serde_json::Value::Array(a)) if !a.is_empty() => match prompt_token_ids(a, state.tokenizer.vocab_size()) {
-            Ok(v) => v,
+            Ok(v) => {
+                let et = if req.echo { Some(state.tokenizer.decode(&v, false).unwrap_or_default()) } else { None };
+                (v, et)
+            }
             Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
         },
         _ => return (StatusCode::BAD_REQUEST,
@@ -85,6 +88,7 @@ pub(super) async fn completions(
             let mut ntok: usize = 0;
             let mut cached = 0usize; // #8.2: prefix-cache-served prompt tokens (the usage chunk)
             let mut first_tok: Option<std::time::Instant> = None;
+            let mut echo_pending = echo_text;
             // WP02: closed without a Finish = engine failure; errors are an SSE error event + "stop"
             let mut finish = "error: engine stopped".to_string();
             while let Some(ev) = recv_counted(&mut rx, &bl).await { // LR-5: the one decrement (H0)
@@ -99,6 +103,16 @@ pub(super) async fn completions(
                     TokEvent::Logprob { .. } => {} // refused with stream=true (completion_logprobs_param)
                     TokEvent::Tok(t) => {
                         if first_tok.is_none() { first_tok = Some(std::time::Instant::now()); }
+                        if let Some(ep) = echo_pending.take() {
+                            if !ep.is_empty() {
+                                let echunk = serde_json::json!({
+                                    "id": cid, "object": "text_completion.chunk", "created": created,
+                                    "model": model_name,
+                                    "choices": [{"index": 0, "text": ep, "finish_reason": null}],
+                                });
+                                yield Ok::<_, std::convert::Infallible>(Event::default().data(echunk.to_string()));
+                            }
+                        }
                         ntok += 1;
                         mt.tok();
                         let text = state.tokenizer.decode(&[t], true).unwrap_or_default();
@@ -116,6 +130,15 @@ pub(super) async fn completions(
             if finish.starts_with("error") {
                 crate::reprintln!("[req] completions stream ended in an engine error after {ntok} tokens: {finish}");
                 yield Ok::<_, std::convert::Infallible>(Event::default().data(sse_error_event(&finish)));
+            } else if let Some(ep) = echo_pending.take() {
+                if !ep.is_empty() {
+                    let echunk = serde_json::json!({
+                        "id": cid, "object": "text_completion.chunk", "created": created,
+                        "model": model_name,
+                        "choices": [{"index": 0, "text": ep, "finish_reason": null}],
+                    });
+                    yield Ok::<_, std::convert::Infallible>(Event::default().data(echunk.to_string()));
+                }
             }
             mt.finish(&finish);
             let fr = if finish == "length" { "length" } else { "stop" };
@@ -174,7 +197,12 @@ pub(super) async fn completions(
     }
     mt.finish(&finish);
     let finish = if finish == "length" { "length".to_string() } else { "stop".to_string() };
-    let text = state.tokenizer.decode(&toks, true).unwrap_or_default();
+    let gen_text = state.tokenizer.decode(&toks, true).unwrap_or_default();
+    let echo_char_off = echo_text.as_deref().map_or(0, |p| p.chars().count());
+    let text = match &echo_text {
+        Some(p) => format!("{p}{gen_text}"),
+        None => gen_text.clone(),
+    };
     dump_tokens(&cid, &toks);
     let mut json = serde_json::json!({
         "id": cid, "object": "text_completion", "created": created, "model": model_name,
@@ -187,11 +215,19 @@ pub(super) async fn completions(
         json["choices"][0]["stop_reason"] = serde_json::json!(r); // WP08
     }
     if logprobs_n.is_some() {
-        json["choices"][0]["logprobs"] = completion_logprobs_json(&state.tokenizer, &state.stop_ids, &toks, &lps, &text)
+        let mut lp_json = completion_logprobs_json(&state.tokenizer, &state.stop_ids, &toks, &lps, &gen_text)
             .unwrap_or_else(|| {
                 crate::reprintln!("[req] logprobs: the engine sent no entry for some output token(s); returning null");
                 serde_json::Value::Null
             });
+        if echo_char_off > 0 {
+            if let Some(arr) = lp_json.get_mut("text_offset").and_then(|v| v.as_array_mut()) {
+                for v in arr.iter_mut() {
+                    if let Some(o) = v.as_u64() { *v = serde_json::json!(o + echo_char_off as u64); }
+                }
+            }
+        }
+        json["choices"][0]["logprobs"] = lp_json;
     }
     (StatusCode::OK, axum::Json(json)).into_response()
 }

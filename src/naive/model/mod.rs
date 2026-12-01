@@ -78,6 +78,21 @@ pub fn a1_smem(m: usize, k: usize, ks: usize) -> u32 {
     if bytes <= DEFAULT_SMEM_CAP as usize { bytes as u32 } else { 0 }
 }
 
+/// Wave 3: dynamic smem for the chunked-K staged (`a1c`) body (`NV_A1C_STAGE_KB = 32` k-tiles = 512 cols/stage).
+/// Always `<= 16.6 KB` at `m = 16` (`7.3 KB` at `m = 7`), unlocking `ks = 1` zero-partial in-SMEM Hadamard for any `K`.
+pub const A1C_STAGE_KB: usize = 32;
+#[inline]
+pub fn a1c_smem(m: usize, k: usize, ks: usize) -> u32 {
+    if m == 0 || m > MAX_ROWS || ks == 0 || k == 0 || k % 16 != 0 { return 0; }
+    let kb = k / 16;
+    if kb % ks != 0 { return 0; }
+    let chunk = kb / ks;
+    if chunk == 0 || chunk % 8 != 0 { return 0; }
+    let stage_kb = chunk.min(A1C_STAGE_KB);
+    let bytes = m * (stage_kb * 16 + 8) * 2;
+    if bytes <= DEFAULT_SMEM_CAP { bytes as u32 } else { 0 }
+}
+
 pub struct GpuIndexer {
     pub wq: GpuQuad,
     pub wk: GpuQuad,
@@ -178,9 +193,11 @@ unsafe impl Send for GpuModel {}
 
 pub(crate) fn f16_bits_of(pack: &NaivePack, name: &str) -> Result<Vec<u16>> {
     let m = pack.plain_tensor(name)?;
-    let raw = m.read_bytes(&pack.dir)?;
+    if m.dtype == "F16" {
+        return pack.reader.read_u16_meta(m);
+    }
+    let raw = pack.reader.read_bytes_at(&m.shard, m.offset as u64, m.n_bytes, &m.name)?;
     Ok(match m.dtype.as_str() {
-        "F16" => raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect(),
         "BF16" => raw.chunks_exact(2).map(|c| half::f16::from_f32(half::bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32()).to_bits()).collect(),
         "F32" => raw.chunks_exact(4).map(|c| half::f16::from_f32(f32::from_le_bytes([c[0], c[1], c[2], c[3]])).to_bits()).collect(),
         other => bail!("{name}: dtype {other}"),
@@ -188,7 +205,7 @@ pub(crate) fn f16_bits_of(pack: &NaivePack, name: &str) -> Result<Vec<u16>> {
 }
 pub(crate) fn f32_of(pack: &NaivePack, name: &str) -> Result<Vec<f32>> {
     let m = pack.plain_tensor(name)?;
-    let raw = m.read_bytes(&pack.dir)?;
+    let raw = pack.reader.read_bytes_at(&m.shard, m.offset as u64, m.n_bytes, &m.name)?;
     Ok(match m.dtype.as_str() {
         "F32" => raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
         "F16" => raw.chunks_exact(2).map(|c| half::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32()).collect(),
@@ -196,7 +213,6 @@ pub(crate) fn f32_of(pack: &NaivePack, name: &str) -> Result<Vec<f32>> {
         other => bail!("{name}: dtype {other}"),
     })
 }
-fn le_u16(raw: &[u8]) -> Vec<u16> { raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect() }
 
 // `super::<module>::` paths in the moved method bodies resolve through these re-imports (children sit one level deeper).
 use super::{cpu, gpu, shard, stage};

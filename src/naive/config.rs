@@ -1,6 +1,6 @@
 //! Naive-N0.5-Flash architecture config (S1). Parsed from the pack's `config.json` (the vLLM-
 //! rewritten one or `config.json.native` — the architecture fields are identical). Ground truth for
-//! every field's meaning: `/mnt/models/NaiveAI/Naive-N0.5-Flash-main/{configuration,modeling}_naive_n05_flash.py`
+//! every field's meaning: `/path/to/models/NaiveAI/Naive-N0.5-Flash-main/{configuration,modeling}_naive_n05_flash.py`
 //! and `PLAN/NAIVE_N05_PORT.md` §1. Every assumption the engine makes is an `ensure!` here, so a
 //! different checkpoint of the family refuses at load with the field named (the wrong-model hazard).
 
@@ -198,7 +198,7 @@ impl NaiveConfig {
 mod tests {
     use super::*;
 
-    const PACK: &str = "/mnt/models/NaiveAI/Naive-N0.5-Flash-exl3-3.5bpw-vllm";
+    const PACK: &str = "/path/to/models/NaiveAI/Naive-N0.5-Flash-exl3-3.5bpw-vllm";
 
     #[test]
     fn the_shipped_pack_config_parses_to_the_documented_geometry() {

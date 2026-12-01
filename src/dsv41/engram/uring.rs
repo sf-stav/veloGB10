@@ -150,18 +150,26 @@ impl Drop for Ring {
     }
 }
 
-/// 4096-aligned heap buffer for O_DIRECT.
+/// 4096-aligned (or 2 MiB THP-aligned for >= 2 MiB) heap buffer for O_DIRECT.
 pub struct AlignedBuf {
     ptr: *mut u8,
     pub len: usize,
+    align: usize,
 }
 unsafe impl Send for AlignedBuf {}
 impl AlignedBuf {
     pub fn new(len: usize) -> Self {
-        let layout = std::alloc::Layout::from_size_align(len, 4096).unwrap();
-        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        let align = if len >= (2 << 20) { 2 << 20 } else { 4096 };
+        let layout = std::alloc::Layout::from_size_align(len, align).unwrap();
+        let ptr = unsafe { std::alloc::alloc(layout) };
         assert!(!ptr.is_null());
-        AlignedBuf { ptr, len }
+        unsafe {
+            if len >= (2 << 20) {
+                libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_HUGEPAGE);
+            }
+            std::ptr::write_bytes(ptr, 0, len);
+        }
+        AlignedBuf { ptr, len, align }
     }
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
         self.ptr
@@ -172,7 +180,7 @@ impl AlignedBuf {
 }
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
-        unsafe { std::alloc::dealloc(self.ptr, std::alloc::Layout::from_size_align(self.len, 4096).unwrap()) }
+        unsafe { std::alloc::dealloc(self.ptr, std::alloc::Layout::from_size_align(self.len, self.align).unwrap()) }
     }
 }
 

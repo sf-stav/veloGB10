@@ -54,3 +54,15 @@
         assert!(fin < gate && gate < done);
         assert!(body[gate..done].contains("completions_usage_chunk(&cid, created, &model_name, prompt_len, ntok, cached,"));
     }
+
+    #[test]
+    fn echo_field_defaults_false_and_parses_true() {
+        let parse = |s: &str| serde_json::from_str::<CompletionRequest>(s).expect("valid request");
+        assert!(!parse(r#"{"prompt": "The capital of France is"}"#).echo);
+        assert!(!parse(r#"{"prompt": "The capital of France is", "echo": false}"#).echo);
+        assert!(parse(r#"{"prompt": "The capital of France is", "echo": true}"#).echo);
+        let src = src_text!("server");
+        let body = &src[src.find("async fn completions(").expect("the completions handler")..];
+        assert!(body.contains("echo_pending.take()"), "streamed /v1/completions must emit echoed prompt");
+        assert!(body.contains("format!(\"{p}{gen_text}\")"), "non-streamed /v1/completions must prepend echoed prompt");
+    }

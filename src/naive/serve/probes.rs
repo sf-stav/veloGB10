@@ -85,7 +85,7 @@ pub fn run_probe(model_dir: &str, ctx: crate::tp::TpContext, n_layers: usize, to
 /// Two shards on ONE GPU, two threads, the partials crossing a host channel: the sharded math
 /// without a link. The head thread compares against the whole-layer slice.
 pub fn run_loop_probe(model_dir: &str, n_layers: usize, tokens: usize, world: usize) -> Result<()> {
-    ensure!(world == 2 || world == 4, "--tp 2 or 4");
+    ensure!(matches!(world, 2 | 3 | 4 | 6 | 8), "--tp 2, 3, 4, 6, or 8");
     let pack = Arc::new(NaivePack::open(model_dir)?);
     let dev = CudaDevice::new(0).context("CudaDevice::new(0)")?;
     super::gpu::load_module(&dev)?;
@@ -267,7 +267,12 @@ fn run_probe_full(model_dir: &str, ctx: crate::tp::TpContext, mut stream: Option
         if eng.ver.is_some() {
             // speculative rounds (the head drafts; the node reads the exchange): greedy must match the plain path
             for r in 0..4 {
-                let drafts: Option<(Vec<u32>, usize)> = if rank == 0 { let (d, c) = eng.draft(t, pos)?; let k = eng.pick_width(&c); Some((d, k)) } else { None };
+                let drafts: Option<(Vec<u32>, usize)> = if rank == 0 {
+                    let (d, c) = eng.draft(t, pos)?; let k = eng.pick_width(&c); Some((d, k))
+                } else {
+                    if eng.sharded { let (d, c) = eng.draft(t, pos)?; let k = eng.pick_width(&c); eng.node_drafts = Some((d, k)); }
+                    None
+                };
                 let (committed, a, _) = eng.spec_round(drafts.as_ref().map(|(d, k)| (d.as_slice(), *k)), t, pos).with_context(|| format!("spec round {r}"))?;
                 println!("[naive-tp] rank {rank}: round {r}: drafts {:?} accepted {a} committed {:?}", drafts, committed);
                 out.extend_from_slice(&committed); pos += a + 1; t = *committed.last().unwrap();
@@ -523,7 +528,14 @@ pub fn run_spec_probe(model_dir: &str, draft_dir: &str, n_layers: usize, block: 
             // (drafts, verify width): `adapt` cycles the width 0..=n over oracle drafts (every verify step,
             // including the width-0 plain step, must give the plain continuation); `drafter` uses the
             // confidence head's width; the other modes verify the whole block.
-            let drafts: Option<(Vec<u32>, usize)> = if !head { None } else if mode == "drafter" || mode == "sampled" {
+            let drafts: Option<(Vec<u32>, usize)> = if !head {
+                if eng.sharded && (mode == "drafter" || mode == "sampled") {
+                    let (d, c) = eng.draft(t, pos)?;
+                    let k = eng.pick_width(&c);
+                    eng.node_drafts = Some((d, k));
+                }
+                None
+            } else if mode == "drafter" || mode == "sampled" {
                 let (d, c) = eng.draft(t, pos)?; let k = eng.pick_width(&c); Some((d, k))
             } else {
                 let mut d: Vec<u32> = refs[out.len()..out.len() + n].to_vec();

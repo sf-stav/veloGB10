@@ -61,13 +61,14 @@
         assert_eq!(copy_span_decide(false, true, 1, true), S::NotAsked);
         assert_eq!(copy_span_decide(false, false, 4, false), S::NotAsked, "not asked wins over everything");
         assert_eq!(copy_span_decide(true, true, 1, true), S::On);
-        // WIDEVERIFY1 TP leg: TP=2 and TP=4 are wired; any other world runs off, named before speculation
-        assert_eq!(copy_span_decide(true, true, 2, true), S::On);
-        assert_eq!(copy_span_decide(true, true, 4, true), S::On);
+        // Velo-Fabric TP leg: TP=2/3/4/6/8 are wired; any other world runs off, named before speculation
+        for w in [2usize, 3, 4, 6, 8] {
+            assert_eq!(copy_span_decide(true, true, w, true), S::On, "world {w}");
+        }
         assert_eq!(copy_span_decide(true, true, 2, false), S::OffNoSpec);
-        assert_eq!(copy_span_decide(true, true, 3, true), S::OffTp);
-        assert_eq!(copy_span_decide(true, true, 8, true), S::OffTp);
-        assert_eq!(copy_span_decide(true, true, 8, false), S::OffTp, "an unwired TP world is named first");
+        assert_eq!(copy_span_decide(true, true, 5, true), S::OffTp);
+        assert_eq!(copy_span_decide(true, true, 7, true), S::OffTp);
+        assert_eq!(copy_span_decide(true, true, 7, false), S::OffTp, "an unwired TP world is named first");
         assert_eq!(copy_span_decide(false, true, 2, true), S::NotAsked, "off by default at every world");
         assert_eq!(copy_span_decide(false, true, 4, true), S::NotAsked);
         assert_eq!(copy_span_decide(true, false, 1, true), S::OffFamily);
@@ -102,7 +103,7 @@
         // the served scratch rows: wide only when the arm is armed AND wide
         assert_eq!(copy_span_scratch_vrows(true, 1, true, 15), COPY_VROWS);
         assert_eq!(copy_span_scratch_vrows(true, 4, true, 64), COPY_VROWS);
-        for (asked, world, spec, w) in [(true, 1, true, 10), (false, 1, true, 15), (true, 8, true, 15), (true, 1, false, 15), (true, 2, true, 0)] {
+        for (asked, world, spec, w) in [(true, 1, true, 10), (false, 1, true, 15), (true, 5, true, 15), (true, 1, false, 15), (true, 2, true, 0)] {
             assert_eq!(copy_span_scratch_vrows(asked, world, spec, w), MTP_MAX_K + 1, "{asked} {world} {spec} {w}");
         }
     }
@@ -125,8 +126,8 @@
             let t = copy_span_boot_line(CopySpanState::On, 16, 10, world, true, 4).unwrap();
             assert!(t.starts_with("[exl3-serve] copy-span: ON") && t.contains(&format!("TP={world}")) && t.contains("pre-verify"), "{t}");
         }
-        let tp = copy_span_boot_line(CopySpanState::OffTp, 0, 0, 8, true, 0).unwrap();
-        assert!(tp.contains("asked (--copy-span on), runs OFF") && tp.contains("TP=8") && tp.contains("[2, 4]"), "{tp}");
+        let tp = copy_span_boot_line(CopySpanState::OffTp, 0, 0, 5, true, 0).unwrap();
+        assert!(tp.contains("asked (--copy-span on), runs OFF") && tp.contains("TP=5") && tp.contains("[2, 3, 4, 6, 8]"), "{tp}");
         assert!(copy_span_boot_line(CopySpanState::OffFamily, 0, 0, 1, true, 0).unwrap().contains("EXL3"));
         assert!(copy_span_boot_line(CopySpanState::OffNoSpec, 0, 0, 1, true, 0).unwrap().contains("--mtp off"));
         assert!(on.contains("yield gate ON"), "{on}");

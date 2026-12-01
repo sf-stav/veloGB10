@@ -184,6 +184,26 @@ impl TpComm {
         match &self.x { Xport::Solo => Ok(()), Xport::Rdma(x) => x.all_reduce_act(stream, base, n) }
     }
 
+    /// Phase 1d (Tier 2 #9): true when an FP32 sublayer reduction of `n` floats can fuse Collect + `hc_post_f32`.
+    pub fn can_fuse_hc_post(&self, n: usize) -> bool {
+        match &self.x { Xport::Solo => false, Xport::Rdma(x) => x.can_fuse_hc_post(n) }
+    }
+
+    /// Phase 1d (Tier 2 #9): stage-only K1 for a consumer-fused `collect_hc_post` sublayer.
+    pub fn stage_act_only(&self, stream: &CudaStream, base: u64, n: usize) -> Result<bool> {
+        super::metrics::collective(n * 4);
+        match &self.x { Xport::Solo => Ok(false), Xport::Rdma(x) => x.stage_act_only(stream, base, n) }
+    }
+
+    /// Phase 1d (Tier 2 #9): consumer-fused Collect + `d41_hc_post_f32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn collect_hc_post(&self, stream: &CudaStream, local: u64, resid: u64, post: u64, comb: u64, out: u64, dim: usize, rows: usize) -> Result<()> {
+        match &self.x {
+            Xport::Solo => anyhow::bail!("collect_hc_post called on solo TpComm"),
+            Xport::Rdma(x) => x.collect_hc_post(stream, local, resid, post, comb, out, dim, rows),
+        }
+    }
+
     /// True when sequence-parallel prefill collectives are supported on this rank's transport (`world` 2, 3, 4, 6, or 8).
     pub fn sp_ready(&self) -> bool {
         match &self.x { Xport::Solo => false, Xport::Rdma(x) => x.sp_ready() }
@@ -212,6 +232,19 @@ impl TpComm {
             Xport::Solo => Ok(()),
             Xport::Rdma(x) => {
                 let bytes = x.sp_reduce_scatter(stream, base, row_len, blocks)?;
+                super::metrics::collective(bytes);
+                Ok(())
+            }
+        }
+    }
+
+    /// Pipelined 1-RTT `Q8_64` (world >= 3, `row_len % 256 == 0`) / BF16-wire SP reduce-scatter
+    /// (3.76× smaller wire than FP32 on DSv4.1 `H=5120`; outputs are rounded to BF16 right after).
+    pub fn sp_reduce_scatter_bf16(&self, stream: &CudaStream, base: u64, row_len: usize, blocks: &[(usize, usize)]) -> Result<()> {
+        match &self.x {
+            Xport::Solo => Ok(()),
+            Xport::Rdma(x) => {
+                let bytes = x.sp_reduce_scatter_bf16(stream, base, row_len, blocks)?;
                 super::metrics::collective(bytes);
                 Ok(())
             }

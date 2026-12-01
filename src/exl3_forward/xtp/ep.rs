@@ -29,7 +29,16 @@ pub fn ep_deal_kind() -> String {
 
 pub fn ep_owner(e: usize, ne: usize, world: usize, kind: &str) -> usize {
     match kind {
-        "contig" => e / (ne / world).max(1),
+        "contig" => {
+            if ne % world == 0 {
+                e / (ne / world).max(1)
+            } else {
+                let base = ne / world;
+                let rem = ne % world;
+                let thresh = rem * (base + 1);
+                if e < thresh { e / (base + 1) } else { rem + (e - thresh) / base.max(1) }
+            }
+        }
         _ => e % world,
     }
 }
@@ -66,7 +75,15 @@ pub fn ep_layer_owners(ne: usize, world: usize, layer: usize) -> Result<Vec<usiz
 pub fn ep_layer_owners_kind(kind: &str, ne: usize, world: usize, layer: usize) -> Result<Vec<usize>> {
     if kind != "freq" { return Ok((0..ne).map(|e| ep_owner(e, ne, world, kind)).collect()); }
     if world == 4 { return ep_deal4::table()?.layer_owners(ne, world, layer); }
-    anyhow::ensure!(world == 2, "--ep-deal=freq: the committed table is a world-2 deal (world {world})");
+    if world != 2 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            crate::boot_report::notice(&format!(
+                "--ep-deal freq has committed tables for TP=2 and TP=4 only (world {world}): falling back to interleave"
+            ));
+        });
+        return Ok((0..ne).map(|e| ep_owner(e, ne, world, "interleave")).collect());
+    }
     let t = freq_deal()?;
     let r0 = t.get(layer).with_context(|| format!("--ep-deal=freq: the table has {} layers, no layer {layer} \
                                                    (a different model? regenerate it with scripts/ep_deal/)", t.len()))?;
@@ -130,7 +147,7 @@ impl EpShard {
                gu_len: usize, d_len: usize, suh_gu_len: usize, svh_gu_len: usize, suh_d_len: usize,
                svh_d_len: usize, gu_words: u64, d_words: u64, h: usize, mi: usize,
                split: bool) -> Result<Self> {
-        anyhow::ensure!(world >= 2 && rank < world && ne % world == 0,
+        anyhow::ensure!(world >= 2 && rank < world && ne >= world,
             "EP shard @{tag}: bad geometry ne={ne} rank={rank} world={world}");
         let kind = ep_deal_kind();
         let li: usize = tag.strip_prefix('L').and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
@@ -141,7 +158,8 @@ impl EpShard {
         }
         anyhow::ensure!(seen.iter().all(|&c| c == 1), "EP shard @{tag}: deal '{kind}' does not cover every expert exactly once");
         let n = local.len();
-        anyhow::ensure!(n == ne / world, "EP shard @{tag}: rank {rank} holds {n} experts, expected ne/W = {}", ne / world);
+        let expected = own.iter().filter(|&&o| o == rank).count();
+        anyhow::ensure!(n == expected, "EP shard @{tag}: rank {rank} holds {n} experts, expected {expected} (ne={ne}, world={world})");
         let want = [
             ("gate|up trellis words", gu_len, n * gu_words as usize),
             ("down trellis words", d_len, n * d_words as usize),
@@ -164,7 +182,7 @@ impl EpShard {
     /// size asserts become "the stack holds exactly the local experts".
     pub fn new_fx(dev: &Arc<CudaDevice>, ne: usize, rank: usize, world: usize, local: &[usize], tag: &str,
                   n_stacked: usize) -> Result<Self> {
-        anyhow::ensure!(world >= 2 && rank < world && ne % world == 0,
+        anyhow::ensure!(world >= 2 && rank < world && ne >= world,
             "EP shard @{tag}: bad geometry ne={ne} rank={rank} world={world}");
         let kind = ep_deal_kind();
         let li: usize = tag.strip_prefix('L').and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
@@ -175,8 +193,9 @@ impl EpShard {
         }
         anyhow::ensure!(seen.iter().all(|&c| c == 1), "EP shard @{tag}: deal '{kind}' does not cover every expert exactly once");
         let n = local.len();
-        anyhow::ensure!(n == ne / world && n_stacked == n,
-                        "EP shard @{tag}: rank {rank} holds {n} experts ({n_stacked} stacked), expected ne/W = {}", ne / world);
+        let expected = own.iter().filter(|&&o| o == rank).count();
+        anyhow::ensure!(n == expected && n_stacked == n,
+                        "EP shard @{tag}: rank {rank} holds {n} experts ({n_stacked} stacked), expected {expected} (ne={ne}, world={world})");
         let mut lut = vec![-1i32; ne];
         for (li, &e) in local.iter().enumerate() { lut[e] = li as i32; }
         Ok(EpShard { lut: dev.htod_sync_copy(&lut)?, rank, world, n_local: n, shared_split: false })
@@ -202,38 +221,55 @@ pub(in crate::exl3_forward) fn kv_span(nkv: usize, r: usize, w: usize) -> Result
     Ok((r / (w / nkv), 1))
 }
 
-/// The TRUNK's per-rank geometry at world `w`: attention query heads / KV heads and GDN key /
-/// value heads divided by W (every other field unchanged; KV heads replicate in groups when
-/// `w > num_kv_heads`, see `kv_span`). The per-rank model IS a model with fewer heads as far as
-/// every mixer kernel is concerned (GQA ratio 12 : 1 at W <= 2, 6 : 1 at W=4; GDN k : v = 1 : 3
-/// is preserved), so kernels take the local counts unchanged. The MTP head stays replicated and
-/// keeps the global `cfg` (T1 contract). Refuses a geometry that does not divide (boot fails).
-pub(in crate::exl3_forward) fn trunk_cfg(cfg: &crate::qwen::Config, w: usize) -> Result<crate::qwen::Config> {
-    anyhow::ensure!(w >= 1, "trunk_cfg: world 0");
-    let checks = [("num_heads", cfg.num_heads),
-                  ("lin_num_k_heads", cfg.lin_num_k_heads), ("lin_num_v_heads", cfg.lin_num_v_heads)];
-    for (what, v) in checks {
-        anyhow::ensure!(v % w == 0 && v / w >= 1,
-            "TP-B: {what} = {v} does not divide by world {w} — head-sharding needs whole heads per rank");
-    }
-    let (_, kv_local) = kv_span(cfg.num_kv_heads, 0, w)?;
-    anyhow::ensure!((cfg.num_heads / w) % kv_local == 0 && (cfg.lin_num_v_heads / w) % (cfg.lin_num_k_heads / w) == 0,
-        "TP-B: per-rank GQA / GDN k:v grouping broken at world {w}");
+/// GDN key-head span of rank `r` at world `w` as `(first_k_head, k_head_count)`.
+/// When `nk % w == 0` this is the equal split `(r * nk/w, nk/w)`; when `nk >= w` and `nk % w != 0`
+/// (e.g. `nk = 16` at TP=3 -> `[6, 5, 5]` or TP=6 -> `[3, 3, 3, 3, 2, 2]`), every rank gets whole
+/// key-head groups (and `k_cnt * (nv / nk)` value heads, all 128-aligned since `kd = vd = 128`).
+pub(in crate::exl3_forward) fn gdn_k_span(nk: usize, r: usize, w: usize) -> Result<(usize, usize)> {
+    anyhow::ensure!(w >= 1 && r < w && nk >= w, "TP-B: lin_num_k_heads = {nk} cannot split across world {w}");
+    let base = nk / w;
+    let rem = nk % w;
+    let first = r * base + r.min(rem);
+    let cnt = base + usize::from(r < rem);
+    Ok((first, cnt))
+}
+
+/// The TRUNK's per-rank geometry at rank `r` of world `w`: attention query / KV heads and GDN key /
+/// value heads partitioned across ranks (KV heads replicate in groups when `w > num_kv_heads`, see `kv_span`;
+/// GDN key heads partition via `gdn_k_span` so TP=3 and TP=6 unlock on 16K/48V models).
+pub(in crate::exl3_forward) fn trunk_cfg_rank(cfg: &crate::qwen::Config, r: usize, w: usize) -> Result<crate::qwen::Config> {
+    anyhow::ensure!(w >= 1 && r < w, "trunk_cfg_rank: bad rank {r} world {w}");
+    anyhow::ensure!(cfg.num_heads % w == 0 && cfg.num_heads / w >= 1,
+        "TP-B: num_heads = {} does not divide by world {w} — head-sharding needs whole heads per rank", cfg.num_heads);
+    let (_, kv_local) = kv_span(cfg.num_kv_heads, r, w)?;
+    anyhow::ensure!((cfg.num_heads / w) % kv_local == 0,
+        "TP-B: per-rank GQA grouping broken at world {w}");
     // every query head a rank owns must read a KV head that rank holds (GQA: head q -> KV q / (nh/nkv))
     let group = cfg.num_heads / cfg.num_kv_heads.max(1);
-    for r in 0..w {
-        let (kv0, kvn) = kv_span(cfg.num_kv_heads, r, w)?;
-        let (q0, q1) = (r * (cfg.num_heads / w), (r + 1) * (cfg.num_heads / w));
+    for rr in 0..w {
+        let (kv0, kvn) = kv_span(cfg.num_kv_heads, rr, w)?;
+        let (q0, q1) = (rr * (cfg.num_heads / w), (rr + 1) * (cfg.num_heads / w));
         anyhow::ensure!(group >= 1 && q0 / group >= kv0 && (q1 - 1) / group < kv0 + kvn,
-            "TP-B: world {w} rank {r}: query heads [{q0}, {q1}) read KV heads [{}, {}], rank holds [{kv0}, {})",
+            "TP-B: world {w} rank {rr}: query heads [{q0}, {q1}) read KV heads [{}, {}], rank holds [{kv0}, {})",
             q0 / group, (q1 - 1) / group, kv0 + kvn);
     }
     let mut t = cfg.clone();
     t.num_heads /= w;
     t.num_kv_heads = kv_local;
-    t.lin_num_k_heads /= w;
-    t.lin_num_v_heads /= w;
+    if cfg.lin_num_k_heads > 0 {
+        anyhow::ensure!(cfg.lin_num_v_heads % cfg.lin_num_k_heads == 0,
+            "TP-B: lin_num_v_heads = {} not a multiple of lin_num_k_heads = {}", cfg.lin_num_v_heads, cfg.lin_num_k_heads);
+        let (_, k_local) = gdn_k_span(cfg.lin_num_k_heads, r, w)?;
+        let v_per_k = cfg.lin_num_v_heads / cfg.lin_num_k_heads;
+        t.lin_num_k_heads = k_local;
+        t.lin_num_v_heads = k_local * v_per_k;
+    }
     Ok(t)
+}
+
+/// Rank-0 convenience wrapper over `trunk_cfg_rank` (kept for existing geometry tests).
+pub(in crate::exl3_forward) fn trunk_cfg(cfg: &crate::qwen::Config, w: usize) -> Result<crate::qwen::Config> {
+    trunk_cfg_rank(cfg, 0, w)
 }
 
 /// Element ranges -> 16-block ranges, refusing any end that is not on a 128 boundary (a cut
@@ -254,23 +290,26 @@ pub(in crate::exl3_forward) struct TrunkSplit {
 
 impl TrunkSplit {
     /// GDN in_proj_qkv columns = conv channels: [q nk*kd | k nk*kd | v nv*vd], contiguous k<->v
-    /// head groups -> this rank's 1/W of each section (a load-time re-tile).
+    /// head groups -> this rank's key/value head span (`gdn_k_span`, supports both equal and uneven splits like TP=6).
     pub fn gdn_qkv(&self, cfg: &crate::qwen::Config) -> Vec<(usize, usize)> {
-        let (r, w) = (self.rank, self.world);
         let (nk, kd, nv, vd) = (cfg.lin_num_k_heads, cfg.lin_k_dim, cfg.lin_num_v_heads, cfg.lin_v_dim);
-        let (qs, vs) = (nk * kd / w, nv * vd / w);
-        vec![(r * qs, (r + 1) * qs), (nk * kd + r * qs, nk * kd + (r + 1) * qs),
-             (2 * nk * kd + r * vs, 2 * nk * kd + (r + 1) * vs)]
+        let (k0, kcnt) = gdn_k_span(nk, self.rank, self.world).expect("gdn_qkv: gdn_k_span");
+        let v_per_k = nv / nk;
+        let (v0, vcnt) = (k0 * v_per_k, kcnt * v_per_k);
+        let (q0, q1) = (k0 * kd, (k0 + kcnt) * kd);
+        let (vo0, vo1) = (v0 * vd, (v0 + vcnt) * vd);
+        vec![(q0, q1), (nk * kd + q0, nk * kd + q1), (2 * nk * kd + vo0, 2 * nk * kd + vo1)]
     }
     /// GDN value-head range (in_proj_z cols, out_proj rows) in elements.
     pub fn gdn_v(&self, cfg: &crate::qwen::Config) -> (usize, usize) {
-        let vs = cfg.lin_num_v_heads * cfg.lin_v_dim / self.world;
-        (self.rank * vs, (self.rank + 1) * vs)
+        let (h0, h1) = self.gdn_heads(cfg);
+        (h0 * cfg.lin_v_dim, h1 * cfg.lin_v_dim)
     }
     /// GDN value HEADS of this rank (a/b rows, A_log, dt_bias).
     pub fn gdn_heads(&self, cfg: &crate::qwen::Config) -> (usize, usize) {
-        let n = cfg.lin_num_v_heads / self.world;
-        (self.rank * n, (self.rank + 1) * n)
+        let (k0, kcnt) = gdn_k_span(cfg.lin_num_k_heads, self.rank, self.world).expect("gdn_heads: gdn_k_span");
+        let v_per_k = cfg.lin_num_v_heads / cfg.lin_num_k_heads;
+        (k0 * v_per_k, (k0 + kcnt) * v_per_k)
     }
     /// attention q_proj columns ([q | gate] per head, heads contiguous).
     pub fn attn_q(&self, cfg: &crate::qwen::Config) -> (usize, usize) {

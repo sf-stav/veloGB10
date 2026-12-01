@@ -288,6 +288,8 @@ pub(super) fn tp_serve(model_dir: &str, ctx: anyhow::Result<gb10_inference::tp::
         TpBranch::Naive => anyhow::bail!("the Naive-N0.5 program runs through naive::serve, never tp_serve"),
         TpBranch::Dsv41 => anyhow::bail!("the DeepSeek-V4.1 programs run through dsv41::tp, never tp_serve"),
         TpBranch::Inkling2 => anyhow::bail!("the Inkling-2 TP program runs through inkling2::tp, never tp_serve"),
+        TpBranch::Gemma4 => anyhow::bail!("the Gemma 4 TP program runs through gemma4::tp, never tp_serve"),
+        TpBranch::Ling32 => anyhow::bail!("the Ling-3.2 TP program runs through ling32::tp, never tp_serve"),
     }
     let t0 = std::time::Instant::now();
     // E29-B2: the capture sink accumulates MTP-calibration steps at load (batch==1 too) — reset

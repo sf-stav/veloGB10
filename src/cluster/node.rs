@@ -70,6 +70,9 @@ fn recv_blob(r: &mut impl Read, hash: &str, size: u64) -> Result<PathBuf> {
         left -= want as u64;
     }
     f.flush()?;
+    if size >= (4 << 20) {
+        flush_and_evict_file_cache(&f);
+    }
     let got = hasher.finalize_hex();
     if got != hash {
         let _ = std::fs::remove_file(&tmp);
@@ -189,6 +192,7 @@ pub(super) fn node_handle(mut s: TcpStream) -> Result<(PathBuf, Option<PathBuf>,
     drop(bulk);
     prog.finish();
     let dir = assemble_model_dir(&model_id, &artifacts)?;
+    evict_dir_page_cache(&dir);
     send_msg(&mut s, &Msg::Ready { model_dir: dir.to_string_lossy().to_string() })?;
     let cfg = match recv_msg(&mut s)? {
         Msg::Config(c) => c,

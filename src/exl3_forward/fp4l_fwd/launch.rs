@@ -19,9 +19,12 @@ pub(crate) fn hc_fuse_b32(l: &Launcher, dd: u64, uu: u64, hn: u64, down: &CudaSl
 }
 /// fp32 scratch per mixer rank of xf_hc_fuse_b32: KS = 32 slabs x 16 rows of partials, then 16 rows of s.
 pub(crate) const HCF_WS_PER_LR: usize = 33 * 16;
-/// The CTA count of xf_hc_fuse_b32: 80 (one item per warp in both phases at rw 10240 / lr 320) within the margined
-/// co-residency `cap` (0 = the kernel is not co-resident enough: the caller runs the unfused GEMMs).
-pub(crate) fn hc_fuse_grid(cap: u32) -> u32 { if cap < 16 { 0 } else { cap.min(80) } }
+/// The CTA count of xf_hc_fuse_b32: 96 (exact 2 CTAs/SM on 48-SM GB10 when 3 CTAs/SM = 144 co-residency
+/// leaves 1/3 margin, strided across CTAs so every SM gets 13-14 of the 640 warps instead of a 32-vs-16 SM
+/// 2:1 imbalance at 80), falling back to cap.min(80) on lower co-residency (0 = run unfused GEMMs).
+pub(crate) fn hc_fuse_grid(cap: u32) -> u32 {
+    if cap < 16 { 0 } else if cap >= 96 { 96 } else { cap.min(80) }
+}
 
 /// The FP4L router's softmax / top-k / renorm (xf_router_topk: xq_router_topk's math, a faster exact selection) over
 /// `b` rows of fp32 logits at `logits` -> ids / wts (device pointers).
@@ -188,7 +191,7 @@ pub(crate) fn fx_ks(k: usize, n: usize) -> u32 {
 }
 
 pub(super) fn check_dense_shape(k: usize, n: usize, what: &str) -> Result<()> {
-    anyhow::ensure!(k % 128 == 0 && n % 2 == 0 && k > 0 && n > 0,
-                    "FP4L {what}: K {k} must be a multiple of 128 and N {n} even (the xf_mx8 / xf_f16w contract)");
+    anyhow::ensure!(k % 128 == 0 && k > 0 && n > 0,
+                    "FP4L {what}: K {k} must be a multiple of 128 and N {n} > 0 (the xf_mx8 / xf_f16w contract)");
     Ok(())
 }

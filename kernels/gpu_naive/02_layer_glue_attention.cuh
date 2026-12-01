@@ -21,18 +21,92 @@ extern "C" __global__ void nv_embed(float* __restrict__ out, const unsigned shor
 
 // ---- LlamaRMSNorm: h f16 [M][H] = x * rsqrt(mean(x^2) + eps) * w  (w f16 [H], the pack's bf16
 // norms are converted to f16 at load). grid (M), block 1024, H % 1024 == 0 not required.
+// Register-cached for H <= 4096 (single read of x) + warp-shuffle last 5 reduction stages (0-ULP identical).
 extern "C" __global__ void nv_rmsnorm(__half* __restrict__ h, const float* __restrict__ x,
                                       const __half* __restrict__ w, int H, float eps) {
     NV_PDL_ENTRY();
     __shared__ float red[1024];
     const int m = blockIdx.x, tid = threadIdx.x;
     const float* xr = x + (long long)m * H;
+    __half* hr = h + (long long)m * H;
     float ss = 0.f;
-    for (int i = tid; i < H; i += blockDim.x) { const float v = xr[i]; ss += v * v; }
-    red[tid] = ss; __syncthreads();
-    for (int s = blockDim.x >> 1; s > 0; s >>= 1) { if (tid < s) red[tid] += red[tid + s]; __syncthreads(); }
-    const float inv = rsqrtf(red[0] / (float)H + eps);
-    for (int i = tid; i < H; i += blockDim.x) h[(long long)m * H + i] = nv_f2h(xr[i] * inv * nv_h2f(w[i]));
+    if (H <= 4096 && blockDim.x == 1024) {
+        float xv[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + k * 1024;
+            const float v = (i < H) ? xr[i] : 0.f;
+            xv[k] = v;
+            ss += v * v;
+        }
+        red[tid] = ss; __syncthreads();
+        for (int s = 512; s >= 32; s >>= 1) { if (tid < s) red[tid] += red[tid + s]; __syncthreads(); }
+        if (tid < 32) {
+            float v = red[tid];
+            #pragma unroll
+            for (int s = 16; s > 0; s >>= 1) v += __shfl_down_sync(0xffffffffu, v, s);
+            if (tid == 0) red[0] = v;
+        }
+        __syncthreads();
+        const float inv = rsqrtf(red[0] / (float)H + eps);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + k * 1024;
+            if (i < H) hr[i] = nv_f2h(xv[k] * inv * nv_h2f(w[i]));
+        }
+    } else {
+        for (int i = tid; i < H; i += blockDim.x) { const float v = xr[i]; ss += v * v; }
+        red[tid] = ss; __syncthreads();
+        for (int s = blockDim.x >> 1; s > 0; s >>= 1) { if (tid < s) red[tid] += red[tid + s]; __syncthreads(); }
+        const float inv = rsqrtf(red[0] / (float)H + eps);
+        for (int i = tid; i < H; i += blockDim.x) hr[i] = nv_f2h(xr[i] * inv * nv_h2f(w[i]));
+    }
+}
+
+// ---- Fused residual add + RMSNorm: x[m][i] += part[m][i]; h[m][i] = rmsnorm(x[m], w, eps).
+// Bitwise identical to nv_add_f32 + nv_rmsnorm; eliminates 88 launches + residual DRAM roundtrips per step.
+extern "C" __global__ void nv_add_rmsnorm(__half* __restrict__ h, float* __restrict__ x,
+                                          const float* __restrict__ part, const __half* __restrict__ w,
+                                          int H, float eps) {
+    NV_PDL_ENTRY();
+    __shared__ float red[1024];
+    const int m = blockIdx.x, tid = threadIdx.x;
+    float* xr = x + (long long)m * H;
+    const float* pr = part + (long long)m * H;
+    __half* hr = h + (long long)m * H;
+    float ss = 0.f;
+    if (H <= 4096 && blockDim.x == 1024) {
+        float xv[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + k * 1024;
+            float v = 0.f;
+            if (i < H) { v = xr[i] + pr[i]; xr[i] = v; }
+            xv[k] = v;
+            ss += v * v;
+        }
+        red[tid] = ss; __syncthreads();
+        for (int s = 512; s >= 32; s >>= 1) { if (tid < s) red[tid] += red[tid + s]; __syncthreads(); }
+        if (tid < 32) {
+            float v = red[tid];
+            #pragma unroll
+            for (int s = 16; s > 0; s >>= 1) v += __shfl_down_sync(0xffffffffu, v, s);
+            if (tid == 0) red[0] = v;
+        }
+        __syncthreads();
+        const float inv = rsqrtf(red[0] / (float)H + eps);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + k * 1024;
+            if (i < H) hr[i] = nv_f2h(xv[k] * inv * nv_h2f(w[i]));
+        }
+    } else {
+        for (int i = tid; i < H; i += blockDim.x) { const float v = xr[i] + pr[i]; xr[i] = v; ss += v * v; }
+        red[tid] = ss; __syncthreads();
+        for (int s = blockDim.x >> 1; s > 0; s >>= 1) { if (tid < s) red[tid] += red[tid + s]; __syncthreads(); }
+        const float inv = rsqrtf(red[0] / (float)H + eps);
+        for (int i = tid; i < H; i += blockDim.x) hr[i] = nv_f2h(xr[i] * inv * nv_h2f(w[i]));
+    }
 }
 
 // ---- residual add: x f32 [n] += y f16 [n]
@@ -42,6 +116,34 @@ extern "C" __global__ void nv_add_f16(float* __restrict__ x, const __half* __res
     if (i < n) x[i] += nv_h2f(y[i]);
 }
 
+// ---- Precomputed IEEE-754 f64 RoPE inv_freq tables for Naive-N0.5-Flash (rd=64, theta=1e4 / 1e7):
+// exact bit-for-bit values of pow((double)theta, -(2.0 * lane) / 64.0), eliminating ~3,500 FP64 pow() calls/step.
+__device__ __constant__ double NV_ROPE_INV_1E4_64[32] = {
+    1.00000000000000000e+00, 7.49894209332455874e-01, 5.62341325190349073e-01, 4.21696503428582226e-01,
+    3.16227766016837941e-01, 2.37137370566165517e-01, 1.77827941003892293e-01, 1.33352143216332403e-01,
+    1.00000000000000006e-01, 7.49894209332455791e-02, 5.62341325190349114e-02, 4.21696503428582239e-02,
+    3.16227766016837913e-02, 2.37137370566165538e-02, 1.77827941003892293e-02, 1.33352143216332406e-02,
+    1.00000000000000002e-02, 7.49894209332455791e-03, 5.62341325190349097e-03, 4.21696503428582292e-03,
+    3.16227766016837939e-03, 2.37137370566165538e-03, 1.77827941003892275e-03, 1.33352143216332406e-03,
+    1.00000000000000002e-03, 7.49894209332455856e-04, 5.62341325190349097e-04, 4.21696503428582237e-04,
+    3.16227766016837939e-04, 2.37137370566165538e-04, 1.77827941003892270e-04, 1.33352143216332395e-04,
+};
+__device__ __constant__ double NV_ROPE_INV_1E7_64[32] = {
+    1.00000000000000000e+00, 6.04296390238132863e-01, 3.65174127254837722e-01, 2.20673406908458991e-01,
+    1.33352143216332403e-01, 8.05842187761481865e-02, 4.86967525165863113e-02, 2.94272717620928173e-02,
+    1.77827941003892293e-02, 1.07460782832131743e-02, 6.49381631576211298e-03, 3.92418975848453627e-03,
+    2.37137370566165538e-03, 1.43301257023696268e-03, 8.65964323360065387e-04, 5.23299114681494734e-04,
+    3.16227766016837939e-04, 1.91095297497044048e-04, 1.15478198468945822e-04, 6.97830584859866353e-05,
+    4.21696503428582224e-05, 2.54829674797934641e-05, 1.53992652605949185e-05, 9.30572040929699043e-06,
+    5.62341325190349121e-06, 3.39820832894255927e-06, 2.05352502645714607e-06, 1.24093776075171953e-06,
+    7.49894209332455848e-07, 4.53158363760081793e-07, 2.73841963426436139e-07, 1.65481709994318135e-07,
+};
+__device__ __forceinline__ double nv_rope_inv(float theta, int rd, int idx) {
+    if (rd == 64 && theta == 10000.0f) return NV_ROPE_INV_1E4_64[idx];
+    if (rd == 64 && theta == 10000000.0f) return NV_ROPE_INV_1E7_64[idx];
+    return pow((double)theta, -(2.0 * idx) / (double)rd);
+}
+
 // ---- GPT-NeoX partial rotary on the first `rd` dims of each head (rotate_half), in place on f16
 // rows. One warp per (row, head); lane owns dims lane and lane+rd/2 (rd = 64 -> lanes 0..31).
 // cos/sin from double-precision sincos of pos * theta^(-2i/rd) (the f32 reference formula loses
@@ -49,7 +151,7 @@ extern "C" __global__ void nv_add_f16(float* __restrict__ x, const __half* __res
 __device__ __forceinline__ void nv_rope_head(__half* v, int pos, float theta, int rd, int lane) {
     const int half = rd >> 1;
     if (lane >= half) return;
-    const double inv = pow((double)theta, -(2.0 * lane) / (double)rd);
+    const double inv = nv_rope_inv(theta, rd, lane);
     double sn, cs;
     sincos((double)pos * inv, &sn, &cs);
     const float c = (float)cs, s = (float)sn;
@@ -107,6 +209,35 @@ extern "C" __global__ void nv_rope_kv(__half* __restrict__ q, __half* __restrict
     __half* kd = kc + (long long)slot_ids[m] * ((long long)kv * S * hd) + ((long long)g * S + slot) * hd;
     __half* vdst = vc + (long long)slot_ids[m] * ((long long)kv * S * vd) + ((long long)g * S + slot) * vd;
     const __half* vr = v + ((long long)m * kv + g) * hd;
+    for (int d = lane; d < hd; d += 32) kd[d] = kr[d];
+    for (int d = lane; d < vd; d += 32) vdst[d] = vr[d];
+}
+
+// ---- Wave 1C: strided rope(q) + rope(k) + K/V cache write reading padded K/V directly (eliminates 96x nv_cols_copy).
+// k/v pointers are pre-offset by l.k_off / l.v_off halves; kv_strides = k_stride | (v_stride << 16).
+// hd_vd_rd_ring = hd | (vd << 8) | (rd << 16) | (ring << 24). Bit-identical to nv_cols_copy + nv_rope_kv.
+extern "C" __global__ void nv_rope_kv_strided(__half* __restrict__ q, __half* __restrict__ k, const __half* __restrict__ v,
+                                              __half* __restrict__ kc, __half* __restrict__ vc, const int* __restrict__ pos,
+                                              const int* __restrict__ slot_ids,
+                                              int nhkv, int hd_vd_rd_ring, int kv_strides, float theta, int S) {
+    NV_PDL_ENTRY();
+    const int nh = nhkv & 0xFFFF, kv = nhkv >> 16;
+    const int hd = hd_vd_rd_ring & 0xFF, vd = (hd_vd_rd_ring >> 8) & 0xFF;
+    const int rd = (hd_vd_rd_ring >> 16) & 0xFF, ring = (hd_vd_rd_ring >> 24) & 1;
+    const int k_stride = kv_strides & 0xFFFF, v_stride = (int)((unsigned)kv_strides >> 16);
+    const int per = nh + kv;
+    const int m = blockIdx.x / per, h = blockIdx.x % per;
+    const int lane = threadIdx.x & 31;
+    const int p = pos[m];
+    if (h < nh) { nv_rope_head(q + ((long long)m * nh + h) * hd, p, theta, rd, lane); return; }
+    const int g = h - nh;
+    __half* kr = k + (long long)m * k_stride + (long long)g * hd;
+    nv_rope_head(kr, p, theta, rd, lane);
+    __syncwarp();
+    const int slot = ring ? (p & (S - 1)) : p;
+    __half* kd = kc + (long long)slot_ids[m] * ((long long)kv * S * hd) + ((long long)g * S + slot) * hd;
+    __half* vdst = vc + (long long)slot_ids[m] * ((long long)kv * S * vd) + ((long long)g * S + slot) * vd;
+    const __half* vr = v + (long long)m * v_stride + (long long)g * hd;
     for (int d = lane; d < hd; d += 32) kd[d] = kr[d];
     for (int d = lane; d < vd; d += 32) vdst[d] = vr[d];
 }
@@ -308,7 +439,7 @@ extern "C" __global__ void nv_idx_q(float* __restrict__ iq, const __half* __rest
     v[d] = x; __syncthreads();
     if (d < rd) {
         const int i = d < half ? d : d - half;
-        const double inv = pow((double)theta, -(2.0 * i) / (double)rd);
+        const double inv = nv_rope_inv(theta, rd, i);
         double sn, cs; sincos((double)pos[m] * inv, &sn, &cs);
         const float c = (float)cs, s = (float)sn;
         x = d < half ? (v[d] * c - v[d + half] * s) : (v[d] * c + v[d - half] * s);
@@ -347,7 +478,7 @@ extern "C" __global__ void nv_idx_k(unsigned char* __restrict__ kq, float* __res
     const int half = rd >> 1;
     if (d < rd) {
         const int i = d < half ? d : d - half;
-        const double invf = pow((double)theta, -(2.0 * i) / (double)rd);
+        const double invf = nv_rope_inv(theta, rd, i);
         double sn, cs; sincos((double)pos[m] * invf, &sn, &cs);
         const float c = (float)cs, s = (float)sn;
         x = d < half ? (v[d] * c - v[d + half] * s) : (v[d] * c + v[d - half] * s);
@@ -772,20 +903,169 @@ extern "C" __global__ void nv_attn_combine(__half* __restrict__ out, const float
 }
 
 // ---- router GEMV in f32: logits [M][E] = h f16 [M][H] . W f16 [E][H]^T (the pack stores the gate as
-// F16; the reference computes in f32). grid (ceil(E/4), M), block 128 = 4 warps = 4 experts.
+// F16; the reference computes in f32). block 128 = 4 warps = 4 experts.
+// Vectorized uint4 (8 halves = 16 B) weight loads; when launched with gridDim.y == 1 and M <= 16 (decode/verify),
+// each warp reads expert e's weight row ONCE and accumulates all M rows in registers (7x less router weight
+// traffic at spec-block 7, 8x fewer load instructions, batch-invariant per row).
 extern "C" __global__ void nv_router_logits(float* __restrict__ logits, const __half* __restrict__ h,
                                             const __half* __restrict__ w, int M, int E, int H) {
     NV_PDL_ENTRY();
-    const int m = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int e = blockIdx.x * 4 + warp;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int warps_per_cta = (int)(blockDim.x >> 5);
+    const int e = (int)blockIdx.x * warps_per_cta + warp;
     if (e >= E) return;
-    const __half* hr = h + (long long)m * H;
     const __half* wr = w + (long long)e * H;
+    if ((H & 7) == 0) {
+        if (gridDim.y == 1 && M <= 16) {
+            unsigned long long l2_ef_pol;
+            asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(l2_ef_pol));
+            auto ldw4 = [&](const uint4* p) __attribute__((always_inline)) -> uint4 {
+                uint4 v;
+                asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                             : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(l2_ef_pol));
+                return v;
+            };
+            float acc[16];
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) acc[r] = 0.f;
+            const int i0 = lane * 8;
+            uint4 wcur = (i0 < H) ? ldw4((const uint4*)(wr + i0)) : make_uint4(0u, 0u, 0u, 0u);
+            for (int i = i0; i < H; i += 256) {
+                const uint4 wnxt = (i + 256 < H) ? ldw4((const uint4*)(wr + i + 256)) : make_uint4(0u, 0u, 0u, 0u);
+                const __half2* wh = (const __half2*)&wcur;
+                float wf[8];
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const float2 f = __half22float2(wh[q]);
+                    wf[2 * q] = f.x;
+                    wf[2 * q + 1] = f.y;
+                }
+                for (int r = 0; r < M; ++r) {
+                    const uint4 hv = __ldg((const uint4*)(h + (long long)r * H + i));
+                    const __half2* hh = (const __half2*)&hv;
+                    float s = acc[r];
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const float2 f = __half22float2(hh[q]);
+                        s += f.x * wf[2 * q] + f.y * wf[2 * q + 1];
+                    }
+                    acc[r] = s;
+                }
+                wcur = wnxt;
+            }
+            for (int r = 0; r < M; ++r) {
+                float s = acc[r];
+                #pragma unroll
+                for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+                if (lane == 0) logits[(long long)r * E + e] = s;
+            }
+            return;
+        }
+        const int m = blockIdx.y;
+        const __half* hr = h + (long long)m * H;
+        float acc = 0.f;
+        for (int i = lane * 8; i < H; i += 256) {
+            const uint4 wv = __ldg((const uint4*)(wr + i));
+            const uint4 hv = __ldg((const uint4*)(hr + i));
+            const __half2* wh = (const __half2*)&wv;
+            const __half2* hh = (const __half2*)&hv;
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float2 fw = __half22float2(wh[q]);
+                const float2 fh = __half22float2(hh[q]);
+                acc += fh.x * fw.x + fh.y * fw.y;
+            }
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+        if (lane == 0) logits[(long long)m * E + e] = acc;
+        return;
+    }
+    const int m = blockIdx.y;
+    const __half* hr = h + (long long)m * H;
     float acc = 0.f;
     for (int i = lane; i < H; i += 32) acc += nv_h2f(hr[i]) * nv_h2f(wr[i]);
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
     if (lane == 0) logits[(long long)m * E + e] = acc;
+}
+
+// Wave 6: Tensor-Core FP16 HMMA prefill router GEMM: logits f32 [M][E] = h f16 [M][H] * w f16 [E][H]^T.
+// Tile BM=32 x BN=64 x BK=32, 256 threads (2x4 warps), 7.5 KB SMEM, FP32 MMA accumulation.
+// grid = (ceil(E/64), ceil(M/32), 1), block = 256. Requires H % 32 == 0.
+extern "C" __global__ void __launch_bounds__(256, 4)
+nv_router_logits_wide(float* __restrict__ logits, const __half* __restrict__ h,
+                      const __half* __restrict__ w, int M, int E, int H) {
+    NV_PDL_ENTRY();
+    __shared__ __half sA[32][40];
+    __shared__ __half sB[64][40];
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int wm = warp >> 2, wn = warp & 3;
+    const int gid = lane >> 2, tig = lane & 3;
+    const int e0 = (int)blockIdx.x * 64;
+    const int m0 = (int)blockIdx.y * 32;
+
+    float acc[2][4];
+    #pragma unroll
+    for (int ni = 0; ni < 2; ++ni)
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) acc[ni][r] = 0.0f;
+
+    const int ar = tid >> 2, ac = (tid & 3) * 8;
+    const int br = tid >> 2, bc = (tid & 3) * 8;
+    const int gr = m0 + ar;
+    const int ge = e0 + br;
+
+    for (int k0 = 0; k0 < H; k0 += 32) {
+        if (tid < 128) {
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (gr < M) v = __ldg((const uint4*)(h + (size_t)gr * H + k0 + ac));
+            *(uint4*)&sA[ar][ac] = v;
+        }
+        {
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (ge < E) v = __ldg((const uint4*)(w + (size_t)ge * H + k0 + bc));
+            *(uint4*)&sB[br][bc] = v;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int ko = ks * 16;
+            const int ra = wm * 16 + gid;
+            const uint32_t a0 = *(const uint32_t*)&sA[ra][ko + 2 * tig];
+            const uint32_t a1 = *(const uint32_t*)&sA[ra + 8][ko + 2 * tig];
+            const uint32_t a2 = *(const uint32_t*)&sA[ra][ko + 2 * tig + 8];
+            const uint32_t a3 = *(const uint32_t*)&sA[ra + 8][ko + 2 * tig + 8];
+            #pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                const int cb = wn * 16 + ni * 8 + gid;
+                const uint32_t b0 = *(const uint32_t*)&sB[cb][ko + 2 * tig];
+                const uint32_t b1 = *(const uint32_t*)&sB[cb][ko + 2 * tig + 8];
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(acc[ni][0]), "+f"(acc[ni][1]), "+f"(acc[ni][2]), "+f"(acc[ni][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            }
+        }
+        __syncthreads();
+    }
+
+    const int r0 = m0 + wm * 16 + gid;
+    const int r1 = r0 + 8;
+    #pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {
+        const int c0 = e0 + wn * 16 + ni * 8 + 2 * tig;
+        if (r0 < M) {
+            if (c0 < E) logits[(size_t)r0 * E + c0] = acc[ni][0];
+            if (c0 + 1 < E) logits[(size_t)r0 * E + c0 + 1] = acc[ni][1];
+        }
+        if (r1 < M) {
+            if (c0 < E) logits[(size_t)r1 * E + c0] = acc[ni][2];
+            if (c0 + 1 < E) logits[(size_t)r1 * E + c0 + 1] = acc[ni][3];
+        }
+    }
 }
 
 // ---- sigmoid + noaux_tc selection (moe_router_topk_sigmoid_f32_b, row-major ids/wts [M][K]):
@@ -865,6 +1145,124 @@ extern "C" __global__ void nv_moe_route(const int* __restrict__ ids, int mke,
     }
 }
 
+// ---- Wave 3C: Register-resident fused router top-k + device-side slot routing + per-expert live-row bitmask.
+// Requires M <= 16, K <= 16, E == 256. grid = (1, 1, 1), block = (256) for M <= 8 or (512) for M <= 16.
+// Bit-identical to nv_router_topk + nv_moe_route, zero stack spills, eliminates 47 launches/step + SMEM scan loop.
+struct NvRouteOut {
+    int* slotmap;
+    int* idxmap;
+    int* esel;
+    int* row_mask;
+    unsigned long long* offs_g;
+    unsigned long long* offs_u;
+    unsigned long long* offs_d;
+    unsigned long long g_words;
+    unsigned long long u_words;
+    unsigned long long d_words;
+    const int* local_of;
+};
+extern "C" __global__ void __launch_bounds__(512)
+nv_router_topk_route(int* __restrict__ ids, float* __restrict__ wts,
+                     const float* __restrict__ logits, const float* __restrict__ bias,
+                     int mke_norm, float scaling, NvRouteOut ro) {
+    NV_PDL_ENTRY();
+    const int M = mke_norm & 0xFF;
+    const int K = (mke_norm >> 8) & 0xFF;
+    const int norm_topk = (mke_norm >> 16) & 1;
+    __shared__ int s_ids[256];
+    __shared__ int s_slot[256];
+    __shared__ int s_mask[256];
+    __shared__ int s_idx[256];
+    __shared__ int s_cnt;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if (tid < 256) { s_slot[tid] = -1; s_mask[tid] = 0; }
+
+    if (warp < M) {
+        const float* lrow = logits + (long long)warp * 256;
+        float sig[8], sc[8];
+        #pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const int e = lane + 32 * q;
+            const float sg = 1.f / (1.f + __expf(-lrow[e]));
+            sig[q] = sg;
+            sc[q] = sg + bias[e];
+        }
+        float my_ev = 0.f;
+        for (int j = 0; j < K; ++j) {
+            float lv = -1e30f;
+            int li = 0x7fffffff;
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                const int e = lane + 32 * q;
+                const float v = sc[q];
+                if (v > lv || (v == lv && e < li)) { lv = v; li = e; }
+            }
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_down_sync(0xffffffffu, lv, o);
+                const int oi = __shfl_down_sync(0xffffffffu, li, o);
+                if (ov > lv || (ov == lv && oi < li)) { lv = ov; li = oi; }
+            }
+            const int best = __shfl_sync(0xffffffffu, li, 0);
+            const int owner = best & 31;
+            const int qbest = best >> 5;
+            float bsig_lane = 0.f;
+            if (lane == owner) {
+                #pragma unroll
+                for (int q = 0; q < 8; ++q) {
+                    if (q == qbest) { bsig_lane = sig[q]; sc[q] = -1e30f; }
+                }
+            }
+            const float bsig = __shfl_sync(0xffffffffu, bsig_lane, owner);
+            if (lane == j) my_ev = bsig;
+            if (lane == 0) {
+                ids[(long long)warp * K + j] = best;
+                s_ids[warp * K + j] = best;
+            }
+        }
+        // Exact j = 0..K-1 ascending summation order matching nv_router_topk
+        float wsum = 0.f;
+        for (int j = 0; j < K; ++j) wsum += __shfl_sync(0xffffffffu, my_ev, j);
+        const float winv = norm_topk ? 1.f / (wsum + 1e-20f) : 1.f;
+        if (lane < K) wts[(long long)warp * K + lane] = my_ev * winv * scaling;
+    }
+
+    __syncthreads();
+    if (tid == 0) {
+        int c = 0;
+        const int tot = M * K;
+        for (int t = 0; t < tot; ++t) {
+            const int e = s_ids[t];
+            if (e >= 0 && e < 256) {
+                int sl = s_slot[e];
+                if (sl == -1) {
+                    const int le = ro.local_of[e];
+                    if (le < 0) continue;
+                    sl = c++;
+                    s_slot[e] = sl;
+                    s_idx[sl] = le;
+                }
+                s_mask[sl] |= (1 << (t / K));
+            }
+        }
+        s_cnt = c;
+        ro.esel[0] = c;
+    }
+    __syncthreads();
+    if (tid < 256) ro.slotmap[tid] = s_slot[tid];
+    if (tid < s_cnt) {
+        const int le = s_idx[tid];
+        ro.idxmap[tid] = le;
+        ro.row_mask[tid] = s_mask[tid];
+        ro.offs_g[tid] = (unsigned long long)le * ro.g_words;
+        ro.offs_u[tid] = (unsigned long long)le * ro.u_words;
+        ro.offs_d[tid] = (unsigned long long)le * ro.d_words;
+    }
+}
+
 // ---- per-expert input Hadamard (xq_had_suh_multi): xh[e][m][:] = H(x[m][:] * suh[idxmap[e]][:]);
 // per_expert_in: x is itself [E][M][K]. grid E*M*(K/128), block 32.
 extern "C" __global__ void nv_had_suh_multi(const __half* __restrict__ x, const __half* __restrict__ suh_all,
@@ -921,13 +1319,40 @@ extern "C" __global__ void nv_silu_mul(__half* __restrict__ din, const __half* _
 }
 
 // ---- MoE combine into the f32 residual: x[m][:] += sum_j wts[m][j] * y_d[slot(ids[m][j])][m][:].
-// grid (M), block 1024.
+// grid (M), block 1024. Vectorized uint2 (4 halves) / float4 path when H % 4 == 0 (0-ULP bitwise identical).
 extern "C" __global__ void nv_moe_combine(float* __restrict__ x, const __half* __restrict__ y_d,
                                           const int* __restrict__ ids, const float* __restrict__ wts,
                                           const int* __restrict__ slotmap, int K, int H, int M, int accumulate) {
     NV_PDL_ENTRY();
     // accumulate = 1: x += combine (the residual); 0: x = combine (TP: this rank's fp32 partial)
     const int m = blockIdx.x;
+    if ((H & 3) == 0) {
+        const int h4 = H >> 2;
+        for (int i4 = threadIdx.x; i4 < h4; i4 += blockDim.x) {
+            const int i = i4 << 2;
+            float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+            for (int j = 0; j < K; j++) {
+                const int slot = slotmap[ids[(long long)m * K + j]];
+                if (slot >= 0) {
+                    const float w = wts[(long long)m * K + j];
+                    const uint2 yv = *(const uint2*)(y_d + ((long long)slot * M + m) * H + i);
+                    const __half2* yh = (const __half2*)&yv;
+                    const float2 f0 = __half22float2(yh[0]);
+                    const float2 f1 = __half22float2(yh[1]);
+                    a0 += w * f0.x; a1 += w * f0.y; a2 += w * f1.x; a3 += w * f1.y;
+                }
+            }
+            float4* dst = (float4*)(x + (long long)m * H + i);
+            if (accumulate) {
+                float4 cur = *dst;
+                cur.x += a0; cur.y += a1; cur.z += a2; cur.w += a3;
+                *dst = cur;
+            } else {
+                *dst = make_float4(a0, a1, a2, a3);
+            }
+        }
+        return;
+    }
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
         float acc = 0.f;
         for (int j = 0; j < K; j++) {

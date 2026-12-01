@@ -125,9 +125,9 @@ pub fn probe(dir: &Path, n_tok: usize, oracle: bool, dump: Option<&str>, shift: 
                 // every visit's entering residual (+ the final-norm output) of the whole sequence, for tap-convention checks
                 let tl = seq.len();
                 let mut all = vec![0u16; 49 * tl * D];
-                let keep = ws.tap_visits;
+                let keep = ws.tap_visits.clone();
                 for v0 in (0..48).step_by(3) {
-                    ws.tap_visits = [v0, v0 + 1, v0 + 2, 48];
+                    ws.tap_visits = vec![v0, v0 + 1, v0 + 2, 48];
                     lanes[0].pos = 0;
                     sp.prefill(&g, &mut ws, &mut lanes, 0, &seq)?;
                     let tb = g.dev.dtoh_sync_copy(ws.taps.as_ref().unwrap())?;
@@ -241,10 +241,10 @@ pub fn probe(dir: &Path, n_tok: usize, oracle: bool, dump: Option<&str>, shift: 
                     if bad < 5 { println!("INK2_MTP binv2 step {step} m {m}: row 0 differs by {d:.3e} (argmax {} vs {})", argmax(&l[..n]), argmax(&r[..n])); }
                     if bad == 1 {
                         // locate the first visit whose entering residual differs (row 0, m-row call vs 1-row call)
-                        let keep = ws.tap_visits;
+                        let keep = ws.tap_visits.clone();
                         let mut first = None;
                         for v0 in (0..48).step_by(3) {
-                            ws.tap_visits = [v0, v0 + 1, v0 + 2, 48];
+                            ws.tap_visits = vec![v0, v0 + 1, v0 + 2, 48];
                             let mut got = Vec::new();
                             for mm in [m, 1] {
                                 g.verify_lanes(&mut ws, &lanes, &[(0, &tk[..mm])], false)?;

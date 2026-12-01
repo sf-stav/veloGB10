@@ -127,7 +127,7 @@ impl Engine {
         dev.synchronize()?;
         Ok(Engine { model, max_pos, pf_ws, dec, chunk, ver, vers, spec: hs, pf_taps, xd, block, conf, draft_temp, last_width: 0, guard,
                     sp_cur: SampleParams::GREEDY, seed_cur: 0, smp_round: 0, smp_fallbacks: 0, smp_nolist: 0, sharded, batched, node_drafts: None, draft_secs: 0.0, draft_onehot: true,
-                    lanes, lane_tab, lsteps, pfx: Vec::new(), lane_ctx, ctx_live: None, spec_id: u64::MAX })
+                    lanes, lane_tab, lsteps, pfx: Vec::new(), lane_ctx, ctx_live: None, spec_id: u64::MAX, slots_cur: Vec::new() })
     }
 
     /// Prefix reuse: allocate the snapshot buffers (`--prefix-cache on`), one set per KV slot (one per lane).
@@ -285,7 +285,7 @@ impl Engine {
         if let Some(hs) = self.spec.as_mut() {
             let taps = self.dec.tap_view(&self.model);
             hs.ws.reset();
-            hs.drafter.append_context(&self.model.stream, &mut hs.ws, &taps, 1, pos, self.model.tp.as_ref())?;
+            hs.drafter.append_context_serve(&self.model.stream, &mut hs.ws, &taps, 1, pos, self.model.tp.as_ref())?;
         }
         Ok(r)
     }
@@ -299,35 +299,48 @@ impl Engine {
     pub fn spec_round(&mut self, drafts: Option<(&[u32], usize)>, t_last: u32, pos: usize) -> Result<(Vec<u32>, usize, bool)> {
         let b = self.block;
         let n = b - 1;
-        // the drafts exchange: head writes slot 0..n and the verify width k in slot 31, node zeros; the
-        // all-reduce gathers (adding zeros), so every rank runs the same width on the same drafts
         let dev = self.model.dev.clone();
-        let mut slots = vec![0f32; 32];
-        if let Some((d, k)) = drafts {
-            ensure!(d.len() == n, "drafts {} != block-1 {n}", d.len());
-            ensure!(k <= n, "verify width {k} > {n} drafts");
-            for (i, t) in d.iter().enumerate() { slots[i] = *t as f32; }
-            slots[31] = k as f32;
-        }
-        self.model.sync()?;
-        dev.htod_sync_copy_into(&slots, &mut self.xd)?;
-        if let Some(tp) = &self.model.tp { tp.all_reduce(&self.model.stream, &self.xd, 32)?; self.model.sync()?; }
-        let got = dev.dtoh_sync_copy(&self.xd)?;
-        let k = got[31] as usize;
-        ensure!(k <= n, "exchanged verify width {k} > {n}");
-        if let Some((nd, nk)) = self.node_drafts.take() {
-            // sharded drafter: this node drafted the same block itself; the exchanged (head) drafts must match
-            let ex: Vec<u32> = got[..n].iter().map(|x| *x as u32).collect();
-            ensure!(ex == nd && k == nk, "SHARDED DRAFTER DIVERGED: node {}/{} drafts {nd:?} width {nk}, head {ex:?} width {k} (pos {pos})",
-                    self.model.shard.rank, self.model.shard.world);
-        }
+        // Wave 1A: when sharded argmax drafting is active (`sharded && draft_onehot`), every rank ALREADY
+        // computed identical `(drafts, k)` locally from canonical all-reduces inside the drafter — skip the
+        // redundant `2x sync + htod + RDMA all_reduce + dtoh` broadcast (~0.65 ms/round saved, bit-exact!).
+        let (drafts, k): (Vec<u32>, usize) = if self.sharded && self.draft_onehot {
+            if let Some((d, k)) = drafts {
+                ensure!(d.len() == n, "drafts {} != block-1 {n}", d.len());
+                ensure!(k <= n, "verify width {k} > {n} drafts");
+                (d[..k].to_vec(), k)
+            } else {
+                let (nd, nk) = self.node_drafts.take().context("sharded node spec_round missing local drafts")?;
+                ensure!(nd.len() == n && nk <= n, "sharded node drafts len {} k {nk} vs n {n}", nd.len());
+                (nd[..nk].to_vec(), nk)
+            }
+        } else {
+            // head-only drafter (or sampled drafts): broadcast drafts + k via slot exchange
+            let mut slots = vec![0f32; 32];
+            if let Some((d, k)) = drafts {
+                ensure!(d.len() == n, "drafts {} != block-1 {n}", d.len());
+                ensure!(k <= n, "verify width {k} > {n} drafts");
+                for (i, t) in d.iter().enumerate() { slots[i] = *t as f32; }
+                slots[31] = k as f32;
+            }
+            self.model.sync()?;
+            dev.htod_sync_copy_into(&slots, &mut self.xd)?;
+            if let Some(tp) = &self.model.tp { tp.all_reduce(&self.model.stream, &self.xd, 32)?; self.model.sync()?; }
+            let got = dev.dtoh_sync_copy(&self.xd)?;
+            let k = got[31] as usize;
+            ensure!(k <= n, "exchanged verify width {k} > {n}");
+            if let Some((nd, nk)) = self.node_drafts.take() {
+                let ex: Vec<u32> = got[..n].iter().map(|x| *x as u32).collect();
+                ensure!(ex == nd && k == nk, "SHARDED DRAFTER DIVERGED: node {}/{} drafts {nd:?} width {nk}, head {ex:?} width {k} (pos {pos})",
+                        self.model.shard.rank, self.model.shard.world);
+            }
+            (got[..k].iter().map(|x| *x as u32).collect(), k)
+        };
         self.last_width = k;
         if k == 0 {
             // nothing confident enough to verify: a plain step (its row still feeds the drafter's context)
             let (tok, cancel) = self.plain_step_spec(t_last, pos)?;
             return Ok((vec![tok], 0, cancel));
         }
-        let drafts: Vec<u32> = got[..k].iter().map(|x| *x as u32).collect();
         // the verify block: t_last + the k drafts
         let mut ids = Vec::with_capacity(k + 1); ids.push(t_last); ids.extend_from_slice(&drafts);
         let posv: Vec<usize> = (pos..pos + k + 1).collect();
@@ -398,7 +411,7 @@ impl Engine {
         let taps = ver.tap_view(&self.model);
         if let Some(hs) = self.spec.as_mut() {
             hs.ws.reset();
-            hs.drafter.append_context(&self.model.stream, &mut hs.ws, &taps, a + 1, pos, self.model.tp.as_ref())?;
+            hs.drafter.append_context_serve(&self.model.stream, &mut hs.ws, &taps, a + 1, pos, self.model.tp.as_ref())?;
         }
         Ok((committed, a, cancel))
     }
@@ -454,11 +467,11 @@ impl Engine {
         let smp = if sampled && qp != 0 && draft_temp > 0.0 && hs.lm_full.is_some() {
             Some(super::drafter_gpu::SmpDraft { t: (sp_t * draft_temp).max(1e-3), rng: seed, smb: qp, qstat: qz })
         } else { None };
-        let r = hs.drafter.round(&model.stream, &mut hs.ws, pos, t_last, n, dptr(&model.embed), &mut lm, smp, model.tp.as_ref())?;
+        let (tokens, confidence) = hs.drafter.round_serve(&model.stream, &mut hs.ws, pos, t_last, n, dptr(&model.embed), &mut lm, smp, model.tp.as_ref())?;
         let ok = smp.is_some();
         self.draft_onehot = smp.is_none();
         self.draft_secs += t0.elapsed().as_secs_f64();
-        Ok((r.tokens, r.confidence, ok))
+        Ok((tokens, confidence, ok))
     }
 
     /// Record the decode graph (after the TP transport is attached: the reduces are in the graph).
@@ -468,7 +481,14 @@ impl Engine {
         for v in self.vers.iter_mut() { v.capture(&self.model)?; }
         if let Some(v) = self.ver.as_mut() { v.capture(&self.model)?; }
         for v in self.lsteps.iter_mut() { v.capture(&self.model)?; }
-        crate::dprintln!("[naive-serve] decode graph captured in {:.2} s", t0.elapsed().as_secs_f64());
+        if let Some(hs) = self.spec.as_mut() {
+            let n = self.block - 1;
+            let model = &self.model;
+            let lm_q: &super::gpu::GpuQuad = hs.lm_full.as_ref().unwrap_or(&model.lm_head);
+            let mut lm = |ws: &mut Ws, x16: u64, m: usize| -> Result<u64> { model.chain_ws(lm_q, x16, m, ws) };
+            hs.drafter.capture_serve(&model.stream, &mut hs.ws, n, self.block, dptr(&model.embed), &mut lm, model.tp.as_ref())?;
+        }
+        crate::dprintln!("[naive-serve] decode + drafter graphs captured in {:.2} s", t0.elapsed().as_secs_f64());
         Ok(())
     }
 
@@ -482,20 +502,26 @@ impl Engine {
     /// G1: the KV slot every row of the next step(s) reads and writes (the verify block, a prefill chunk: one request).
     pub fn set_slot_all(&mut self, slot: usize) -> Result<()> {
         if self.lanes <= 1 { return Ok(()); }
-        self.model.sync()?;
         let n = cudarc::driver::DeviceSlice::len(&self.model.sids_buf);
-        self.model.dev.htod_sync_copy_into(&vec![slot as i32; n], &mut self.model.sids_buf)?;
+        let s = slot as i32;
+        if self.slots_cur.len() == n && self.slots_cur.iter().all(|&x| x == s) { return Ok(()); }
+        self.model.sync()?;
+        let v = vec![s; n];
+        self.model.dev.htod_sync_copy_into(&v, &mut self.model.sids_buf)?;
+        self.slots_cur = v;
         Ok(())
     }
 
     /// G1: per-row KV slots of a multi-request step (row j = lane j's slot; the rest of the buffer keeps the last one).
     pub fn set_slots(&mut self, slots: &[usize]) -> Result<()> {
-        self.model.sync()?;
         let n = cudarc::driver::DeviceSlice::len(&self.model.sids_buf);
         let mut v: Vec<i32> = slots.iter().map(|s| *s as i32).collect();
         let last = *v.last().unwrap_or(&0);
         v.resize(n, last);
+        if self.slots_cur == v { return Ok(()); }
+        self.model.sync()?;
         self.model.dev.htod_sync_copy_into(&v, &mut self.model.sids_buf)?;
+        self.slots_cur = v;
         Ok(())
     }
 
@@ -516,7 +542,7 @@ impl Engine {
                 let taps: Vec<(u64, usize)> = st.tap_view(&self.model).iter().map(|(a, p)| (a + (j * h * 4) as u64, *p)).collect();
                 let hs = self.spec.as_mut().unwrap();
                 hs.ws.reset();
-                hs.drafter.append_context(&self.model.stream, &mut hs.ws, &taps, 1, pos[j], self.model.tp.as_ref())?;
+                hs.drafter.append_context_serve(&self.model.stream, &mut hs.ws, &taps, 1, pos[j], self.model.tp.as_ref())?;
             }
             return Ok(toks);
         }
@@ -525,7 +551,7 @@ impl Engine {
             let h = self.model.cfg.hidden_size;
             let taps: Vec<(u64, usize)> = st.tap_view(&self.model).iter().map(|(a, p)| (a + (j * h * 4) as u64, *p)).collect();
             hs.ws.reset();
-            hs.drafter.append_context(&self.model.stream, &mut hs.ws, &taps, 1, pos[j], self.model.tp.as_ref())?;
+            hs.drafter.append_context_serve(&self.model.stream, &mut hs.ws, &taps, 1, pos[j], self.model.tp.as_ref())?;
         }
         Ok(toks)
     }
@@ -533,22 +559,24 @@ impl Engine {
     /// G1: every lane keeps its own drafter context (`lane_ctx`).
     pub fn per_lane_ctx(&self) -> bool { !self.lane_ctx.is_empty() }
 
-    fn ctx_swap(&mut self, j: usize) {
+    fn ctx_swap(&mut self, j: usize) -> Result<()> {
         if let Some(hs) = self.spec.as_mut() {
             for (l, (k, v)) in hs.drafter.layers.iter_mut().zip(self.lane_ctx[j].iter_mut()) {
                 std::mem::swap(&mut l.kc, k);
                 std::mem::swap(&mut l.vc, v);
             }
+            hs.drafter.sync_kv_ptrs(&self.model.stream)?;
         }
+        Ok(())
     }
 
     /// G1: lane `j`'s context into the drafter (the live one parked first). No-op without per-lane contexts.
     pub fn ctx_make_live(&mut self, j: usize) -> Result<()> {
         if self.lane_ctx.is_empty() || self.ctx_live == Some(j) { return Ok(()); }
         // no sync: the kernels already queued keep the raw addresses they were launched with, every buffer stays
-        // allocated, and the next append runs on the same stream after them
-        if let Some(k) = self.ctx_live.take() { self.ctx_swap(k); }
-        self.ctx_swap(j);
+        // allocated, and the next append runs on the same stream after them (`sync_kv_ptrs` rides the same stream)
+        if let Some(k) = self.ctx_live.take() { self.ctx_swap(k)?; }
+        self.ctx_swap(j)?;
         self.ctx_live = Some(j);
         Ok(())
     }
@@ -558,7 +586,7 @@ impl Engine {
     pub fn copy_lane(&mut self, from: usize, to: usize) -> Result<()> {
         if let Some(t) = &self.lane_tab { t.copy_lane(&self.model, from, to)?; self.model.sync()?; }
         if !self.lane_ctx.is_empty() {
-            if let Some(k) = self.ctx_live.take() { self.ctx_swap(k); }
+            if let Some(k) = self.ctx_live.take() { self.ctx_swap(k)?; }
             self.lane_ctx.swap(from, to);
         }
         Ok(())

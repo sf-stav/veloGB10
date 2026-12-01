@@ -16,7 +16,9 @@ use cudarc::driver::{CudaDevice, DeviceRepr, LaunchAsync, LaunchConfig};
 use std::sync::Arc;
 
 /// Entry kernels of this band; the gpu_dsv41 loader (`super::load_module`) collects them.
-pub const FNS: &[&str] = &["d41_mix_partial", "d41_mix_partial2", "d41_mix_partial4", "d41_mix_partial8", "d41_mix_finish", "d41_hc_pre_norm", "d41_hc_pre_norm_pw", "d41_q_kv_norm", "d41_hc_post", "d41_hc_post_f32", "d41_rmsnorm",
+pub const FNS: &[&str] = &["d41_mix_partial", "d41_mix_partial2", "d41_mix_partial4", "d41_mix_partial8", "d41_mix_finish",
+                           "d41_hc_pre_norm", "d41_hc_pre_norm_pw", "d41_hc_pre_norm_fp8", "d41_hc_pre_norm_pw_fp8",
+                           "d41_q_kv_norm", "d41_q_kv_norm_fp8", "d41_hc_post", "d41_hc_post_f32", "d41_rmsnorm", "d41_rmsnorm_fp8",
                            "d41_router_scores_r8", "d41_router_scores_r12", "d41_router_scores_r24", "d41_router_scores_r32", "d41_router_select", "d41_engram_gate",
                            "d41_router_tc_r8", "d41_router_tc_r16", "d41_router_tc_r32",
                            "d41_router_scores_wide", "d41_router_scores_wide4", "d41_router_scores_wide8"];
@@ -44,6 +46,8 @@ pub struct MixFinishArgs { pub part: u64, pub slot_stride: i64, pub row_stride: 
 pub struct HcPreNormArgs { pub x: u64, pub x_ld: i64, pub pre: u64, pub pre_stride: i64, pub w: u64, pub y_norm: u64, pub yn_ld: i64, pub y_raw: u64, pub yr_ld: i64,
                            pub w_fmt: u32, pub dim: i32, pub rows: i32, pub eps: f32, pub inv_dim: f32 }
 #[repr(C)] #[derive(Clone, Copy, Debug, Default)]
+pub struct HcPreNormFp8Args { pub p: HcPreNormArgs, pub yq: u64, pub yq_ld: i64, pub ys: u64, pub ys_ld: i64 }
+#[repr(C)] #[derive(Clone, Copy, Debug, Default)]
 pub struct HcPostArgs { pub xs: u64, pub xs_ld: i64, pub resid: u64, pub r_ld: i64, pub post: u64, pub post_stride: i64, pub comb: u64, pub comb_stride: i64,
                         pub out: u64, pub o_ld: i64, pub dim: i32, pub rows: i32 }
 /// leg PF1: `d41_hc_post32_args` (hc_post reading the reduced f32 frame, rounding it to bf16 itself)
@@ -52,6 +56,8 @@ pub struct HcPost32Args { pub p: HcPostArgs, pub xs32: u64, pub x32_ld: i64 }
 #[repr(C)] #[derive(Clone, Copy, Debug, Default)]
 pub struct RmsNormArgs { pub x: u64, pub x_ld: i64, pub w: u64, pub y: u64, pub y_ld: i64, pub w_fmt: u32, pub dim: i32, pub rows: i32, pub eps: f32, pub inv_dim: f32 }
 #[repr(C)] #[derive(Clone, Copy, Debug, Default)]
+pub struct RmsNormFp8Args { pub p: RmsNormArgs, pub yq: u64, pub yq_ld: i64, pub ys: u64, pub ys_ld: i64 }
+#[repr(C)] #[derive(Clone, Copy, Debug, Default)]
 pub struct RouterScoresArgs { pub x: u64, pub x_ld: i64, pub w: u64, pub w_ld: i64, pub scores: u64, pub s_ld: i64, pub w_fmt: u32, pub dim: i32, pub e: i32, pub rows: i32 }
 #[repr(C)] #[derive(Clone, Copy, Debug, Default)]
 pub struct RouterSelectArgs { pub scores: u64, pub s_ld: i64, pub bias: u64, pub bias_vl: u64, pub image_mask: u64, pub out_w: u64, pub out_i: u64, pub o_ld: i64,
@@ -59,7 +65,7 @@ pub struct RouterSelectArgs { pub scores: u64, pub s_ld: i64, pub bias: u64, pub
 #[repr(C)] #[derive(Clone, Copy, Debug, Default)]
 pub struct EngramGateArgs { pub h: u64, pub h_ld: i64, pub kv: u64, pub kv_ld: i64, pub wq: u64, pub wk: u64, pub gate_on: u64, pub out: u64, pub o_ld: i64,
                             pub wq_fmt: u32, pub wk_fmt: u32, pub dim: i32, pub rows: i32, pub eps: f32, pub inv_dim: f32, pub inv_sqrt_dim: f32, pub clamp_min: f32 }
-args!(MixPartialArgs, MixFinishArgs, HcPreNormArgs, HcPostArgs, HcPost32Args, RmsNormArgs, RouterScoresArgs, RouterSelectArgs, EngramGateArgs);
+args!(MixPartialArgs, MixFinishArgs, HcPreNormArgs, HcPreNormFp8Args, HcPostArgs, HcPost32Args, RmsNormArgs, RmsNormFp8Args, RouterScoresArgs, RouterSelectArgs, EngramGateArgs);
 
 /// The model constants (config.json: `rms_norm_eps` 1e-20, `hc_eps` 1e-6, `hc_sinkhorn_iters` 20, `dim` 5120).
 #[derive(Clone, Copy, Debug)]

@@ -22,7 +22,7 @@ fn exl3_reject(req: &BatchRequest) -> Option<String> {
 pub(super) fn exl3_tp_strip(req: &mut BatchRequest, world: i32) {
     let had_schema = req.schema.take().is_some();
     // logprobs at TP (owner 2026-11-02): served at world 2 and 4 (the row-gather kernels exist there)
-    let had_lp = !matches!(world, 2 | 4) && req.logprobs.take().is_some();
+    let had_lp = !matches!(world, 2 | 3 | 4 | 6 | 8) && req.logprobs.take().is_some();
     if had_schema || had_lp {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| crate::reprintln!("[exl3-serve] TP: a request's schema mask / log probabilities are not applied \
@@ -603,7 +603,7 @@ fn tp_boot_agree(s: &mut Exl3Scheduler) -> Result<()> {
     // 1K-token entry on this rank) must match, or the ranks would evict differently. An ON-only word, so a pool-off
     // boot's hash is the pre-PFXPOOL one.
     if s.pool.on() {
-        let per_k = s.model.pool_entry_bytes(1024).unwrap_or(0);
+        let per_k = s.model.pool_policy_entry_bytes(1024).unwrap_or(0);
         w.extend([0x5046_0000, (s.pool.cap_bytes() >> 20) as u32, (s.pool_floor >> 20) as u32, per_k as u32, (per_k >> 32) as u32]);
     }
     w.push(crate::exl3_forward::tail_ckpt_on() as u32);

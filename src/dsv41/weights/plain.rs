@@ -36,6 +36,13 @@ fn rows_of(w: &DenseWeight) -> Result<(u64, usize, usize, i32)> {
     })
 }
 
+/// Weight byte range `(base, run, stride, count)` for PD1 paced L2 prefetch (`d41x_l2_paced`).
+pub fn weight_range(w: &DenseWeight) -> Result<(u64, u64, u64, u64)> {
+    let (wp, k, nn, _code) = rows_of(w)?;
+    let bytes = (nn * k * 2) as u64;
+    Ok((wp, bytes, bytes, 1))
+}
+
 #[cfg(test)]
 mod pp1_tests {
     use super::gemv_row_blocks;

@@ -1,18 +1,25 @@
-# Inkling-2-Mini NVFP4 — step-by-step setup
+# Inkling-2-Mini NVFP4 (+ DotH-DWarp-v1 Drafter) — step-by-step setup
 
-> **Preview (v0.8.0):** Inkling-2-Mini support (and Velo-Fabric multi-node execution) is in **preview** state in veloGB10 v0.8.0. Expect rough edges and evolving flags across upcoming v0.8.x releases.
+> **Preview:** Inkling-2-Mini support (including the `DotH-DWarp-v1` speculative drafter and Velo-Fabric multi-node execution) is in **preview** state in veloGB10.
 
-This guide walks through bringing up **Inkling-2-Mini** (stock `NVFP4 / MXFP8` looped MoE + 3-layer MTP speculation) on **veloGB10** over **Velo-Fabric** (dual-rail 200GbE RoCEv2 Ethernet, no NCCL, no MPI), at **TP=1, TP=2, TP=3, TP=4, TP=6, and TP=8**. It covers the required files on each machine, the exact launch commands, expected log lines, measured performance, and operational notes.
+This guide walks through bringing up **Inkling-2-Mini** (stock `NVFP4 / MXFP8` looped MoE) with either its **bundled 3-layer stock `DSpark` (`mtp.safetensors`)** drafter or our **custom [`DotH-DWarp-v1`](https://huggingface.co/doth4580/Inkling-2-Mini-DotH-DWarp-v1)** speculative drafter on **veloGB10** over **Velo-Fabric** (dual-rail 200GbE RoCEv2 Ethernet, no NCCL, no MPI), at **TP=1, TP=2, TP=3, TP=4, TP=6, and TP=8**.
+
+*(Looking for the larger 48-layer Inkling-2-Small? See [INKLING_2_SMALL_SETUP.md](INKLING_2_SMALL_SETUP.md).)*
 
 - **Target model:** **[thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** — stock NVFP4 / MXFP8 checkpoint (~19 GB total on disk: `model-00001-of-00001.safetensors` ~19 GB + bundled `mtp.safetensors` 607 MB).
-- **Architecture:** 24 layers (48 looped visits), `128` routed experts top-8 (`moe_inter 1152`), hidden `2304`, `24` Q heads / `8` KV heads, vocab `201,024`, 3-layer MTP speculative drafter, 23-layer BF16 vision tower (`0.64 GB`).
-- **Supported topologies:** **TP=1** (single DGX Spark) and multi-node **TP=2, TP=3, TP=4, TP=6, and TP=8**.
-- **Full context:** trained up to **1,048,576 tokens (1M)** (`text_config.model_max_length`; defaults to `--max-seq-len 262144` when omitted; smaller values like `32768` or `65536` reduce KV memory per lane for higher batch sizes).
+- **Optional custom drafter (recommended for +30–38% higher median decode):** **[doth4580/Inkling-2-Mini-DotH-DWarp-v1](https://huggingface.co/doth4580/Inkling-2-Mini-DotH-DWarp-v1)** — ~1.1 GB repo containing both canonical BF16 (`dwarp.safetensors`, 800 MiB) and pre-quantized Four-Over-Six NVFP4 (`dwarp_nvfp4.safetensors`, 321 MiB), activated with `--spec-source dwarp --draft-dir <dir>`.
+- **Architecture:** 24 physical layers executed as 48 looped visits, `128` routed experts top-8 (`moe_inter 1152`), hidden `2304`, `24` Q heads / `8` KV heads (`head_dim 128`), vocab `201,024` (`200,058` unpadded), bundled 3-layer MTP speculative drafter, 23-layer BF16 vision tower (`0.64 GB`).
+- **Supported topologies:** **TP=1** (single 128 GB DGX Spark) and multi-node **TP=2, TP=3, TP=4, TP=6, and TP=8** (plus `--exec-mode elastic-pool` for multi-user `DP2×TP4` / `DP4×TP2`).
+- **Full context:** trained up to **1,048,576 tokens (1M)** (`--max-seq-len 1048576`; defaults to `262144` when omitted).
 
-> **The head ships only the shards each node needs — you do not copy the model to the node machines.**
-> On multi-node runs (`--tp 2|3|4|6|8`), the head plans every rank's shard (whole-KV-head attention + balanced 64-channel MoE inner splits + vocab-parallel LM head/MTP) and streams missing blobs over RoCEv2 bulk RDMA into each node's `~/.cache/gb10_tp` cache. Warm 8-node restarts boot in **~13 seconds**.
+### About `DotH-DWarp-v1` (our custom draft model)
 
-> **Multimodal vision is supported.** The bundled 23-layer BF16 vision tower runs natively on GPU (content-keyed tower cache included) and accepts image inputs at every topology. Cap per-image LM tokens with `--image-max-tokens` (note: `--image-max-edge` does not apply to Inkling-2).
+[`doth4580/Inkling-2-Mini-DotH-DWarp-v1`](https://huggingface.co/doth4580/Inkling-2-Mini-DotH-DWarp-v1) is our own open-weights, hardware-co-designed 419M-parameter speculative drafter trained specifically for `thinkingmachines/Inkling-2-Mini` on the **DWarp** framework (162M on-policy tokens across code, math, prose, tool calls, and long context). Unlike the stock 3-layer `mtp.safetensors` drafter — which collapses to `1–12%` acceptance on creative prose and scans the full 103 MB vocabulary projection per draft step — `DWarp-v1` uses a 4-layer hybrid SWA+Global block-diffusion backbone (`B = 16`, up to 15 parallel draft tokens per pass) wrapped in grouped dynamic convolutions (`DynConv2`), a **32 KB L1-resident Top-64 Markov shortlist**, plausibility-gated Carry-Over Edit (`q >= 0.05`), and an asymmetric `4/6-MSE` NVFP4 backbone. Every drafted token undergoes exact target verification (`100%` mathematically lossless for both greedy `T=0` and sampled `T>0`), delivering **+29.6% to +37.7% higher median decode** across TP=1/2/4 and eliminating high-entropy prose collapse. Full architecture details, offline ablations, and PyTorch reference code are published on the [**DWarp-v1 Hugging Face model card**](https://huggingface.co/doth4580/Inkling-2-Mini-DotH-DWarp-v1).
+
+> **The head ships only the shards each node needs — you do not copy the model or DWarp drafter to the node machines.**
+> On multi-node runs (`--tp 2|3|4|6|8`), the head plans every rank's shard (including `dwarp_nvfp4.safetensors` / `dwarp.safetensors` when `--spec-source dwarp` is enabled) and streams missing blobs over RoCEv2 bulk RDMA into each node's `~/.cache/gb10_tp` cache. Warm restarts boot in **~13–15 seconds**.
+
+> **Multimodal vision is supported.** The bundled 23-layer BF16 vision tower runs natively on GPU and accepts image inputs at every topology. Cap per-image LM tokens with `--image-max-tokens`.
 
 ---
 
@@ -20,20 +27,25 @@ This guide walks through bringing up **Inkling-2-Mini** (stock `NVFP4 / MXFP8` l
 
 ### Binary (every machine)
 
-`gb10_inference` is a **single self-contained static binary** (~429 MB) with all Blackwell CUDA PTX kernels (`gpu_inkling2`, `gpu_dsv41`, etc.) embedded inside. Copy the exact same binary to the head and every peer node (for example, `~/stable_build/gb10_inference`). Head and nodes **must** run the same build — the engine refuses to boot on a build-id mismatch.
+`gb10_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels (`gpu_inkling2`, including all 38 `ink7_*` DWarp kernels) embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to the head and every peer node. Head and nodes **must** run the same build.
 
-### Model pack (head only)
+### Model pack & optional `DWarp-v1` drafter (head only)
 
-Download the stock checkpoint onto the **head** machine using the Hugging Face CLI:
+Download the stock checkpoint — and optionally `DotH-DWarp-v1` — onto the **head** machine using the Hugging Face CLI (`pip install -U huggingface_hub`):
 
 ```bash
-hf download thinkingmachines/Inkling-2-Mini --local-dir ./Inkling-2-Mini
+hf download thinkingmachines/Inkling-2-Mini \
+  --local-dir ./Inkling-2-Mini
+
+# Optional (recommended): download our custom DWarp-v1 drafter
+hf download doth4580/Inkling-2-Mini-DotH-DWarp-v1 \
+  --local-dir ./Inkling-2-Mini-DotH-DWarp-v1
 ```
 
-Expected directory layout (~19 GB):
+Expected directory layout:
 
 ```text
-Inkling-2-Mini/
+Inkling-2-Mini/                            (~19 GB)
 ├── config.json
 ├── generation_config.json
 ├── hf_quant_config.json
@@ -42,128 +54,145 @@ Inkling-2-Mini/
 ├── tokenizer.json, tokenizer_config.json, special_tokens_map.json
 ├── tiktoken/
 ├── model.safetensors.index.json
-├── model-00001-of-00001.safetensors   (~19 GB — NVFP4/MXFP8 trunk + BF16 vision tower)
-└── mtp.safetensors                    (607 MB — bundled 3-layer MTP speculative drafter)
+├── model-00001-of-00001.safetensors       (~19 GB — NVFP4/MXFP8 trunk + BF16 vision tower)
+└── mtp.safetensors                        (607 MB — bundled stock 3-layer DSpark drafter)
+
+Inkling-2-Mini-DotH-DWarp-v1/              (~1.1 GB, optional)
+├── dwarp_config.json                      (architecture & 5-tap config)
+├── dwarp_nvfp4.safetensors                (321 MiB — pre-quantized 4/6-MSE NVFP4, auto-selected!)
+└── dwarp.safetensors                      (800 MiB — canonical BF16 weights)
 ```
 
-> **Stock NVFP4/MXFP8 pack required:** Only the stock `thinkingmachines/Inkling-2-Mini` NVFP4/MXFP8 layout is served by the GPU engine (third-party EXL3 Inkling-2 packs are not yet wired to the GPU forward).
+> **Automatic NVFP4 selection:** When both `dwarp_nvfp4.safetensors` and `dwarp.safetensors` are present in `--draft-dir`, `--inkling2-dwarp-dtype auto` (the default) automatically loads the faster 321 MiB `dwarp_nvfp4.safetensors` checkpoint (`0.5 s` load on TP=4). Override with `--inkling2-dwarp-dtype fp8` or `bf16` if you want to run directly from `dwarp.safetensors`.
 
 ---
 
 ## 2. Start the nodes (multi-node TP=2/3/4/6/8 only)
 
-> **Single machine (TP=1) needs no node process.** Skip directly to §3 and use the TP=1 command.
+> **Single machine (TP=1) needs no node process.** Skip directly to §3 and use a TP=1 command.
 
 On **each peer machine**, start one worker node process before starting the head:
 
 ```bash
-~/stable_build/gb10_inference --node --port 29500
+./gb10_inference --node --port 29500
 ```
 
 Expected output:
 
 ```text
-[node-resident] 2026-11-24 21:00:00 supervisor up on port 29500 — one process per head session; kill this process to stop the node
-[node] 2026-11-24 21:00:00 <hostname> ready: discovery on UDP 29499, control on TCP 29500, cache ~/.cache/gb10_tp
+[node-resident] 2026-11-30 12:00:00 supervisor up on port 29500 — one process per head session; kill this process to stop the node
+[node] 2026-11-30 12:00:00 <hostname> ready: discovery on UDP 29499, control on TCP 29500, cache ~/.cache/gb10_tp
 ```
 
-Nodes require **no model path and no other flags** — the head ships each rank's weights and run options automatically. The examples below assume the head is `.11` and peer nodes are listening on port `29500` at:
-
-- **TP=2:** `<peer-ip>:29500` (1 peer)
-- **TP=3:** `<peer-ip>:29500` through `<peer-ip>:29500` (2 peers)
-- **TP=4:** `<peer-ip>:29500` through `<peer-ip>:29500` (3 peers)
-- **TP=6:** `<peer-ip>:29500` through `<peer-ip>:29500` (5 peers)
-- **TP=8:** `<peer-ip>:29500` through `<peer-ip>:29500` (7 peers)
+Nodes require **no model path and no other flags**. Replace the example RFC 5737 `192.0.2.x` peer addresses below with your own node IPs.
 
 ---
 
 ## 3. Bring up the server on the head
 
-Replace the IP addresses and `--model-dir` path with your own. On **TP=3, TP=4, TP=6, and TP=8**, Velo-Fabric automatically engages **DeepSpeed-Ulysses** 1-RTT dual-rail RDMA All-to-All sequence-parallel attention with localized `gate_attn` (bit-exact FP32 by default).
+### Option A — Recommended: `Inkling-2-Mini` + `DotH-DWarp-v1` (`--spec-source dwarp --draft-dir`)
 
-### Single machine (TP=1)
+#### Single machine (TP=1 + DWarp-v1)
 
 ```bash
-~/stable_build/gb10_inference --server --port 9000 \
-  --model-dir /models/thinkingmachines/Inkling-2-Mini \
-  --max-batch 8 --max-seq-len 32768 --mtp on \
+./gb10_inference --server --port 9000 \
+  --model-dir ./Inkling-2-Mini \
+  --spec-source dwarp --draft-dir ./Inkling-2-Mini-DotH-DWarp-v1 \
+  --max-batch 8 --max-seq-len 65536 --max-tokens 32768 \
   --inkling2-expert-act native --prefix-cache on --thermal-guard off
 ```
 
-### TP=2 (1 node + head — fused `grid.y=2` dual-rail AG+RS)
+#### TP=2 (1 node + head + DWarp-v1 — ~111 tok/s median, approaches TP=4 Stock!)
 
 ```bash
-~/stable_build/gb10_inference --server --port 9000 \
-  --model-dir /models/thinkingmachines/Inkling-2-Mini \
-  --max-batch 8 --max-seq-len 32768 --mtp on \
+./gb10_inference --server --port 9000 \
+  --model-dir ./Inkling-2-Mini \
+  --spec-source dwarp --draft-dir ./Inkling-2-Mini-DotH-DWarp-v1 \
+  --max-batch 8 --max-seq-len 65536 --max-tokens 32768 \
   --inkling2-expert-act native --prefix-cache on --tp 2 \
-  --nodes <peer-ip>:29500 \
+  --nodes 192.0.2.12:29500 \
   --thermal-guard off
 ```
 
-### TP=3 (2 nodes + head — arbitrary-W Ulysses SP, exact `[384 × 3]` MoE)
+#### TP=4 (3 nodes + head + DWarp-v1 — 168 tok/s median, 233 tok/s c=4)
 
 ```bash
-~/stable_build/gb10_inference --server --port 9000 \
-  --model-dir /models/thinkingmachines/Inkling-2-Mini \
-  --max-batch 8 --max-seq-len 32768 --mtp on \
-  --inkling2-expert-act native --prefix-cache on --tp 3 \
-  --nodes <peer-ip>:29500,<peer-ip>:29500 \
-  --thermal-guard off
-```
-
-### TP=4 (3 nodes + head — Ulysses SP)
-
-```bash
-~/stable_build/gb10_inference --server --port 9000 \
-  --model-dir /models/thinkingmachines/Inkling-2-Mini \
-  --max-batch 8 --max-seq-len 32768 --mtp on \
+./gb10_inference --server --port 9000 \
+  --model-dir ./Inkling-2-Mini \
+  --spec-source dwarp --draft-dir ./Inkling-2-Mini-DotH-DWarp-v1 \
+  --max-batch 8 --max-seq-len 65536 --max-tokens 32768 \
   --inkling2-expert-act native --prefix-cache on --tp 4 \
-  --nodes <peer-ip>:29500,<peer-ip>:29500,<peer-ip>:29500 \
+  --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
   --thermal-guard off
 ```
 
-### TP=6 (5 nodes + head — fastest cold prefill, exact `[192 × 6]` MoE)
+#### TP=3 / TP=6 / TP=8 (+ DWarp-v1)
+
+Use the same `--spec-source dwarp --draft-dir ./Inkling-2-Mini-DotH-DWarp-v1` flags with `--tp 3` (2 nodes), `--tp 6` (5 nodes), or `--tp 8` (7 nodes):
 
 ```bash
-~/stable_build/gb10_inference --server --port 9000 \
-  --model-dir /models/thinkingmachines/Inkling-2-Mini \
-  --max-batch 8 --max-seq-len 32768 --mtp on \
-  --inkling2-expert-act native --prefix-cache on --tp 6 \
-  --nodes <peer-ip>:29500,<peer-ip>:29500,<peer-ip>:29500,<peer-ip>:29500,<peer-ip>:29500 \
-  --thermal-guard off
-```
-
-### TP=8 (7 nodes + head — fastest 1-user decode & 4-user batch)
-
-```bash
-~/stable_build/gb10_inference --server --port 9000 \
-  --model-dir /models/thinkingmachines/Inkling-2-Mini \
-  --max-batch 8 --max-seq-len 32768 --mtp on \
+./gb10_inference --server --port 9000 \
+  --model-dir ./Inkling-2-Mini \
+  --spec-source dwarp --draft-dir ./Inkling-2-Mini-DotH-DWarp-v1 \
+  --max-batch 8 --max-seq-len 131072 --max-tokens 65536 \
   --inkling2-expert-act native --prefix-cache on --tp 8 \
-  --nodes <peer-ip>:29500,<peer-ip>:29500,<peer-ip>:29500,<peer-ip>:29500,<peer-ip>:29500,<peer-ip>:29500,<peer-ip>:29500 \
+  --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
   --thermal-guard off
 ```
 
-> **Optional fast prefill wire (`--inkling2-ulysses-wire bf16`):** Add `--inkling2-ulysses-wire bf16` on **TP=3, TP=4, TP=6, or TP=8** to compress Q/K/V and ungated attention outputs to BF16 across the Ulysses All-to-All (while keeping `r`/`s`/`kd`/`vd` in FP32). This cuts Ulysses wire by **47%**, boosts prefill by **+7–12%** (up to **5,086 tok/s** at TP=6), and remains 100% deterministic across ranks.
->
-> **Up to 1M context:** Raise `--max-seq-len` up to `1048576` (the model's trained window) whenever needed; adjust `--max-batch` accordingly for unified-memory headroom (at 1M context, each lane uses ~8.6 GB/rank at TP=8 or ~38.7 GB at TP=1 with MTP enabled).
+---
+
+### Option B — Stock `Inkling-2-Mini` with bundled `mtp.safetensors` (`DSpark`)
+
+Omit `--spec-source dwarp --draft-dir ...` (default `--mtp auto` activates the bundled `mtp.safetensors` drafter automatically):
+
+#### Single machine (TP=1)
+
+```bash
+./gb10_inference --server --port 9000 \
+  --model-dir ./Inkling-2-Mini \
+  --max-batch 8 --max-seq-len 65536 --mtp on \
+  --inkling2-expert-act native --prefix-cache on --thermal-guard off
+```
+
+#### TP=2 / TP=3 / TP=4 / TP=6 / TP=8 (example: TP=8)
+
+```bash
+./gb10_inference --server --port 9000 \
+  --model-dir ./Inkling-2-Mini \
+  --max-batch 8 --max-seq-len 262144 --mtp on \
+  --inkling2-expert-act native --prefix-cache on --tp 8 \
+  --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
+  --thermal-guard off
+```
+
+#### Multi-user Elastic Pool (`DP2 × TP4` or `DP4 × TP2` on 8 nodes — up to `1,128 tok/s` e2e at `c=32`)
+
+```bash
+./gb10_inference --server --port 9000 \
+  --model-dir ./Inkling-2-Mini \
+  --spec-source dwarp --draft-dir ./Inkling-2-Mini-DotH-DWarp-v1 \
+  --exec-mode elastic-pool --pool-tp 4 \
+  --max-batch 16 --max-seq-len 32768 --inkling2-expert-act native \
+  --prefix-cache on \
+  --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
+  --thermal-guard off
+```
 
 ### What you should see
 
 ```text
-gb10_inference v0.7.10 (veloGB10) — commit 71385304, kernel build 51a214cddc5395e4, source build 06155bd058b6c9af
+gb10_inference v0.8.1 (veloGB10) — ...
 configuration:
   mode           server (OpenAI-compatible HTTP API)
-  model          /models/thinkingmachines/Inkling-2-Mini
-  topology       TP=6, this box is the head; nodes: <peer-ip>:29500, ...
+  model          ./Inkling-2-Mini
+  topology       TP=4, this box is the head; nodes: 192.0.2.12:29500, 192.0.2.13:29500, 192.0.2.14:29500
   ...
-[boot] 2026-11-24 21:00:02 notice: --inkling2-expert-act native: expert activations quantised as the pack declares (NVFP4 'four over six' L0-19, MXFP8 L20-23) on the fp4/fp8 tensor cores; ...
-[boot] 2026-11-24 21:00:08 notice: inkling2 TP=6: ...
-SERVING family=inkling2 model=Inkling-2-Mini tp=6 ctx=32768 batch=8 kv=bf16 prefix=on mtp=on spec=mtp port=9000 url=http://0.0.0.0:9000 boot=13.0s
+[boot] 2026-11-30 12:00:02 notice: --spec-source dwarp --draft-dir ./Inkling-2-Mini-DotH-DWarp-v1: DWarp-v1 drafter active (max_drafts=15, shortlist=64, edit=on, dtype=Auto, tree=Off; 100% lossless target verify)
+SERVING family=inkling2 model=Inkling-2-Mini tp=4 ctx=65536 batch=8 kv=f16 prefix=on mtp=auto spec=dwarp port=9000 url=http://0.0.0.0:9000 boot=37.0s
 ```
 
-Once `SERVING ...` appears, connect any OpenAI-compatible client to `http://<head-ip>:9000/v1`:
+Verify with a quick chat request:
 
 ```bash
 curl -s http://127.0.0.1:9000/v1/chat/completions \
@@ -175,31 +204,32 @@ curl -s http://127.0.0.1:9000/v1/chat/completions \
 
 ## 4. Performance
 
-Measured live on DGX Spark (GB10) nodes over dual-port 200GbE ConnectX-7 RoCEv2 via the OpenAI-compatible HTTP API (`/v1/chat/completions`, streaming, `--mtp on`):
+### Stock `DSpark` (`mtp.safetensors`) vs. `DotH-DWarp-v1` (`VeloBenchmark 0.4.2 · 1_DECODE_TEST`)
 
-| Topology | 4.87K–5.5K Cold SP Prefill (`tok/s`, FP32 / BF16 wire) | 16K Cold SP Prefill (`tok/s`, FP32 / BF16 wire) | Turn-2 Prefix Hit TTFT | 1-User Decode (`tok/s`) | 4-User Batch (`agg tok/s` / per-user) |
-| --- | --- | --- | --- | --- | --- |
-| **TP=1** (1 Spark) | `2,429` (`2.01 s`) | — | — | `43.0` | `59.7` (`14.9`/u) |
-| **TP=2** (fused dual-rail AG+RS) | **`3,759 – 3,766`** (`1.45 s`) | — | — | `62.6` (+46%) | `83.2` (`20.8`/u) |
-| **TP=3** (Ulysses + U1/U7a) | **`3,781 – 3,810`** / **`4,133 – 4,178`** | — | `112.5 ms` | `62.4` (+45%) | `167.2` (`41.8`/u) |
-| **TP=4** (Ulysses + U1) | **`4,287 – 4,330`** (`1.27 s`) | **`4,254 – 4,285`** (`3.71 s`) | **`73.0 ms`** | **`64.7 – 76.1`** | `175.7` (`43.9`/u) |
-| **TP=6** (Ulysses + U1/U7a) | **`4,617 – 4,637`** / **`5,008 – 5,086`** | **`4,450 – 4,475`** / **`4,881 – 4,887`** | `108.9 ms` | `70.6` (+64%) | `193.8` (`48.5`/u) |
-| **TP=8** (Ulysses + U1/U7a) | **`4,436 – 4,496`** / **`4,738 – 4,805`** | **`4,478 – 4,505`** / **`4,723 – 4,737`** | **`70.0 ms`** | **`64.3 – 89.1`** (`2.07×` TP1) | **`194.0`** (`48.5`/u, `+225%`) |
-| **TP=8** (`--mtp off`) | `3,603` *(pre-Ulysses)* | — | `105.0 ms` | `85.7` (`1.99×` TP1) | `120.9` (`30.2`/u) |
+Measured live on NVIDIA DGX Spark / GB10 (`sm_121a`, 4-turn mixed session: Ansi C, Python, Philosophy, Story):
 
-*Single-user speculative decode speed varies with prompt MTP draft acceptance (`64.3 tok/s` on dense low-acceptance technical prose up to `89.1 tok/s` on general prose/code at TP=8).*
+| Topology | Drafter | Median Decode | TPOT | Ansi C (Med) | Python (Med) | Philosophy (Med) | Story (Med / Acc) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **TP=1** | Stock `DSpark` | `56.8 tok/s` | `19.9 ms` | `64.3 tok/s` | `88.1 tok/s` | `51.8 tok/s` | `41.7 tok/s` (`12%`) |
+| **TP=1** | **`DWarp-v1`** | **`73.6 tok/s (+29.6%)`** | **`18.2 ms (-8.5%)`** | **`94.2 tok/s (+46.5%)`** | **`91.7 tok/s (+4.1%)`** | **`56.4 tok/s (+8.9%)`** | **`43.5 tok/s (+4.3%) / 22%`** |
+| **TP=2** | Stock `DSpark` | `80.6 tok/s` | `14.8 ms` | `131 tok/s` | `137 tok/s` | `65.3 tok/s` | `65.6 tok/s` (`1%`) |
+| **TP=2** | **`DWarp-v1`** | **`111 tok/s (+37.7%)`** | **`11.8 ms (-20.3%)`** | **`135 tok/s (+3.1%)`** | **`151 tok/s (+10.2%)`** | **`88.9 tok/s (+36.1%)`** | **`78.6 tok/s (+19.8%) / 44%`** |
+| **TP=4** | Stock `DSpark` | `122 tok/s` | `10.5 ms` | **`198 tok/s`** | **`208 tok/s`** | `103 tok/s` | `90.0 tok/s` (`2%`) |
+| **TP=4** | **`DWarp-v1`** | **`168 tok/s (+37.7%)`** | **`8.7 ms (-17.1%)`** | `195 tok/s` (`-1.5%`) | `201 tok/s` (`-3.4%`) | **`119 tok/s (+15.5%)`** | **`104 tok/s (+15.6%) / 38%`** |
 
-### Attach-time RDMA all-reduce latency (dual-rail RoCEv2, FP32)
+*On 4-concurrent serving (`TP=4`, `c=4`), `DWarp-v1`'s batched `draft_multi` reaches **`233.2 tok/s`** (`+9.7%` over Stock `DSpark` `212.5 tok/s`), with `100%` character-for-character greedy exactness verified against Stock `DSpark` and plain decoding.*
 
-| Topology | 1-Row p50 (`9.2 KB`) | 4-Row p50 (`36.9 KB`) | 8-Row p50 (`73.7 KB`) | 96 Collectives / Token (1-Row) |
-| --- | --- | --- | --- | --- |
-| **TP=2** | **`15.9 – 16.2 µs`** | **`18.8 – 19.0 µs`** | **`22.6 – 22.9 µs`** | `1.53 – 1.55 ms` |
-| **TP=3** | **`21.5 – 21.9 µs`** | **`25.4 – 25.5 µs`** | **`32.6 – 33.3 µs`** | `2.07 – 2.10 ms` |
-| **TP=4** | **`22.8 µs`** | **`30.0 µs`** | **`38.9 µs`** | `2.19 ms` |
-| **TP=6** | **`28.5 – 28.6 µs`** | **`36.9 µs`** | **`54.1 – 54.5 µs`** | `2.73 – 2.75 ms` |
-| **TP=8** | **`31.4 – 32.3 µs`** | **`44.2 – 44.7 µs`** | **`65.1 – 68.9 µs`** | `3.01 – 3.10 ms` |
+### TP=8 Long-Context & Multi-User Scaling (`Stock DSpark` + Elastic Pool)
 
-See [docs/VELO_FABRIC_BENCHMARKS.md](docs/VELO_FABRIC_BENCHMARKS.md) and [VELO_FABRIC.md](VELO_FABRIC.md) for full details.
+| Benchmark (`Inkling-2-Mini`, `8× GB10`) | Measured Result | Notes |
+| --- | ---: | --- |
+| **TP=8 Code Greedy / Sampled** | **`208.9` / `162.7 tok/s`** | `35.5 s` boot |
+| **TP=8 Story Greedy / Sampled** | **`142.0` / `118.6 tok/s`** | — |
+| **TP=8 `8K` / `32K` / `64K` / `128K` Prefill** | **`7,869` / `7,862` / `7,366` / `6,667 tok/s`** | Ulysses SP |
+| **TP=8 `8K` / `32K` / `64K` / `128K` Decode** | **`157.2` / `166.0` / `105.1` / `106.8 tok/s`** | Exact 2-pass TC multi-row verify |
+| **TP=8 `c=8` Agg Sustained / E2E** | **`647.2` / `534.7 tok/s`** | `--max-batch 8` |
+| **Elastic Pool `DP2×TP4` (`c=32` E2E / TTFT)** | **`1,128.0 tok/s` / `935 ms`** | `+43%` e2e & **`5.7×` lower TTFT** vs sym TP=8 |
+| **Elastic Pool `DP4×TP2` (`c=32` Sust / TTFT)** | **`2,028.8 tok/s` / `638 ms`** | **`8.4×` lower TTFT** vs sym TP=8 |
 
 ---
 
@@ -207,34 +237,42 @@ See [docs/VELO_FABRIC_BENCHMARKS.md](docs/VELO_FABRIC_BENCHMARKS.md) and [VELO_F
 
 ### Sharding geometry
 
-| Topology | Q Heads / KV Heads per Rank | MoE Inner Channels per Rank (64-ch aligned) | Attention SP Mode | Vocab-Parallel MTP |
+| Topology | Q Heads / KV Heads per Rank | MoE Inner Channels per Rank (64-ch aligned) | Attention SP Mode | Speculative Drafter |
 | --- | --- | --- | --- | --- |
-| **TP=1** | `24` / `8` | `1152` | Single-node | Local |
-| **TP=2** | `[12, 12]` / `[4, 4]` | `[576, 576]` (exact) | SP Prefill (fused dual-rail AG+RS) | Yes (`≤ 1 KiB` accept) |
-| **TP=3** | `[9, 9, 6]` / `[3, 3, 2]` | `[384, 384, 384]` (exact) | **DeepSpeed-Ulysses** (arbitrary-W 1-RTT A2A + local gate) | Yes (`≤ 1 KiB` accept) |
-| **TP=4** | `[6 × 4]` / `[2 × 4]` | `[320, 320, 256, 256]` | **DeepSpeed-Ulysses** (1-RTT A2A + local gate) | Yes (`≤ 1 KiB` accept) |
-| **TP=6** | `[6, 6, 3, 3, 3, 3]` / `[2, 2, 1, 1, 1, 1]` | `[192 × 6]` (exact) | **DeepSpeed-Ulysses** (arbitrary-W 1-RTT A2A + local gate) | Yes (`≤ 1 KiB` accept) |
-| **TP=8** | `[3 × 8]` / `[1 × 8]` | `[192 × 4, 128 × 4]` | **DeepSpeed-Ulysses** (1-RTT A2A + local gate) | Yes (`≤ 1 KiB` accept) |
+| **TP=1** | `24` / `8` | `1152` | Single-node | Local (`DWarp-v1` or `DSpark`) |
+| **TP=2** | `[12, 12]` / `[4, 4]` | `[576, 576]` (exact) | SP Prefill (fused dual-rail AG+RS) | Vocab-parallel (`≤ 1 KiB` accept) |
+| **TP=3** | `[9, 9, 6]` / `[3, 3, 2]` | `[384 × 3]` (exact) | DeepSpeed-Ulysses (1-RTT A2A) | Vocab-parallel (`≤ 1 KiB` accept) |
+| **TP=4** | `[6 × 4]` / `[2 × 4]` | `[320, 320, 256, 256]` | DeepSpeed-Ulysses (1-RTT A2A) | Vocab-parallel (`≤ 1 KiB` accept) |
+| **TP=6** | `[6, 6, 3, 3, 3, 3]` / `[2, 2, 1, 1, 1, 1]` | `[192 × 6]` (exact) | DeepSpeed-Ulysses (1-RTT A2A) | Vocab-parallel (`≤ 1 KiB` accept) |
+| **TP=8** | `[3 × 8]` / `[1 × 8]` | `[192 × 4, 128 × 4]` | DeepSpeed-Ulysses (1-RTT A2A) | Vocab-parallel (`≤ 1 KiB` accept) |
 
 ### Key flags & notes
 
-- **Expert activation precision (`--inkling2-expert-act a16|native`):** Default is `a16` (16-bit expert activations, matching the `transformers` reference). Passing `--inkling2-expert-act native` runs the pack-declared NVFP4 / MXFP8 activations on Blackwell FP4/FP8 tensor cores for significantly higher throughput (exported on `/metrics` as `velogb10_inkling2_expert_act_native`).
-- **Ulysses wire compression (`--inkling2-ulysses-wire fp32|bf16`):** Default is `fp32` (bit-exact across TP1/TP2/TP3/TP4/TP6/TP8). Passing `--inkling2-ulysses-wire bf16` cuts Ulysses A2A wire by 47% for +7–12% faster prefill on TP=3/4/6/8 (exported on `/metrics` as `velogb10_inkling2_ulysses_wire_bf16`). TP=2 stays on fused dual-rail AG+RS intentionally because AG+RS moves fewer bytes at `W = 2`.
-- **MTP speculation (`--mtp auto|on|off`):** Uses the bundled `mtp.safetensors` drafter (up to 7 drafts, tunable via `--inkling2-mtp-max-drafts N`). Lossless for greedy decoding and distribution-exact for sampled requests (including `top_p` / `top_k`). Pass `--mtp off` for plain decoding.
-- **Reasoning effort & tool calls:** Supports per-request `reasoning_effort` (named or numeric, or default `--reasoning-effort`) and OpenAI tool calling with hardened catalogue validation.
-- **Concurrency (`--max-batch`):** Supports `1..=16` concurrent lanes (default `4`). Prefill chunks interleave cleanly with active decode lanes so running streams stay responsive.
-- **Thermal pacing (`--thermal-guard`):** Default is `on` (paces prefill above 85 °C). The commands above pass `--thermal-guard off` for maximum unthrottled throughput in well-cooled setups; omit it if your boxes run warm.
-- **Terminal output (`--color` & `--log-level`):** `--color auto` (default) enables ANSI colors on interactive TTYs and stays plain when piped/redirected (`always` / `never` override). Every `[tag]` log line includes a local `YYYY-MM-DD HH:MM:SS` timestamp.
+- **`DWarp-v1` drafter flags:**
+  - `--spec-source dwarp --draft-dir <dir>`: enables `DWarp-v1` (replaces the old `--inkling2-dwarp` flag).
+  - `--inkling2-dwarp-dtype auto|nvfp4|fp8|bf16`: default `auto` loads `dwarp_nvfp4.safetensors` when present (else FP8 from `dwarp.safetensors`).
+  - `--inkling2-dwarp-shortlist 64|128|0`: default `64` (32 KB L1-resident shortlist, 100% mathematically lossless).
+  - `--inkling2-dwarp-edit on|off`: default `on` (plausibility-gated Carry-Over Edit `q >= 0.05`; pass `off` on pure `T=0` deterministic code-only servers for +3–5% extra greedy code speed).
+  - `--inkling2-dwarp-max-drafts <1..15>`: default `15`.
+- **Expert activation precision (`--inkling2-expert-act native|a16`):** Recommended **`native`** for Blackwell FP4/FP8 tensor cores (`a16` is the 16-bit PyTorch reference).
+- **KV cache (`--kv-cache auto|f16|fp8`):** Default `auto` keeps FP16 KV and promotes to FP8 E4M3 KV automatically if box memory is tight (or force `--kv-cache fp8` for high concurrency at 256K–1M context).
+- **Lossless default wins (ON automatically):** `--lm-head-dtype bf12`, `--inkling2-attn-dtype bf12`, `--inkling2-mr-tc auto` (exact 2-pass TC multi-row verify: `+8–27%` at 32K–100K), `--suffix-drafter on`, `--history-drafts on`, `--scheduler kelly-stall`, and WP08 `--loop-detect on`.
+- **Opt-in speed/VRAM levers (default OFF):**
+  - `--inkling2-ulysses-wire bf16`: cuts Ulysses A2A wire by 47% for +7–12% faster prefill on TP=3/4/6/8.
+  - `--inkling2-mxfp8-to-nvfp4`: load-time `4/6-MSE` transcode of MXFP8 layers L20–23 (`-1.78 GiB` VRAM, `+2.2–2.5%` decode).
+  - `--inkling2-tail-skip <0.0..0.25>`: prunes weak top-8 tail experts ranks 6–8 (e.g. `0.08` gives `+5–8%` decode).
+  - `--inkling2-wfd on`: zero-VRAM Pass-1 looping self-drafting (`+6.9%` math when running `--mtp off`).
 - **Live telemetry (`/metrics`):**
   ```bash
-  curl -s http://127.0.0.1:9000/metrics | grep -E "velo_fabric|inkling2_(tp|spec|expert_act|ulysses_wire|prefill|decode)"
+  curl -s http://127.0.0.1:9000/metrics | grep -E "velo_fabric|inkling2_"
   ```
-- **No environment variables:** veloGB10 reads zero `GB10_*` environment variables; all flags are passed on the head command line and shipped automatically to every peer node.
+- **No environment variables:** All configuration is passed via CLI flags and automatically shipped from the head to every peer node.
 
 ---
 
 ## 6. Credits & References
 
-- **Model:** Thinking Machines Lab ([`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini)).
-- **DeepSpeed-Ulysses Sequence-Parallel Attention:** Sam Ade Jacobs et al. (2023), *"DeepSpeed Ulysses: System Optimizations for Enabling Training of Extreme Long Sequence Transformer Models"*, [arXiv:2309.14509](https://arxiv.org/abs/2309.14509).
-- **Velo-Fabric Architecture & Full Benchmarks:** [VELO_FABRIC.md](VELO_FABRIC.md), [docs/VELO_FABRIC_BENCHMARKS.md](docs/VELO_FABRIC_BENCHMARKS.md).
+- **Base Model:** Thinking Machines Lab ([`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini)).
+- **`DotH-DWarp-v1` Drafter & Model Card:** [`doth4580/Inkling-2-Mini-DotH-DWarp-v1`](https://huggingface.co/doth4580/Inkling-2-Mini-DotH-DWarp-v1).
+- **DeepSpeed-Ulysses Sequence-Parallel Attention:** Sam Ade Jacobs et al. (2023), [arXiv:2309.14509](https://arxiv.org/abs/2309.14509).
+- **Companion Guides:** [INKLING_2_SMALL_SETUP.md](INKLING_2_SMALL_SETUP.md), [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [VELO_FABRIC.md](VELO_FABRIC.md).

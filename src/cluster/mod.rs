@@ -193,6 +193,44 @@ fn publish_blob(hash: &str, tmp: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Advise Linux to drop clean page-cache pages for `file` (`[off, off+len)`, or whole file when `len == 0`).
+/// Critical on GB10 128 GiB UMA where CUDA context creation & allocations check `MemFree` rather than
+/// aggressively reclaiming 100+ GiB of clean safetensors page cache.
+pub fn evict_file_cache(file: &std::fs::File, off: i64, len: i64) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::unix::io::AsRawFd;
+        let _ = libc::posix_fadvise(file.as_raw_fd(), off, len, libc::POSIX_FADV_DONTNEED);
+    }
+}
+
+/// Flush dirty pages of a newly written file (`sync_data`) then drop its page-cache pages (`POSIX_FADV_DONTNEED`),
+/// keeping GB10 UMA `MemFree` high right after receiving tens of GiB of shard blobs.
+pub fn flush_and_evict_file_cache(file: &std::fs::File) {
+    let _ = file.sync_data();
+    evict_file_cache(file, 0, 0);
+}
+
+/// Drop clean Linux page-cache pages for every `*.safetensors` file under `dir` (and `dir/seg`, `dir/tensors`),
+/// plus `malloc_trim(0)`, so GB10 UMA `MemFree` is restored before CUDA context init or large GPU allocations.
+pub fn evict_dir_page_cache(dir: &Path) {
+    for sub in [dir.to_path_buf(), dir.join("seg"), dir.join("tensors")] {
+        let Ok(rd) = std::fs::read_dir(&sub) else { continue };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("safetensors") {
+                if let Ok(f) = std::fs::File::open(&p) {
+                    evict_file_cache(&f, 0, 0);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// A file's sha256 and size; `prog` counts every chunk into a boot progress line (BASICS, owner 2026-11-02).
 fn sha256_file_with(path: &Path, prog: Option<&Progress>) -> Result<(String, u64)> {
     let mut f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
@@ -205,6 +243,9 @@ fn sha256_file_with(path: &Path, prog: Option<&Progress>) -> Result<(String, u64
         h.update(&buf[..n]);
         total += n as u64;
         if let Some(p) = prog { p.add(n as u64); }
+    }
+    if total >= (4 << 20) {
+        evict_file_cache(&f, 0, 0);
     }
     Ok((h.finalize_hex(), total))
 }
@@ -390,22 +431,139 @@ fn plan_src_key(src: &crate::shard_plan::PlanSrc) -> Result<Option<String>> {
 /// multi-hundred-GB local hashing pass. Verified against `model.safetensors.index.json`'s SHA-256 and
 /// every listed shard's byte size; receiving nodes still verify every received blob's SHA-256 on wire.
 /// Packs without `shard_hashes.json` (or with mismatched metadata) fall back silently to local hashing.
-#[derive(serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct PackHashEntry {
     size: u64,
     sha256: String,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct PackShardHashes {
     format: String,
     version: u32,
     plan_version: u32,
     index_sha256: String,
     #[serde(default)]
-    files: HashMap<String, PackHashEntry>,
+    files: std::collections::BTreeMap<String, PackHashEntry>,
     #[serde(default)]
-    segments: HashMap<String, PackHashEntry>,
+    segments: std::collections::BTreeMap<String, PackHashEntry>,
+}
+
+/// Returns true iff `model_dir/shard_hashes.json` exists, parses as v1 `velogb10-shard-hashes`,
+/// and matches `model.safetensors.index.json` + all listed file sizes.
+pub fn validate_pack_shard_hashes(model_dir: &Path) -> bool {
+    load_pack_shard_hashes(model_dir).is_some()
+}
+
+/// Generate a pack-bundled `shard_hashes.json` (`velogb10-shard-hashes` v1) covering every whole file
+/// and every synthesized per-rank segment across `worlds` using the engine's exact `shard_plan` and
+/// single-pass HW SHA-256 (`hash_segments_single_pass`). When `out_path` is None, writes to
+/// `model_dir/shard_hashes.json` and validates it with `load_pack_shard_hashes`.
+pub fn generate_shard_hashes(model_dir: &Path, worlds: &[usize], out_path: Option<&Path>) -> Result<(PathBuf, usize, usize)> {
+    use crate::shard_plan::{applies, detect_format, hash_segments_single_pass, shard_plan, PlanSrc, RankPlan, ShardFormat, PLAN_VERSION};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let canon_dir = std::fs::canonicalize(model_dir).with_context(|| format!("canonicalize {}", model_dir.display()))?;
+    let fmt = detect_format(&canon_dir).with_context(|| format!("unsupported model dir {}", canon_dir.display()))?;
+    let idx_bytes = std::fs::read(canon_dir.join("model.safetensors.index.json"))
+        .with_context(|| format!("read {}/model.safetensors.index.json", canon_dir.display()))?;
+    let index_sha256 = hex(&Sha256::digest(&idx_bytes));
+
+    let mut whole_rels: BTreeSet<String> = BTreeSet::new();
+    // Always include every top-level file (except shard_hashes.json itself) so whole-file hits never miss.
+    for e in std::fs::read_dir(&canon_dir)? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name == "shard_hashes.json" || !e.path().is_file() { continue; }
+        whole_rels.insert(name);
+    }
+
+    // Group synthesized segments across ranks for single-pass NVMe hashing: (world, deal, logical) -> Vec<(seg_key, size, pieces)>.
+    let mut seg_batches: BTreeMap<(usize, String, String), Vec<(String, u64, Vec<crate::shard_plan::Piece>)>> = BTreeMap::new();
+    for &world in worlds {
+        if applies(&canon_dir, world).is_none() { continue; }
+        let deal = match fmt {
+            ShardFormat::Exl3 | ShardFormat::Fp4l => crate::exl3_forward::xtp::ep_deal_kind(),
+            ShardFormat::Nvfp4 => "contig".to_string(),
+            ShardFormat::Naive => crate::naive::shipplan::deal(world),
+            ShardFormat::Dsv41 => crate::dsv41::load::ship::deal(),
+            ShardFormat::Gemma4 => "tp".to_string(),
+            ShardFormat::Inkling2 => crate::shard_plan::inkling2_deal(&canon_dir)?,
+            ShardFormat::Ling32 => crate::ling32::tp::ship::DEFAULT_DEAL.to_string(),
+        };
+        for rank in 0..world {
+            let plan = shard_plan(&canon_dir, fmt, world, rank, &deal)?;
+            for f in &plan.files {
+                match &f.src {
+                    PlanSrc::Whole(p) => {
+                        let cp = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+                        if let Ok(rel) = cp.strip_prefix(&canon_dir) {
+                            whole_rels.insert(rel.to_string_lossy().to_string());
+                        }
+                    }
+                    PlanSrc::Segment(pieces) => {
+                        let sz = RankPlan::file_size(f)?;
+                        let sk = format!("{deal}|w{world}|r{rank}|{}", f.logical);
+                        seg_batches.entry((world, deal.clone(), f.logical.clone())).or_default().push((sk, sz, pieces.clone()));
+                    }
+                    PlanSrc::Bytes(_) | PlanSrc::Generated(_) => {}
+                }
+            }
+        }
+    }
+
+    // Hash whole files in parallel (3 workers = HW SHA-256 NVMe saturation without seek thrashing).
+    let whole_vec: Vec<String> = whole_rels.into_iter().collect();
+    let files_out: std::sync::Mutex<BTreeMap<String, PackHashEntry>> = std::sync::Mutex::new(BTreeMap::new());
+    let next_f = std::sync::atomic::AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(3).min(3);
+    let errs: std::sync::Mutex<Vec<anyhow::Error>> = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|sc| {
+        for _ in 0..threads.min(whole_vec.len().max(1)) {
+            sc.spawn(|| loop {
+                let i = next_f.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= whole_vec.len() { break; }
+                let rel = &whole_vec[i];
+                match sha256_file_with(&canon_dir.join(rel), None) {
+                    Ok((sha256, size)) => {
+                        files_out.lock().unwrap().insert(rel.clone(), PackHashEntry { size, sha256 });
+                    }
+                    Err(e) => errs.lock().unwrap().push(e),
+                }
+            });
+        }
+    });
+    if let Some(e) = errs.into_inner().unwrap().into_iter().next() { return Err(e); }
+    let files = files_out.into_inner().unwrap();
+
+    // Hash segment batches sequentially (each batch coalesces all ranks of that logical segment in one disk pass).
+    let mut segments: BTreeMap<String, PackHashEntry> = BTreeMap::new();
+    for (_key, batch) in seg_batches {
+        let refs: Vec<&[crate::shard_plan::Piece]> = batch.iter().map(|(_, _, ps)| ps.as_slice()).collect();
+        let digests = hash_segments_single_pass(&refs, |_| {})?;
+        for ((sk, sz, _), sha256) in batch.into_iter().zip(digests) {
+            segments.insert(sk, PackHashEntry { size: sz, sha256 });
+        }
+    }
+
+    let n_files = files.len();
+    let n_segs = segments.len();
+    let manifest = PackShardHashes {
+        format: "velogb10-shard-hashes".into(),
+        version: 1,
+        plan_version: PLAN_VERSION,
+        index_sha256,
+        files,
+        segments,
+    };
+    let dst = out_path.map(PathBuf::from).unwrap_or_else(|| canon_dir.join("shard_hashes.json"));
+    let body = serde_json::to_vec_pretty(&manifest)?;
+    std::fs::write(&dst, &body).with_context(|| format!("write {}", dst.display()))?;
+    if dst == canon_dir.join("shard_hashes.json") {
+        anyhow::ensure!(load_pack_shard_hashes(&canon_dir).is_some(),
+                        "generated {} failed load_pack_shard_hashes self-check", dst.display());
+    }
+    Ok((dst, n_files, n_segs))
 }
 
 fn load_pack_shard_hashes(model_dir: &Path) -> Option<PackShardHashes> {
@@ -445,7 +603,10 @@ pub fn ship_plans_for(model_dir: &Path, world: u32, ranks: &[usize]) -> Result<V
     let fmt = detect_format(model_dir).with_context(|| format!(
         "shard shipping: {} is neither an EXL3 pack nor a qwen4_exp NVFP4 model — no shard plan", model_dir.display()))?;
     let deal = match fmt { ShardFormat::Exl3 | ShardFormat::Fp4l => crate::exl3_forward::xtp::ep_deal_kind(), ShardFormat::Nvfp4 => "contig".to_string(),
-                           ShardFormat::Naive => crate::naive::shipplan::deal(world), ShardFormat::Dsv41 => crate::dsv41::load::ship::deal() };
+                           ShardFormat::Naive => crate::naive::shipplan::deal(world), ShardFormat::Dsv41 => crate::dsv41::load::ship::deal(),
+                           ShardFormat::Gemma4 => "tp".to_string(),
+                           ShardFormat::Inkling2 => crate::shard_plan::inkling2_deal(model_dir)?,
+                           ShardFormat::Ling32 => crate::ling32::tp::ship::DEFAULT_DEAL.to_string() };
     let base = model_dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "model".into());
     let mut plans = Vec::new();
     for &r in ranks { plans.push(shard_plan(model_dir, fmt, world, r, &deal)?); }
@@ -619,6 +780,11 @@ pub fn ship_plans_for(model_dir: &Path, world: u32, ranks: &[usize]) -> Result<V
     Ok(ships)
 }
 
+/// Active multi-peer parallel ship fanout counter: while `> 0`, `send_artifact` keeps source tensor
+/// pages in Linux page cache so all `world - 1` peer threads share each strided read instead of
+/// thrashing slow USB/HDD mounts (`evict_dir_page_cache` reclaims the cache once all peers finish).
+pub(super) static SHIP_FANOUT_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Send one artifact's bytes: from its B32 plan source when there is one, else the model dir's file.
 fn send_artifact(s: &mut impl Write, model_dir: &Path, a: &Artifact,
                  srcs: Option<&HashMap<String, crate::shard_plan::PlanSrc>>) -> Result<()> {
@@ -627,7 +793,8 @@ fn send_artifact(s: &mut impl Write, model_dir: &Path, a: &Artifact,
         Some(PlanSrc::Whole(p)) => send_blob(s, p),
         Some(PlanSrc::Segment(ps)) => {
             let mut w = std::io::BufWriter::with_capacity(1 << 20, &mut *s);
-            crate::shard_plan::write_segment(ps, &mut w)?;
+            let evict = SHIP_FANOUT_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) == 0;
+            crate::shard_plan::write_segment_evict(ps, &mut w, evict)?;
             w.flush()?;
             Ok(())
         }

@@ -24,6 +24,8 @@ fn rowb(lane: &Lane, slot: usize) -> usize { lane.kc[slot].len() / lane.cap[slot
 pub struct Snap {
     /// per slot: [K rows WIN][V rows WIN] (sliding slots only; full slots: None)
     kv: Vec<Option<CudaSlice<u16>>>,
+    /// per slot: [Ks rows WIN][Vs rows WIN] FP32 scales (sliding slots only when FP8 KV is active)
+    ks_vs: Vec<Option<CudaSlice<f32>>>,
     /// per slot: the 4 conv rings, concatenated
     rings: Vec<CudaSlice<f32>>,
 }
@@ -31,7 +33,7 @@ pub struct Snap {
 /// A saved prompt end on one lane.
 /// `mtp`: the drafter's lane state at the same prompt end (speculation on), so a resumed prompt speculates too.
 /// `img`: (first row, rows, image hash) of the images inside `toks` (a hit needs the same images at the same rows).
-pub struct Entry { pub toks: Vec<u32>, pub snap: Snap, pub mtp: Option<crate::inkling2::mtp::gpu::MtpSnap>, pub img: Vec<(usize, usize, u64)> }
+pub struct Entry { pub toks: Vec<u32>, pub snap: Snap, pub mtp: Option<crate::inkling2::mtp::serve::SpecSnap>, pub img: Vec<(usize, usize, u64)> }
 
 fn d2d(dst: u64, src: u64, bytes: usize) -> Result<()> {
     if bytes == 0 { return Ok(()); }
@@ -58,14 +60,17 @@ impl GpuModel {
     pub fn new_snap(&self, lane: &Lane) -> Result<Snap> {
         let n = self.cfg.visits();
         let mut kv = Vec::with_capacity(n);
+        let mut ks_vs = Vec::with_capacity(n);
         let mut rings = Vec::with_capacity(n);
         for slot in 0..n {
             let l = if slot < self.cfg.layers { slot } else { self.cfg.loop_start + (slot - self.cfg.layers) % self.cfg.loop_len() };
-            kv.push(if self.cfg.is_sliding[l] { Some(self.dev.alloc_zeros::<u16>(2 * WIN * rowb(lane, slot) / 2)?) } else { None });
+            let sl = self.cfg.is_sliding[l];
+            kv.push(if sl { Some(self.dev.alloc_zeros::<u16>(2 * WIN * rowb(lane, slot) / 2)?) } else { None });
+            ks_vs.push(if sl && lane.kv_fp8 { Some(self.dev.alloc_zeros::<f32>(2 * WIN * lane.nkv)?) } else { None });
             let tot: usize = lane.ring[slot].iter().map(|r| r.len()).sum();
             rings.push(self.dev.alloc_zeros::<f32>(tot)?);
         }
-        Ok(Snap { kv, rings })
+        Ok(Snap { kv, ks_vs, rings })
     }
 
     /// Save `lane`'s state at its current position (a prompt end) into `snap`. Stream-ordered (NULL stream).
@@ -90,6 +95,11 @@ impl GpuModel {
                 let rb = rowb(lane, slot);
                 copy_rows(dp(&lane.kc[slot]), cap, dp(buf), a, p, to_snap, rb)?;
                 copy_rows(dp(&lane.vc[slot]), cap, dp(buf) + (WIN * rb) as u64, a, p, to_snap, rb)?;
+                if let (Some(sb), Some(ks), Some(vs)) = (&snap.ks_vs[slot], &lane.ks, &lane.vs) {
+                    let srb = lane.nkv * 4;
+                    copy_rows(dp(&ks[slot]), cap, dp(sb), a, p, to_snap, srb)?;
+                    copy_rows(dp(&vs[slot]), cap, dp(sb) + (WIN * srb) as u64, a, p, to_snap, srb)?;
+                }
             }
             let mut off = 0u64;
             for r in &lane.ring[slot] {

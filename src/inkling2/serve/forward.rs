@@ -18,17 +18,19 @@ pub struct Job<'a> {
     pub top_p: f32,
     pub top_k: usize,
     pub seed: Option<u64>,
+    /// Populated by the forward on prefix-cache hit (for `usage.prompt_tokens_details.cached_tokens`).
+    pub cached_tokens: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl<'a> Job<'a> {
     pub fn from_rendered(r: &'a Rendered, max_new: usize, temperature: f32, top_p: f32, top_k: usize, seed: Option<u64>) -> Self {
-        Job { prompt: &r.prompt_ids, image_splices: &r.image_splices, vision: r.vision.clone(), max_new, temperature, top_p, top_k, seed }
+        Job { prompt: &r.prompt_ids, image_splices: &r.image_splices, vision: r.vision.clone(), max_new, temperature, top_p, top_k, seed, cached_tokens: None }
     }
 }
 
 /// How a generation ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum End { Stop, Length }
+pub enum End { Stop, Length, LoopDetected }
 
 /// An error the client should see as such: `not_built` is the skeleton's answer.
 #[derive(Debug)]

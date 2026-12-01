@@ -1,0 +1,277 @@
+# S-A3-O — IN-ROUND RESIDUAL: GDN rank-1 ring commit (3.0 → 1.05 ms), paired chains, expert-queue premise falsified; decomposition says the war is ROUND TIME
+
+**Track:** A3 · **Session:** S-A3-o · **Date:** 2026-09-24 · **Scope:** EXL3 only.
+**Final deploy:** `84f75ac` → binary `f917d30eb3bfcd8d` (engine code = `357a804`, binary
+`0ec0dd8a25b88d7d`, on which every gate + the ids16 ladder ran; `84f75ac` adds only a bench-
+harness scratch-sizing fix). Published with `build_stable.sh` (see §8 on `--smoke`), staged
+byte-identical `.11`/`.13`/`.14` `stable_build` + `tp4_gate`; deployed-dir LOSSLESS boot on `.14`.
+Model `~/models/Qwen3.8-Flash-Next-exl3-3.05bpw`; `.13` measures / `.14` gates; both idle-checked
+(0 compute apps) before every banked number.
+
+## 0. Outcome
+
+| | S-A3-n close | **S-A3-o** | brief target |
+|---|---:|---:|---:|
+| **d5 MTP** (ids16, 500 tok, `bench-mtp` wall) | 55.0 tok/s (round 64.1 ms) | **57.8 tok/s (61.2 ms)** | |
+| d5 **steady-state** (emitted/round ÷ median round) | 3.78 / 64.1 = 59.0 | **3.78 / 61.2 = 61.8** | rival 3.96 / 47.9 = 82.7 |
+| d2 MTP | 52.0 (47.9 ms) | **54.4 (45.6 ms)** | |
+| plain | 26.5 | **27.1** | |
+| m=6 verify window (captured) | 56.4 ms | **53.3 ms** | |
+| routed experts in-round (m=6) | 16.5 ms | **16.06 ms** | ≤13 (stretch 12) — **NOT met; ≤12 is below the byte floor (§2)** |
+| `xq_gdn_commit` | 3.01 ms | **1.05 ms** (ring) | ~1 ms ✓ |
+| chains (m=6, GEMM rows) | 10.7 ms + aux | −0.5 ms (pairs); big rows **near class** (§3) | −2 ms or "near floor" → **near floor** |
+
+**vs rival 82.7 steady-state: 61.8 = 0.75×** (the `bench-mtp` wall figure 57.8 = 0.70× includes a
+16-token sequential prefill + the first eager round + graph capture; §4 correction). Every landed
+change is **bitwise**: acceptance/prefix on every rung equals the records (d5 55.6%/2.780, d2
+83.2%/1.665, bench-mtp d2 75.0%/1.500 ×5), and each factor has its own bit check (§1).
+
+## 1. Factor table — one factor per capture (d5 ids16 nsys, 53 verify rounds; `rounds4.py` + `chains_inround.py`)
+
+| # | factor | numerics check | in-round row | window | d5 wall | verdict |
+|---|---|---|---|---:|---:|---|
+| — | baseline (S-A3-n `san_fin`) | — | experts 16.51 | 56.43 | 55.0/55.6 | — |
+| D | `GB10_EXL3_ESEL_HIST` live-expert histogram | diag only | **m=6 mean 35.5** (12–60, 6336 calls) — not 23–28 | — | 55.6 | **LANDED** `7fbc2d0` |
+| O1 | A-once body prefetches its first 8 windows at CTA start | L2 hint, bitwise | experts 16.51→16.31; plain gate+up 83.8→75.9 µs | 56.09 | 55.7 | **LANDED** `7fbc2d0` |
+| O2a | window loads register-pipelined 2 steps ahead | bitwise | experts 16.31→**16.60** | 55.97 | 55.6 | **REVERTED** — per-warp demand latency is not the limit |
+| O3 | A-once 3-bit body as its own entry `xq_gemm_grouped_a1b3`, `__launch_bounds__(256,3)`: 80 regs (shared entry = **96 regs → 2 CTAs/SM**, not "66") | binv grouped section + a1b3 **bitwise** m 1..16 | down 112.4→108.3 µs/call; **gate+up 227→229 µs (unchanged)** | 56.13 | 55.6 | **LANDED** `7fbc2d0` |
+| G1 | GDN commit from the verify's **rank-1 ring** (§5) | `GB10_EXL3_GDN_RING_CHECK`: 1800 layer-commits, **0 bits differ** | commit 3.01→1.39 | 54.63 | 56.8 | **LANDED** `f09868d` |
+| G2 | ring commit coalesced (lane = column, rows in regs) | same check, 0 bits differ | commit 1.39→**1.05** (29 µs/layer ≈ 217 GB/s on 6.3 MB) | 53.24 | 57.5 | **LANDED** `f09868d` |
+| C1 | same-input chain **pairs** (shared gate\|up, attn k\|v) in one launch per stage | `GB10_EXL3_CHAIN_PAIR_CHECK`: 17,500 pairs, **0 mismatches** | kernel-busy 52.71→52.19 | 53.30 | 57.9 | **LANDED** `357a804` |
+
+A/B escapes (all diagnostics, default = new path): `GB10_EXL3_A1B3=0`, `GB10_EXL3_GDN_RING=0`,
+`GB10_EXL3_CHAIN_PAIR=0`.
+
+## 2. Item 1 — persistent expert queue: **falsified with numbers (not built)**
+
+The S-A3-n premise was "~2 waves where 1.5 is ideal (23–28 live experts, 24 warps/SM)". Three of
+its inputs were wrong, and the mechanism it targets does not move the row:
+
+1. **Live experts at m=6 = 35.5 mean** (histogram, 6336 MoE calls), not 23–28. The in-round rows
+   were therefore already at **190 GB/s (80% RL)**, not ~134: gate+up 43.6 MB / 229 µs, down
+   21.8 MB / 115 µs.
+2. **The shared grouped entry uses 96 registers → 2 CTAs/SM (16 warps), not 3.** O3 gave the
+   served body its own 80-reg entry at 3 CTAs/SM, moving gate+up from 3.7 → 2.47 waves:
+   **gate+up time did not change (227 → 229 µs)**. Wave quantization is not the loss.
+3. **Per-warp latency is not the loss either** — O2a (2 loads in flight per warp) was slower.
+4. **Standalone at the exact in-round shape** (`--bench-exl3-gemm --exl3-grouped-e 71`, 355 CTAs,
+   43.6 MB cold): 206 µs = **212 GB/s**; down ×36 (22.1 MB): **228 GB/s**. In-round: 193 / 202.
+   The residual in-round penalty is ~7–10% and is **not expert-specific** — lm_head shows the same
+   (~200 standalone vs 186 in-round). A same-granularity persistent queue cannot beat the hardware
+   block scheduler on a row that is insensitive to wave count; the only remaining lever it offers
+   is ramp, which O1 already took.
+
+**Target arithmetic:** 48 layers × 35.5 experts × 1.84 MB = 3.14 GB/round → **13.2 ms at 238 GB/s,
+13.8 ms at the body's 228 GB/s**. "≤13 ms" needs >100% of the body class; "≤12" is below the
+DRAM roofline for this acceptance/routing. Achieved **16.06 ms (196 GB/s, 82% RL)**. Remaining
+honest headroom ≈ 2 ms, tied to the general in-round penalty (§6, open).
+
+## 3. Item 2 — chains, IN-ROUND per-shape attribution (replaces the retracted 28–49 GB/s figure)
+
+`scripts/a3fe_anatomy/chains_inround.py` on the final capture (m=6 verify; m=1 plain rows = the
+same kernels in-round at width 1). Bytes = trellis bytes of the shape; RL = 238 GB/s.
+
+| row (shape K×N, bits) | kernel/grid | calls/round | µs/call | MB | **m=6 GB/s** | %RL | m=1 GB/s |
+|---|---|---:|---:|---:|---:|---:|---:|
+| gdn in_proj_qkv 2560×10240 b5 | ks g80x2 | 36 | 97.5 | 16.38 | **168** | 71% | 194 |
+| gdn out_proj / attn o_proj 6144×2560 b5 | ks g20x8 | 48 | 52.1 | 9.83 | **189** | 79% | 197 |
+| lm_head 2560×248320 b5 | g1940x1 | 1 | 2131 | 397.3 | **186** | 78% | 204 |
+| gdn in_proj_z 2560×6144 b5 | ks g48x5 | 36 | 57.7 | 9.83 | **170** | 72% | 181 |
+| attn q_proj 2560×12288 b5 | ks g96x2 | 12 | 113.3 | 19.66 | **174** | 73% | 204 |
+| shared gate\|up 2560×640 b5 (pre-C1) | ks g5x40 | 96 | 7.8 | 1.02 | **130** | 55% | 141 |
+| shared down 640×2560 b5 | ks g20x10 | 48 | 8.2 | 1.02 | **126** | 53% | 144 |
+| attn k\|v 2560×512 b5 (pre-C1) | ks g4x40 | 24 | 6.6 | 0.82 | **124** | 52% | 136 |
+
+**Verdict:** no large chain row is under 60% of its class; they sit at 71–79% RL in-round (the
+same kernels reach 181–204 at m=1). The only sub-60% rows are the 1 MB launch-bound shapes —
+attacked by C1 (pairing: −0.5 ms kernel-busy, bitwise). **"Chains are near their in-round floor"
+for this kernel class**; the m=6-vs-m=1 width tax on the big rows (~1.2 ms total) is the same
+general in-round penalty as §2, not a chain-specific defect. The phantom −4 ms chain lever is dead.
+
+## 4. Item 4 — decomposition table (from the ladder + existing telemetry; no battery)
+
+Accounting (number hygiene, correction of record): `bench-mtp`'s "MTP tok/s" is wall time from
+BEFORE a 16-token *sequential* prompt prefill and includes the first eager round and the graph
+capture. The steady-state quantity comparable to the rival's "3.96 tok/round @ 47.9 ms clean" is
+**emitted/round = 1 + mean matched prefix** over the **median round**. The S-A3-n/brief figure
+"3.53 tok/round" = wall tok/s × median round mixed the two accountings.
+
+| | tok/round | round (ms) | tok/s | vs rival |
+|---|---:|---:|---:|---:|
+| rival (R-M3/R-M4 anchor) | 3.96 | 47.9 | 82.7 | 1.00× |
+| ours, S-A3-n (steady) | 3.78 | 64.1 | 59.0 | 0.71× |
+| **ours, S-A3-o (steady)** | **3.78** | **61.2** | **61.8** | **0.75×** |
+| ours at rival tok/round | 3.96 | 61.2 | 64.7 | 0.78× |
+| ours at rival round | 3.78 | 47.9 | 78.9 | 0.95× |
+
+Gap 82.7 / 61.8 = 1.338 = **1.048 (tok/round) × 1.278 (round time)** → in log terms **round time
+is ~84% of the gap, tok/round ~16%.** The next war is **round time**, not tok/round.
+
+Where the 61.2 ms round goes (captured; round period 62.2 ms = 59.6 GPU-busy + 2.6 host idle):
+
+| block | ms/round | floor / lever | owner |
+|---|---:|---|---|
+| routed experts (m=6) | 16.1 | 13.2–13.8 (bytes) | in-round penalty (§6) |
+| `xq_hc_fuse` + `xq_hc_mix` + norm | 12.3 | int8 hc mixers | **owner decision pending** — largest single row |
+| chains incl. lm_head (m=6) | ~12.5 | ~9.3 @238 (2.2 GB) | in-round penalty |
+| draft head × 5 | 7.4 | lm_head_draft (65536 cols, 105 MB) = 0.52 ms/pass; graph the pass | stretch item 4 (not reached) |
+| GDN step + ring commit + conv | 3.1 | commit now at byte floor | done |
+| router (ks + topk + combine) | 2.3 | | |
+| Hadamard / combine / glue | ~3.3 | | |
+| host idle between launches | ~2.6 | graph the draft chain; device-side PLE | stretch item 4 |
+
+Priced: without int8, experts −1.5, chains −2, draft −2, host −2, glue −1 ≈ **−8.5 ms → ~52.7 ms →
+~72 tok/s (0.87×)**. Reaching the rival's 47.9 ms needs the hc mixers too. tok/round (3.78 →
+3.96) is worth +4.8% and is the lesser war.
+
+## 5. Item 3 — GDN commit ring: the arithmetic, and what was built instead
+
+The brief's ring (per-token full-state snapshots, "rewind = one copy") **loses on bytes**: at
+m=6 the verify would write 6 × 3.1 MB = 18.9 MB per GDN layer versus 6.3 MB of state traffic for
+the replay commit. Rejected per the brief's own guard.
+
+What the replay actually spent its 83 µs/layer on was **compute** (2 norm halving-trees, a serial
+km matvec and a serial q readout on 32 threads, per token). `xq_gdn_token`'s state update is
+rank-1: `S *= g; S += krow ⊗ delta`, with `delta` computed from the pre-update state — exactly the
+value the verify already computed on the same live state with the same device function. So the
+verify chunk now writes `(delta, krow, g)` per token (`[n_gdn][6][nh][260]` f32 ≈ 0.3 MB/layer —
+0.02× the snapshot ring), and `xq_gdn_commit_ring` applies only those updates, rows in registers,
+same FMUL/FFMA per element ⇒ bitwise. `xq_gdn_token` is untouched (AGENTS §2.8). G2 made the
+commit coalesced: **29 µs/layer ≈ 217 GB/s on the 6.3 MB read+write — the byte floor.**
+
+## 6. Open (named, not attempted — out of budget or out of scope)
+
+1. **The general in-round penalty (~7–10% vs standalone at the same shape, every weight-streaming
+   row).** Worth ~2.5–3 ms across experts + chains. Candidate mechanisms (untested): DRAM page
+   state / L2 dirty-line write-back from the preceding kernels, clocks under the mixed round,
+   launch ramp at kernel boundaries (O1 took part of this for experts). Discriminator: the same
+   microbench with a dirty-L2 preamble kernel, and a graph-captured back-to-back pair
+   (hc_fuse → grouped) standalone.
+2. **Draft chain (7.4 ms) + host gaps (2.6 ms):** head-pass graphing and device-side PLE hash
+   (stretch item 4, not reached).
+3. **int8 hc mixers** — owner decision pending (12.3 ms row; do not build).
+
+## 7. Gates (full tier — within 15× of the rival; binary `0ec0dd8a25b88d7d`, `.14`, 2026-09-24)
+
+| gate | result |
+|---|---|
+| `--probe-exl3-binv` | EXL3-GEMM PASS (binv W∈{1,2,4,8}; grouped A-once **+ a1b3 entry** bitwise m 1..16); EXL3-ATTN PASS (27 cells); EXL3-F16ROWS PASS |
+| `--probe-exl3-kernel` | PASS (bitwise vs host decode, 2.62M blocks) |
+| `--probe-state` (exl3) | **EXACT** (N=2..8, bit-neq 0) |
+| `--bench-mtp --depth 2 --max-new-tokens 24` ×5 | **LOSSLESS_OK ×5, 75.0% / 1.500** (= record) |
+| 1000-token smoke (`--bench-exl3-forward --prefill-chunk 256`) | coherent (structured Rayleigh-scattering + sunsets answer), EOS at 985, plain 37.6 ms/token |
+| ring / pair bit checks | 1800 layer-commits / 17,500 pairs, 0 differing bits |
+| ladder rungs | every rung LOSSLESS_OK, acceptance = records |
+
+## 8. Ladder (one rep each, idle-checked `.13`)
+
+| rung | result |
+|---|---|
+| ids16 d5 500 | **57.8 tok/s** wall, round 61.2 ms, 55.6% / 2.780, LOSSLESS_OK (steady 61.8) |
+| ids16 d2 500 | **54.4 tok/s** wall, round 45.6 ms, 83.2% / 1.665, LOSSLESS_OK |
+| plain (ids16) | **27.1 tok/s** |
+| 8K plain (`--bench-exl3-forward`, chunked prefill C=256) | 47.3 ms/token = **21.1 tok/s** (S-A3-k: 50.8 ms); prefill 8192 tok in 69.0 s (119 tok/s) |
+| 8K d5 (`--bench-exl3-mtp`, sequential prefill 369 s) | **48.9 tok/s** steady: 4.14 tok/round @ 84.6 ms (62.6% / 3.132) — S-A3-k had ~12.1 |
+| 8K d2 (`--bench-exl3-mtp`) | **47.2 tok/s** steady: 2.92 tok/round @ 61.8 ms (95.6% / 1.913) |
+
+8K MTP caveats: the ids8k prompt is the 8-id pattern ×1024 (repetitive → acceptance is inflated,
+read as indicative); `--bench-exl3-mtp` checks acceptance on device but has **no plain-greedy
+losslessness comparison** — losslessness for the landed changes rests on the ids16 rungs, the ×5
+gate, and the per-factor bit checks. At 8K d5 now beats d2 (48.9 vs 47.2; S-A3-k: d5 lost badly).
+
+Protocol notes: the first 8K MTP attempt produced NO numbers — `--bench-exl3-mtp` sized its scratch
+at width 1 and failed every verify after a 6-minute sequential prefill (harness bug, fixed in
+`84f75ac`). `build_stable.sh --smoke` boots a model on the publishing box; on `.11` that violates
+AGENTS §1.0, so the publish ran without `--smoke` and the identical deployed-dir LOSSLESS boot ran
+on `node-3` from `/opt/velogb10/bin`.
+
+## 9. Corrections of record
+
+1. **Live experts at m=6 = 35.5**, not 23–28 (S-A3-n §3). In-round experts were at ~190 GB/s, not
+   wave-starved.
+2. **`xq_gemm_grouped_xh` = 96 registers (2 CTAs/SM)**, not 66 (S-A3-n §1 table is stale).
+3. **tok/round: steady-state 3.78, not 3.53** — the brief's figure mixed wall tok/s (which
+   includes a sequential 16-token prefill + capture) with the median round. Ours vs rival is
+   0.75× steady-state (0.70× `bench-mtp` wall).
+4. The persistent-queue premise ("~2 waves where 1.5 ideal") is falsified (§2).
+
+## 10. Reproduction
+
+# live-expert histogram (printed at exit)
+GB10_EXL3_ESEL_HIST=1 ./gb10_inference --bench-mtp --model-dir <pack> --depth 5 --max-new-tokens 500 --prompt-ids ids16.json --max-seq-len 8192
+# bit checks (eager)
+GB10_EXL3_GDN_RING_CHECK=1 ./gb10_inference --bench-mtp ... --depth 5 --max-new-tokens 200
+GB10_EXL3_NO_GRAPH=1 GB10_EXL3_CHAIN_PAIR_CHECK=1 ./gb10_inference --bench-mtp ... --depth 5 --max-new-tokens 200
+# in-round-shape standalone
+./gb10_inference --bench-exl3-gemm --model-dir <pack> --exl3-widths 6 --exl3-iters 30 --exl3-grouped-e {71,36,512}
+# captures (.13:/tmp/sao_{o1,o2a,o3,g1,g2,c1}.sqlite) and attribution
+nsys profile -t cuda --cuda-graph-trace=node --export=sqlite -o sao_c1 ./gb10_inference --bench-mtp ... --depth 5 --max-new-tokens 200
+python3 scripts/a3fe_anatomy/rounds4.py sao_c1.sqlite 20
+python3 scripts/a3fe_anatomy/chains_inround.py sao_c1.sqlite 35.47
+
+Records: (commit `357a804` engine / `84f75ac` published, binaries `0ec0dd8a25b88d7d` (gates,
+ids16 ladder) / `f917d30eb3bfcd8d` (published, 8K MTP rungs), model
+`Qwen3.8-Flash-Next-exl3-3.05bpw`, 2026-09-24, `.13` measure / `.14` gates).
+# S-A3-N — THE BYTE-FLOOR WAR: the expert body reaches the rival's class (SASS-led); in-round still wave-bound
+
+**Track:** A3 · **Session:** S-A3-n · **Date:** 2026-09-24 · **Scope:** EXL3 only.
+**Final deploy:** `d4ad58b` (F7) → binary `25f7e81636b3e76d…` (exl3_bench.ptx `7844c3129ceacdc5…`),
+published via `build_stable.sh --smoke`, byte-identical `.11`/`.13`/`.14` `stable_build` +
+`tp4_gate`. Model `~/models/Qwen3.8-Flash-Next-exl3-3.05bpw`; `.13` measured / `.14` gates;
+both idle-checked (0 compute apps, 0 engine procs, unthrottled) before banked numbers.
+
+## 0. Outcome
+
+| | S-A3-m close | S-A3-n | target |
+|---|---:|---:|---:|
+| **d5 MTP** (ids16, 500 tok) | 51.4 tok/s (round 69.1 ms) | **55.0 tok/s (64.1 ms)** | ~86 |
+| d2 MTP | 48.1 (51.8 ms) | **52.0 (47.9 ms)** | |
+| plain | 25.4 | **26.5** | |
+| m=6 verify window | 62.4 ms | **56.4 ms** | ~40 |
+| routed experts A+B (m=6, in-round) | 21.3 ms | **16.5 ms** (11.0 + 5.5) | ≤14 (stretch 11) — **NOT met** |
+| chain GEMMs (m=6) | ~10.6 ms | ~10.6 ms (two factors tried, reverted) | ≤6 — **NOT met** |
+| **standalone expert rate** (grouped, DRAM-streaming ×512) | 165 GB/s | **221–228 GB/s** (x28: 228–234) | rival 230+ ✓ **class reached** |
+
+**vs rival 82–83: 55.0 = 0.66×** (was 0.62×). Every landed change is **bit-transparent**:
+decode oracle bitwise (2.62M blocks), binv + attention + PLE probes PASS, new "grouped A-once
+body" section bitwise vs the barrier body at every class/width, and every ladder rung's
+acceptance/prefix equals the S-A3-l records (55.6%/2.780, 83.2%/1.665).
+**Gates (full tier, final build):** bench-mtp ×5 depth 2 LOSSLESS_OK 75.0%/1.500 ×5 (= S-A3-k
+record); 1000-token smoke coherent (structured Rayleigh-scattering explanation); ladder above.
+
+## 1. SASS FINDINGS TABLE (the ledger this session outlives)
+
+Rival = `exl3_moe_coop_a_kernel<3,2,true>` from `~/rival_mech/analysis/sass/exl3_moe_coop_inst_k3.sm_121.cubin`
+(the served posture). Ours = `xq_gemm_grouped_xh` / `exl3_hmma_gemm_ks` from this tree (sm_121).
+
+| fact | rival coop_a<3,2,true> | ours (session start) | consequence |
+|---|---|---|---|
+| registers / stack | **64** / 8 B | 66 / 0 | not the gap (R-M3's "48 regs" is WRONG for this instantiation) |
+| tensor cores | **NO HMMA** — scalar HADD2/HFMA2/FADD/FMUL + SHFL.BFLY reductions | HMMA.16816 | different math engine; ours stays mma (M up to 16) |
+| decode conversion | **zero I2F** | **72 × I2F.F16.U32** (one per weight) | → **F1** |
+| decode core | IDP.4A 64, LOP3 300, SHF 114, PRMT 32 | IDP.4A 72, LOP3 128, SHF 101, PRMT 132 | comparable |
+| HFMA pairing | HFMA2 32 | HFMA2 36 (compiler already pairs) | F2 = no-op |
+| weight loads | **LDG.E.128/.64 STRONG.GPU, LDG.E.EF** (wide, evict-first) | **103 × LDG.E.CONSTANT (32-bit scalar)** — 16 per lane per k16 step at one 96-B window | → **F7** (the decisive one) |
+| LDGSTS / cp.async | **none** in this instantiation (R-M3's "LDGSTS.BYPASS.128" is not here) | none | staging was never the mechanism — explains the two falsified ports |
+| block barriers | none in top ops | 18 × BAR.SYNC (2 per k16 step + A-tile restage) | → F3 |
+
+## 2. Factor table — one factor per run (microbench = `--bench-exl3-gemm --exl3-grouped-e {28,512}`; x28 is L2-resident, x512 DRAM-streaming; ladder = ids16 d5 round)
+
+| # | factor | numerics | microbench | in-round (d5 round) | verdict |
+|---|---|---|---|---|---|
+| — | baseline discriminator: L2-alias = same time as streaming | — | x28 0.100 ms both | — | **not DRAM-bound**: issue/LSU-bound |
+| F1 | dp4a accumulates **0x6400** (fp16 bits of 1024+s; s ≤ 1020) → I2F gone | **bitwise** (decode oracle) | grouped +6–7%, L2 block rate 1.75→1.93 G/s, chains +11% | (bundled with F3) 69.1→67.8 | **LANDED** `ba0434e` |
+| F2 | HFMA2 pairing | — | — | — | compiler already does it |
+| F3 | A staged once (padded smem), no K-loop barriers | **bitwise** vs barrier body | x28 +8–13%, x512 **−8%** | 69.1→67.8 (with F1) | **LANDED** `1854017` |
+| F4 | `prefetch.global.L2` of the block window 8 steps ahead (lanes 0..BITS-1) | bitwise | x512 +20–27% (162→206) | 67.8→65.6 | **LANDED** `1854017` |
+| F3+F4 on chains | same two in `exl3_gemm_body_ks` (`%dynamic_smem_size` guard) | bitwise (fp32 partials, every (ks,m)) | — | 65.6→66.3 (neutral) | **REVERTED** — chains are not barrier/latency-bound |
+| F5+F6 | occupancy: dedicated b3 kernel + packed slot constants (103→80 regs natural; 64-reg/4-CTA bound, 0 spills) | bitwise | — | 65.6→**67.7**, plain 26.0→25.3 | **REVERTED** — more warps = slower ⇒ a SHARED resource is the limit (→ LSU) |
+| **F7** | window words by **ONE coalesced load/lane + `__shfl_sync`** (was 16 scalar L1 loads/lane/step) — expert A-once body | **bitwise** | **x512 206→228 (gate), 188→221 (down); x28 → 228/234 = 92–98% RL** | 65.6→**64.1**; plain **26.5** | **LANDED** `d4ad58b` |
+| F8 | F7 decode in the barrier + split-K bodies, all bits | bitwise | b5 shapes **regress** (in_proj 222–250→186; lm_head 210→191) | 64.1→66.0 | **REVERTED** — 5-bit windows (40 words) need 2 regs: 4 shuffles + 2 selects |
+| F9 | F8 restricted to b ≤ 4 (`if constexpr`) | bitwise | all standalone shapes up (in_proj 235, b3 chains +10–15%) | 64.1→**68.7**, plain 26.5→**23.7** (reproduced twice, boxes idle) | **REVERTED** — standalone hot single-shape microbench MISPREDICTS the in-round chain mix |
+
+## 3. Why in-round experts (16.5 ms) still trail the standalone rate
+
+The per-CTA body is now at the byte floor (228–234 GB/s standalone). In-round at m=6 the
+gate/up launch carries ~23–28 live experts × 10 N128 tiles ≈ 230–280 CTAs of 8 warps × 160
+k16 steps against ~24 residen

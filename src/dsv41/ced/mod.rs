@@ -122,7 +122,10 @@ pub fn run(args: &[String]) -> Result<Vec<String>> {
         }
     }
     if has("chain") {
-        let engram_dir = PathBuf::from(crate::arg_value(args, "--engram-dir").unwrap_or("/models/DeepSeek-V4.1-Flash-1017/engram"));
+        let engram_dir = match crate::arg_value(args, "--engram-dir") {
+            Some(d) => PathBuf::from(d),
+            None => PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join("dsv41/engram/fp8-1bae0e10"),
+        };
         for (chain, embed) in [(vec![0usize, 1, 2], true), (vec![20usize, 21], false)] {
             if !chain.iter().all(|l| trunk.contains(l)) { continue; }
             for fx in &fixes {

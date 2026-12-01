@@ -265,7 +265,12 @@ pub(crate) fn fx_wide(l: &Launcher, q: &Quad, fx: &FxW, x: u64, y: u64, m: usize
         FxW::Trellis { weff, .. } => exl3_lt_matmul_alpha(l, *weff.device_ptr() as u64, x, y, k, n, m, true, r.ltws, r.ltws_len, 1.0),
         FxW::Bf16 { w } => {
             let _ = r;
-            xflaunch!(l, "xf_bf16_tc", ((n.div_ceil(128) * m.div_ceil(128)) as u32, 1, 1), (256, 1, 1), 0,
+            let tc_ctas = n.div_ceil(128) * m.div_ceil(128);
+            if tc_ctas < 24 && m <= 128 {
+                return xflaunch!(l, "xf_bf16_small", (n.div_ceil(16) as u32, m.div_ceil(16) as u32, 1), (32, 1, 1), 0,
+                                 (w, x, y, 0u64, m as i32, k as i32, n as i32));
+            }
+            xflaunch!(l, "xf_bf16_tc", (tc_ctas as u32, 1, 1), (256, 1, 1), 0,
                       (w, x, y, 0u64, m as i32, k as i32, n as i32))
         }
     }

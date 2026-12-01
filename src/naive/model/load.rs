@@ -30,9 +30,12 @@ impl GpuModel {
         // expert TP: every expert is local (identity map); else the interleaved ownership map
         let local_of = dev.htod_sync_copy(&if etp { (0..c.num_experts as i32).collect::<Vec<i32>>() } else { shard.local_of(c.num_experts) })?;
         if etp && shard.rank == 0 {
-            println!("[naive] experts: TENSOR-parallel (--naive-moe-shard tp; auto = tp at TP=4): every rank holds {} of each expert's {} intermediate columns — no per-layer expert-count skew; \
+            let (_, mi_r0) = shard.moe_inter_span(c.moe_intermediate_size)?;
+            let (_, mi_last) = super::shard::Shard { rank: shard.world - 1, world: shard.world }.moe_inter_span(c.moe_intermediate_size)?;
+            let slice_desc = if mi_r0 == mi_last { format!("{mi_r0}") } else { format!("{mi_last}..{mi_r0}") };
+            println!("[naive] experts: TENSOR-parallel (--naive-moe-shard tp; auto = tp at TP>=4): ranks hold {slice_desc} of each expert's {} intermediate columns — no per-layer expert-count skew; \
                       the MoE partial sums are over K slices (a different fp32 summation order from the expert-parallel deal: tolerance class)",
-                     c.moe_intermediate_size / shard.world, c.moe_intermediate_size);
+                     c.moe_intermediate_size);
         } else if shard.world > 1 && shard.rank == 0 {
             println!("[naive] experts: expert-parallel (whole experts per rank; --naive-moe-shard auto = ep at TP=2, where expert TP has not run on \
                       hardware; --naive-moe-shard tp asks for it)");
@@ -47,7 +50,7 @@ impl GpuModel {
                     norm = Some(dev.htod_sync_copy(pre.plain("model.norm.weight")?)?);
                     lm_head = Some(pre.quad("lm_head")?.upload(&dev)?);
                     if shard.world != 1 {
-                        let (a, n) = shard.span(c.vocab_size)?;
+                        let (a, n) = shard.vocab_span(c.vocab_size)?;
                         v0 = a; vl = n;
                     }
                     Ok(())
@@ -59,6 +62,7 @@ impl GpuModel {
                 }
             }
         })?;
+        pack.reader.evict_all();
         let embed = embed.context("staged pre section: embed missing")?;
         let norm = norm.context("staged pre section: norm missing")?;
         let lm_head = lm_head.context("staged pre section: lm_head missing")?;
@@ -145,7 +149,7 @@ impl GpuModel {
             } else { None };
             let mlp = if c.moe[l] {
                 let (e, mi) = (c.num_experts, c.moe_intermediate_size);
-                let mi_l = if etp { mi / shard.world } else { mi };
+                let mi_l = if etp { shard.moe_inter_span(mi)?.1 } else { mi };
                 let experts: Vec<usize> = if etp { (0..e).collect() } else { shard.local_experts(e) };
                 let el = experts.len();
                 let m = s.moe.as_ref().with_context(|| format!("layer {l}: staged image has no MoE planes"))?;

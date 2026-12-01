@@ -46,7 +46,7 @@ pub(crate) fn run_probe_dsv4(args: &[String]) {
 
     let bundle = parse_arg(args, "--model-dir").expect("--probe-dsv4 requires --model-dir <bundle>");
     // T5 (queue #13): default = the 0731-native regenerated fixture (the obsolete model's
-    // /mnt/models/dsv4-oracle-v2 was deleted — a bare invocation must not trip on stale paths).
+    // /path/to/models/dsv4-oracle-v2 was deleted — a bare invocation must not trip on stale paths).
     let oracle_dir = parse_arg(args, "--oracle").unwrap_or("/tmp/dsv4-0731-ref");
     let layers: usize = parse_arg(args, "--layers")
         .map(|s| s.parse().expect("--layers N"))

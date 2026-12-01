@@ -86,6 +86,7 @@ extern "C" __global__ __launch_bounds__(256) void xf_bf16w_gemm(
     if (live) {
         const int kslab = K / ks;
         const int kb = blockIdx.y * kslab, ke = kb + kslab;
+        const bool m_le8 = (M <= 8);
         const int ta = min(gid, M - 1), tb = min(gid + 8, M - 1);
         const __half* xa = X + (size_t)ta * K + 8 * tig;
         const __half* xb = X + (size_t)tb * K + 8 * tig;
@@ -93,19 +94,18 @@ extern "C" __global__ __launch_bounds__(256) void xf_bf16w_gemm(
         const uint16_t* wt = W + (size_t)tile * (K >> 5) * 512 + lane * 8;
         int k = kb;
         for (; k + 128 <= ke; k += 128) {
-            uint4 b0[4], b1[4], xa4[4], xb4[4];
+            uint4 b0[4], b1[4];
             #pragma unroll
             for (int g = 0; g < 4; ++g) {
                 b0[g] = xf_ldw4(wt + (size_t)(k + 32 * g) * 16);
                 b1[g] = xf_ldw4(wt + (size_t)(k + 32 * g) * 16 + 256);
-                xa4[g] = xf_lda4(xa + k + 32 * g);
-                xb4[g] = xf_lda4(xb + k + 32 * g);
             }
             #pragma unroll
             for (int g = 0; g < 4; ++g) {
                 uint4 ah, al, bh, bl;
-                xf_split4(xa4[g], ah, al);
-                xf_split4(xb4[g], bh, bl);
+                xf_split4(xf_lda4(xa + k + 32 * g), ah, al);
+                if (m_le8) { bh = ah; bl = al; }
+                else { xf_split4(xf_lda4(xb + k + 32 * g), bh, bl); }
                 xf_bf_group(acc[0], ah, al, bh, bl, b0[g]);
                 xf_bf_group(acc[1], ah, al, bh, bl, b1[g]);
             }
@@ -114,7 +114,8 @@ extern "C" __global__ __launch_bounds__(256) void xf_bf16w_gemm(
             const uint4 b0 = xf_ldw4(wt + (size_t)k * 16), b1 = xf_ldw4(wt + (size_t)k * 16 + 256);
             uint4 ah, al, bh, bl;
             xf_split4(xf_lda4(xa + k), ah, al);
-            xf_split4(xf_lda4(xb + k), bh, bl);
+            if (m_le8) { bh = ah; bl = al; }
+            else { xf_split4(xf_lda4(xb + k), bh, bl); }
             xf_bf_group(acc[0], ah, al, bh, bl, b0);
             xf_bf_group(acc[1], ah, al, bh, bl, b1);
         }
@@ -170,13 +171,8 @@ __device__ __forceinline__ void xf_bf16_wide_body(const uint16_t* __restrict__ W
         for (int h = 0; h < 2; ++h) {
             const int n = n0w + 8 * h + 2 * tig;
             if (n >= N) continue;
-            if (Yf) {
-                if (ta < M) *reinterpret_cast<float2*>(&Yf[(size_t)ta * N + n]) = make_float2(acc[mt][h][0], acc[mt][h][1]);
-                if (tb < M) *reinterpret_cast<float2*>(&Yf[(size_t)tb * N + n]) = make_float2(acc[mt][h][2], acc[mt][h][3]);
-            } else {
-                if (ta < M) *reinterpret_cast<__half2*>(&Y[(size_t)ta * N + n]) = __floats2half2_rn(acc[mt][h][0], acc[mt][h][1]);
-                if (tb < M) *reinterpret_cast<__half2*>(&Y[(size_t)tb * N + n]) = __floats2half2_rn(acc[mt][h][2], acc[mt][h][3]);
-            }
+            if (ta < M) xf_store_pair(Y, Yf, ta, N, n, acc[mt][h][0], acc[mt][h][1]);
+            if (tb < M) xf_store_pair(Y, Yf, tb, N, n, acc[mt][h][2], acc[mt][h][3]);
         }
     }
 }
@@ -500,22 +496,20 @@ extern "C" __global__ __launch_bounds__(256, 2) void xf_bf16_tc(const uint16_t* 
         xf_cp_commit();
         xf_cp_wait<NS - 1>();
         __syncthreads();
-        uint4 wv[2][2];
+        // Stream one tile (jt) at a time from smB (saves 8 live regs -> 0 B local spills at 2 CTAs/SM).
         #pragma unroll
-        for (int jt = 0; jt < 2; ++jt)
+        for (int jt = 0; jt < 2; ++jt) {
+            const uint4 w0 = *reinterpret_cast<const uint4*>(&smB[st][(wn * 2 + jt) * 1024 + lane * 16]);
+            const uint4 w1 = *reinterpret_cast<const uint4*>(&smB[st][(wn * 2 + jt) * 1024 + 512 + lane * 16]);
             #pragma unroll
-            for (int h = 0; h < 2; ++h)
-                wv[jt][h] = *reinterpret_cast<const uint4*>(&smB[st][(wn * 2 + jt) * 1024 + h * 512 + lane * 16]);
-        #pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-            const int ra = wm * 64 + mi * 16 + gid, rb = ra + 8;
-            uint4 ah, al, bh, bl;
-            xf_split4(*reinterpret_cast<const uint4*>(&smA[st][ra * 64 + tig * 16]), ah, al);
-            xf_split4(*reinterpret_cast<const uint4*>(&smA[st][rb * 64 + tig * 16]), bh, bl);
-            #pragma unroll
-            for (int jt = 0; jt < 2; ++jt)
-                #pragma unroll
-                for (int h = 0; h < 2; ++h) xf_bf_group(acc[mi][jt][h], ah, al, bh, bl, wv[jt][h]);
+            for (int mi = 0; mi < 4; ++mi) {
+                const int ra = wm * 64 + mi * 16 + gid, rb = ra + 8;
+                uint4 ah, al, bh, bl;
+                xf_split4(*reinterpret_cast<const uint4*>(&smA[st][ra * 64 + tig * 16]), ah, al);
+                xf_split4(*reinterpret_cast<const uint4*>(&smA[st][rb * 64 + tig * 16]), bh, bl);
+                xf_bf_group(acc[mi][jt][0], ah, al, bh, bl, w0);
+                xf_bf_group(acc[mi][jt][1], ah, al, bh, bl, w1);
+            }
         }
         __syncthreads();
     }
@@ -529,14 +523,69 @@ extern "C" __global__ __launch_bounds__(256, 2) void xf_bf16_tc(const uint16_t* 
                 const int n = n0 + wn * 32 + jt * 16 + h * 8 + 2 * tig;
                 if (n >= N) continue;
                 const float* a = acc[mi][jt][h];
-                if (Yf) {
-                    if (ta < M) *reinterpret_cast<float2*>(&Yf[(size_t)ta * N + n]) = make_float2(a[0], a[1]);
-                    if (tb < M) *reinterpret_cast<float2*>(&Yf[(size_t)tb * N + n]) = make_float2(a[2], a[3]);
-                } else {
-                    if (ta < M) *reinterpret_cast<__half2*>(&Y[(size_t)ta * N + n]) = __floats2half2_rn(a[0], a[1]);
-                    if (tb < M) *reinterpret_cast<__half2*>(&Y[(size_t)tb * N + n]) = __floats2half2_rn(a[2], a[3]);
-                }
+                if (ta < M) xf_store_pair(Y, Yf, ta, N, n, a[0], a[1]);
+                if (tb < M) xf_store_pair(Y, Yf, tb, N, n, a[2], a[3]);
             }
+    }
+}
+
+// xf_bf16_small — 1-warp (16 tokens x 16 N-rows) stored-bf16 (B32) GEMM for small-grid prefill shapes
+// where xf_bf16_tc's 128x128 tile under-fills the SMs (e.g. M <= 128, N = 320 -> 3 CTAs vs 20..100 CTAs).
+// Bit-identical to xf_bf16_tc / xf_bf16_wide (exact same ascending 32-k xf_bf_group sequence).
+extern "C" __global__ __launch_bounds__(32) void xf_bf16_small(const uint16_t* __restrict__ W, const __half* __restrict__ X,
+        __half* __restrict__ Y, float* __restrict__ Yf, int M, int K, int N) {
+    XF_PDL_ENTRY();
+    const int lane = threadIdx.x, gid = lane >> 2, tig = lane & 3;
+    const int tile = blockIdx.x;
+    const int n0w = tile * 16;
+    if (n0w >= N) return;
+    const int t0 = blockIdx.y * 16;
+    const int rem = M - t0;
+    if (rem <= 0) return;
+    const bool m_le8 = (rem <= 8);
+    const int ta = min(t0 + gid, M - 1), tb = min(t0 + gid + 8, M - 1);
+    const __half* xa = X + (size_t)ta * K + 8 * tig;
+    const __half* xb = X + (size_t)tb * K + 8 * tig;
+    const uint16_t* wt = W + (size_t)tile * (K >> 5) * 512 + lane * 8;
+    float acc[2][4];
+    #pragma unroll
+    for (int h = 0; h < 2; ++h)
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) acc[h][r] = 0.f;
+    int k = 0;
+    for (; k + 128 <= K; k += 128) {
+        uint4 b0[4], b1[4];
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            b0[g] = xf_ldw4(wt + (size_t)(k + 32 * g) * 16);
+            b1[g] = xf_ldw4(wt + (size_t)(k + 32 * g) * 16 + 256);
+        }
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            uint4 ah, al, bh, bl;
+            xf_split4(xf_lda4(xa + k + 32 * g), ah, al);
+            if (m_le8) { bh = ah; bl = al; }
+            else { xf_split4(xf_lda4(xb + k + 32 * g), bh, bl); }
+            xf_bf_group(acc[0], ah, al, bh, bl, b0[g]);
+            xf_bf_group(acc[1], ah, al, bh, bl, b1[g]);
+        }
+    }
+    for (; k < K; k += 32) {
+        const uint4 b0 = xf_ldw4(wt + (size_t)k * 16), b1 = xf_ldw4(wt + (size_t)k * 16 + 256);
+        uint4 ah, al, bh, bl;
+        xf_split4(xf_lda4(xa + k), ah, al);
+        if (m_le8) { bh = ah; bl = al; }
+        else { xf_split4(xf_lda4(xb + k), bh, bl); }
+        xf_bf_group(acc[0], ah, al, bh, bl, b0);
+        xf_bf_group(acc[1], ah, al, bh, bl, b1);
+    }
+    const int ra = t0 + gid, rb = ra + 8;
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int n = n0w + 8 * h + 2 * tig;
+        if (n >= N) continue;
+        if (ra < M) xf_store_pair(Y, Yf, ra, N, n, acc[h][0], acc[h][1]);
+        if (rb < M) xf_store_pair(Y, Yf, rb, N, n, acc[h][2], acc[h][3]);
     }
 }
 

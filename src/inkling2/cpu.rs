@@ -187,11 +187,15 @@ impl CpuModel {
         let attn_q = (0..cfg.layers - 1).map(|i| g(&format!("attn_res.attn_queries.{i}"))).collect::<Result<Vec<_>>>()?;
         let mlp_q = (0..cfg.layers).map(|i| g(&format!("attn_res.mlp_queries.{i}"))).collect::<Result<Vec<_>>>()?;
         let d = cfg.hidden;
-        let qm = g("middle_cycle_cross_pass_queries")?;
-        let kvm = g("middle_cycle_cross_pass_kv_queries")?;
-        let row = |m: &[f32], r: usize| m[r * d..(r + 1) * d].to_vec();
-        // reference Inkling2LoopMergeMessageQueries: [q, k, v, mlp] = [queries[2k], kv[2k], kv[2k+1], queries[2k+1]]
-        let msg_q = (0..cfg.loop_len()).map(|k| [row(&qm, 2 * k), row(&kvm, 2 * k), row(&kvm, 2 * k + 1), row(&qm, 2 * k + 1)]).collect();
+        let msg_q = if cfg.is_looped() {
+            let qm = g("middle_cycle_cross_pass_queries")?;
+            let kvm = g("middle_cycle_cross_pass_kv_queries")?;
+            let row = |m: &[f32], r: usize| m[r * d..(r + 1) * d].to_vec();
+            // reference Inkling2LoopMergeMessageQueries: [q, k, v, mlp] = [queries[2k], kv[2k], kv[2k+1], queries[2k+1]]
+            (0..cfg.loop_len()).map(|k| [row(&qm, 2 * k), row(&kvm, 2 * k), row(&kvm, 2 * k + 1), row(&qm, 2 * k + 1)]).collect()
+        } else {
+            Vec::new()
+        };
         let unembed = pack.st.plain_f32_range(&format!("{P}unembed.weight"), 0, cfg.unpadded_vocab * d)?;
         Ok(CpuModel {
             out_q: g("attn_res.output_query")?, embed_norm: g("embed_norm.weight")?, norm: g("norm.weight")?,

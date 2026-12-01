@@ -91,13 +91,15 @@ pub struct Nvfp4Ptrs {
 /// blocking stream so the sites capture into the round's CUDA graph. Every field is resolved
 /// identically on every rank (pure function of the shipped TpConfig + world), so the barrier
 /// sequence stays SPMD-identical.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct Df2ArCtx {
     /// Device pointer of the transport ctx (epochs, gates, ring counters).
     pub ctx_dptr: u64,
     /// Device pointer of the persistent fp32 all-reduce scratch (GpuModel-owned, process
     /// lifetime — the round's graph captures reference it by address).
     pub f32_scratch: u64,
+    /// Unified Velo-Fabric RDMA transport (supports TP3/4/6/8 dual-rail GPU-recv BF16-wire PDL).
+    pub fabric: Option<Arc<crate::dsv41::tp::rdma::RdmaXport>>,
     /// TP world (engages only at world > 2).
     pub world: i32,
     /// This process's TP rank (the weight-band index for the shard-at-load slices).
@@ -113,7 +115,7 @@ pub struct Df2ArCtx {
 
 /// The trunk's borrowed lm_head/embed in either supported trunk dtype. The serving NVFP4
 /// trunk borrows the MMA-repacked tensors (the `gemm_mma_fp4_b` / `embed_gather_fp4_tiled_b`
-/// path); the plain-BF16 trunk class (`/mnt/models/Qwen3.8-27B-BF16` — the S5F2 L0 dtype
+/// path); the plain-BF16 trunk class (`/path/to/models/Qwen3.8-27B-BF16` — the S5F2 L0 dtype
 /// diagnostic) borrows the raw bf16 tensors (the `gemm_binv_b` / `embed_gather_b` path).
 /// The round's embed/head launches dispatch on the variant.
 #[derive(Clone, Copy, Debug)]

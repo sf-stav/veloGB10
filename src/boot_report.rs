@@ -161,6 +161,10 @@ impl Progress {
     fn maybe_print(&self, d: u64, finishing: bool) {
         if self.total == 0 { return; }
         let pct = (d.min(self.total) as u128 * 100 / self.total as u128) as u64;
+        if pct < 100 {
+            let step = self.next_pct.load(Ordering::Relaxed);
+            if step == u64::MAX || pct < step { return; }
+        }
         let ms = self.t0.elapsed().as_millis() as u64;
         let last = self.last_ms.load(Ordering::Relaxed);
         let quiet_so_far = last == u64::MAX && ms < 1000;
@@ -322,8 +326,8 @@ mod tests {
     fn progress_lines_are_frozen() {
         assert_eq!(progress_str("loading weights", 12, 48, Unit::Items("layers"), 9.4),
             "[boot] loading weights:  25% (12 of 48 layers, 9 s)");
-        assert_eq!(progress_str("shipping to node <peer-ip>:29500", 24_100_000_000, 53_500_000_000, Unit::Bytes, 18.3),
-            "[boot] shipping to node <peer-ip>:29500:  45% (24.1 of 53.5 GB, 18 s, 1.32 GB/s)");
+        assert_eq!(progress_str("shipping to node 192.0.2.2:29500", 24_100_000_000, 53_500_000_000, Unit::Bytes, 18.3),
+            "[boot] shipping to node 192.0.2.2:29500:  45% (24.1 of 53.5 GB, 18 s, 1.32 GB/s)");
         assert_eq!(progress_str("hashing the model files", 7, 7, Unit::Bytes, 0.0),
             "[boot] hashing the model files: 100% (0.0 of 0.0 GB, 0 s)");
         // done beyond the total is clamped (a loader that reads a little more than it planned)

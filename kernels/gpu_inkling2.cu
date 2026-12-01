@@ -65,6 +65,7 @@ __device__ __forceinline__ void ink2_l2_prefetch(const void* p, unsigned bytes) 
 #include "gpu_inkling2/64_combine.cuh"
 #include "gpu_inkling2/65_lm_head.cuh"
 #include "gpu_inkling2/66_experts_verify.cuh"
+#include "gpu_inkling2/67_experts_exl3.cuh"
 #include "gpu_inkling2/85_lanes.cuh"
 #include "gpu_inkling2/b0_vit.cuh"      // S5 vision tower (band b0-bf)
 #include "gpu_inkling2/c0_actq_common.cuh"
@@ -75,6 +76,10 @@ __device__ __forceinline__ void ink2_l2_prefetch(const void* p, unsigned bytes) 
 #include "gpu_inkling2/80_glue.cuh"
 #endif
 #include "gpu_inkling2/a0_mtp.cuh"
-// S-INK2-TP2: tensor-parallel copies (band d0-df): attention at 24 / W heads per rank, the vocab-parallel sampler
+#include "gpu_inkling2/a1_dwarp.cuh"
+#include "gpu_inkling2/a5_dflash2.cuh"
+// S-INK2-TP2: tensor-parallel copies (band d0-df): attention at 24 / W heads per rank (GQA-3 Mini),
+// plus GQA-6 (48Q/8KV) copies for Inkling-2-Small, and the vocab-parallel sampler
 #include "gpu_inkling2/d0_tp_attn.cuh"
+#include "gpu_inkling2/d2_tp_attn_gqa6.cuh"
 #include "gpu_inkling2/d8_tp_glue.cuh"

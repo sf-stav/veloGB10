@@ -94,6 +94,11 @@ pub struct Pd1 {
     pub(super) xq: Option<(usize, u64)>,
     pub(super) xiq: Option<(usize, u64)>,
     pub(super) xo: Option<(usize, u64)>,
+    // Native FP8 producer-side act_quant hand-offs (layer, q_ptr, s_ptr)
+    pub(super) ain_fp8: Option<(usize, u64, u64)>,
+    pub(super) fin_fp8: Option<(usize, u64, u64)>,
+    pub(super) qr_fp8: Option<(usize, u64, u64)>,
+    pub(super) out_fp8: Option<(usize, u64, u64)>,
 }
 
 fn opt(name: &'static str) -> Option<String> { crate::opts::lookup(name).and_then(crate::opts::get) }
@@ -127,7 +132,8 @@ impl Pd1 {
             }
         }
         let p = Pd1 { group: on("dsv41-dense-group", true), rot: on("dsv41-dense-rot", true), pf, stream: st as u64, ev_fork: e1, ev_join: e2, forked: false, in_body: false,
-                      stats: CallStats::default(), qa: None, kv_raw: None, comp: None, want_rot_q: false, xq: None, xiq: None, xo: None };
+                      stats: CallStats::default(), qa: None, kv_raw: None, comp: None, want_rot_q: false, xq: None, xiq: None, xo: None,
+                      ain_fp8: None, fin_fp8: None, qr_fp8: None, out_fp8: None };
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| crate::logq::send(false, p.line()));
         BOOT.store((p.group as u64) | (p.rot as u64) << 1 | (p.pf.on as u64) << 2 | 8 | (p.pf.after_reduce.code() << 4), Relaxed);
@@ -141,7 +147,10 @@ impl Pd1 {
                 self.pf.after_reduce.desc(), self.pf.ranks, self.pf.head_delay_ns)
     }
     /// Reset the per-layer hand-offs (a hook that did not run leaves nothing behind for the next layer).
-    pub(super) fn clear(&mut self) { self.qa = None; self.kv_raw = None; self.comp = None; self.want_rot_q = false; self.xq = None; self.xiq = None; self.xo = None; }
+    pub(super) fn clear(&mut self) {
+        self.qa = None; self.kv_raw = None; self.comp = None; self.want_rot_q = false; self.xq = None; self.xiq = None; self.xo = None;
+        self.ain_fp8 = None; self.fin_fp8 = None; self.qr_fp8 = None; self.out_fp8 = None;
+    }
 }
 impl Drop for Pd1 {
     fn drop(&mut self) {
@@ -196,11 +205,39 @@ impl TpModel<'_> {
     /// Hook (body, before q_lora): wq_a + wkv (+ the compressor's projections on a KV-source layer) in ONE grouped launch
     /// on the attention input; q_lora / window / compressor then take their outputs.
     pub(super) fn pd1_front(&mut self, l: usize, ain: u64, rows: usize, comp: bool) -> Result<()> {
+        let ain_fp8 = self.pd1.ain_fp8.take().filter(|x| x.0 == l);
         self.pd1.clear();
         if !self.pd1.group || !self.pd1_dd(rows) { return Ok(()); }
         let (d, hd, ql) = (self.cfg.hidden, self.cfg.head_dim, self.cfg.q_lora_rank);
         let ratio = self.cfg.ratio(l);
         let lw = &self.layers[l].as_ref().unwrap().w;
+        // Native FP8 fast path: shared producer-side act_quant (or one quantize) + grouped wq_a + wkv in ONE launch.
+        if let (Ok(wqa), Ok(wkv)) = (lw.lin(C::AttnWqA), lw.lin(C::AttnWkv)) {
+            if wqa.1 == BackendKind::Native && wkv.1 == BackendKind::Native {
+                let (wqa_w, wkv_w) = (wqa.0.clone(), wkv.0.clone());
+                let (aq, as_) = match ain_fp8 {
+                    Some((_, q, s)) => (q, s),
+                    None => {
+                        let q = self.f.b.take(rows * d)?;
+                        let s = self.f.b.take(rows * (d / 32))?;
+                        crate::dsv41::weights::native::fp8::quantize(&self.pd1_l(), &bf16(ain, rows, d, d), DevPtr(q), DevPtr(s))?;
+                        (q, s)
+                    }
+                };
+                let qa = self.f.b.take(rows * ql * 2)?;
+                let raw = self.f.b.take(rows * hd * 2)?;
+                let (ya, yk) = (bf16(qa, rows, ql, ql), bf16(raw, rows, hd, hd));
+                let s0 = crate::dsv41::weights::native::dense::seg_quantised_ld(&wqa_w, DevPtr(aq), DevPtr(as_), d, d / 32, rows, &ya, Accum::Overwrite)?;
+                let s1 = crate::dsv41::weights::native::dense::seg_quantised_ld(&wkv_w, DevPtr(aq), DevPtr(as_), d, d / 32, rows, &yk, Accum::Overwrite)?;
+                crate::dsv41::weights::native::fp8::gemv_group_quantised(&self.pd1_l(), &[s0, s1], rows, false)?;
+                receipts::kernel("tp.attn.front (PD1 native FP8: wq_a + wkv in one launch)", "d41_fp8_gemv_grp_m1n*k8_bf16", rows);
+                self.pd1.stats.dense += 1;
+                self.pd1.qa = Some((l, qa));
+                self.pd1.kv_raw = Some((l, raw));
+                self.pd1.want_rot_q = self.pd1.rot;
+                return Ok(());
+            }
+        }
         let (Some(wqa), Some(wkv)) = (exl3_dd(lw.lin(C::AttnWqA)?, rows), exl3_dd(lw.lin(C::AttnWkv)?, rows)) else { return Ok(()) };
         let (wqa, wkv) = (wqa.clone(), wkv.clone());
         let cw = if comp {
@@ -243,6 +280,27 @@ impl TpModel<'_> {
         if !std::mem::take(&mut self.pd1.want_rot_q) || !self.pd1_dd(rows) { return Ok(false); }
         let ql = self.cfg.q_lora_rank;
         let lay = self.layers[l].as_ref().unwrap();
+        // Native FP8 fast path: fused q_norm + FP8 act_quant (+ SWA window write in graph mode) feeding both idx.wq_b and attn.wq_b.
+        if lay.wq_b.1 == BackendKind::Native {
+            let w = lay.w.param(C::AttnQNorm)?;
+            let fmt = crate::dsv41::fwd::layer::fmt_of(w)?;
+            let wp = w.ptr.0;
+            let qr_q = self.f.b.take(rows * ql)?;
+            let qr_s = self.f.b.take(rows * (ql / 32))?;
+            let nr = crate::dsv41::gpu::mixers::RmsNormFp8Args {
+                p: crate::dsv41::gpu::mixers::RmsNormArgs {
+                    x: qa, x_ld: ql as i64, w: wp, y, y_ld: ql as i64, w_fmt: fmt,
+                    dim: ql as i32, rows: rows as i32, eps: self.cfg.rms_eps as f32, inv_dim: 1.0 / ql as f32,
+                },
+                yq: qr_q, yq_ld: ql as i64, ys: qr_s, ys_ld: (ql / 32) as i64,
+            };
+            if !self.pa1_qkv_fp8(l, &nr, rows)? {
+                self.f.g.launch1("d41_rmsnorm_fp8", (rows as u32, 1, 1), (256, 1, 1), 0, &nr)?;
+                receipts::kernel("tp.q_norm (PD1 native FP8: + qr act_quant for wq_b / idx.wq_b)", "d41_rmsnorm_fp8", rows);
+            }
+            self.pd1.qr_fp8 = Some((l, qr_q, qr_s));
+            return Ok(true);
+        }
         let Some(wqb) = exl3_dd(&lay.wq_b, rows) else { return Ok(false) };
         let mut targets = vec![];
         let (su, k) = dense_dec::suh_of(wqb)?;
@@ -310,11 +368,62 @@ impl TpModel<'_> {
     /// rotating into wo_b's input, then wo_b without a prep. Returns false when it did not run.
     pub(super) fn pd1_wo(&mut self, l: usize, out: u64, rows: usize, y: u64) -> Result<bool> {
         let xo = self.pd1.xo.take().filter(|&(ll, _)| ll == l).map(|(_, p)| p);
-        if !self.pd1.group || !self.pd1_dd(rows) { return Ok(false); }
+        let out_fp8 = self.pd1.out_fp8.take().filter(|x| x.0 == l);
+        if !self.pd1.group || !self.pd1_dd(rows) {
+            if let Some(v) = out_fp8 { self.pd1.out_fp8 = Some(v); }
+            return Ok(false);
+        }
         let (hd, d) = (self.cfg.head_dim, self.cfg.hidden);
         let (nh, ng, olr) = (self.rg.nh, self.rg.ng, self.cfg.o_lora_rank);
         let gin = nh * hd / ng.max(1);
         let lay = self.layers[l].as_ref().unwrap();
+        // Native FP8 fast path: consume attention epilogue's (out_q, out_s) (or quantize once) + all ng wo_a groups in ONE grouped launch.
+        if lay.wo_b.1 == BackendKind::Native && ng > 0 {
+            let mut was_nat = Vec::with_capacity(ng);
+            let mut all_nat = true;
+            for i in 0..ng {
+                if let Some(w) = lay.w.lin_sub(C::AttnWoA, (self.rg.g0 + i) as u16) {
+                    if w.1 == BackendKind::Native { was_nat.push(w.0.clone()); continue; }
+                }
+                all_nat = false;
+                break;
+            }
+            if all_nat {
+                let wob_w = lay.wo_b.clone();
+                let (oq, os) = match out_fp8 {
+                    Some((_, q, s)) => (q, s),
+                    None => {
+                        let q = self.f.b.take(rows * nh * hd)?;
+                        let s = self.f.b.take(rows * (nh * hd / 32))?;
+                        crate::dsv41::weights::native::fp8::quantize(&self.pd1_l(), &bf16(out, rows, nh * hd, nh * hd), DevPtr(q), DevPtr(s))?;
+                        (q, s)
+                    }
+                };
+                let mid = self.f.b.take(rows * ng * olr * 2)?;
+                let mut segs = Vec::with_capacity(ng);
+                for (i, w) in was_nat.iter().enumerate() {
+                    let yi = bf16(mid + (i * olr * 2) as u64, rows, olr, ng * olr);
+                    segs.push(crate::dsv41::weights::native::dense::seg_quantised_ld(
+                        w,
+                        DevPtr(oq + (i * gin) as u64),
+                        DevPtr(os + (i * (gin / 32)) as u64),
+                        nh * hd,
+                        nh * hd / 32,
+                        rows,
+                        &yi,
+                        Accum::Overwrite,
+                    )?);
+                }
+                crate::dsv41::weights::native::fp8::gemv_group_quantised(&self.pd1_l(), &segs, rows, false)?;
+                receipts::kernel("tp.attn.wo_a (PD1 native FP8: epilogue act_quant + grouped)", "d41_fp8_gemv_grp_m1n*k8_bf16", rows);
+                let xm = bf16(mid, rows, ng * olr, ng * olr);
+                let mut ya = f32a(y, rows, d, d);
+                ya.cols = d;
+                self.lin_w("tp.attn.wo_b (group inputs, fp32 partial)", &wob_w, &xm, &ya, Accum::Overwrite)?;
+                self.pd1.stats.dense += 1;
+                return Ok(true);
+            }
+        }
         let Some(wob) = exl3_dd(&lay.wo_b, rows).cloned() else { return Ok(false) };
         let mut was = Vec::with_capacity(ng);
         for i in 0..ng {
@@ -388,7 +497,13 @@ impl TpModel<'_> {
     fn pd1_pf_ranges(&self, site: usize, l: usize) -> Result<(Vec<(u64, u64, u64, u64)>, u64)> {
         let mib = |i: usize| self.pd1.pf.mib[i] << 20;
         let lay = |l: usize| self.layers.get(l).and_then(|x| x.as_ref());
-        let lin = |w: &(DenseWeight, BackendKind)| -> Option<(u64, u64, u64, u64)> { if w.1 == BackendKind::Exl3 { dense_dec::weight_range(&w.0).ok() } else { None } };
+        let lin = |w: &(DenseWeight, BackendKind)| -> Option<(u64, u64, u64, u64)> {
+            match w.1 {
+                BackendKind::Exl3 => dense_dec::weight_range(&w.0).ok(),
+                BackendKind::Native => crate::dsv41::weights::native::dense::weight_range(&w.0).ok(),
+                BackendKind::Plain => crate::dsv41::weights::plain::weight_range(&w.0).ok(),
+            }
+        };
         let fnr = |l: usize, c: C| -> Option<(u64, u64, u64, u64)> {
             let t = lay(l)?.w.param(c).ok()?;
             let mk = if c == C::HcAttnFn { lay(l)?.mix_a } else { lay(l)?.mix_f };
@@ -406,8 +521,8 @@ impl TpModel<'_> {
             1 => {
                 r.extend(fnr(l, C::HcFfnFn));
                 if let Ok(t) = ly.w.weight_tensor(C::GateWeight) { r.push((t.ptr.0, t.bytes, t.bytes, 1)); }
-                for i in [0usize, 2, 1] {   // the shared expert's gate (w1), up (w3), down (w2): the order the MoE reads them
-                    if let Ok(x) = dense_dec::weight_range(&ly.shared.experts[0][i]) { r.push(x); }
+                for c in [C::SharedW1, C::SharedW3, C::SharedW2] {   // the shared expert's gate (w1), up (w3), down (w2): the order the MoE reads them
+                    if let Ok(w) = ly.w.lin(c) { r.extend(lin(w)); }
                 }
                 Ok((r, mib(1)))
             }

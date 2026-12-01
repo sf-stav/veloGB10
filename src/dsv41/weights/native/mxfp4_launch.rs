@@ -182,8 +182,6 @@ pub struct Debug {
 pub fn grouped(stream: u64, pdl: bool, v: &PackedView, x: u64, ldx: usize, rows: usize, top_k: usize, ids: u64, rw: u64,
                y: u64, ldy: usize, accumulate: bool, scratch: u64, sp: &ScratchPlan, dbg: Debug) -> Result<()> {
     ensure!((1..=GROUPED_MAX_ROWS).contains(&rows) && rows * top_k <= MAX_ROUTES, "grouped MXFP4 call: {rows} rows x top-{top_k}");
-    let nt = rows.div_ceil(8);
-    let nkb1 = (v.dim / 32) as i32;
     // act_quant: one warp per (row, 32-group)
     {
         let (mut px, mut pldx, mut prows, mut pk) = (x, ldx as i32, rows as i32, v.dim as i32);
@@ -193,11 +191,23 @@ pub fn grouped(stream: u64, pdl: bool, v: &PackedView, x: u64, ldx: usize, rows:
         let warps = rows * v.dim / 32;
         unsafe { launch("d41_mx_act_quant", stream, pdl, (warps * 32).div_ceil(256) as u32, 256, &mut params)? };
     }
+    grouped_quantised(stream, pdl, v, scratch + sp.xq as u64, v.dim, scratch + sp.xs as u64, sp.ldxs, rows, top_k, ids, rw, y, ldy, accumulate, scratch, sp, dbg)
+}
+
+/// One grouped call (rows <= 32) on an ALREADY-QUANTISED activation `(xq, xs)` (e.g. produced by `d41_hc_pre_norm_fp8`):
+/// skips `d41_mx_act_quant` completely and runs FC1 -> FC2 + ordered combine into `y`.
+#[allow(clippy::too_many_arguments)]
+pub fn grouped_quantised(stream: u64, pdl: bool, v: &PackedView, xq: u64, ldx: usize, xs: u64, ldxs: usize, rows: usize, top_k: usize,
+                         ids: u64, rw: u64, y: u64, ldy: usize, accumulate: bool, scratch: u64, sp: &ScratchPlan, dbg: Debug) -> Result<()> {
+    ensure!((1..=GROUPED_MAX_ROWS).contains(&rows) && rows * top_k <= MAX_ROUTES, "grouped MXFP4 call: {rows} rows x top-{top_k}");
+    ensure!(ldxs % 4 == 0 && ldxs >= v.dim / 32, "grouped MXFP4 call: ldxs {ldxs} must be a multiple of 4 >= {}", v.dim / 32);
+    let nt = rows.div_ceil(8);
+    let nkb1 = (v.dim / 32) as i32;
     let mut a = Fc1Args {
-        w: v.w13.0, e_stride: v.e13, mt_stride: v.mt13, xq: scratch + sp.xq as u64, xs: scratch + sp.xs as u64, ids, rw,
+        w: v.w13.0, e_stride: v.e13, mt_stride: v.mt13, xq, xs, ids, rw,
         hq: scratch + sp.hq as u64, hs: scratch + sp.hs as u64, dbg: dbg.gate_up,
         rows: rows as i32, top_k: top_k as i32, e_first: v.e_first as i32, n_local: v.n_local as i32, nkb: nkb1, slice: v.ns as i32,
-        ldx: v.dim as i32, ldxs: sp.ldxs as i32, ldh: v.ns as i32, ldhs: sp.ldhs as i32, limit: v.limit, pad_: 0,
+        ldx: ldx as i32, ldxs: ldxs as i32, ldh: v.ns as i32, ldhs: sp.ldhs as i32, limit: v.limit, pad_: 0,
     };
     let max_items = (rows * top_k).min(v.n_local) * (v.ns / 32);
     let mut pa: [*mut c_void; 1] = [&mut a as *mut _ as _];

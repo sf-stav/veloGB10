@@ -4,61 +4,112 @@
 
 /// NVFP4 "NA": codes `[n][k/2]` + e4m3 scales `[n][k/16]` -> per 16-row tile T and 64-k step s:
 /// codes `[T][s][lane][16]` (A fragment a0..a3 of lane (g, t)), scales `[T][s][16][4]`.
-pub fn nv4_native_into(codes: &[u8], scales: &[u8], n: usize, k: usize, w: &mut [u8], sc: &mut [u8]) {
+/// When `W13 == true`, fuses `w13_tile_rows` row interleaving directly (eliminating temporary buffer copies).
+#[inline]
+fn nv4_native_into_impl<const W13: bool>(codes: &[u8], scales: &[u8], n: usize, k: usize, w: &mut [u8], sc: &mut [u8]) {
     assert!(n % 16 == 0 && k % 64 == 0 && codes.len() == n * k / 2 && scales.len() == n * k / 16
             && w.len() == codes.len() && sc.len() == scales.len(), "nv4_native: [{n}][{k}]");
     let (ns, k2, k16) = (k / 64, k / 2, k / 16);
-    for t16 in 0..n / 16 {
-        for s in 0..ns {
-            let base = (t16 * ns + s) * 512;
-            for lane in 0..32 {
-                let (g, t) = (lane / 4, lane % 4);
-                for r in 0..4 {
-                    let row = 16 * t16 + g + 8 * (r & 1);
-                    let byte = 32 * s + 16 * (r >> 1) + 4 * t;
-                    let o = base + lane * 16 + r * 4;
-                    w[o..o + 4].copy_from_slice(&codes[row * k2 + byte..row * k2 + byte + 4]);
+    let c_ptr = codes.as_ptr();
+    let s_ptr = scales.as_ptr();
+    let w_ptr = w.as_mut_ptr();
+    let sc_ptr = sc.as_mut_ptr();
+    let map_row = |t16: usize, rr: usize| -> usize {
+        if W13 { 2 * (8 * t16 + (rr & 7)) + (rr >> 3) } else { 16 * t16 + rr }
+    };
+    // SAFETY: assertions above prove every index is strictly in-bounds for codes/scales/w/sc,
+    // and every 4-byte write covers a unique disjoint slot covering 100% of w and sc.
+    unsafe {
+        for t16 in 0..n / 16 {
+            let mut rows = [0usize; 16];
+            for rr in 0..16 { rows[rr] = map_row(t16, rr); }
+            for s in 0..ns {
+                let base = (t16 * ns + s) * 512;
+                let s32 = 32 * s;
+                for lane in 0..32 {
+                    let g = lane >> 2;
+                    let t4 = (lane & 3) * 4;
+                    let o = base + lane * 16;
+                    let r0 = rows[g] * k2 + s32 + t4;
+                    let r1 = rows[g + 8] * k2 + s32 + t4;
+                    std::ptr::copy_nonoverlapping(c_ptr.add(r0), w_ptr.add(o), 4);
+                    std::ptr::copy_nonoverlapping(c_ptr.add(r1), w_ptr.add(o + 4), 4);
+                    std::ptr::copy_nonoverlapping(c_ptr.add(r0 + 16), w_ptr.add(o + 8), 4);
+                    std::ptr::copy_nonoverlapping(c_ptr.add(r1 + 16), w_ptr.add(o + 12), 4);
                 }
-            }
-            for rr in 0..16 {
-                let row = 16 * t16 + rr;
-                let o = ((t16 * ns + s) * 16 + rr) * 4;
-                sc[o..o + 4].copy_from_slice(&scales[row * k16 + 4 * s..row * k16 + 4 * s + 4]);
+                let sbase = (t16 * ns + s) * 64;
+                let s4 = 4 * s;
+                for rr in 0..16 {
+                    std::ptr::copy_nonoverlapping(s_ptr.add(rows[rr] * k16 + s4), sc_ptr.add(sbase + rr * 4), 4);
+                }
             }
         }
     }
 }
 
+pub fn nv4_native_into(codes: &[u8], scales: &[u8], n: usize, k: usize, w: &mut [u8], sc: &mut [u8]) {
+    nv4_native_into_impl::<false>(codes, scales, n, k, w, sc);
+}
+
+pub fn nv4_native_into_w13(codes: &[u8], scales: &[u8], n: usize, k: usize, w: &mut [u8], sc: &mut [u8]) {
+    nv4_native_into_impl::<true>(codes, scales, n, k, w, sc);
+}
+
 /// MXFP8 "MA": e4m3 codes `[n][k]` + ue8m0 exponents `[n][k/32]` -> per tile T and 32-k step s: codes
 /// `[T][s][lane][16]`; exponents per 4-step quad q: `[T][q][16][4]` (byte v = step 4q + v; last quad zero-padded
 /// when `k % 128 == 64`). `k % 64 == 0`.
-pub fn mx8_native_into(codes: &[u8], exps: &[u8], n: usize, k: usize, w: &mut [u8], sc: &mut [u8]) {
+#[inline]
+fn mx8_native_into_impl<const W13: bool>(codes: &[u8], exps: &[u8], n: usize, k: usize, w: &mut [u8], sc: &mut [u8]) {
     let (ns, nq, k32) = (k / 32, k.div_ceil(128), k / 32);
     assert!(n % 16 == 0 && k % 64 == 0 && codes.len() == n * k && exps.len() == n * k32
             && w.len() == codes.len() && sc.len() == (n / 16) * nq * 64, "mx8_native: [{n}][{k}]");
-    for t16 in 0..n / 16 {
-        for s in 0..ns {
-            let base = (t16 * ns + s) * 512;
-            for lane in 0..32 {
-                let (g, t) = (lane / 4, lane % 4);
-                for r in 0..4 {
-                    let row = 16 * t16 + g + 8 * (r & 1);
-                    let byte = 32 * s + 16 * (r >> 1) + 4 * t;
-                    let o = base + lane * 16 + r * 4;
-                    w[o..o + 4].copy_from_slice(&codes[row * k + byte..row * k + byte + 4]);
+    let c_ptr = codes.as_ptr();
+    let e_ptr = exps.as_ptr();
+    let w_ptr = w.as_mut_ptr();
+    let sc_ptr = sc.as_mut_ptr();
+    let map_row = |t16: usize, rr: usize| -> usize {
+        if W13 { 2 * (8 * t16 + (rr & 7)) + (rr >> 3) } else { 16 * t16 + rr }
+    };
+    // SAFETY: assertions above prove every index is strictly in-bounds and every byte of w and sc is written.
+    unsafe {
+        for t16 in 0..n / 16 {
+            let mut rows = [0usize; 16];
+            for rr in 0..16 { rows[rr] = map_row(t16, rr); }
+            for s in 0..ns {
+                let base = (t16 * ns + s) * 512;
+                let s32 = 32 * s;
+                for lane in 0..32 {
+                    let g = lane >> 2;
+                    let t4 = (lane & 3) * 4;
+                    let o = base + lane * 16;
+                    let r0 = rows[g] * k + s32 + t4;
+                    let r1 = rows[g + 8] * k + s32 + t4;
+                    std::ptr::copy_nonoverlapping(c_ptr.add(r0), w_ptr.add(o), 4);
+                    std::ptr::copy_nonoverlapping(c_ptr.add(r1), w_ptr.add(o + 4), 4);
+                    std::ptr::copy_nonoverlapping(c_ptr.add(r0 + 16), w_ptr.add(o + 8), 4);
+                    std::ptr::copy_nonoverlapping(c_ptr.add(r1 + 16), w_ptr.add(o + 12), 4);
+                }
+            }
+            for q in 0..nq {
+                let take = (k32 - 4 * q).min(4);
+                let qbase = (t16 * nq + q) * 64;
+                let q4 = 4 * q;
+                for rr in 0..16 {
+                    let o = qbase + rr * 4;
+                    std::ptr::copy_nonoverlapping(e_ptr.add(rows[rr] * k32 + q4), sc_ptr.add(o), take);
+                    for z in take..4 { *sc_ptr.add(o + z) = 0; }
                 }
             }
         }
-        for q in 0..nq {
-            let take = (k32 - 4 * q).min(4);
-            for rr in 0..16 {
-                let row = 16 * t16 + rr;
-                let o = ((t16 * nq + q) * 16 + rr) * 4;
-                sc[o..o + take].copy_from_slice(&exps[row * k32 + 4 * q..row * k32 + 4 * q + take]);
-                for z in take..4 { sc[o + z] = 0; }
-            }
-        }
     }
+}
+
+pub fn mx8_native_into(codes: &[u8], exps: &[u8], n: usize, k: usize, w: &mut [u8], sc: &mut [u8]) {
+    mx8_native_into_impl::<false>(codes, exps, n, k, w, sc);
+}
+
+pub fn mx8_native_into_w13(codes: &[u8], exps: &[u8], n: usize, k: usize, w: &mut [u8], sc: &mut [u8]) {
+    mx8_native_into_impl::<true>(codes, exps, n, k, w, sc);
 }
 
 #[cfg(test)]
@@ -101,5 +152,23 @@ mod tests {
             assert_eq!(s[o + 1], me[19 * (kk / 32) + 4 * last_q + 1]);
             assert_eq!((s[o + 2], s[o + 3]), (0, 0));
         }
+        // Verify fused w13_interleave matches w13_tile_rows + *_native_into bit-for-bit.
+        let cc_ref = crate::inkling2::gpu::layout::w13_tile_rows(&codes, n, k / 2);
+        let ss_ref = crate::inkling2::gpu::layout::w13_tile_rows(&scales, n, k / 16);
+        let (mut w_ref, mut s_ref) = (vec![0u8; codes.len()], vec![0u8; scales.len()]);
+        nv4_native_into(&cc_ref, &ss_ref, n, k, &mut w_ref, &mut s_ref);
+        let (mut w_fus, mut s_fus) = (vec![0u8; codes.len()], vec![0u8; scales.len()]);
+        nv4_native_into_w13(&codes, &scales, n, k, &mut w_fus, &mut s_fus);
+        assert_eq!(w_fus, w_ref);
+        assert_eq!(s_fus, s_ref);
+
+        let mcc_ref = crate::inkling2::gpu::layout::w13_tile_rows(&mc, n, k);
+        let mss_ref = crate::inkling2::gpu::layout::w13_tile_rows(&me, n, k / 32);
+        let (mut mw_ref, mut ms_ref) = (vec![0u8; mc.len()], vec![0u8; me.len()]);
+        mx8_native_into(&mcc_ref, &mss_ref, n, k, &mut mw_ref, &mut ms_ref);
+        let (mut mw_fus, mut ms_fus) = (vec![0u8; mc.len()], vec![0u8; me.len()]);
+        mx8_native_into_w13(&mc, &me, n, k, &mut mw_fus, &mut ms_fus);
+        assert_eq!(mw_fus, mw_ref);
+        assert_eq!(ms_fus, ms_ref);
     }
 }

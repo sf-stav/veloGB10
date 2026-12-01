@@ -167,7 +167,7 @@ impl GpuModel {
                             self.gemm_act(pa, &normed, &mut ab, h, nh_src, n);
                             b = bb; a = ab;
                             ba_stride_pf = nh_src;
-                            ba_off_pf = (self.tp_rank as usize * lin_nh * 2) as u64;
+                            ba_off_pf = (self.gdn_head0() * 2) as u64;
                         }
                     }
                     // conv1d is a causal depthwise STENCIL, not a recurrence: out[t] reads in[t-3..t].

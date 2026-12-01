@@ -22,7 +22,7 @@ use std::time::Instant;
 
 // ------------------------------------------------------------------------------------------ reader
 
-/// One REFb dump directory (e.g. `/mnt/models/dsv41/ref/short_chat/prefill_exact`). A thin wrapper over the shared
+/// One REFb dump directory (e.g. `/path/to/models/dsv41/ref/short_chat/prefill_exact`). A thin wrapper over the shared
 /// reader `crate::dsv41::dump::RefbDump` (everything else, `has` / `raw` / `f32` / `ints` / `rows` / `meta` / `dir`,
 /// is the shared reader's, through `Deref`); it keeps OA's `p()` (a Result) and `layers()` (layers with `attn_in`).
 pub struct RefDump(RefbDump);

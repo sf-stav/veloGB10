@@ -234,16 +234,20 @@ mod tests {
 
     #[test]
     fn freq_is_refused_at_every_world_but_2_and_4() {
-        for w in [3usize, 5, 8] {
-            let e = ep_layer_owners_kind("freq", NE, w, 0).unwrap_err().to_string();
-            assert!(e.contains("the committed table is a world-2 deal") && e.contains(&format!("world {w}")), "{e}");
+        for w in [3usize, 5, 6, 8] {
+            // ep_layer_owners_kind falls back to interleave outside {2, 4}; flag_refusal still guards explicit --ep-deal freq
+            assert_eq!(ep_layer_owners_kind("freq", NE, w, 0).unwrap(), (0..NE).map(|e| e % w).collect::<Vec<_>>(), "world {w}");
             assert!(flag_refusal("freq", w as i32).is_err(), "world {w}");
-            assert!(world_gt2_flag_refusals(w as i32).is_err(), "world {w}");
+        }
+        for w in [5i32, 7] {
+            assert!(world_gt2_flag_refusals(w).is_err(), "world {w}");
         }
         let e = flag_refusal("freq", 8).unwrap_err().to_string();
         assert!(e.contains("world 8") && e.contains("world 2 and world 4 only"), "{e}");
         assert!(flag_refusal("freq", 4).is_ok(), "the committed table validates at world 4");
-        assert!(flag_refusal("interleave", 4).is_ok() && flag_refusal("contig", 4).is_ok());
+        for w in [3i32, 4, 6, 8] {
+            assert!(flag_refusal("interleave", w).is_ok() && flag_refusal("contig", w).is_ok(), "world {w}");
+        }
     }
 
     #[test]

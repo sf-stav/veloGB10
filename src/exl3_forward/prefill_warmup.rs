@@ -275,7 +275,9 @@ impl FwdModel {
         // WP10's routing fold and WP20's epilogues — resolved here too, so no cuModuleGetFunction
         // (and no lazy kernel load) happens inside a capture.)
         for f in ["xq_router_fold", "xq_router_fold_m0", "xq_router_fold_c", "xq_router_fold_c_ep", 
-                  "xq_ks_combine_f32_k1l", "xq_moe_combine_ep_k1l", "xq_cvt_f16_f32_k1l", "xq_tp_wait_add_dec", "xq_tp_wait_add_dec_single", "xq_argmax_rows_vp", "xq_tp_wait_keys", "xq_vp_gather_k1", "xq_vp_gather_k2", "xq_vp_gather4_k1", "xq_vp_gather4_k2", "xq_dh_screen_k1", "xq_moe_gu_epi", "xq_moe_gu_epi_sh",
+                  "xq_ks_combine_f32_k1l", "xq_moe_combine_ep_k1l", "xq_cvt_f16_f32_k1l",
+                  "xq_ks_combine_f32_k1d", "xq_moe_combine_ep_k1d", "xq_cvt_f16_f32_k1d",
+                  "xq_tp_wait_add_dec", "xq_tp_wait_add_dec_single", "xq_argmax_rows_vp", "xq_tp_wait_keys", "xq_vp_gather_k1", "xq_vp_gather_k2", "xq_vp_gather4_k1", "xq_vp_gather4_k2", "xq_dh_screen_k1", "xq_moe_gu_epi", "xq_moe_gu_epi_sh",
                   WP20_GU_FOLD_FN, "xq_moe_dn_epi_k8", "xq_moe_dn_epi_sh_k8", "xq_moe_dn_epi_k10", "xq_moe_dn_epi_sh_k10",
                   "xq_moe_gu_epi_c2", "xq_moe_gu_epi_c4", "xq_moe_gu_epi_b4", "xq_moe_gu_epi_b4_c2", "xq_moe_gu_epi_b4_c4",
                   "xq_moe_dn_epi_b4_k10"] {

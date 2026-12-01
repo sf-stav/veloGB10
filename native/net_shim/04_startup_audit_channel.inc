@@ -446,7 +446,7 @@ void net_shutdown(NetCtx* c) {
         c->peers = NULL;
     }
     if (c->mr) ibv_dereg_mr(c->mr);
-    if (c->hbuf) cudaFreeHost(c->hbuf);
+    if (c->hbuf) host_free_mapped(c->hbuf, c->hbuf_mmap, c->hbuf_map_bytes);
     if (c->dev_ctx_h) cudaFreeHost(c->dev_ctx_h);
     if (c->gpu_ts_h) cudaFreeHost(c->gpu_ts_h);
     if (c->qp_mask_dev) cudaFree(c->qp_mask_dev);

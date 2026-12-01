@@ -4,7 +4,96 @@
 
 use super::*;
 
+/// Multi-scale anchor positions kept permanently in ring slots `0..8` (never evicted by rolling
+/// tail slots `8..RING_CKPT_K`). Guarantees a long prompt (`> 8,192` tokens) never overwrites
+/// system-prompt / early-prefix checkpoints (`512..65536`), with ZERO extra GPU memory!
+const RING_ANCHORS: [usize; 8] = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
+
+/// Pure two-tier ring slot picker (SPMD-deterministic across all TP ranks):
+/// - Fixed multi-scale anchors (`512, 1024, ..., 65536`) land in dedicated slots `0..8`.
+/// - Every other 512-aligned position rolls through tail slots `8..RING_CKPT_K` (8 × 512 = 4,096
+///   tokens of exact 512-stride resolution right behind the frontier).
+pub(super) fn pick_ring_slot_idx(len: usize, slot_lens: &[usize], cursor: &mut usize) -> usize {
+    debug_assert!(len > 0 && len % RING_CKPT_STRIDE == 0);
+    if let Some(a) = RING_ANCHORS.iter().position(|&x| x == len) {
+        return a;
+    }
+    let base = RING_ANCHORS.len();
+    let tail_n = RING_CKPT_K - base;
+    if let Some(existing) = slot_lens[base..].iter().position(|&x| x == len) {
+        return base + existing;
+    }
+    let j = base + (*cursor % tail_n);
+    *cursor = (*cursor + 1) % tail_n;
+    j
+}
+
+/// Pick a physical slot from `free_slots` on a prefix-cache miss (`best == None`).
+/// - With prefix cache off: `pop()` keeps reusing slot 0 for page-fault locality.
+/// - With prefix cache on: never evict a hot cached slot while unused slots exist! Pick the
+///   empty slot (`slot_cache[sl].is_empty()`) with the lowest physical slot id (so cold boot
+///   still allocates 0, 1, 2, ... in ascending order); once every free slot holds a cached
+///   sequence, evict index 0 (exact LRU, since completed lanes `push()` to the back).
+/// Pure function of `free_slots` and `slot_cache` — SPMD-deterministic across all TP ranks.
+pub(super) fn pick_miss_slot(
+    free_slots: &mut Vec<usize>,
+    slot_cache: &[Vec<u32>],
+    prefix_cache: bool,
+) -> Option<usize> {
+    if !prefix_cache {
+        return free_slots.pop();
+    }
+    if free_slots.is_empty() {
+        return None;
+    }
+    if let Some((idx, _)) = free_slots.iter().enumerate()
+        .filter(|&(_, &sl)| slot_cache[sl].is_empty())
+        .min_by_key(|&(_, &sl)| sl)
+    {
+        Some(free_slots.remove(idx))
+    } else {
+        Some(free_slots.remove(0))
+    }
+}
+
 impl BatchScheduler {
+    /// Snapshot a 512-aligned GDN state (`src_slot`) into `phys`'s two-tier checkpoint ring at
+    /// absolute token length `len`. No-op unless `self.prefix_cache` is enabled.
+    pub(super) fn record_ring_ckpt(&mut self, phys: usize, src_slot: usize, len: usize) {
+        if !self.prefix_cache || len == 0 || len % RING_CKPT_STRIDE != 0 { return; }
+        let j = pick_ring_slot_idx(len, &self.slot_ring_len[phys], &mut self.ring_cursor[phys]);
+        self.gpu.copy_gdn_slot(&self.state, src_slot, self.ring_ckpt_slot + phys * RING_CKPT_K + j);
+        self.slot_ring_len[phys][j] = len;
+    }
+
+    /// Record any 512-aligned ring checkpoints crossed by a chain verify step (`[main_pos .. main_pos + nacc + 1]`).
+    /// Must be called AFTER rollback (`phys` holds column `nacc`; `snapshot + k` holds column `k < nacc`).
+    pub(super) fn record_decode_ring_ckpts(&mut self, phys: usize, main_pos: usize, nacc: usize, snapshot: usize) {
+        if !self.prefix_cache { return; }
+        let new_len = main_pos + nacc + 1;
+        let mut len = ((main_pos / RING_CKPT_STRIDE) + 1) * RING_CKPT_STRIDE;
+        while len <= new_len {
+            let k = len - main_pos - 1;
+            let src = if k == nacc { phys } else { snapshot + k };
+            self.record_ring_ckpt(phys, src, len);
+            len += RING_CKPT_STRIDE;
+        }
+    }
+
+    /// Tree-verify twin of `record_decode_ring_ckpts` (`path` has length `nacc + 1`).
+    pub(super) fn record_decode_ring_ckpts_path(&mut self, phys: usize, main_pos: usize, path: &[usize], ckpt: usize) {
+        if !self.prefix_cache || path.is_empty() { return; }
+        let nacc = path.len() - 1;
+        let new_len = main_pos + nacc + 1;
+        let mut len = ((main_pos / RING_CKPT_STRIDE) + 1) * RING_CKPT_STRIDE;
+        while len <= new_len {
+            let k = len - main_pos - 1;
+            let src = if k == nacc { phys } else { ckpt + path[k] };
+            self.record_ring_ckpt(phys, src, len);
+            len += RING_CKPT_STRIDE;
+        }
+    }
+
     /// This scheduler does not compute log probabilities (the EXL3 serve path does). PR #30 port, owner rule
     /// (fall back, never refuse): the request is served without them. The HTTP layer already decides this
     /// (AppState logprobs_ok = false: `logprobs: null`, counted); this is the backstop for direct callers.
@@ -56,45 +145,49 @@ without them (this line prints once per boot)"));
         // (opencode) re-prefill the round-down remainder instead of skipping 100%.
         // --prefix-grid-reuse=0 restores token-exact Live/Ckpt reuse (diagnostics-only A/B).
         let grid_reuse = crate::opts::var(crate::opt!("prefix-grid-reuse")).map_or(true, |v| v != "0");
-        let best = if !self.prefix_cache { None } else { self.free_slots.iter().enumerate()
-            .flat_map(|(i, &sl)| {
+        let best = if !self.prefix_cache { None } else {
+            let mut ring_cands = Vec::new();
+            let mut exact_cands = Vec::new();
+            for (i, &sl) in self.free_slots.iter().enumerate() {
                 let live = common_prefix_len(&self.slot_cache[sl], &req.prompt);
                 let ckpt = common_prefix_len(&self.slot_ckpt_seq[sl], &req.prompt);
-                let mut cands = Vec::new();
-                if !grid_reuse {
-                    cands.push((i, sl, live, From_::Live, self.slot_cache[sl].len(), live));
-                    cands.push((i, sl, ckpt, From_::Ckpt, self.slot_ckpt_seq[sl].len(), live));
+                if live > 0 && live == self.slot_cache[sl].len() && live < req.prompt.len()
+                    && images_compatible(&self.slot_cache_images[sl], &req_imgs, live)
+                {
+                    exact_cands.push((i, sl, live, From_::Live, live));
+                }
+                if ckpt > 0 && ckpt == self.slot_ckpt_seq[sl].len() && ckpt < req.prompt.len()
+                    && images_compatible(&self.slot_ckpt_images[sl], &req_imgs, ckpt)
+                {
+                    exact_cands.push((i, sl, ckpt, From_::Ckpt, live));
                 }
                 // A6 ring checkpoints: entry j holds the GDN state at absolute length
                 // slot_ring_len[sl][j] — reusable when that whole prefix matches (lcp ≥ len).
-                // The live LCP against slot_cache bounds every ring candidate at once.
                 if live > 0 {
                     for (j, &rlen) in self.slot_ring_len[sl].iter().enumerate() {
-                        if rlen > 0 && rlen <= live && rlen < req.prompt.len() {
-                            cands.push((i, sl, rlen, From_::Ring(j), rlen, live));
+                        if rlen > 0 && rlen <= live && rlen < req.prompt.len()
+                            && images_compatible(&self.slot_cache_images[sl], &req_imgs, rlen)
+                        {
+                            ring_cands.push((i, sl, rlen, From_::Ring(j), live));
                         }
                     }
                 }
-                cands
-            })
-            .filter(|&(_, sl, l, from, seq_len, _live)|
-                l > 0 && match from {
-                    // live/ckpt: the state sits at the END of the cached sequence — the cache
-                    // must be a strict prefix (at least one token left to prefill).
-                    From_::Live | From_::Ckpt => l == seq_len && l < req.prompt.len(),
-                    // ring: the state sits at rlen — already filtered to rlen ≤ lcp above.
-                    From_::Ring(_) => true,
-                }
-                && match from {
-                    From_::Live => images_compatible(&self.slot_cache_images[sl], &req_imgs, l),
-                    From_::Ckpt => images_compatible(&self.slot_ckpt_images[sl], &req_imgs, l),
-                    From_::Ring(_) => images_compatible(&self.slot_cache_images[sl], &req_imgs, l),
-                })
-            .max_by_key(|&(_, _, l, _, _, _)| l) };
+            }
+            if grid_reuse {
+                // Prefer 512-grid ring checkpoints for load-invariant chunk decomposition;
+                // fall back to exact Live/Ckpt ONLY when no ring checkpoint matches (e.g.
+                // short prompts/turns < 512 tokens) so short conversations never suffer a 0% miss.
+                ring_cands.into_iter().max_by_key(|&(_, _, l, _, _)| l)
+                    .or_else(|| exact_cands.into_iter().max_by_key(|&(_, _, l, _, _)| l))
+            } else {
+                ring_cands.into_iter().chain(exact_cands)
+                    .max_by_key(|&(_, _, l, _, _)| l)
+            }
+        };
 
         let (phys, reuse, from, live_at_admit) = match best {
-            Some((idx, sl, l, f, _, live)) => { self.free_slots.remove(idx); (sl, l, Some(f), live) }
-            None => match self.free_slots.pop() {
+            Some((idx, sl, l, f, live)) => { self.free_slots.remove(idx); (sl, l, Some(f), live) }
+            None => match pick_miss_slot(&mut self.free_slots, &self.slot_cache, self.prefix_cache) {
                 Some(s) => (s, 0, None, common_prefix_len(&self.slot_cache[s], &req.prompt)),
                 None => {
                     // NO SILENT DROPS (P10 lesson): dropping a BatchRequest drops its `tx`, which
@@ -130,6 +223,9 @@ without them (this line prints once per boot)"));
         // the new prefill's snapshots. Entries at lengths ≤ reuse stay valid (state is a pure
         // function of the token prefix, which did not change).
         let src_early = self.mtp.spec_source();
+        if reuse == 0 {
+            self.ring_cursor[phys] = 0;
+        }
         for rlen in self.slot_ring_len[phys].iter_mut() {
             if *rlen > reuse { *rlen = 0; }
         }
@@ -577,9 +673,10 @@ without them (this line prints once per boot)"));
             return;
         }
         let mut w1 = (w0 + PREFILL_CHUNK).min(plen);
-        if !c.grid_reuse {
-            // Token-exact reuse (diagnostics): resume points are arbitrary, so honour the
-            // message boundary by splitting a window at `c` (the pre-grid-reuse behavior).
+        if !c.grid_reuse || plen <= RING_CKPT_STRIDE {
+            // Token-exact reuse or short prompt (<= 512 tokens, where no ring checkpoint can fire):
+            // honour the message boundary by splitting a window at `c` so Turn 2 (including
+            // thinking-stripped turns) hits `From_::Ckpt` instead of missing.
             if let Some(ck) = c.ckpt_at { if w0 < ck && ck < w1 { w1 = ck; } }   // stop at the boundary
         }
         // A6: stop at the next ring-checkpoint boundary so the GDN state passes exactly
@@ -712,12 +809,11 @@ without them (this line prints once per boot)"));
             self.slot_ckpt_images[phys] = c.req_imgs.iter()
                 .filter(|x| x.start < w1).copied().collect();
         }
-        // A6: ring checkpoint at the boundary — round-robin over the K most-recent entries.
-        // w1 < plen keeps the prompt-end state in the live/ckpt slots (it must stay the
-        // generation-resume state, not a ring candidate).
-        if self.prefix_cache && w1 < plen && w1 % RING_CKPT_STRIDE == 0 {
-            let j = self.ring_cursor[phys];
-            self.ring_cursor[phys] = (j + 1) % RING_CKPT_K;
+        // A6: two-tier ring checkpoint at every 512-aligned boundary (including w1 == plen when
+        // plen is an exact multiple of 512 so Turn 2 hits plen on the grid instead of plen - 512)
+        // — fixed multi-scale anchors in slots 0..8 + rolling tail in slots 8..16.
+        if self.prefix_cache && w1 > 0 && w1 % RING_CKPT_STRIDE == 0 {
+            let j = pick_ring_slot_idx(w1, &self.slot_ring_len[phys], &mut self.ring_cursor[phys]);
             self.gpu.copy_gdn_slot(&self.state, phys,
                 self.ring_ckpt_slot + phys * RING_CKPT_K + j);
             self.slot_ring_len[phys][j] = w1;
@@ -755,10 +851,10 @@ without them (this line prints once per boot)"));
                       c.plen, c.reuse, phys, c.first_tok, c.pf_hash_str);
         }
 
-        if self.prefix_cache && (c.ckpt_at.is_none() || c.grid_reuse) {
+        if self.prefix_cache && (c.ckpt_at.is_none() || (c.grid_reuse && c.plen > RING_CKPT_STRIDE)) {
             // No boundary snapshot fired inside the suffix (a raw/non-chat request, one whose whole
-            // prompt was already cached, or — grid reuse — a boundary that is not a window end
-            // anymore). Snapshot where we ended; it is still the prompt boundary for THIS prompt.
+            // prompt was already cached, or — grid reuse on a >512 prompt — a boundary that is not
+            // a window end). Snapshot where we ended; it is still the prompt boundary for THIS prompt.
             self.gpu.copy_gdn_slot(&self.state, phys, self.prompt_ckpt_slot + phys);
             self.slot_ckpt_seq[phys] = c.prompt.clone();
             self.slot_ckpt_images[phys] = c.req_imgs.clone();

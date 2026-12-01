@@ -18,8 +18,8 @@ use std::sync::Arc;
 use cudarc::driver::{CudaDevice, CudaFunction, CudaSlice};
 use cudarc::nvrtc::Ptx;
 
-pub const W4_SMEM: u32 = 4 * 10752;
-pub const W4_N8_SMEM: u32 = 4 * 4992;
+pub const W4_SMEM: u32 = 4 * 9216;
+pub const W4_N8_SMEM: u32 = 4 * 4896;
 pub const W4_BN: usize = 128;
 
 pub struct W4a4State {
@@ -113,12 +113,13 @@ impl W4a4State {
         // Poisoned (0xFF) rather than zeroed: a GEMM read of never-packed rows changes the output
         // deterministically instead of silently reading stale bytes (same rule as mxfp4's scratch).
         let bq = dev.htod_sync_copy(&vec![0xFFu8; rows_max * (k_max / 2)])?;
-        let sb = dev.htod_sync_copy(&vec![0xFFu8; rows_max * (k_max / 4)])?;
+        // Compact SFB: 32 B per (8-row group, 64-K kstep) = 4 B/row per kstep = rows_max * (k_max / 16)
+        let sb = dev.htod_sync_copy(&vec![0xFFu8; rows_max * (k_max / 16)])?;
         let tmap = dev.alloc_zeros::<i32>(1 + 2 * tiles_max.max(1))?;
         let trace = crate::opts::var(crate::opt!("w4a4-trace")).is_ok();
         println!("W4A4 runtime ON: groups {:?} — {} wide + {} narrow NVFP4 weights ({} with an input_global_scale); scratch {} rows x K {} ({:.0} MB)",
                  groups, enabled.len(), narrow_enabled.len(), x_gs.len(), rows_max, k_max,
-                 (rows_max * k_max * 3 / 4) as f64 / 1e6);
+                 (rows_max * k_max * 9 / 16) as f64 / 1e6);
         Ok(Self { quant: get("w4a4_quant_pack_b"), gemm: get("w4a4_gemm_b"), gemm_n8: get("w4a4_gemm_n8_b"), gemm_moe: get("w4a4_gemm_moe_b"),
                   tilemap: get("w4a4_moe_tilemap_b"), fakequant: get("w4a4_fakequant_b"), bq, sb, rows_max, k_max, tmap, tiles_max,
                   enabled, narrow_enabled, x_gs, groups, trace })

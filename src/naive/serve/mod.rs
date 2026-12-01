@@ -62,6 +62,9 @@ pub enum Ctl {
     /// 0 a multi-request plain step over every active lane, 1 a speculative round of lane 0, 2 a plain step of lane
     /// 0 fed to the drafter (the guard); `check` = every lane's tokens of the previous step (the lockstep check)
     LStep { drop: Vec<usize>, kind: u8, check: Vec<Vec<u32>> },
+    /// Wave 1A: steady-state coalesced `LIter { fin: [], admits: [] } + LStep { drop: [], kind, check }`
+    /// — halves control-plane TCP messages per round.
+    LQuick { kind: u8, check: Vec<Vec<u32>> },
     Shutdown,
 }
 
@@ -214,6 +217,8 @@ pub struct Engine {
     ctx_live: Option<usize>,
     /// the request whose speculation state (`sp_cur`, `seed_cur`, `smp_round`) the engine holds (G1: lanes load theirs)
     pub spec_id: u64,
+    /// Wave 1A: cached contents of `model.sids_buf` so steady-state `set_slot_all` / `set_slots` avoids per-round sync + H2D.
+    slots_cur: Vec<i32>,
 }
 
 /// SWA ring depth (positions): a power of two >= 2 x the 128 window; small, the ring is per rank.

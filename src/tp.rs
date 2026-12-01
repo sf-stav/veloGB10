@@ -919,6 +919,10 @@ pub enum TpBranch {
     Dsv41,
     /// Inkling-2 (leg S-INK2-TP2): the Inkling-2 TP serve program (`inkling2::tp`).
     Inkling2,
+    /// Gemma 4: the Gemma 4 Velo-Fabric TP serve program (`gemma4::tp`).
+    Gemma4,
+    /// Ling-3.2-air: the BailingMoE-V3-VL TP serve program (`ling32::tp`).
+    Ling32,
 }
 
 impl TpBranch {
@@ -939,6 +943,8 @@ impl TpBranch {
             TpBranch::Naive => 0x90,
             TpBranch::Dsv41 => 0xA0,
             TpBranch::Inkling2 => 0xB0,
+            TpBranch::Gemma4 => 0xC0,
+            TpBranch::Ling32 => 0xD0,
         }
     }
 }

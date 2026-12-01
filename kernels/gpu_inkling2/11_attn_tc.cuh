@@ -18,7 +18,6 @@
 #define IKT_PJS 24           // proj smem row stride (halves)
 #define IKT_NB 80            // bias columns per subtile (64 + 15 + 1)
 
-__device__ __forceinline__ uint32_t ika_smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ika_ldsm4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(ika_smem_u32(p)));
@@ -26,15 +25,6 @@ __device__ __forceinline__ void ika_ldsm4(uint32_t& r0, uint32_t& r1, uint32_t& 
 __device__ __forceinline__ void ika_ldsm4t(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(ika_smem_u32(p)));
-}
-__device__ __forceinline__ void ika_cp16(void* dst, const void* src, bool valid) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(ika_smem_u32(dst)), "l"(src), "r"(valid ? 16 : 0));
-}
-__device__ __forceinline__ void ika_mma_h(float c[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 // fp32 pair -> exact f16 hi / lo halves (hi = RN(x), lo = RN(x - hi))
 __device__ __forceinline__ void ika_split_h(float x, float y, uint32_t& hi, uint32_t& lo) {
@@ -124,40 +114,75 @@ extern "C" __global__ __launch_bounds__(96) void ink_attn_tc(const InkAttnArgs a
 
     for (int kb = (lo / IKA_SUB) * IKA_SUB; kb < hi; kb += IKA_SUB) {
         __syncthreads();
-        // K / V rows kb..kb+63 (16-B chunks; invalid rows zero-filled)
-        for (int i = threadIdx.x; i < 64 * 16; i += 96) {
-            const int r = i >> 4, ch = i & 15, kp = kb + r;
-            const bool ok = kp >= lo && kp < hi;
-            const size_t g = (size_t)((ok ? kp : lo) & a.cap_mask) * 1024 + kvh * IKA_HD + 8 * ch;
-            ika_cp16(sK + r * IKT_KS + 8 * ch, a.kc + g, ok);
-            ika_cp16(sV + r * IKT_KS + 8 * ch, a.vc + g, ok);
+        // K / V rows kb..kb+63 (16-B cp.async chunks for FP16; E4M3 dequant for FP8 KV)
+        if (a.ks == nullptr) {
+            for (int i = threadIdx.x; i < 64 * 16; i += 96) {
+                const int r = i >> 4, ch = i & 15, kp = kb + r;
+                const bool ok = kp >= lo && kp < hi;
+                const size_t g = (size_t)((ok ? kp : lo) & a.cap_mask) * 1024 + kvh * IKA_HD + 8 * ch;
+                ika_cp16(sK + r * IKT_KS + 8 * ch, a.kc + g, ok);
+                ika_cp16(sV + r * IKT_KS + 8 * ch, a.vc + g, ok);
+            }
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        } else {
+            const uint8_t* kc8 = reinterpret_cast<const uint8_t*>(a.kc);
+            const uint8_t* vc8 = reinterpret_cast<const uint8_t*>(a.vc);
+            for (int i = threadIdx.x; i < 64 * 32; i += 96) {
+                const int r = i >> 5, w4 = i & 31, kp = kb + r;
+                __half2 k01 = __float2half2_rn(0.f), k23 = __float2half2_rn(0.f);
+                __half2 v01 = __float2half2_rn(0.f), v23 = __float2half2_rn(0.f);
+                if (kp >= lo && kp < hi) {
+                    const unsigned slot = (unsigned)(kp & a.cap_mask);
+                    const size_t g = (size_t)slot * 1024 + kvh * IKA_HD + 4 * w4;
+                    const uint32_t kq = *reinterpret_cast<const uint32_t*>(kc8 + g);
+                    const uint32_t vq = *reinterpret_cast<const uint32_t*>(vc8 + g);
+                    const __half2 ksc = __float2half2_rn(a.ks[(size_t)slot * (1024 / IKA_HD) + kvh]);
+                    const __half2 vsc = __float2half2_rn(a.vs[(size_t)slot * (1024 / IKA_HD) + kvh]);
+                    const uint32_t kh0 = ika_e4m3x2_to_f16x2((uint16_t)(kq & 0xFFFFu));
+                    const uint32_t kh1 = ika_e4m3x2_to_f16x2((uint16_t)(kq >> 16));
+                    const uint32_t vh0 = ika_e4m3x2_to_f16x2((uint16_t)(vq & 0xFFFFu));
+                    const uint32_t vh1 = ika_e4m3x2_to_f16x2((uint16_t)(vq >> 16));
+                    k01 = __hmul2(*reinterpret_cast<const __half2*>(&kh0), ksc);
+                    k23 = __hmul2(*reinterpret_cast<const __half2*>(&kh1), ksc);
+                    v01 = __hmul2(*reinterpret_cast<const __half2*>(&vh0), vsc);
+                    v23 = __hmul2(*reinterpret_cast<const __half2*>(&vh1), vsc);
+                }
+                *reinterpret_cast<__half2*>(sK + r * IKT_KS + 4 * w4) = k01;
+                *reinterpret_cast<__half2*>(sK + r * IKT_KS + 4 * w4 + 2) = k23;
+                *reinterpret_cast<__half2*>(sV + r * IKT_KS + 4 * w4) = v01;
+                *reinterpret_cast<__half2*>(sV + r * IKT_KS + 4 * w4 + 2) = v23;
+            }
         }
-        asm volatile("cp.async.commit_group;" ::: "memory");
         const int dmin = P0 - (kb + IKA_SUB - 1);
-        for (int i = threadIdx.x; i < IKT_NB * IKA_DREL; i += 96) {
-            const int c = i >> 4, dd = i & 15, dist = dmin + c;
-            const float v = (dist >= 0 && dist < a.ext) ? a.proj[(size_t)dd * a.ext + dist] : 0.f;
-            sPJ[c * IKT_PJS + dd] = (uint16_t)(__float_as_uint(v) >> 16);   // proj is bf16-valued: exact
+        const bool has_rel = dmin < a.ext;
+        if (has_rel) {
+            for (int i = threadIdx.x; i < IKT_NB * IKA_DREL; i += 96) {
+                const int dd = i / IKT_NB, c = i % IKT_NB, dist = dmin + c;
+                const float v = (dist >= 0 && dist < a.ext) ? a.proj[(size_t)dd * a.ext + dist] : 0.f;
+                sPJ[c * IKT_PJS + dd] = (uint16_t)(__float_as_uint(v) >> 16);   // proj is bf16-valued: exact
+            }
         }
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        if (a.ks == nullptr) asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
         if (!wlive) continue;
-        // bias tile [16 rows][80 distances] -> warp-private smem
-        #pragma unroll
-        for (int n = 0; n < IKT_NB / 8; n += 2) {
-            uint32_t b0, b1, b2, b3;
-            ika_ldsm4(b0, b1, b2, b3, sPJ + (8 * n + (lane >> 4) * 8 + (lane & 7)) * IKT_PJS + ((lane >> 3) & 1) * 8);
-            float c0[4] = {0.f, 0.f, 0.f, 0.f}, c1[4] = {0.f, 0.f, 0.f, 0.f};
-            ika_mma_bf(c0, rh[0], rh[1], rh[2], rh[3], b0, b1);
-            ika_mma_bf(c0, rl[0], rl[1], rl[2], rl[3], b0, b1);
-            ika_mma_bf(c1, rh[0], rh[1], rh[2], rh[3], b2, b3);
-            ika_mma_bf(c1, rl[0], rl[1], rl[2], rl[3], b2, b3);
-            *reinterpret_cast<float2*>(myB + gid * IKT_NB + 8 * n + 2 * tig) = make_float2(c0[0], c0[1]);
-            *reinterpret_cast<float2*>(myB + (gid + 8) * IKT_NB + 8 * n + 2 * tig) = make_float2(c0[2], c0[3]);
-            *reinterpret_cast<float2*>(myB + gid * IKT_NB + 8 * n + 8 + 2 * tig) = make_float2(c1[0], c1[1]);
-            *reinterpret_cast<float2*>(myB + (gid + 8) * IKT_NB + 8 * n + 8 + 2 * tig) = make_float2(c1[2], c1[3]);
+        // bias tile [16 rows][80 distances] -> warp-private smem (skipped bit-exact when dmin >= ext)
+        if (has_rel) {
+            #pragma unroll
+            for (int n = 0; n < IKT_NB / 8; n += 2) {
+                uint32_t b0, b1, b2, b3;
+                ika_ldsm4(b0, b1, b2, b3, sPJ + (8 * n + (lane >> 4) * 8 + (lane & 7)) * IKT_PJS + ((lane >> 3) & 1) * 8);
+                float c0[4] = {0.f, 0.f, 0.f, 0.f}, c1[4] = {0.f, 0.f, 0.f, 0.f};
+                ika_mma_bf(c0, rh[0], rh[1], rh[2], rh[3], b0, b1);
+                ika_mma_bf(c0, rl[0], rl[1], rl[2], rl[3], b0, b1);
+                ika_mma_bf(c1, rh[0], rh[1], rh[2], rh[3], b2, b3);
+                ika_mma_bf(c1, rl[0], rl[1], rl[2], rl[3], b2, b3);
+                *reinterpret_cast<float2*>(myB + gid * IKT_NB + 8 * n + 2 * tig) = make_float2(c0[0], c0[1]);
+                *reinterpret_cast<float2*>(myB + (gid + 8) * IKT_NB + 8 * n + 2 * tig) = make_float2(c0[2], c0[3]);
+                *reinterpret_cast<float2*>(myB + gid * IKT_NB + 8 * n + 8 + 2 * tig) = make_float2(c1[0], c1[1]);
+                *reinterpret_cast<float2*>(myB + (gid + 8) * IKT_NB + 8 * n + 8 + 2 * tig) = make_float2(c1[2], c1[3]);
+            }
+            __syncwarp();
         }
-        __syncwarp();
         // S = Q K^T
         float s[8][4];
         #pragma unroll
@@ -189,8 +214,8 @@ extern "C" __global__ __launch_bounds__(96) void ink_attn_tc(const InkAttnArgs a
                 const int da = Pa - kp, db = Pb - kp;
                 const bool oka = kin && da >= 0 && (a.window == 0 || da < a.window);
                 const bool okb = kin && db >= 0 && (a.window == 0 || db < a.window);
-                s[n][e] = oka ? fmaf(s[n][e], scale, myB[gid * IKT_NB + (da - dmin)]) : -INFINITY;
-                s[n][2 + e] = okb ? fmaf(s[n][2 + e], scale, myB[(gid + 8) * IKT_NB + (db - dmin)]) : -INFINITY;
+                s[n][e] = oka ? fmaf(s[n][e], scale, has_rel ? myB[gid * IKT_NB + (da - dmin)] : 0.f) : -INFINITY;
+                s[n][2 + e] = okb ? fmaf(s[n][2 + e], scale, has_rel ? myB[(gid + 8) * IKT_NB + (db - dmin)] : 0.f) : -INFINITY;
                 mxa = fmaxf(mxa, s[n][e]);
                 mxb = fmaxf(mxb, s[n][2 + e]);
             }
@@ -364,41 +389,77 @@ __device__ __forceinline__ void ika_attn_tc2_body(const InkAttnArgs& a) {
 
     for (int kb = (lo / IKA_SUB) * IKA_SUB; kb < hi; kb += IKA_SUB) {
         __syncthreads();
-        // K / V rows kb..kb+63 (16-B chunks; invalid rows zero-filled)
-        for (int i = threadIdx.x; i < 64 * 16; i += 192) {
-            const int r = i >> 4, ch = i & 15, kp = kb + r;
-            const bool ok = kp >= lo && kp < hi;
-            const size_t g = (size_t)((ok ? kp : lo) & a.cap_mask) * 1024 + kvh * IKA_HD + 8 * ch;
-            ika_cp16(sK + r * IKT_KS + 8 * ch, a.kc + g, ok);
-            ika_cp16(sV + r * IKT_KS + 8 * ch, a.vc + g, ok);
+        // K / V rows kb..kb+63 (16-B cp.async chunks for FP16; E4M3 dequant for FP8 KV)
+        if (a.ks == nullptr) {
+            for (int i = threadIdx.x; i < 64 * 16; i += 192) {
+                const int r = i >> 4, ch = i & 15, kp = kb + r;
+                const bool ok = kp >= lo && kp < hi;
+                const size_t g = (size_t)((ok ? kp : lo) & a.cap_mask) * 1024 + kvh * IKA_HD + 8 * ch;
+                ika_cp16(sK + r * IKT_KS + 8 * ch, a.kc + g, ok);
+                ika_cp16(sV + r * IKT_KS + 8 * ch, a.vc + g, ok);
+            }
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        } else {
+            const uint8_t* kc8 = reinterpret_cast<const uint8_t*>(a.kc);
+            const uint8_t* vc8 = reinterpret_cast<const uint8_t*>(a.vc);
+            for (int i = threadIdx.x; i < 64 * 32; i += 192) {
+                const int r = i >> 5, w4 = i & 31, kp = kb + r;
+                __half2 k01 = __float2half2_rn(0.f), k23 = __float2half2_rn(0.f);
+                __half2 v01 = __float2half2_rn(0.f), v23 = __float2half2_rn(0.f);
+                if (kp >= lo && kp < hi) {
+                    const unsigned slot = (unsigned)(kp & a.cap_mask);
+                    const size_t g = (size_t)slot * 1024 + kvh * IKA_HD + 4 * w4;
+                    const uint32_t kq = *reinterpret_cast<const uint32_t*>(kc8 + g);
+                    const uint32_t vq = *reinterpret_cast<const uint32_t*>(vc8 + g);
+                    const __half2 ksc = __float2half2_rn(a.ks[(size_t)slot * (1024 / IKA_HD) + kvh]);
+                    const __half2 vsc = __float2half2_rn(a.vs[(size_t)slot * (1024 / IKA_HD) + kvh]);
+                    const uint32_t kh0 = ika_e4m3x2_to_f16x2((uint16_t)(kq & 0xFFFFu));
+                    const uint32_t kh1 = ika_e4m3x2_to_f16x2((uint16_t)(kq >> 16));
+                    const uint32_t vh0 = ika_e4m3x2_to_f16x2((uint16_t)(vq & 0xFFFFu));
+                    const uint32_t vh1 = ika_e4m3x2_to_f16x2((uint16_t)(vq >> 16));
+                    k01 = __hmul2(*reinterpret_cast<const __half2*>(&kh0), ksc);
+                    k23 = __hmul2(*reinterpret_cast<const __half2*>(&kh1), ksc);
+                    v01 = __hmul2(*reinterpret_cast<const __half2*>(&vh0), vsc);
+                    v23 = __hmul2(*reinterpret_cast<const __half2*>(&vh1), vsc);
+                }
+                *reinterpret_cast<__half2*>(sK + r * IKT_KS + 4 * w4) = k01;
+                *reinterpret_cast<__half2*>(sK + r * IKT_KS + 4 * w4 + 2) = k23;
+                *reinterpret_cast<__half2*>(sV + r * IKT_KS + 4 * w4) = v01;
+                *reinterpret_cast<__half2*>(sV + r * IKT_KS + 4 * w4 + 2) = v23;
+            }
         }
-        asm volatile("cp.async.commit_group;" ::: "memory");
         const int dminc = P0c - (kb + IKA_SUB - 1);           // the CTA's columns: distances dminc .. dminc + 95
         const int dmin = dminc + 16 * tt;                       // this warp's tile: its 80 columns start 16 tt later
-        for (int i = threadIdx.x; i < IKT2_NB * IKA_DREL; i += 192) {
-            const int c = i >> 4, dd = i & 15, dist = dminc + c;
-            const float v = (dist >= 0 && dist < a.ext) ? a.proj[(size_t)dd * a.ext + dist] : 0.f;
-            sPJ[c * IKT_PJS + dd] = (uint16_t)(__float_as_uint(v) >> 16);   // proj is bf16-valued: exact
+        const bool has_relc = dminc < a.ext;
+        const bool has_rel = dmin < a.ext;
+        if (has_relc) {
+            for (int i = threadIdx.x; i < IKT2_NB * IKA_DREL; i += 192) {
+                const int dd = i / IKT2_NB, c = i % IKT2_NB, dist = dminc + c;
+                const float v = (dist >= 0 && dist < a.ext) ? a.proj[(size_t)dd * a.ext + dist] : 0.f;
+                sPJ[c * IKT_PJS + dd] = (uint16_t)(__float_as_uint(v) >> 16);   // proj is bf16-valued: exact
+            }
         }
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        if (a.ks == nullptr) asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
         if (!wlive) continue;
-        // bias tile [16 rows][80 distances] -> warp-private smem
-        #pragma unroll
-        for (int n = 0; n < IKT_NB / 8; n += 2) {
-            uint32_t b0, b1, b2, b3;
-            ika_ldsm4(b0, b1, b2, b3, sPJ + (16 * tt + 8 * n + (lane >> 4) * 8 + (lane & 7)) * IKT_PJS + ((lane >> 3) & 1) * 8);
-            float c0[4] = {0.f, 0.f, 0.f, 0.f}, c1[4] = {0.f, 0.f, 0.f, 0.f};
-            ika_mma_bf(c0, rh[0], rh[1], rh[2], rh[3], b0, b1);
-            ika_mma_bf(c0, rl[0], rl[1], rl[2], rl[3], b0, b1);
-            ika_mma_bf(c1, rh[0], rh[1], rh[2], rh[3], b2, b3);
-            ika_mma_bf(c1, rl[0], rl[1], rl[2], rl[3], b2, b3);
-            *reinterpret_cast<float2*>(myB + gid * IKT_NB + 8 * n + 2 * tig) = make_float2(c0[0], c0[1]);
-            *reinterpret_cast<float2*>(myB + (gid + 8) * IKT_NB + 8 * n + 2 * tig) = make_float2(c0[2], c0[3]);
-            *reinterpret_cast<float2*>(myB + gid * IKT_NB + 8 * n + 8 + 2 * tig) = make_float2(c1[0], c1[1]);
-            *reinterpret_cast<float2*>(myB + (gid + 8) * IKT_NB + 8 * n + 8 + 2 * tig) = make_float2(c1[2], c1[3]);
+        // bias tile [16 rows][80 distances] -> warp-private smem (skipped bit-exact when dmin >= ext)
+        if (has_rel) {
+            #pragma unroll
+            for (int n = 0; n < IKT_NB / 8; n += 2) {
+                uint32_t b0, b1, b2, b3;
+                ika_ldsm4(b0, b1, b2, b3, sPJ + (16 * tt + 8 * n + (lane >> 4) * 8 + (lane & 7)) * IKT_PJS + ((lane >> 3) & 1) * 8);
+                float c0[4] = {0.f, 0.f, 0.f, 0.f}, c1[4] = {0.f, 0.f, 0.f, 0.f};
+                ika_mma_bf(c0, rh[0], rh[1], rh[2], rh[3], b0, b1);
+                ika_mma_bf(c0, rl[0], rl[1], rl[2], rl[3], b0, b1);
+                ika_mma_bf(c1, rh[0], rh[1], rh[2], rh[3], b2, b3);
+                ika_mma_bf(c1, rl[0], rl[1], rl[2], rl[3], b2, b3);
+                *reinterpret_cast<float2*>(myB + gid * IKT_NB + 8 * n + 2 * tig) = make_float2(c0[0], c0[1]);
+                *reinterpret_cast<float2*>(myB + (gid + 8) * IKT_NB + 8 * n + 2 * tig) = make_float2(c0[2], c0[3]);
+                *reinterpret_cast<float2*>(myB + gid * IKT_NB + 8 * n + 8 + 2 * tig) = make_float2(c1[0], c1[1]);
+                *reinterpret_cast<float2*>(myB + (gid + 8) * IKT_NB + 8 * n + 8 + 2 * tig) = make_float2(c1[2], c1[3]);
+            }
+            __syncwarp();
         }
-        __syncwarp();
         // S = Q K^T
         float s[8][4];
         #pragma unroll
@@ -431,8 +492,8 @@ __device__ __forceinline__ void ika_attn_tc2_body(const InkAttnArgs& a) {
                 const int da = Pa - kp, db = Pb - kp;
                 const bool oka = kin && da >= 0 && (a.window == 0 || da < a.window);
                 const bool okb = kin && db >= 0 && (a.window == 0 || db < a.window);
-                s[n][e] = oka ? fmaf(s[n][e], scale, myB[gid * IKT_NB + (da - dmin)]) : -INFINITY;
-                s[n][2 + e] = okb ? fmaf(s[n][2 + e], scale, myB[(gid + 8) * IKT_NB + (db - dmin)]) : -INFINITY;
+                s[n][e] = oka ? fmaf(s[n][e], scale, has_rel ? myB[gid * IKT_NB + (da - dmin)] : 0.f) : -INFINITY;
+                s[n][2 + e] = okb ? fmaf(s[n][2 + e], scale, has_rel ? myB[(gid + 8) * IKT_NB + (db - dmin)] : 0.f) : -INFINITY;
                 mxa = fmaxf(mxa, s[n][e]);
                 mxb = fmaxf(mxb, s[n][2 + e]);
             }

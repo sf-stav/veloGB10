@@ -473,7 +473,7 @@ pub fn decode_headroom(mtp_active: bool) -> usize {
 /// the serving loop via `df2_effective_src`; MTP stays permanently selectable (`--spec-source
 /// mtp`, the standing directive) and is the fallback whenever the round is absent.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SpecSource { Mtp, Dspark, DFlash, DFlash2, DFlash2Rq, DFlash2Auto, DFlash2Tree, Plain }
+pub enum SpecSource { Mtp, Dspark, Dwarp, DFlash, DFlash2, DFlash2Rq, DFlash2Auto, DFlash2Tree, Plain }
 
 /// PLAN/25 Phase 1 (tree-verify spike): the DF2 TREE lane — the selector round's candidate
 /// table walked into a two-branch tree (the walk chain + the best per-level alternates),
@@ -539,6 +539,7 @@ impl SpecSource {
         match s {
             "mtp" => Some(SpecSource::Mtp),
             "dspark" => Some(SpecSource::Dspark),
+            "dwarp" | "dwarp-v1" => Some(SpecSource::Dwarp),
             "dflash" | "dflash-v1" | "dflash1" => Some(SpecSource::DFlash),
             "dflash2" | "df2" => Some(SpecSource::DFlash2),
             "dflash2-rq" | "df2rq" => Some(SpecSource::DFlash2Rq),
@@ -552,6 +553,7 @@ impl SpecSource {
         match self {
             SpecSource::Mtp => "mtp",
             SpecSource::Dspark => "dspark",
+            SpecSource::Dwarp => "dwarp",
             SpecSource::DFlash => "dflash",
             SpecSource::DFlash2 => "dflash2",
             SpecSource::DFlash2Rq => "dflash2-rq",

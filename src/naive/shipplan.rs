@@ -46,12 +46,18 @@ pub fn plan_deal(dir: &Path, world: usize, rank: usize, deal: &str) -> Result<Ra
     ensure!(deal == DEAL || deal == DEAL_TP, "naive shard plan: unknown deal {deal:?} ({DEAL} | {DEAL_TP})");
     let etp = deal == DEAL_TP;
     let cfg = NaiveConfig::from_dir(&dir.to_string_lossy())?;
-    ensure!(cfg.num_experts % world == 0, "naive shard plan: {} experts do not divide by world {world}", cfg.num_experts);
+    let shard = super::shard::Shard { rank, world };
+    ensure!(cfg.num_experts >= world, "naive shard plan: {} experts do not cover world {world}", cfg.num_experts);
     let (nh, vd) = (cfg.num_heads, cfg.v_head_dim);
-    ensure!(nh % world == 0 && (nh / world * vd) % 128 == 0, "naive shard plan: o_proj rows do not split 128-aligned at world {world}");
-    ensure!(cfg.intermediate_size % world == 0 && (cfg.intermediate_size / world) % 128 == 0, "naive shard plan: dense intermediate does not split at world {world}");
-    ensure!(!etp || (cfg.moe_intermediate_size % world == 0 && (cfg.moe_intermediate_size / world) % 128 == 0),
-            "naive shard plan: the expert intermediate {} does not split 128-aligned at world {world} (expert TP)", cfg.moe_intermediate_size);
+    let (q0, nh_l) = shard.q_heads(nh)?;
+    ensure!((q0 * vd) % 128 == 0 && (nh_l * vd) % 128 == 0, "naive shard plan: o_proj rows do not split 128-aligned at world {world}");
+    let (di0, di_l) = shard.dense_inter_span(cfg.intermediate_size)?;
+    ensure!(di0 % 128 == 0 && di_l % 128 == 0, "naive shard plan: dense intermediate does not split at world {world}");
+    if etp {
+        let (mi0, mi_l) = shard.moe_inter_span(cfg.moe_intermediate_size)?;
+        ensure!(mi0 % 128 == 0 && mi_l % 128 == 0,
+                "naive shard plan: the expert intermediate {} does not split 128-aligned at world {world} (expert TP)", cfg.moe_intermediate_size);
+    }
     let raw = std::fs::read_to_string(dir.join("model.safetensors.index.json")).context("naive shard plan: index missing")?;
     let v: serde_json::Value = serde_json::from_str(&raw).context("index unparsable")?;
     let wm = v["weight_map"].as_object().context("index has no weight_map")?;
@@ -80,9 +86,12 @@ pub fn plan_deal(dir: &Path, world: usize, rank: usize, deal: &str) -> Result<Ra
             }
             // the row-sliced quads: o_proj (rows = this rank's heads x vd), dense down_proj (rows = its intermediate slice)
             if let Some((module, suffix)) = row_sliced(name, &cfg) {
-                let k_full = match suffix { _ if module.ends_with("self_attn.o_proj") => nh * vd, _ => cfg.intermediate_size };
-                let kl = k_full / world;
-                let (a, b) = (rank * kl, (rank + 1) * kl);
+                let (k_full, a, kl) = if module.ends_with("self_attn.o_proj") {
+                    (nh * vd, q0 * vd, nh_l * vd)
+                } else {
+                    (cfg.intermediate_size, di0, di_l)
+                };
+                let b = a + kl;
                 match suffix {
                     "trellis" => {
                         ensure!(e.shape.len() == 3 && e.shape[0] * 16 == k_full, "{name}: trellis shape {:?} vs k {k_full}", e.shape);
@@ -137,8 +146,8 @@ pub fn plan_deal(dir: &Path, world: usize, rank: usize, deal: &str) -> Result<Ra
 /// the matching suh range, svh whole. mul1 is whole everywhere.
 fn slice_expert_piece(piece: &mut Piece, name: &str, mi: usize, world: usize, rank: usize) -> Result<()> {
     let (module, part) = name.rsplit_once('.').context("expert tensor name")?;
-    let ml = mi / world;
-    let (a, b) = (rank * ml, (rank + 1) * ml);
+    let (a, ml) = super::shard::Shard { rank, world }.moe_inter_span(mi)?;
+    let b = a + ml;
     let gate_up = module.ends_with(".gate_proj") || module.ends_with(".up_proj");
     let down = module.ends_with(".down_proj");
     ensure!(gate_up || down, "{name}: not an expert projection");
@@ -204,36 +213,43 @@ mod tests {
     #[test]
     fn expert_tp_slices_tile_each_tensor_once() {
         use crate::shard_plan::Piece;
-        // a synthetic geometry with the served shapes: h 4096, mi 2048, 56 words per tile
-        let (h, mi, words, w) = (4096usize, 2048usize, 56usize, 4usize);
+        // synthetic geometry with the served shapes: h 4096, mi 2048, 56 words per tile, across W=4, 6, 8
+        let (h, mi, words) = (4096usize, 2048usize, 56usize);
         let mk = |shape: Vec<usize>, len: u64| Piece { name: String::new(), dtype: "I16".into(), shape, src: "/dev/null".into(), off: 1000, len, rows: 1, stride: 0 };
         let tile = (words * 2) as u64;
         let gate_len = (h / 16 * mi / 16) as u64 * tile;
-        let mut covered = vec![0u8; gate_len as usize / tile as usize];
-        for r in 0..w {
-            let mut p = mk(vec![h / 16, mi / 16, words], gate_len);
-            p.name = "model.layers.3.mlp.experts.7.gate_proj.trellis".into();
-            let nm = p.name.clone(); super::slice_expert_piece(&mut p, &nm, mi, w, r).unwrap();
-            assert_eq!(p.rows as usize, h / 16);
-            assert_eq!(p.shape, vec![h / 16, mi / 16 / w, words]);
-            let row_len = p.len / p.rows;
-            for row in 0..p.rows {
-                let start = (p.off - 1000 + row * p.stride) / tile;
-                for t in 0..row_len / tile { covered[(start + t) as usize] += 1; }
+        for w in [4usize, 6, 8] {
+            let mut covered = vec![0u8; gate_len as usize / tile as usize];
+            let mut down_cov = vec![0u8; gate_len as usize / tile as usize];
+            for r in 0..w {
+                let (a, ml) = super::super::shard::Shard { rank: r, world: w }.moe_inter_span(mi).unwrap();
+                let mut p = mk(vec![h / 16, mi / 16, words], gate_len);
+                p.name = "model.layers.3.mlp.experts.7.gate_proj.trellis".into();
+                let nm = p.name.clone(); super::slice_expert_piece(&mut p, &nm, mi, w, r).unwrap();
+                assert_eq!(p.rows as usize, h / 16);
+                assert_eq!(p.shape, vec![h / 16, ml / 16, words]);
+                let row_len = p.len / p.rows;
+                for row in 0..p.rows {
+                    let start = (p.off - 1000 + row * p.stride) / tile;
+                    for t in 0..row_len / tile { covered[(start + t) as usize] += 1; }
+                }
+                let mut d = mk(vec![mi / 16, h / 16, words], gate_len);
+                d.name = "model.layers.3.mlp.experts.7.down_proj.trellis".into();
+                let nm = d.name.clone(); super::slice_expert_piece(&mut d, &nm, mi, w, r).unwrap();
+                assert_eq!(d.rows, 1);
+                assert_eq!(d.shape, vec![ml / 16, h / 16, words]);
+                let d_start = (d.off - 1000) / tile;
+                for t in 0..d.len / tile { down_cov[(d_start + t) as usize] += 1; }
+                assert_eq!(d.off, 1000 + (a / 16 * h / 16) as u64 * tile);
             }
-            let mut d = mk(vec![mi / 16, h / 16, words], gate_len);
-            d.name = "model.layers.3.mlp.experts.7.down_proj.trellis".into();
-            let nm = d.name.clone(); super::slice_expert_piece(&mut d, &nm, mi, w, r).unwrap();
-            assert_eq!(d.rows, 1);
-            assert_eq!(d.len, gate_len / w as u64);
-            assert_eq!(d.off, 1000 + r as u64 * gate_len / w as u64);
+            assert!(covered.iter().all(|c| *c == 1), "every gate tile exactly once over {w} ranks");
+            assert!(down_cov.iter().all(|c| *c == 1), "every down tile exactly once over {w} ranks");
         }
-        assert!(covered.iter().all(|c| *c == 1), "every gate tile exactly once over the {w} ranks");
     }
 
     #[test]
     fn plan_covers_the_pack_once() {
-        let dir = std::path::Path::new("/mnt/models/NaiveAI/Naive-N0.5-Flash-exl3-3.5bpw-vllm");
+        let dir = std::path::Path::new("/path/to/models/NaiveAI/Naive-N0.5-Flash-exl3-3.5bpw-vllm");
         if !dir.join("config.json").is_file() { return; }
         let p0 = super::plan(dir, 2, 0).unwrap();
         let p1 = super::plan(dir, 2, 1).unwrap();

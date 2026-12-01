@@ -1,7 +1,7 @@
 //! DSV4 Phase-3 lane 3A — one SWA trunk layer (layer 0) end-to-end on GPU.
 //!
 //! Assembly target: the G1-proven CPU reference (`dsv4_cpu::block_forward` with
-//! `LayerKind::Swa`), diffed against oracle `/mnt/models/dsv4-oracle-v2/dsv4_swa.npz`
+//! `LayerKind::Swa`), diffed against oracle `/path/to/models/dsv4-oracle-v2/dsv4_swa.npz`
 //! (historical — the oracle-v2 path was deleted with the obsolete model; 0731
 //! regeneration lives under /tmp/dsv4-0731-ref or fresh exports from dsv4_ref.py).
 //! Per DSV4_PHASE3_HANDOFF.md §6 lane 3A, the trunk `Block.forward` per sublayer is

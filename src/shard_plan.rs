@@ -20,10 +20,21 @@ pub const PLAN_VERSION: u32 = 1;
 pub const SHARD_FILE: &str = "gb10_shard.json";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ShardFormat { Exl3, Nvfp4, Naive, Fp4l, Dsv41 }
+pub enum ShardFormat { Exl3, Nvfp4, Naive, Fp4l, Dsv41, Gemma4, Inkling2, Ling32 }
 
 impl ShardFormat {
-    pub fn name(self) -> &'static str { match self { ShardFormat::Exl3 => "exl3", ShardFormat::Nvfp4 => "nvfp4", ShardFormat::Naive => "naive", ShardFormat::Fp4l => "fp4l", ShardFormat::Dsv41 => "dsv41" } }
+    pub fn name(self) -> &'static str {
+        match self {
+            ShardFormat::Exl3 => "exl3",
+            ShardFormat::Nvfp4 => "nvfp4",
+            ShardFormat::Naive => "naive",
+            ShardFormat::Fp4l => "fp4l",
+            ShardFormat::Dsv41 => "dsv41",
+            ShardFormat::Gemma4 => "gemma4",
+            ShardFormat::Inkling2 => "inkling2",
+            ShardFormat::Ling32 => "ling32",
+        }
+    }
 }
 
 /// One tensor of a segment: `len` bytes at absolute offset `off` of `src`, stored as `dtype`/`shape`.
@@ -145,12 +156,25 @@ pub fn segment_header(pieces: &[Piece]) -> Result<Vec<u8>> {
 
 /// Stream a segment (header + every piece's bytes, read straight from its source file) into `w`.
 pub fn write_segment(pieces: &[Piece], w: &mut impl Write) -> Result<()> {
+    write_segment_evict(pieces, w, true)
+}
+
+/// Stream a segment into `w`, optionally skipping per-tensor `POSIX_FADV_DONTNEED` page-cache evictions
+/// during multi-rank parallel fanout so peer threads share the Linux page cache instead of thrashing
+/// slow disks with `W - 1` competing random seeks (caller evicts the model dir once after fanout).
+pub fn write_segment_evict(pieces: &[Piece], w: &mut impl Write, evict: bool) -> Result<()> {
     w.write_all(&segment_header(pieces)?)?;
     let mut buf = vec![0u8; 4 << 20];
     let mut scratch: Vec<u8> = Vec::new();
+    let mut packed: Vec<u8> = Vec::new();
     let mut cur: Option<(PathBuf, std::fs::File)> = None;
     for p in pieces {
         if cur.as_ref().map_or(true, |(cp, _)| cp != &p.src) {
+            if let Some((_, prev_f)) = cur.take() {
+                if evict {
+                    crate::cluster::evict_file_cache(&prev_f, 0, 0);
+                }
+            }
             cur = Some((p.src.clone(), std::fs::File::open(&p.src).with_context(|| format!("open {}", p.src.display()))?));
         }
         let f = &mut cur.as_mut().unwrap().1;
@@ -158,18 +182,58 @@ pub fn write_segment(pieces: &[Piece], w: &mut impl Write) -> Result<()> {
         anyhow::ensure!(p.len % rows == 0, "{}: {} bytes do not split into {rows} rows", p.name, p.len);
         let row_len = p.len / rows;
         if rows > 1 && p.stride >= row_len {
-            // a strided gather reads the whole span ONCE, sequentially, into a reusable scratch buffer and cuts the
-            // rows out in memory: avoids both random seeks and tens of thousands of per-tensor heap allocations
-            let span = ((rows - 1) * p.stride + row_len) as usize;
-            if scratch.len() < span { scratch.resize(span, 0); }
-            let big = &mut scratch[..span];
-            f.seek(SeekFrom::Start(p.off))?;
-            f.read_exact(big).with_context(|| format!("read {} span @{} of {}", p.name, p.off, p.src.display()))?;
-            for r in 0..rows {
-                let a = (r * p.stride) as usize;
-                w.write_all(&big[a..a + row_len as usize])?;
+            // Stream large strided gathers (e.g. Inkling-2-Small stacked [384, 4608, ...] tensors up to 8 GB)
+            // in <= 64 MiB sequential batches so RAM stays bounded while keeping pure sequential NVMe reads,
+            // compacting rows into a reusable contiguous buffer for a single `write_all` per batch.
+            const MAX_STRIDE_BUF: u64 = 64 << 20;
+            let rl = row_len as usize;
+            let st = p.stride as usize;
+            let full_span = (rows - 1) * p.stride + row_len;
+            if full_span <= MAX_STRIDE_BUF {
+                let span = full_span as usize;
+                if scratch.len() < span { scratch.resize(span, 0); }
+                let big = &mut scratch[..span];
+                f.seek(SeekFrom::Start(p.off))?;
+                f.read_exact(big).with_context(|| format!("read {} span @{} of {}", p.name, p.off, p.src.display()))?;
+                if evict && full_span >= (4 << 20) {
+                    crate::cluster::evict_file_cache(f, p.off as i64, full_span as i64);
+                }
+                let out_len = p.len as usize;
+                if packed.len() < out_len { packed.resize(out_len, 0); }
+                let dst = &mut packed[..out_len];
+                for r in 0..rows as usize {
+                    let a = r * st;
+                    dst[r * rl..(r + 1) * rl].copy_from_slice(&big[a..a + rl]);
+                }
+                w.write_all(dst)?;
+                continue;
             }
-            continue;
+            if p.stride <= MAX_STRIDE_BUF {
+                let batch_rows = ((MAX_STRIDE_BUF - row_len) / p.stride + 1).max(1).min(rows);
+                let mut r0 = 0u64;
+                while r0 < rows {
+                    let take = (rows - r0).min(batch_rows);
+                    let span = ((take - 1) * p.stride + row_len) as usize;
+                    if scratch.len() < span { scratch.resize(span, 0); }
+                    let big = &mut scratch[..span];
+                    let off = p.off + r0 * p.stride;
+                    f.seek(SeekFrom::Start(off))?;
+                    f.read_exact(big).with_context(|| format!("read {} batch @{off} of {}", p.name, p.src.display()))?;
+                    if evict {
+                        crate::cluster::evict_file_cache(f, off as i64, span as i64);
+                    }
+                    let out_len = (take as usize) * rl;
+                    if packed.len() < out_len { packed.resize(out_len, 0); }
+                    let dst = &mut packed[..out_len];
+                    for r in 0..take as usize {
+                        let a = r * st;
+                        dst[r * rl..(r + 1) * rl].copy_from_slice(&big[a..a + rl]);
+                    }
+                    w.write_all(dst)?;
+                    r0 += take;
+                }
+                continue;
+            }
         }
         for r in 0..rows {
             let at = p.off + r * if rows > 1 { p.stride } else { 0 };
@@ -181,6 +245,14 @@ pub fn write_segment(pieces: &[Piece], w: &mut impl Write) -> Result<()> {
                 w.write_all(&buf[..n])?;
                 left -= n as u64;
             }
+            if evict && row_len >= (4 << 20) {
+                crate::cluster::evict_file_cache(f, at as i64, row_len as i64);
+            }
+        }
+    }
+    if let Some((_, prev_f)) = cur.take() {
+        if evict {
+            crate::cluster::evict_file_cache(&prev_f, 0, 0);
         }
     }
     Ok(())
@@ -255,6 +327,9 @@ pub fn hash_segments_single_pass<F: Fn(u64)>(segs: &[&[Piece]], on_bytes: F) -> 
             }
             if group.len() > 1 || lead_row_len > MAX_UNION_SPAN {
                 if cur.as_ref().map_or(true, |(cp, _)| cp != &lead_p.src) {
+                    if let Some((_, prev_f)) = cur.take() {
+                        crate::cluster::evict_file_cache(&prev_f, 0, 0);
+                    }
                     cur = Some((lead_p.src.clone(), std::fs::File::open(&lead_p.src)
                         .with_context(|| format!("open {}", lead_p.src.display()))?));
                 }
@@ -271,10 +346,69 @@ pub fn hash_segments_single_pass<F: Fn(u64)>(segs: &[&[Piece]], on_bytes: F) -> 
                     on_bytes((take as u64) * (group.len() as u64));
                     left -= take as u64;
                 }
+                if lead_row_len >= (4 << 20) {
+                    crate::cluster::evict_file_cache(f, lead_p.off as i64, lead_row_len as i64);
+                }
                 for &s in &group { idx[s] += 1; }
                 continue;
             }
             group.clear();
+        }
+
+        // Fast path C: large strided pieces sharing `(src, rows, stride)` across ranks (e.g. stacked Inkling-2-Small
+        // `w13_weight` / `w2_weight` inner-TP slices whose total span is 2–8 GB > MAX_UNION_SPAN). Stream the source
+        // tensor ONCE in <= 64 MiB row batches and feed every matching rank's hasher in memory!
+        if lead_rows > 1 && lead_p.stride >= lead_row_len && hi0.saturating_sub(lo0) > MAX_UNION_SPAN && lead_p.stride <= MAX_UNION_SPAN {
+            let mut min_off = lead_p.off;
+            let mut max_end_in_row = lead_p.off + lead_row_len;
+            group.clear();
+            group.push(lead_s);
+            for s in 0..n {
+                if s == lead_s || idx[s] >= segs[s].len() { continue; }
+                let p = &segs[s][idx[s]];
+                if p.src == lead_p.src && p.rows.max(1) == lead_rows && p.stride == lead_p.stride {
+                    let rl = p.len / lead_rows;
+                    if p.off >= min_off && p.off + rl <= min_off + lead_p.stride {
+                        max_end_in_row = max_end_in_row.max(p.off + rl);
+                        group.push(s);
+                    }
+                }
+            }
+            if cur.as_ref().map_or(true, |(cp, _)| cp != &lead_p.src) {
+                if let Some((_, prev_f)) = cur.take() {
+                    crate::cluster::evict_file_cache(&prev_f, 0, 0);
+                }
+                cur = Some((lead_p.src.clone(), std::fs::File::open(&lead_p.src)
+                    .with_context(|| format!("open {}", lead_p.src.display()))?));
+            }
+            let f = &mut cur.as_mut().unwrap().1;
+            let row_tail = max_end_in_row - min_off;
+            let batch_rows = ((MAX_UNION_SPAN - row_tail) / lead_p.stride + 1).max(1).min(lead_rows);
+            let mut r0 = 0u64;
+            while r0 < lead_rows {
+                let take = (lead_rows - r0).min(batch_rows);
+                let span = ((take - 1) * lead_p.stride + row_tail) as usize;
+                if scratch.len() < span { scratch.resize(span, 0); }
+                let big = &mut scratch[..span];
+                let off = min_off + r0 * lead_p.stride;
+                f.seek(SeekFrom::Start(off))?;
+                f.read_exact(big).with_context(|| format!("read strided batch @{off} of {}", lead_p.src.display()))?;
+                crate::cluster::evict_file_cache(f, off as i64, span as i64);
+                for &s in &group {
+                    let p = &segs[s][idx[s]];
+                    let rl = (p.len / lead_rows) as usize;
+                    let rel = (p.off - min_off) as usize;
+                    let stride = p.stride as usize;
+                    for r in 0..take as usize {
+                        let a = r * stride + rel;
+                        hashers[s].update(&big[a..a + rl]);
+                    }
+                    on_bytes(take * rl as u64);
+                }
+                r0 += take;
+            }
+            for &s in &group { idx[s] += 1; }
+            continue;
         }
 
         // Fast path B: coalesce all active ranks whose next piece shares `lead_p.src` and overlaps or lies
@@ -305,6 +439,9 @@ pub fn hash_segments_single_pass<F: Fn(u64)>(segs: &[&[Piece]], on_bytes: F) -> 
         }
 
         if cur.as_ref().map_or(true, |(cp, _)| cp != &lead_p.src) {
+            if let Some((_, prev_f)) = cur.take() {
+                crate::cluster::evict_file_cache(&prev_f, 0, 0);
+            }
             cur = Some((lead_p.src.clone(), std::fs::File::open(&lead_p.src)
                 .with_context(|| format!("open {}", lead_p.src.display()))?));
         }
@@ -358,6 +495,9 @@ pub fn hash_segments_single_pass<F: Fn(u64)>(segs: &[&[Piece]], on_bytes: F) -> 
         }
     }
 
+    if let Some((_, prev_f)) = cur.take() {
+        crate::cluster::evict_file_cache(&prev_f, 0, 0);
+    }
     Ok(hashers.into_iter().map(|h| h.finalize_hex()).collect())
 }
 
@@ -386,8 +526,14 @@ pub fn segment_recipe(pieces: &[Piece]) -> Result<String> {
 
 /// Which format a model dir is (None = neither shard-plannable format).
 pub fn detect_format(dir: &Path) -> Option<ShardFormat> {
+    // Gemma 4 EXL3/NVFP4/BF16 packs: check BEFORE is_exl3_dir (which would claim an EXL3 Gemma 4 pack for Qwen)
+    if crate::gemma4::config::Gemma4Config::is_gemma4_dir(dir) { return Some(ShardFormat::Gemma4); }
+    // LING32: inclusionAI/Ling-3.2-air (ModelOpt MXFP8+NVFP4 or Stock FP8-b128)
+    if crate::ling32::config::Ling32Config::is_ling32_dir(dir) { return Some(ShardFormat::Ling32); }
     // DSV4.1 (leg LS): a DeepSeek-V4.1 pack (native or EXL3) has its own plan; checked BEFORE the EXL3 test, which would claim an EXL3 V4.1 pack
     if crate::dsv41::config::is_dsv41_dir(&dir.to_string_lossy()) { return Some(ShardFormat::Dsv41); }
+    // Inkling-2: checked BEFORE the EXL3 test, which would otherwise claim an EXL3 Inkling-2-Small pack for Flash-Next
+    if crate::inkling2::config::Inkling2Config::is_inkling2_dir(dir) { return Some(ShardFormat::Inkling2); }
     // NAIVE S5b: a Naive-N0.5 pack is an EXL3 pack by quant_method; its own plan (naive::shipplan) comes first
     if crate::naive::config::NaiveConfig::is_naive_dir(&dir.to_string_lossy()) { return Some(ShardFormat::Naive); }
     if crate::exl3::is_exl3_dir(&dir.to_string_lossy()) { return Some(ShardFormat::Exl3); }
@@ -404,10 +550,25 @@ pub fn detect_format(dir: &Path) -> Option<ShardFormat> {
 /// plan does not cover the model (every other Qwen model, the 27B / 35B EXL3 packs, DSV4, ...): its path is unchanged.
 pub fn applies(dir: &Path, world: usize) -> Option<ShardFormat> {
     let fmt = detect_format(dir)?;
+    if fmt == ShardFormat::Gemma4 { return crate::gemma4::tp::ship::applies(dir, world).then_some(fmt); }
+    if fmt == ShardFormat::Ling32 { return crate::ling32::tp::ship::applies(dir, world).then_some(fmt); }
     if fmt == ShardFormat::Dsv41 { return crate::dsv41::load::ship::applies(dir, world).then_some(fmt); }
+    if fmt == ShardFormat::Inkling2 {
+        let pack = crate::inkling2::pack::Inkling2Pack::open(dir).ok()?;
+        if pack.is_exl3() {
+            // EP-sharded EXL3 Inkling-2 packs (e.g. Inkling-2-Small EXL3, 384 experts) ship per-rank shards.
+            return (world >= 2 && pack.cfg.n_experts % world == 0).then_some(fmt);
+        }
+        // Large stacked NVFP4/MXFP8 packs (e.g. official Inkling-2-Small: 384 experts, ~394 GB) ship per-rank
+        // inner-TP presliced shards (~50 GB/rank at TP8); Mini (128 experts, ~28 GB) keeps whole-pack shipping.
+        return (world >= 2
+            && pack.cfg.n_experts >= 256
+            && crate::inkling2::tp::shard::inner_range(pack.cfg.inter, world, 0).is_ok())
+            .then_some(fmt);
+    }
     if fmt == ShardFormat::Naive {
         let cfg = crate::naive::config::NaiveConfig::from_dir(&dir.to_string_lossy()).ok()?;
-        return (world >= 2 && cfg.num_experts % world == 0).then_some(fmt);
+        return (world >= 2 && cfg.num_experts >= world && cfg.moe_intermediate_size >= 128 * world).then_some(fmt);
     }
     // Qwen3.8-Flash-Next (qwen4_exp) only: the brief's scope — every other model keeps its existing path
     let raw = std::fs::read_to_string(dir.join("config.json")).ok()?;
@@ -415,7 +576,7 @@ pub fn applies(dir: &Path, world: usize) -> Option<ShardFormat> {
     let mt = v.get("text_config").and_then(|t| t.get("model_type")).or_else(|| v.get("model_type"))?.as_str()?;
     if !mt.starts_with("qwen4_exp") { return None; }
     let cfg = crate::qwen::Config::from_config_json(&dir.join("config.json").to_string_lossy()).ok()?;
-    (world >= 2 && cfg.num_experts > 0 && cfg.num_experts % world == 0).then_some(fmt)
+    (world >= 2 && cfg.num_experts >= world).then_some(fmt)
 }
 
 fn index_files(dir: &Path) -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
@@ -444,6 +605,37 @@ fn exl3_trunk_expert(name: &str) -> Option<(usize, usize)> {
     Some((l.parse().ok()?, e.parse().ok()?))
 }
 
+/// `model.llm.layers.L.mlp.experts.E.<...>` -> Some((L, E)) (EXL3 Inkling-2 per-expert tensors).
+pub fn inkling2_expert(name: &str) -> Option<(usize, usize)> {
+    let rest = name.strip_prefix("model.llm.layers.")?;
+    let (l, rest) = rest.split_once('.')?;
+    let rest = rest.strip_prefix("mlp.experts.")?;
+    let (e, _) = rest.split_once('.')?;
+    Some((l.parse().ok()?, e.parse().ok()?))
+}
+
+/// `model.llm.layers.L.mlp.experts.{w13|w2}_weight[_scale]` -> Some((L, "w13"|"w2", is_scale))
+/// (stacked NVFP4/MXFP8 Inkling-2 expert weights/scales sliced along inner channels `[c0, c1)` for `inner_tp`).
+pub fn inkling2_stacked_expert(name: &str) -> Option<(usize, &'static str, bool)> {
+    let rest = name.strip_prefix("model.llm.layers.")?;
+    let (l, rest) = rest.split_once('.')?;
+    let l: usize = l.parse().ok()?;
+    let rest = rest.strip_prefix("mlp.experts.")?;
+    match rest {
+        "w13_weight" => Some((l, "w13", false)),
+        "w13_weight_scale" => Some((l, "w13", true)),
+        "w2_weight" => Some((l, "w2", false)),
+        "w2_weight_scale" => Some((l, "w2", true)),
+        _ => None,
+    }
+}
+
+/// Default Inkling-2 shard-shipping deal for `dir`: `"ep_contig"` for EXL3 packs, `"inner_tp"` for stacked NVFP4/MXFP8.
+pub fn inkling2_deal(dir: &Path) -> Result<String> {
+    let pack = crate::inkling2::pack::Inkling2Pack::open(dir)?;
+    Ok(if pack.is_exl3() { "ep_contig".into() } else { "inner_tp".into() })
+}
+
 fn shard_info_bytes(fmt: ShardFormat, world: usize, rank: usize, deal: &str, dir: &Path, presliced: &[String]) -> Result<Vec<u8>> {
     let info = ShardInfo {
         plan_version: PLAN_VERSION, format: fmt.name().into(), world, rank, deal: deal.into(),
@@ -469,7 +661,197 @@ pub fn shard_plan(dir: &Path, fmt: ShardFormat, world: usize, rank: usize, deal:
         ShardFormat::Nvfp4 => plan_nvfp4(dir, world, rank),
         ShardFormat::Naive => crate::naive::shipplan::plan_deal(dir, world, rank, deal),
         ShardFormat::Dsv41 => crate::dsv41::load::ship::plan_rank(dir, world, rank, deal),
+        ShardFormat::Gemma4 => crate::gemma4::tp::ship::plan_rank(dir, world, rank),
+        ShardFormat::Inkling2 => plan_inkling2(dir, world, rank, deal),
+        ShardFormat::Ling32 => crate::ling32::tp::ship::plan_rank(dir, world, rank, deal),
     }
+}
+
+/// Per-rank shard plan for Inkling-2 packs:
+///   * `ep_contig` (EXL3 packs, e.g. `Inkling-2-Small-EXL3`): ships non-expert LLM tensors (excluding head-only
+///     `model.visual.*`) + this rank's contiguous expert slice `[e0, e1)` + `mtp.safetensors` + pack metadata.
+///   * `inner_tp` (stacked NVFP4/MXFP8 Small packs, e.g. official `thinkingmachines/Inkling-2-Small`): slices every
+///     stacked `[E, 2*inter, K]` (`w13`) and `[E, H, inter/den]` (`w2`) expert weight + scale tensor along this rank's
+///     inner-channel band `[c0, c1)` (`presliced`), shipping only ~50 GB/rank at TP=8 instead of 394 GB.
+fn plan_inkling2(dir: &Path, world: usize, rank: usize, deal: &str) -> Result<RankPlan> {
+    let cfg = crate::inkling2::config::Inkling2Config::load(dir)?;
+    let (ne, nl) = (cfg.n_experts, cfg.layers);
+    let resolved;
+    let deal = if deal.is_empty() {
+        resolved = inkling2_deal(dir)?;
+        resolved.as_str()
+    } else {
+        deal
+    };
+    if deal == "inner_tp" {
+        let (c0, c1) = crate::inkling2::tp::shard::inner_range(cfg.inter, world, rank)?;
+        let inner = c1 - c0;
+        let (_wmap, files) = index_files(dir)?;
+        let mut out = Vec::new();
+        let mut new_map: BTreeMap<String, String> = BTreeMap::new();
+        let mut experts: BTreeMap<usize, Vec<Piece>> = BTreeMap::new();
+        let mut presliced: Vec<String> = Vec::new();
+        for f in &files {
+            let path = dir.join(f);
+            let hdr = crate::exl3::shard_header(&path.to_string_lossy())?;
+            let mut ents: Vec<(&String, &crate::exl3::HdrEntry)> = hdr.iter().collect();
+            ents.sort_by_key(|(_, e)| e.offset);
+            let all_kept = !ents.is_empty()
+                && ents.iter().all(|(name, _)| !is_visual(name) && inkling2_stacked_expert(name).is_none());
+            if all_kept {
+                for (name, _) in &ents {
+                    new_map.insert((*name).clone(), f.clone());
+                }
+                out.push(PlanFile { logical: f.clone(), src: PlanSrc::Whole(path) });
+                continue;
+            }
+            let mut common = Vec::new();
+            for (name, e) in ents {
+                if is_visual(name) { continue; }
+                if let Some((l, proj, _is_scale)) = inkling2_stacked_expert(name) {
+                    anyhow::ensure!(l < nl && e.shape.len() == 3 && e.shape[0] == ne,
+                        "shard plan (inkling2 inner_tp): {name} bad shape {:?} (layers={nl}, E={ne})", e.shape);
+                    let (n_full, k_packed) = (e.shape[1], e.shape[2]);
+                    let elems = ne * n_full * k_packed;
+                    anyhow::ensure!(elems > 0 && e.n_bytes % elems == 0,
+                        "shard plan (inkling2 inner_tp): {name} bytes {} vs shape {:?}", e.n_bytes, e.shape);
+                    let eb = (e.n_bytes / elems) as u64;
+                    let piece = if proj == "w13" {
+                        anyhow::ensure!(n_full == 2 * cfg.inter,
+                            "shard plan (inkling2 inner_tp): {name} dim1 {n_full} != {}", 2 * cfg.inter);
+                        let stride = (n_full * k_packed) as u64 * eb;
+                        let row_len = (2 * inner * k_packed) as u64 * eb;
+                        let off = e.offset as u64 + (2 * c0 * k_packed) as u64 * eb;
+                        Piece {
+                            name: name.clone(), dtype: e.dtype.clone(), shape: vec![ne, 2 * inner, k_packed],
+                            src: path.clone(), off, len: (ne as u64) * row_len, rows: ne as u64, stride,
+                        }
+                    } else {
+                        anyhow::ensure!(n_full == cfg.hidden && k_packed > 0 && cfg.inter % k_packed == 0,
+                            "shard plan (inkling2 inner_tp): {name} shape {:?} vs H={} inter={}", e.shape, cfg.hidden, cfg.inter);
+                        let den = cfg.inter / k_packed;
+                        anyhow::ensure!(c0 % den == 0 && c1 % den == 0,
+                            "shard plan (inkling2 inner_tp): {name} slice [{c0},{c1}) not divisible by pack den {den}");
+                        let new_k = inner / den;
+                        let total_rows = (ne * n_full) as u64;
+                        let stride = (k_packed as u64) * eb;
+                        let row_len = (new_k as u64) * eb;
+                        let off = e.offset as u64 + ((c0 / den) as u64) * eb;
+                        Piece {
+                            name: name.clone(), dtype: e.dtype.clone(), shape: vec![ne, n_full, new_k],
+                            src: path.clone(), off, len: total_rows * row_len, rows: total_rows, stride,
+                        }
+                    };
+                    presliced.push(name.clone());
+                    experts.entry(l).or_default().push(piece);
+                } else {
+                    common.push(Piece {
+                        rows: 1, stride: 0, name: name.clone(), dtype: e.dtype.clone(), shape: e.shape.clone(),
+                        src: path.clone(), off: e.offset as u64, len: e.n_bytes as u64,
+                    });
+                }
+            }
+            if !common.is_empty() {
+                let logical = format!("seg/common-{}.safetensors", stem(f));
+                for p in &common { new_map.insert(p.name.clone(), logical.clone()); }
+                out.push(PlanFile { logical, src: PlanSrc::Segment(common) });
+            }
+        }
+        for (l, ps) in experts {
+            let logical = format!("seg/experts-L{l:02}.safetensors");
+            for p in &ps { new_map.insert(p.name.clone(), logical.clone()); }
+            out.push(PlanFile { logical, src: PlanSrc::Segment(ps) });
+        }
+        if dir.join("mtp.safetensors").is_file() {
+            out.push(PlanFile { logical: "mtp.safetensors".into(), src: PlanSrc::Whole(dir.join("mtp.safetensors")) });
+        }
+        let mut shipped_meta: BTreeSet<String> = BTreeSet::new();
+        for f in crate::cluster::PACK_READ_FILES.iter().copied().chain(["hf_quant_config.json"]) {
+            if f == "model.safetensors.index.json" || !shipped_meta.insert(f.to_string()) { continue; }
+            if dir.join(f).is_file() { out.push(PlanFile { logical: f.to_string(), src: PlanSrc::Whole(dir.join(f)) }); }
+        }
+        presliced.sort();
+        let mut plan = RankPlan { format: ShardFormat::Inkling2, world, rank, deal: deal.into(), files: out, presliced: presliced.clone() };
+        let total = plan.total_bytes()?;
+        plan.files.push(PlanFile { logical: "model.safetensors.index.json".into(), src: PlanSrc::Bytes(index_bytes(&new_map, total)?) });
+        plan.files.push(PlanFile { logical: SHARD_FILE.into(), src: PlanSrc::Bytes(shard_info_bytes(ShardFormat::Inkling2, world, rank, deal, dir, &presliced)?) });
+        plan.files.sort_by(|a, b| a.logical.cmp(&b.logical));
+        return Ok(plan);
+    }
+    anyhow::ensure!(deal == "ep_contig", "shard plan (inkling2): unsupported deal '{deal}' (expected ep_contig or inner_tp)");
+    anyhow::ensure!(ne > 0 && ne % world == 0, "shard plan (inkling2): {ne} experts do not divide by world {world}");
+    let (e0, e1) = crate::inkling2::tp::shard::expert_range(ne, world, rank)?;
+    let (_wmap, files) = index_files(dir)?;
+    let mut out = Vec::new();
+    let mut new_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut experts: BTreeMap<usize, Vec<Piece>> = BTreeMap::new();
+    for f in &files {
+        let path = dir.join(f);
+        let hdr = crate::exl3::shard_header(&path.to_string_lossy())?;
+        let mut ents: Vec<(&String, &crate::exl3::HdrEntry)> = hdr.iter().collect();
+        ents.sort_by_key(|(_, e)| e.offset);
+        let mut all_kept = !ents.is_empty();
+        for (name, _) in &ents {
+            if is_visual(name) {
+                all_kept = false;
+                break;
+            }
+            if let Some((l, e_id)) = inkling2_expert(name) {
+                anyhow::ensure!(l < nl && e_id < ne, "shard plan (inkling2): {name} outside config ({nl} layers, {ne} experts)");
+                if e_id < e0 || e_id >= e1 {
+                    all_kept = false;
+                    break;
+                }
+            }
+        }
+        if all_kept {
+            for (name, _) in &ents {
+                new_map.insert((*name).clone(), f.clone());
+            }
+            out.push(PlanFile { logical: f.clone(), src: PlanSrc::Whole(path) });
+            continue;
+        }
+        let mut common = Vec::new();
+        for (name, e) in ents {
+            if is_visual(name) { continue; }
+            let piece = Piece {
+                rows: 1, stride: 0, name: name.clone(), dtype: e.dtype.clone(), shape: e.shape.clone(),
+                src: path.clone(), off: e.offset as u64, len: e.n_bytes as u64,
+            };
+            match inkling2_expert(name) {
+                Some((l, e_id)) => {
+                    anyhow::ensure!(l < nl && e_id < ne, "shard plan (inkling2): {name} outside config ({nl} layers, {ne} experts)");
+                    if e_id >= e0 && e_id < e1 {
+                        experts.entry(l).or_default().push(piece);
+                    }
+                }
+                None => common.push(piece),
+            }
+        }
+        if !common.is_empty() {
+            let logical = format!("seg/common-{}.safetensors", stem(f));
+            for p in &common { new_map.insert(p.name.clone(), logical.clone()); }
+            out.push(PlanFile { logical, src: PlanSrc::Segment(common) });
+        }
+    }
+    for (l, ps) in experts {
+        let logical = format!("seg/experts-L{l:02}.safetensors");
+        for p in &ps { new_map.insert(p.name.clone(), logical.clone()); }
+        out.push(PlanFile { logical, src: PlanSrc::Segment(ps) });
+    }
+    if dir.join("mtp.safetensors").is_file() {
+        out.push(PlanFile { logical: "mtp.safetensors".into(), src: PlanSrc::Whole(dir.join("mtp.safetensors")) });
+    }
+    for f in crate::cluster::PACK_READ_FILES {
+        if f == "model.safetensors.index.json" { continue; }
+        if dir.join(f).is_file() { out.push(PlanFile { logical: f.to_string(), src: PlanSrc::Whole(dir.join(f)) }); }
+    }
+    let mut plan = RankPlan { format: ShardFormat::Inkling2, world, rank, deal: deal.into(), files: out, presliced: Vec::new() };
+    let total = plan.total_bytes()?;
+    plan.files.push(PlanFile { logical: "model.safetensors.index.json".into(), src: PlanSrc::Bytes(index_bytes(&new_map, total)?) });
+    plan.files.push(PlanFile { logical: SHARD_FILE.into(), src: PlanSrc::Bytes(shard_info_bytes(ShardFormat::Inkling2, world, rank, deal, dir, &[])?) });
+    plan.files.sort_by(|a, b| a.logical.cmp(&b.logical));
+    Ok(plan)
 }
 
 fn plan_exl3(dir: &Path, world: usize, rank: usize, deal: &str) -> Result<RankPlan> {
@@ -479,7 +861,7 @@ fn plan_exl3(dir: &Path, world: usize, rank: usize, deal: &str) -> Result<RankPl
 fn plan_exl3_fmt(dir: &Path, world: usize, rank: usize, deal: &str, fmt: ShardFormat) -> Result<RankPlan> {
     let cfg = crate::qwen::Config::from_config_json(&dir.join("config.json").to_string_lossy())?;
     let (ne, nl) = (cfg.num_experts, cfg.num_layers);
-    anyhow::ensure!(ne > 0 && ne % world == 0, "shard plan (exl3): {ne} experts do not divide by world {world}");
+    anyhow::ensure!(ne >= world, "shard plan (exl3): {ne} experts < world {world}");
     let mut local: Vec<BTreeSet<usize>> = Vec::with_capacity(nl);
     for l in 0..nl {
         let own = crate::exl3_forward::xtp::ep_layer_owners_kind(deal, ne, world, l)?;
@@ -657,7 +1039,38 @@ pub fn is_visual(name: &str) -> bool { name.contains(".visual.") || name.starts_
 ///      its source range.
 pub fn probe(dir: &Path, worlds: &[usize], deals: &[String], tmp: &Path) -> Result<()> {
     let fmt = detect_format(dir).context("probe-shard-plan: not an EXL3 pack nor a qwen4_exp NVFP4 model")?;
+    if fmt == ShardFormat::Ling32 { bail!("probe-shard-plan covers the Flash-Next plans; a Ling-3.2 pack is checked with --probe-ling32-shard-plan"); }
     if fmt == ShardFormat::Dsv41 { bail!("probe-shard-plan covers the Flash-Next plans; a DeepSeek-V4.1 pack is checked with --dsv41-shard-plan"); }
+    if fmt == ShardFormat::Inkling2 {
+        let cfg = crate::inkling2::config::Inkling2Config::load(dir)?;
+        let deal = inkling2_deal(dir)?;
+        let (_wmap, files) = index_files(dir)?;
+        let mut src_names: BTreeSet<String> = BTreeSet::new();
+        for f in &files {
+            src_names.extend(crate::exl3::shard_header(&dir.join(f).to_string_lossy())?.into_keys().filter(|n| !is_visual(n)));
+        }
+        for &world in worlds {
+            let plans: Vec<RankPlan> = (0..world).map(|r| shard_plan(dir, fmt, world, r, &deal)).collect::<Result<_>>()?;
+            let sets: Vec<BTreeSet<String>> = plans.iter().map(|p| p.tensors()).collect::<Result<_>>()?;
+            let union: BTreeSet<String> = sets.iter().flatten().cloned().collect();
+            anyhow::ensure!(src_names.iter().all(|n| union.contains(n)), "inkling2 shard plan w{world}: missing tensors");
+            for n in &src_names {
+                let holders: Vec<usize> = (0..world).filter(|&r| sets[r].contains(n)).collect();
+                let want: Vec<usize> = if deal == "ep_contig" {
+                    match inkling2_expert(n) {
+                        Some((_, e)) => vec![e / (cfg.n_experts / world)],
+                        None => (0..world).collect(),
+                    }
+                } else {
+                    (0..world).collect()
+                };
+                anyhow::ensure!(holders == want, "inkling2 shard plan w{world} ({deal}): owner mismatch for {n}: {holders:?} != {want:?}");
+            }
+            let sizes: Vec<String> = plans.iter().map(|p| format!("{:.2}", p.total_bytes().unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0))).collect();
+            println!("PLAN inkling2 w{world} deal={deal}: PASS — {} tensors, GiB/rank [{}]", src_names.len(), sizes.join(", "));
+        }
+        return Ok(());
+    }
     let cfg = crate::qwen::Config::from_config_json(&dir.join("config.json").to_string_lossy())?;
     let (wmap, files) = index_files(dir)?;
     let mut src_names: BTreeSet<String> = BTreeSet::new();
@@ -686,7 +1099,7 @@ pub fn probe(dir: &Path, worlds: &[usize], deals: &[String], tmp: &Path) -> Resu
                         Some((l, e)) => vec![crate::exl3_forward::xtp::ep_layer_owners_kind(deal, cfg.num_experts, world, l)?[e]],
                         None => (0..world).collect(),
                     },
-                    ShardFormat::Nvfp4 | ShardFormat::Dsv41 => (0..world).collect(), // bands: every rank holds its own slice
+                    ShardFormat::Nvfp4 | ShardFormat::Dsv41 | ShardFormat::Gemma4 | ShardFormat::Inkling2 | ShardFormat::Ling32 => (0..world).collect(), // bands: every rank holds its own slice
                     ShardFormat::Naive => match crate::naive::shipplan::expert_of(n) {
                         // expert TP: every rank holds a slice of every expert
                         Some((_, e)) if deal != crate::naive::shipplan::DEAL_TP => vec![e % world],
@@ -715,7 +1128,7 @@ pub fn probe(dir: &Path, worlds: &[usize], deals: &[String], tmp: &Path) -> Resu
                     }
                 }
                 match fmt {
-                    ShardFormat::Dsv41 => {}
+                    ShardFormat::Dsv41 | ShardFormat::Gemma4 | ShardFormat::Inkling2 | ShardFormat::Ling32 => {}
                     ShardFormat::Fp4l => {
                         // FP4L: the sparse shard dir opens as an FP4-Local pack holding exactly this rank's experts
                         let pk = crate::fp4l::pack::Fp4lPack::open(&d)?;
@@ -819,6 +1232,257 @@ pub fn probe(dir: &Path, worlds: &[usize], deals: &[String], tmp: &Path) -> Resu
 fn wmap_file(dir: &Path, name: &str) -> Result<String> {
     let (m, _) = index_files(dir)?;
     m.get(name).cloned().with_context(|| format!("{name} not in the source index"))
+}
+
+/// Mode for `--head-shard-cache auto|on|off` (C41: fast-reboot Rank-0 presliced local NVMe shard cache).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadCacheMode { Auto, On, Off }
+
+impl HeadCacheMode {
+    pub fn from_args(args: &[String]) -> Self {
+        let v = crate::opts::lookup("head-shard-cache")
+            .and_then(crate::opts::get)
+            .or_else(|| crate::arg_value(args, "--head-shard-cache").map(str::to_string));
+        match v.as_deref().map(str::trim) {
+            Some("off" | "0" | "false" | "no") => HeadCacheMode::Off,
+            Some("on" | "rebuild") => HeadCacheMode::On,
+            _ => HeadCacheMode::Auto,
+        }
+    }
+}
+
+fn head_cache_root() -> PathBuf {
+    crate::opts::lookup("tp-cache")
+        .and_then(crate::opts::get)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into())).join(".cache/gb10_tp")
+        })
+        .join("head-rank0")
+}
+
+fn head_cache_free_bytes(p: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut q = p.to_path_buf();
+    while !q.exists() {
+        if !q.pop() { return None; }
+    }
+    let c = std::ffi::CString::new(q.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 { return None; }
+    Some(st.f_bavail as u64 * st.f_frsize as u64)
+}
+
+fn head_cache_key(files: &[PlanFile]) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for f in files {
+        h.update(f.logical.as_bytes());
+        match &f.src {
+            PlanSrc::Segment(ps) => h.update(segment_recipe(ps)?.as_bytes()),
+            PlanSrc::Whole(p) => {
+                let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+                let md = std::fs::metadata(&real).with_context(|| real.display().to_string())?;
+                let mt = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+                h.update(format!("whole {}|{}|{}", real.display(), mt, md.len()).as_bytes());
+            }
+            PlanSrc::Bytes(b) => h.update(b),
+            PlanSrc::Generated(g) => h.update(g.key().as_bytes()),
+        }
+    }
+    Ok(h.finalize().iter().take(8).map(|x| format!("{x:02x}")).collect())
+}
+
+fn head_cache_marker_ok(dir: &Path, files: &[PlanFile]) -> bool {
+    let Ok(txt) = std::fs::read_to_string(dir.join(".complete")) else { return false };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else { return false };
+    let Some(m) = v.as_object() else { return false };
+    m.len() == files.len() && files.iter().all(|f| {
+        let want = m.get(&f.logical).and_then(|x| x.as_u64());
+        want.is_some() && std::fs::metadata(dir.join(&f.logical)).map(|md| md.len()).ok() == want
+    })
+}
+
+/// C41: Materialize (or warm-reuse in < 2 ms) Rank 0's presliced shard directory under `--tp-cache/head-rank0/`
+/// so warm TP head boots read only Rank 0's slice instead of striding through the full unsharded pack.
+/// Whole files are symlinked (0 extra disk); synthesized segments are written in parallel (4 threads) with
+/// `evict_file_cache` per file so GB10 UMA `MemFree` stays high. Never refuses a boot on low disk or write error.
+pub fn stage_head_rank0(dir: &Path, world: usize, deal: &str, mode: HeadCacheMode) -> Option<PathBuf> {
+    if mode == HeadCacheMode::Off || world < 2 { return None; }
+    let fmt = applies(dir, world)?;
+    let plan = match shard_plan(dir, fmt, world, 0, deal) {
+        Ok(p) => p,
+        Err(e) => {
+            crate::boot_report::notice(&format!("head-shard-cache skipped (plan failed: {e:#})"));
+            return None;
+        }
+    };
+    let key = match head_cache_key(&plan.files) {
+        Ok(k) => k,
+        Err(e) => {
+            crate::boot_report::notice(&format!("head-shard-cache skipped (key failed: {e:#})"));
+            return None;
+        }
+    };
+    let model_name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("model");
+    let root = head_cache_root();
+    let dst_dir = root.join(format!("{model_name}-{}-w{world}-r0-{key}", fmt.name()));
+    if mode != HeadCacheMode::On && head_cache_marker_ok(&dst_dir, &plan.files) {
+        let total = plan.total_bytes().unwrap_or(0);
+        crate::boot_report::notice(&format!(
+            "head-shard-cache HIT: {} ({:.1} GiB presliced Rank-0 shard)",
+            dst_dir.display(), total as f64 / (1u64 << 30) as f64
+        ));
+        return Some(dst_dir);
+    }
+    let part = PathBuf::from(format!("{}.part", dst_dir.display()));
+    if mode == HeadCacheMode::On {
+        let _ = std::fs::remove_dir_all(&dst_dir);
+        let _ = std::fs::remove_dir_all(&part);
+    }
+    // Only Segment + Bytes + Generated consume new disk space; Whole files are symlinked.
+    let mut write_bytes = 0u64;
+    let mut have_bytes = 0u64;
+    let mut sizes = serde_json::Map::new();
+    for f in &plan.files {
+        let sz = match RankPlan::file_size(f) { Ok(s) => s, Err(_) => return None };
+        sizes.insert(f.logical.clone(), sz.into());
+        if !matches!(f.src, PlanSrc::Whole(_)) {
+            write_bytes += sz;
+            if std::fs::metadata(part.join(&f.logical)).map(|m| m.len()).ok() == Some(sz) {
+                have_bytes += sz;
+            }
+        }
+    }
+    const MARGIN: u64 = 8 << 30;
+    let need = write_bytes.saturating_sub(have_bytes) + MARGIN;
+    if let Some(free) = head_cache_free_bytes(&root) {
+        if free < need {
+            crate::boot_report::notice(&format!(
+                "head-shard-cache skipped: need {:.1} GiB + 8 GiB margin, {:.1} GiB free under {} (loading straight from pack)",
+                write_bytes.saturating_sub(have_bytes) as f64 / (1u64 << 30) as f64,
+                free as f64 / (1u64 << 30) as f64, root.display()
+            ));
+            return None;
+        }
+    }
+    let t0 = std::time::Instant::now();
+    crate::boot_report::notice(&format!(
+        "head-shard-cache COLD: materializing Rank-0 presliced shard ({:.1} GiB segments) -> {}",
+        write_bytes as f64 / (1u64 << 30) as f64, dst_dir.display()
+    ));
+    if let Err(e) = std::fs::create_dir_all(&part) {
+        crate::boot_report::notice(&format!("head-shard-cache skipped (mkdir failed: {e})"));
+        return None;
+    }
+    // 1) Write small Bytes/Generated + symlink Whole files first.
+    let mut seg_jobs: Vec<(&PlanFile, u64)> = Vec::new();
+    for f in &plan.files {
+        let sz = sizes[&f.logical].as_u64().unwrap_or(0);
+        let dst = part.join(&f.logical);
+        if std::fs::metadata(&dst).map(|m| m.len()).ok() == Some(sz) { continue; }
+        if let Some(par) = dst.parent() {
+            if let Err(e) = std::fs::create_dir_all(par) {
+                crate::boot_report::notice(&format!("head-shard-cache skipped: {e}"));
+                return None;
+            }
+        }
+        match &f.src {
+            PlanSrc::Segment(_) => seg_jobs.push((f, sz)),
+            PlanSrc::Whole(src) => {
+                let _ = std::fs::remove_file(&dst);
+                let real = std::fs::canonicalize(src).unwrap_or_else(|_| src.clone());
+                if std::os::unix::fs::symlink(&real, &dst).is_err() {
+                    if let Err(e) = std::fs::copy(&real, &dst) {
+                        crate::boot_report::notice(&format!("head-shard-cache skipped (copy {}): {e}", f.logical));
+                        return None;
+                    }
+                }
+            }
+            PlanSrc::Bytes(b) => {
+                let tmp = PathBuf::from(format!("{}.tmp", dst.display()));
+                if std::fs::write(&tmp, b).and_then(|_| std::fs::rename(&tmp, &dst)).is_err() {
+                    crate::boot_report::notice(&format!("head-shard-cache skipped (write {})", f.logical));
+                    return None;
+                }
+            }
+            PlanSrc::Generated(g) => {
+                let tmp = PathBuf::from(format!("{}.tmp", dst.display()));
+                let ok = std::fs::File::create(&tmp).map_err(anyhow::Error::from).and_then(|file| {
+                    let mut bw = std::io::BufWriter::with_capacity(1 << 20, file);
+                    g.write_to(&mut bw)?;
+                    bw.flush()?;
+                    Ok(())
+                }).and_then(|_| Ok(std::fs::rename(&tmp, &dst)?));
+                if let Err(e) = ok {
+                    crate::boot_report::notice(&format!("head-shard-cache skipped (gen {}): {e:#}", f.logical));
+                    return None;
+                }
+            }
+        }
+    }
+    // 2) Materialize Segment files across 4 parallel threads (bounded memory, sequential reads + page-cache eviction).
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let err_slot: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+    let n_threads = 4usize.min(seg_jobs.len().max(1));
+    std::thread::scope(|sco| {
+        for _ in 0..n_threads {
+            let jobs_ref = &seg_jobs;
+            let idx_ref = &next_idx;
+            let err_ref = &err_slot;
+            let part_ref = &part;
+            sco.spawn(move || {
+                loop {
+                    if err_ref.lock().unwrap().is_some() { break; }
+                    let i = idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= jobs_ref.len() { break; }
+                    let (f, _sz) = jobs_ref[i];
+                    let PlanSrc::Segment(ps) = &f.src else { continue };
+                    let dst = part_ref.join(&f.logical);
+                    let tmp = PathBuf::from(format!("{}.tmp", dst.display()));
+                    let res = (|| -> Result<()> {
+                        let file = std::fs::File::create(&tmp).with_context(|| tmp.display().to_string())?;
+                        let mut bw = std::io::BufWriter::with_capacity(2 << 20, file);
+                        write_segment(ps, &mut bw)?;
+                        bw.flush()?;
+                        let file = bw.into_inner().map_err(|e| anyhow::anyhow!("flush {}: {}", tmp.display(), e.error()))?;
+                        crate::cluster::flush_and_evict_file_cache(&file);
+                        drop(file);
+                        std::fs::rename(&tmp, &dst)?;
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        let _ = std::fs::remove_file(&tmp);
+                        let mut g = err_ref.lock().unwrap();
+                        if g.is_none() { *g = Some(e); }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    if let Some(e) = err_slot.into_inner().unwrap() {
+        crate::boot_report::notice(&format!("head-shard-cache skipped (segment build failed: {e:#})"));
+        return None;
+    }
+    let mark = part.join(".complete");
+    if let Err(e) = serde_json::to_vec_pretty(&serde_json::Value::Object(sizes))
+        .map_err(anyhow::Error::from)
+        .and_then(|b| Ok(std::fs::write(&mark, b)?))
+    {
+        crate::boot_report::notice(&format!("head-shard-cache skipped (marker write failed: {e:#})"));
+        return None;
+    }
+    let _ = std::fs::remove_dir_all(&dst_dir);
+    if let Err(e) = std::fs::rename(&part, &dst_dir) {
+        crate::boot_report::notice(&format!("head-shard-cache skipped (publish failed: {e})"));
+        return None;
+    }
+    crate::boot_report::notice(&format!(
+        "head-shard-cache BUILT in {:.1}s ({:.1} GiB) -> {} (subsequent boots read presliced shard directly)",
+        t0.elapsed().as_secs_f64(), write_bytes as f64 / (1u64 << 30) as f64, dst_dir.display()
+    ));
+    Some(dst_dir)
 }
 
 #[cfg(test)]

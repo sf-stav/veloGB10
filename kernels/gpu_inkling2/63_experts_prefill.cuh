@@ -29,7 +29,11 @@ extern "C" __global__ __launch_bounds__(256) void ink2_moe_pf_route(
     const int e = blockIdx.x;
     if (tid < E) s_cnt[tid] = 0;
     __syncthreads();
-    for (int p = tid; p < R; p += blockDim.x) atomicAdd(&s_cnt[__ldg(&ids[p])], 1);
+    for (int p = tid; p < R; p += blockDim.x) {
+        const int g = __ldg(&ids[p]);
+        if (g >= 0 && g < E) atomicAdd(&s_cnt[g], 1);
+        else if (e == 0) rowidx[p] = -1;
+    }
     __syncthreads();
     if (tid == 0) {
         int off = 0, tb = 0;
@@ -55,6 +59,72 @@ extern "C" __global__ __launch_bounds__(256) void ink2_moe_pf_route(
         if (hit) {
             const int pos = run + before + __popc(m & lt);
             rowtok[pos] = p / TOPK;
+            rowidx[p] = pos;
+        }
+        run += tot;
+        __syncthreads();
+    }
+}
+
+// EP-aware prefill/verify routing for up to 384 local experts (Inkling-2-Small EXL3).
+// grid (e_local, 1, 1), block 256. Each CTA le owns global expert e0 + le.
+// Writes cnt/offs [e_local], rowtok/row_e [R_local], rowidx [R] (-1 for non-owned experts),
+// tiles [2 * ntiles], ntiles [1], rtot [1] (= total owned compact rows).
+extern "C" __global__ __launch_bounds__(256) void ink2_moe_pf_route_ep(
+        const int* __restrict__ ids, int R, int e0, int e_local, int rows_per_tile,
+        int* __restrict__ cnt, int* __restrict__ offs, int* __restrict__ rowtok, int* __restrict__ row_e,
+        int* __restrict__ rowidx, int* __restrict__ tiles, int* __restrict__ ntiles, int* __restrict__ rtot,
+        int* __restrict__ idxmap, int* __restrict__ esel) {
+    INK2_PDL_ENTRY();
+    constexpr int MAX_EL = 384, TOPK = 8;
+    __shared__ int s_cnt[MAX_EL];
+    __shared__ int s_base[2];
+    __shared__ int s_wsum[8];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int le = blockIdx.x;
+    for (int i = tid; i < e_local; i += blockDim.x) s_cnt[i] = 0;
+    __syncthreads();
+    for (int p = tid; p < R; p += blockDim.x) {
+        const int g = __ldg(&ids[p]);
+        const int loc = g - e0;
+        if (loc >= 0 && loc < e_local) atomicAdd(&s_cnt[loc], 1);
+        else if (le == 0) rowidx[p] = -1;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int off = 0, tb = 0;
+        for (int f = 0; f < le; ++f) { off += s_cnt[f]; tb += (s_cnt[f] + rows_per_tile - 1) / rows_per_tile; }
+        s_base[0] = off; s_base[1] = tb;
+        const int c = s_cnt[le];
+        cnt[le] = c; offs[le] = off;
+        for (int r0 = 0, i = tb; r0 < c; r0 += rows_per_tile, ++i) { tiles[2 * i] = le; tiles[2 * i + 1] = r0; }
+        if (le == 0 && idxmap && esel) {
+            int na = 0;
+            for (int f = 0; f < e_local; ++f) if (s_cnt[f] > 0) idxmap[na++] = f;
+            *esel = na;
+        }
+        if (le == e_local - 1) {
+            *ntiles = tb + (c + rows_per_tile - 1) / rows_per_tile;
+            if (rtot) *rtot = off + c;
+        }
+    }
+    __syncthreads();
+    const int target = e0 + le;
+    int run = s_base[0];
+    const unsigned lt = (1u << lane) - 1u;
+    for (int base = 0; base < R; base += 256) {
+        const int p = base + tid;
+        const bool hit = p < R && __ldg(&ids[p]) == target;
+        const unsigned m = __ballot_sync(0xffffffffu, hit);
+        if (lane == 0) s_wsum[warp] = __popc(m);
+        __syncthreads();
+        int before = 0, tot = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) { const int v = s_wsum[w]; before += w < warp ? v : 0; tot += v; }
+        if (hit) {
+            const int pos = run + before + __popc(m & lt);
+            rowtok[pos] = p / TOPK;
+            if (row_e) row_e[pos] = le;
             rowidx[p] = pos;
         }
         run += tot;

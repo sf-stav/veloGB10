@@ -763,13 +763,13 @@ extern "C" __global__ void mxfp4_quant_pack_prefill_b(
     }
     Bp[((size_t)q * nks + ks) * 64 + lane * 2 + 0] = b0;
     Bp[((size_t)q * nks + ks) * 64 + lane * 2 + 1] = b1;
-    uint32_t sfb = 0;
+    // Compact SFB: only t==0 lanes carry scales -> 8 u32 (32 B) per (q, ks) instead of 32 u32 (128 B)!
     if (t == 0) {
         unsigned char b0c = (unsigned char)sc[g][0], b1c = (unsigned char)sc[g][1];
         unsigned char b2c = (unsigned char)sc[g][2], b3c = (unsigned char)sc[g][3];
-        sfb = (uint32_t)b0c | ((uint32_t)b1c << 8) | ((uint32_t)b2c << 16) | ((uint32_t)b3c << 24);
+        const uint32_t sfb = (uint32_t)b0c | ((uint32_t)b1c << 8) | ((uint32_t)b2c << 16) | ((uint32_t)b3c << 24);
+        SFB[((size_t)q * nks + ks) * 8 + g] = sfb;
     }
-    SFB[((size_t)q * nks + ks) * 32 + lane] = sfb;
 }
 
 #define PF2_BM 128
@@ -777,8 +777,8 @@ extern "C" __global__ void mxfp4_quant_pack_prefill_b(
 #define PF2_STAGE_A 4096
 #define PF2_STAGE_B 4096
 #define PF2_STAGE_SFA 512
-#define PF2_STAGE_SFB 2048
-#define PF2_STAGE_BYTES (PF2_STAGE_A + PF2_STAGE_B + PF2_STAGE_SFA + PF2_STAGE_SFB)  // 10752
+#define PF2_STAGE_SFB 512
+#define PF2_STAGE_BYTES (PF2_STAGE_A + PF2_STAGE_B + PF2_STAGE_SFA + PF2_STAGE_SFB)  // 9216 (4*9216 = 36864)
 #define PF2_NSTAGES 4
 
 extern "C" __global__ __launch_bounds__(256, 2) void mxfp4_gemm_prefill_v2_b(
@@ -809,11 +809,11 @@ extern "C" __global__ __launch_bounds__(256, 2) void mxfp4_gemm_prefill_v2_b(
     extern __shared__ uint8_t smem[];
     auto load_stage = [&](int s, int ks) {
         uint8_t* base = smem + s * PF2_STAGE_BYTES;
-        // flat chunk map: [0,256) A | [256,512) B | [512,544) SFA | [544,672) SFB
+        // flat chunk map: [0,256) A | [256,512) B | [512,544) SFA | [544,576) compact SFB
 #pragma unroll
         for (int i = 0; i < 3; i++) {
             int idx = tid + i * 256;
-            if (idx >= 672) break;
+            if (idx >= 576) break;
             if (idx < 256) {                                    // A: 8 slices x 512B
                 int sl = idx >> 5, ch = idx & 31;
                 int mt = (bm >> 4) + sl;
@@ -836,14 +836,14 @@ extern "C" __global__ __launch_bounds__(256, 2) void mxfp4_gemm_prefill_v2_b(
                          SFAw + ((size_t)mt * nks + ks) * 16 + ch * 4);
                 else
                     *(uint4*)(base + PF2_STAGE_A + PF2_STAGE_B + sl * 64 + ch * 16) = make_uint4(0u, 0u, 0u, 0u);
-            } else {                                            // SFB: 16 slices x 128B
-                int j = idx - 544, q = j >> 3, ch = j & 7;
+            } else {                                            // compact SFB: 16 slices x 32B
+                int j = idx - 544, q = j >> 1, ch = j & 1;
                 int qg = (bn >> 3) + q;
                 if (qg * 8 < Nt)
-                    cp16(base + PF2_STAGE_A + PF2_STAGE_B + PF2_STAGE_SFA + q * 128 + ch * 16,
-                         SFBw + ((size_t)qg * nks + ks) * 32 + ch * 4);
+                    cp16(base + PF2_STAGE_A + PF2_STAGE_B + PF2_STAGE_SFA + q * 32 + ch * 16,
+                         SFBw + ((size_t)qg * nks + ks) * 8 + ch * 4);
                 else
-                    *(uint4*)(base + PF2_STAGE_A + PF2_STAGE_B + PF2_STAGE_SFA + q * 128 + ch * 16) =
+                    *(uint4*)(base + PF2_STAGE_A + PF2_STAGE_B + PF2_STAGE_SFA + q * 32 + ch * 16) =
                         make_uint4(0u, 0u, 0u, 0u);
             }
         }
@@ -892,7 +892,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void mxfp4_gemm_prefill_v2_b(
             sfa[ma] = (t <= 1) ? sfa_s[(wm * 2 + ma) * 16 + g * 2 + t] : 0u;
 #pragma unroll
         for (int na = 0; na < 8; na++)
-            sfb[na] = sfb_s[(wn * 8 + na) * 32 + lane];
+            sfb[na] = (t == 0) ? sfb_s[(wn * 8 + na) * 8 + g] : 0u;
 #pragma unroll
         for (int ma = 0; ma < 2; ma++)
 #pragma unroll

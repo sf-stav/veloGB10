@@ -168,7 +168,7 @@ mod tests {
     use super::*;
     use crate::shard_plan::write_segment;
 
-    const SLICE: &str = "/mnt/models/dsv41/slices/exl3-eaq-v1-2.9-L0-1-2-14-20-21-24-40-41-42";
+    const SLICE: &str = "/path/to/models/dsv41/slices/exl3-eaq-v1-2.9-L0-1-2-14-20-21-24-40-41-42";
 
     /// Real bytes: the rank slices of an expert's gate trellis, reassembled column-block by column-block, are the
     /// source tensor; the down trellis slices concatenate to it; every rank's plan lists the same tensors the census has.

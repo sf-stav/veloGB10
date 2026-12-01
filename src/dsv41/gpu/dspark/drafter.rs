@@ -31,7 +31,6 @@ use crate::dsv41::fwd::weights::{load_layer, LayerW, Pack};
 use crate::dsv41::gpu::{attn, mixers as km};
 use crate::dsv41::weights::{Accum, BackendKind, DenseWeight, DevPtr, DevTensor, Scratch, Shard as WShard};
 use anyhow::{ensure, Context, Result};
-use std::os::unix::fs::FileExt;
 
 /// A global linear (the tied head, the tied embedding) on the device.
 pub struct GlobalW { pub w: (DenseWeight, BackendKind), _buf: Buf }
@@ -46,12 +45,14 @@ pub fn load_global(g: &Gpu, p: &Pack, class: C, sh: Shard) -> Result<GlobalW> {
     let buf = g.buf(total as usize)?;
     let mut off = 0u64;
     let mut tensors = Vec::new();
+    let mut v: Vec<u8> = Vec::new();
     for &ti in &m.tensors {
         let e = &c.entries[ti as usize];
-        let path = c.dir.join(&c.files[e.file as usize]);
-        let f = std::fs::File::open(&path).with_context(|| format!("open {}", path.display()))?;
-        let mut v = vec![0u8; e.bytes as usize];
-        f.read_exact_at(&mut v, e.offset).with_context(|| format!("read {}", e.name))?;
+        let shard_file = &c.files[e.file as usize];
+        p.reader.read_bytes_into(&mut v, shard_file, e.offset, e.bytes as usize, &e.name)?;
+        if e.bytes >= (4 << 20) {
+            p.reader.evict_range(shard_file, e.offset as i64, e.bytes as i64);
+        }
         g.h2d(buf.ptr() + off, &v)?;
         tensors.push(DevTensor { role: e.role, ptr: DevPtr(buf.ptr() + off), dtype: e.dtype.clone(), shape: e.shape.clone(), bytes: e.bytes });
         off += align(e.bytes);

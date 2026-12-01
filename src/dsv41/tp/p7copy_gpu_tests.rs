@@ -35,7 +35,7 @@ use crate::dsv41::serve::sampler::Sampling;
 const CANDIDATE_SLICES: [&str; 3] = [
     "/tmp/dsv41-p7copy-slice",
     "/tmp/dsv41-pfx2-slice",
-    "/mnt/models/dsv41/slices/exl3-eaq-v1-2.9-L0-1-2-14-20-21-24-40-41-42",
+    "/path/to/models/dsv41/slices/exl3-eaq-v1-2.9-L0-1-2-14-20-21-24-40-41-42",
 ];
 
 fn find_slice() -> Option<PathBuf> {
@@ -135,7 +135,7 @@ fn out_bits(o: TpOut) -> (i32, u32, u32) {
 #[test]
 #[ignore = "GPU"]
 fn dsv41_p7copy_gpu_slice_wideverify1_and_copypf1_exactness_and_speed() {
-    let slice_dir = find_slice().expect("slice pack not found in /tmp/dsv41-p7copy-slice or /mnt/models/dsv41/slices/...");
+    let slice_dir = find_slice().expect("slice pack not found in /tmp/dsv41-p7copy-slice or /path/to/models/dsv41/slices/...");
     crate::rprintln!("[p7copy-gpu] loading slice from {}", slice_dir.display());
     crate::opts::test_set(crate::opt!("dsv41-vision"), Some("off"));
 

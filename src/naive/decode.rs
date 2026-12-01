@@ -15,12 +15,12 @@ use super::model::{dptr, ws_bytes, GpuModel, Ws, MAX_ROWS};
 /// Candidates of the exact fallback (gathered over the ranks): exact for top_k <= CAND; a top_p nucleus
 /// wider than CAND tokens is truncated to them there (the Gumbel draws before it have no such limit).
 pub const CAND: usize = 1024;
-/// exchange buffer floats (kernels/gpu_naive.cu XB_* layout)
-const XB_FLOATS: usize = 128 + 2 * CAND;
+/// exchange buffer floats (kernels/gpu_naive/03_gpu_sampling.cuh XB_* layout, 32-float stride for W <= 8)
+const XB_FLOATS: usize = 224 + 2 * CAND;
 const XB_STATS: usize = 0;
-fn xb_try(t: usize) -> usize { 16 + 16 * t }
-fn xb_mass(t: usize) -> usize { 64 + 16 * t }
-const XB_CAND: usize = 128;
+fn xb_try(t: usize) -> usize { 32 + 32 * t }
+fn xb_mass(t: usize) -> usize { 128 + 32 * t }
+const XB_CAND: usize = 224;
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SampleParams {
@@ -175,9 +175,17 @@ pub struct DecodeStep {
     /// G1: an m-row step of m DIFFERENT requests: row j samples lane j and counts its token (else the m rows are one
     /// request's verify block)
     multilane: bool,
+    /// Wave 1A: persistent device buffer for committed tokens (`note_commit_lane`) + pinned host staging ring
+    /// so small per-step H2D metadata transfers never allocate, never free, and never stall `model.stream`.
+    commit_d: CudaSlice<i32>,
+    pin_ptr: *mut u8,
+    pin_slot: std::cell::Cell<usize>,
 }
 
-// The graph handle is only ever used from the thread that owns the step (the serve loop).
+const STEP_PIN_SLOTS: usize = 16;
+const STEP_PIN_STRIDE: usize = 128;
+
+// The graph handle and pinned host staging pointer are only ever used from the thread that owns the step (the serve loop).
 unsafe impl Send for DecodeStep {}
 
 impl DecodeStep {
@@ -204,10 +212,29 @@ impl DecodeStep {
 }
 
 impl Drop for DecodeStep {
-    fn drop(&mut self) { if let Some(e) = self.exec.take() { unsafe { sys::cuGraphExecDestroy(e); } } }
+    fn drop(&mut self) {
+        if let Some(e) = self.exec.take() { unsafe { sys::cuGraphExecDestroy(e); } }
+        if !self.pin_ptr.is_null() {
+            unsafe { let _ = sys::cuMemFreeHost(self.pin_ptr as *mut std::ffi::c_void); }
+            self.pin_ptr = std::ptr::null_mut();
+        }
+    }
 }
 
 impl DecodeStep {
+    fn htod_async<T: Copy>(&self, model: &GpuModel, dst: u64, src: &[T]) -> Result<()> {
+        let bytes = std::mem::size_of_val(src);
+        ensure!(bytes <= STEP_PIN_STRIDE, "DecodeStep pin overflow: {bytes} > {STEP_PIN_STRIDE}");
+        let idx = self.pin_slot.get();
+        self.pin_slot.set((idx + 1) % STEP_PIN_SLOTS);
+        let host = unsafe { self.pin_ptr.add(idx * STEP_PIN_STRIDE) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr() as *const u8, host, bytes);
+            let r = sys::cuMemcpyHtoDAsync_v2(dst, host as *const std::ffi::c_void, bytes, model.stream.stream);
+            ensure!(r == sys::CUresult::CUDA_SUCCESS, "DecodeStep cuMemcpyHtoDAsync_v2 ({bytes} B): {r:?}");
+        }
+        Ok(())
+    }
     pub fn new(model: &GpuModel, m: usize, head: bool) -> Result<DecodeStep> {
         Self::new_with_taps(model, m, head, Vec::new())
     }
@@ -220,6 +247,9 @@ impl DecodeStep {
         let vl = model.vl;
         let h = model.cfg.hidden_size;
         let ws = Ws::new(dev, ws_bytes(&model.cfg, m, model.max_pos, 0))?;
+        let mut pin_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        let r_pin = unsafe { sys::cuMemHostAlloc(&mut pin_raw, STEP_PIN_SLOTS * STEP_PIN_STRIDE, 0) };
+        ensure!(r_pin == sys::CUresult::CUDA_SUCCESS && !pin_raw.is_null(), "DecodeStep cuMemHostAlloc: {r_pin:?}");
         let mut d = DecodeStep {
             m, head, v, cur_lane: 0,
             ws,
@@ -232,12 +262,12 @@ impl DecodeStep {
             sp: dev.alloc_zeros::<f32>(8 * m)?, counts: dev.alloc_zeros::<i32>(v * m)?, seen: dev.alloc_zeros::<u8>(v * m)?,
             posv: dev.htod_sync_copy(&[(vl - 1) as i32])?, stats: dev.alloc_zeros::<f32>(2)?, scaled: dev.alloc_zeros::<f32>(vl)?,
             sel: dev.alloc_zeros::<i32>(CAND)?, nsel: dev.alloc_zeros::<i32>(1)?, rng: dev.alloc_zeros::<u64>(2 * m)?, tok: dev.alloc_zeros::<i32>(1)?,
-            bval: dev.alloc_zeros::<f32>((vl + 1023) / 1024)?, bidx: dev.alloc_zeros::<i32>((vl + 1023) / 1024)?,
+            bval: dev.alloc_zeros::<f32>(3 * ((vl + 1023) / 1024))?, bidx: dev.alloc_zeros::<i32>(3 * ((vl + 1023) / 1024))?,
             lmax: dev.alloc_zeros::<f32>(1)?, acc: dev.alloc_zeros::<i32>(1)?,
             xb: dev.alloc_zeros::<f32>(XB_FLOATS)?, cancel: dev.alloc_zeros::<i32>(1)?, flags: dev.alloc_zeros::<i32>(1)?,
             batched: false,
             rxb: dev.alloc_zeros::<f32>(m * XB_FLOATS)?, xs: dev.alloc_zeros::<f32>(m * 2 * CAND)?, rscaled: dev.alloc_zeros::<f32>(m * vl)?,
-            rbval: dev.alloc_zeros::<f32>(m * ((vl + 1023) / 1024))?, rbidx: dev.alloc_zeros::<i32>(m * ((vl + 1023) / 1024))?,
+            rbval: dev.alloc_zeros::<f32>(m * 3 * ((vl + 1023) / 1024))?, rbidx: dev.alloc_zeros::<i32>(m * 3 * ((vl + 1023) / 1024))?,
             rsel: dev.alloc_zeros::<i32>(m * CAND)?, rnsel: dev.alloc_zeros::<i32>(m)?, rlmax: dev.alloc_zeros::<f32>(m)?,
             racc: dev.alloc_zeros::<i32>(m)?, rrng: dev.alloc_zeros::<u64>(2 * m)?,
             smp_on: dev.alloc_zeros::<i32>(1)?, smp_gather: dev.alloc_zeros::<i32>(1)?, smp_draft: dev.alloc_zeros::<i32>(MAX_ROWS)?,
@@ -245,6 +275,9 @@ impl DecodeStep {
             smp_rtok: dev.alloc_zeros::<i32>(MAX_ROWS)?, smp_q: 0, smp_qstat: 0, smp_stride: 0, smp_on_cur: false, smp_gather_cur: false,
             toks: dev.alloc_zeros::<i32>(m)?, tap_buf: dev.alloc_zeros::<f32>(tap_layers.len().max(1) * m * h)?, tap_layers,
             exec: None, logits: 0, ext: None, multilane: false,
+            commit_d: dev.alloc_zeros::<i32>(MAX_ROWS)?,
+            pin_ptr: pin_raw as *mut u8,
+            pin_slot: std::cell::Cell::new(0),
         };
         // §2.2: `alloc_zeros` does NOT zero (async alloc). `smp_on` gates the accept kernel and
         // `smp_draft` feeds it, so both must be truthful before the first round: otherwise the device
@@ -281,9 +314,9 @@ impl DecodeStep {
         // because each row's sampler completes before the next begins.
         let m = self.m;
         if self.multilane {
-            // G1: m requests, one row each: row j samples LANE j and counts its own token (in the graph, like m = 1)
-            for j in 0..m { self.sampler_kernels_lane(model, lg + (j * vl * 2) as u64, dptr(&self.toks) + (j * 4) as u64, true, j)?; }
-            return Ok(());
+            // Wave 4A: batch all m lanes phase-major into 3 RDMA exchanges instead of 8*m (32 -> 3 on concurrent_c4!),
+            // reading each lane's own knobs/penalties/RNG and counting each lane's own token (100% bit-exact).
+            return self.sampler_multilane_batched(model, lg);
         }
         let lane = self.cur_lane;
         if self.batched { return self.sampler_block_batched(model, lg, lane); }
@@ -336,16 +369,15 @@ impl DecodeStep {
         model.l("nv_smp_stats", g1, (&self.bval, &self.lmax, nb as i32))?;
         model.l("nv_smp_z", gb, (&self.scaled, &self.lmax, &self.bval, vl))?;
         model.l("nv_smp_z2", g1, (&self.bval, &self.lmax, nb as i32, &self.xb, r, w as i32, &self.cancel, &self.acc))?;
-        xchg(XB_STATS, 4 * w)?;
-        for t in 0..3usize {
-            model.l("nv_smp_gumbel", gb, (&self.scaled, sp, rng, t as i32, &self.bval, &self.bidx, vl, v0, &self.acc))?;
-            model.l("nv_smp_pick", g1, (&self.bval, &self.bidx, nb as i32, &self.scaled, v0, &self.xb, t as i32, r, w as i32, &self.acc))?;
-            xchg(xb_try(t), 4 * w)?;
-            model.l("nv_smp_mass", gb, (&self.scaled, &self.xb, t as i32, w as i32, &self.bval, &self.bidx, vl, &self.acc))?;
-            model.l("nv_smp_mass2", g1, (&self.bval, &self.bidx, nb as i32, &self.xb, t as i32, r, w as i32, &self.acc))?;
-            xchg(xb_mass(t), 4 * w)?;
-            model.l("nv_smp_accept", LaunchConfig { grid_dim: (1, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }, (&self.xb, t as i32, w as i32, sp, tok, &self.acc))?;
-        }
+        // Wave 4A: compute all 3 independent Gumbel tries before RDMA #1 so XB_STATS + XB_TRY(0..3) ride ONE exchange!
+        model.l("nv_smp_gumbel3", gb, (&self.scaled, sp, rng, &self.bval, &self.bidx, vl, v0, nb as i32))?;
+        model.l("nv_smp_pick3", g1, (&self.bval, &self.bidx, nb as i32, &self.scaled, v0, &self.xb, r, w as i32))?;
+        xchg(XB_STATS, 128)?;
+        // Wave 4A: compute all 3 nucleus masses in one pass over scaled -> ONE exchange for XB_MASS(0..3)!
+        model.l("nv_smp_mass3", gb, (&self.scaled, &self.xb, sp, w as i32, &self.bval, &self.bidx, vl, nb as i32))?;
+        model.l("nv_smp_mass3_reduce", g1, (&self.bval, &self.bidx, nb as i32, sp, &self.xb, r, w as i32))?;
+        xchg(xb_mass(0), 96)?;
+        model.l("nv_smp_accept3", LaunchConfig { grid_dim: (1, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }, (&self.xb, w as i32, sp, tok, &self.acc))?;
         // the exact fallback: the local top-CANDL (skipped when a draw was accepted), ALWAYS exchanged
         // (the doorbell epochs must match on every rank), sampled only when needed
         model.l("nv_topk", g1, (&self.sel, &self.nsel, &self.scaled, &self.posv, candl as i32, vl as i64, &self.acc, &self.smp_gather))?;
@@ -366,19 +398,70 @@ impl DecodeStep {
         let nb = (vl + 1023) / 1024;
         let j64 = j as u64;
         Rv { lg: lg + (j * vl * 2) as u64, xb: dptr(&self.rxb) + j64 * (XB_FLOATS * 4) as u64,
-             scaled: dptr(&self.rscaled) + j64 * (vl * 4) as u64, bval: dptr(&self.rbval) + j64 * (nb * 4) as u64,
-             bidx: dptr(&self.rbidx) + j64 * (nb * 4) as u64, sel: dptr(&self.rsel) + j64 * (CAND * 4) as u64,
+             scaled: dptr(&self.rscaled) + j64 * (vl * 4) as u64, bval: dptr(&self.rbval) + j64 * (3 * nb * 4) as u64,
+             bidx: dptr(&self.rbidx) + j64 * (3 * nb * 4) as u64, sel: dptr(&self.rsel) + j64 * (CAND * 4) as u64,
              nsel: dptr(&self.rnsel) + j64 * 4, lmax: dptr(&self.rlmax) + j64 * 4, acc: dptr(&self.racc) + j64 * 4,
              rng: dptr(&self.rrng) + j64 * 16, tok: dptr(&self.toks) + j64 * 4 }
     }
 
-    /// Work item C: the verify block's rows sampled PHASE-MAJOR, one exchange per sampler phase for ALL rows
-    /// (stats, 3 x (try, mass), candidates = 8 per block) instead of 8 per row. The rows are independent inside
-    /// a block (the penalty tables are read-only until the round commits; row j's draws come from
-    /// (seed, step + j), the pairs the per-row path consumed), so the kernels are the per-row kernels on per-row
-    /// scratch, and the draws are bit-identical to the per-row path (gate: `--probe-naive-spec --spec-mode sampled`
-    /// with `--spec-sampler rows` vs `batched`, same seed, world 2 and 4). The exact acceptance (item A) runs per row
-    /// after the candidate exchange, exactly as before.
+    /// Wave 4A: multi-lane concurrent batch sampler (`m = 2..=lanes`, e.g. `concurrent_c4`):
+    /// collapses `8 * m` serial RDMA all-reduces (`32` at `c=4`) into **3** batched RDMA exchanges!
+    fn sampler_multilane_batched(&self, model: &GpuModel, lg: u64) -> Result<()> {
+        let m = self.m;
+        let (vl, v0) = (model.vl as i32, model.v0 as i32);
+        let w = model.shard.world;
+        let r = model.shard.rank as i32;
+        let nb = (model.vl + 1023) / 1024;
+        let candl = CAND / w;
+        let g1 = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 };
+        let gb = LaunchConfig { grid_dim: (nb as u32, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 };
+        let g32 = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 };
+        let gm = LaunchConfig { grid_dim: (m as u32, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 };
+        let xch = |off: usize, n: usize| -> Result<()> {
+            if let Some(tp) = &model.tp {
+                model.l("nv_rows_pack", gm, (&self.xs, &self.rxb, m as i32, XB_FLOATS as i32, off as i32, n as i32, 0i32))?;
+                tp.all_reduce(&model.stream, &self.xs, m * n)?;
+                model.l("nv_rows_pack", gm, (&self.xs, &self.rxb, m as i32, XB_FLOATS as i32, off as i32, n as i32, 1i32))?;
+            }
+            Ok(())
+        };
+        for j in 0..m {
+            let v = self.rv(model, lg, j);
+            let (sp, counts, seen, rng) = (self.sp_lane(j), self.counts_lane(j), self.seen_lane(j), self.rng_lane(j));
+            model.l("nv_smp_prep", gb, (v.scaled, v.bval, v.lg, counts, seen, sp, vl, v0))?;
+            model.l("nv_smp_stats", g1, (v.bval, v.lmax, nb as i32))?;
+            model.l("nv_smp_z", gb, (v.scaled, v.lmax, v.bval, vl))?;
+            model.l("nv_smp_z2", g1, (v.bval, v.lmax, nb as i32, v.xb, r, w as i32, &self.cancel, v.acc))?;
+            model.l("nv_smp_gumbel3", gb, (v.scaled, sp, rng, v.bval, v.bidx, vl, v0, nb as i32))?;
+            model.l("nv_smp_pick3", g1, (v.bval, v.bidx, nb as i32, v.scaled, v0, v.xb, r, w as i32))?;
+        }
+        xch(XB_STATS, 128)?;
+        for j in 0..m {
+            let v = self.rv(model, lg, j);
+            let sp = self.sp_lane(j);
+            model.l("nv_smp_mass3", gb, (v.scaled, v.xb, sp, w as i32, v.bval, v.bidx, vl, nb as i32))?;
+            model.l("nv_smp_mass3_reduce", g1, (v.bval, v.bidx, nb as i32, sp, v.xb, r, w as i32))?;
+        }
+        xch(xb_mass(0), 96)?;
+        for j in 0..m {
+            let v = self.rv(model, lg, j);
+            let sp = self.sp_lane(j);
+            model.l("nv_smp_accept3", g32, (v.xb, w as i32, sp, v.tok, v.acc))?;
+            model.l("nv_topk", g1, (v.sel, v.nsel, v.scaled, &self.posv, candl as i32, vl as i64, v.acc, &self.smp_gather))?;
+            model.l("nv_smp_cands_out", g1, (v.sel, v.nsel, v.scaled, v0, v.xb, candl as i32, r, w as i32))?;
+        }
+        xch(XB_CAND, 2 * candl * w)?;
+        for j in 0..m {
+            let v = self.rv(model, lg, j);
+            let (sp, counts, rng) = (self.sp_lane(j), self.counts_lane(j), self.rng_lane(j));
+            model.l("nv_smp_sample_cands", g1, (v.tok, v.xb, w as i32, candl as i32, sp, rng, v.acc))?;
+            model.l("nv_smp_note", g32, (counts, v.tok, rng, v.xb, &self.flags, 1i32))?;
+        }
+        Ok(())
+    }
+
+    /// Work item C + Wave 4A: the verify block's rows sampled PHASE-MAJOR in 3 batched RDMA exchanges
+    /// (`XB_STATS + 3x XB_TRY`, `3x XB_MASS`, `XB_CAND`) instead of 8 (100% bit-exact).
     fn sampler_block_batched(&self, model: &GpuModel, lg: u64, lane: usize) -> Result<()> {
         let m = self.m;
         let (vl, v0) = (model.vl as i32, model.v0 as i32);
@@ -410,28 +493,19 @@ impl DecodeStep {
             model.l("nv_smp_stats", g1, (v.bval, v.lmax, nb as i32))?;
             model.l("nv_smp_z", gb, (v.scaled, v.lmax, v.bval, vl))?;
             model.l("nv_smp_z2", g1, (v.bval, v.lmax, nb as i32, v.xb, r, w as i32, &self.cancel, v.acc))?;
+            model.l("nv_smp_gumbel3", gb, (v.scaled, sp, v.rng, v.bval, v.bidx, vl, v0, nb as i32))?;
+            model.l("nv_smp_pick3", g1, (v.bval, v.bidx, nb as i32, v.scaled, v0, v.xb, r, w as i32))?;
         }
-        xch(XB_STATS, 4 * w)?;
-        for t in 0..3usize {
-            for j in 0..m {
-                let v = self.rv(model, lg, j);
-                model.l("nv_smp_gumbel", gb, (v.scaled, sp, v.rng, t as i32, v.bval, v.bidx, vl, v0, v.acc))?;
-                model.l("nv_smp_pick", g1, (v.bval, v.bidx, nb as i32, v.scaled, v0, v.xb, t as i32, r, w as i32, v.acc))?;
-            }
-            xch(xb_try(t), 4 * w)?;
-            for j in 0..m {
-                let v = self.rv(model, lg, j);
-                model.l("nv_smp_mass", gb, (v.scaled, v.xb, t as i32, w as i32, v.bval, v.bidx, vl, v.acc))?;
-                model.l("nv_smp_mass2", g1, (v.bval, v.bidx, nb as i32, v.xb, t as i32, r, w as i32, v.acc))?;
-            }
-            xch(xb_mass(t), 4 * w)?;
-            for j in 0..m {
-                let v = self.rv(model, lg, j);
-                model.l("nv_smp_accept", g32, (v.xb, t as i32, w as i32, sp, v.tok, v.acc))?;
-            }
-        }
+        xch(XB_STATS, 128)?;
         for j in 0..m {
             let v = self.rv(model, lg, j);
+            model.l("nv_smp_mass3", gb, (v.scaled, v.xb, sp, w as i32, v.bval, v.bidx, vl, nb as i32))?;
+            model.l("nv_smp_mass3_reduce", g1, (v.bval, v.bidx, nb as i32, sp, v.xb, r, w as i32))?;
+        }
+        xch(xb_mass(0), 96)?;
+        for j in 0..m {
+            let v = self.rv(model, lg, j);
+            model.l("nv_smp_accept3", g32, (v.xb, w as i32, sp, v.tok, v.acc))?;
             model.l("nv_topk", g1, (v.sel, v.nsel, v.scaled, &self.posv, candl as i32, vl as i64, v.acc, &self.smp_gather))?;
             model.l("nv_smp_cands_out", g1, (v.sel, v.nsel, v.scaled, v0, v.xb, candl as i32, r, w as i32))?;
         }
@@ -475,8 +549,7 @@ impl DecodeStep {
 
     /// The head's cancel flag for the NEXT step (rides the step's first exchange to every rank).
     pub fn set_cancel(&mut self, model: &GpuModel, cancel: bool) -> Result<()> {
-        model.dev.htod_sync_copy_into(&[cancel as i32], &mut self.cancel)?;
-        Ok(())
+        self.htod_async(model, dptr(&self.cancel), &[cancel as i32])
     }
 
     /// A request begins: the sampler knobs, the RNG seed, the penalty tables (the prompt is "seen").
@@ -559,10 +632,11 @@ impl DecodeStep {
     pub fn step(&mut self, model: &GpuModel, ids: &[u32], pos: &[usize]) -> Result<(u32, bool)> {
         ensure!(ids.len() == self.m && pos.len() == self.m, "step rows");
         ensure!(pos.iter().all(|&p| p < model.max_pos), "position beyond max_pos");
-        model.sync()?;
         let dev = &model.dev;
-        dev.htod_sync_copy_into(&ids.iter().map(|x| *x as i32).collect::<Vec<i32>>(), &mut self.ids_d)?;
-        dev.htod_sync_copy_into(&pos.iter().map(|x| *x as i32).collect::<Vec<i32>>(), &mut self.pos_d)?;
+        let ids_i: Vec<i32> = ids.iter().map(|x| *x as i32).collect();
+        let pos_i: Vec<i32> = pos.iter().map(|x| *x as i32).collect();
+        self.htod_async(model, dptr(&self.ids_d), &ids_i)?;
+        self.htod_async(model, dptr(&self.pos_d), &pos_i)?;
         match self.exec {
             Some(exec) => {
                 let r = unsafe { sys::cuGraphLaunch(exec, model.stream.stream) };
@@ -580,10 +654,11 @@ impl DecodeStep {
     pub fn step_lanes(&mut self, model: &GpuModel, ids: &[u32], pos: &[usize]) -> Result<Vec<u32>> {
         ensure!(self.multilane && ids.len() == self.m && pos.len() == self.m, "lane step rows");
         ensure!(pos.iter().all(|&p| p < model.max_pos), "position beyond max_pos");
-        model.sync()?;
         let dev = &model.dev;
-        dev.htod_sync_copy_into(&ids.iter().map(|x| *x as i32).collect::<Vec<i32>>(), &mut self.ids_d)?;
-        dev.htod_sync_copy_into(&pos.iter().map(|x| *x as i32).collect::<Vec<i32>>(), &mut self.pos_d)?;
+        let ids_i: Vec<i32> = ids.iter().map(|x| *x as i32).collect();
+        let pos_i: Vec<i32> = pos.iter().map(|x| *x as i32).collect();
+        self.htod_async(model, dptr(&self.ids_d), &ids_i)?;
+        self.htod_async(model, dptr(&self.pos_d), &pos_i)?;
         match self.exec {
             Some(exec) => { let r = unsafe { sys::cuGraphLaunch(exec, model.stream.stream) }; ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuGraphLaunch: {r:?}"); }
             None => self.kernels(model)?,
@@ -603,28 +678,24 @@ impl DecodeStep {
     pub fn step_block_smp(&mut self, model: &GpuModel, ids: &[u32], pos: &[usize], smp: Option<(&[u32], u64, u64, bool)>) -> Result<(Vec<u32>, bool)> {
         ensure!(self.m > 1 && ids.len() == self.m && pos.len() == self.m, "block rows");
         ensure!(pos.iter().all(|&p| p < model.max_pos), "position beyond max_pos");
-        model.sync()?;
         let dev = &model.dev;
         if let Some((drafts, seed, step, onehot)) = smp {
             ensure!(drafts.len() == self.m - 1, "drafts {} != block rows - 1", drafts.len());
-            // cudarc's copy asserts exact length equality, and `smp_draft` is a fixed MAX_ROWS buffer;
-            // pad (the kernel reads draft[row] for row < k = m-1 only).
             let mut dv = drafts.iter().map(|x| *x as i32).collect::<Vec<i32>>();
             dv.resize(MAX_ROWS, 0);
-            dev.htod_sync_copy_into(&dv, &mut self.smp_draft)?;
-            dev.htod_sync_copy_into(&[seed, step, onehot as u64], &mut self.smp_rng)?;
-            // HEAD ONLY: q lives only on the head, so the accept kernel must be a no-op on a node
-            // rank. Enabling it there made it read qs == NULL (an illegal address at TP).
+            self.htod_async(model, dptr(&self.smp_draft), &dv)?;
+            self.htod_async(model, dptr(&self.smp_rng), &[seed, step, onehot as u64])?;
             let want = self.head;
-            if want != self.smp_on_cur { dev.htod_sync_copy_into(&[want as i32], &mut self.smp_on)?; self.smp_on_cur = want; }
-            // EVERY rank gathers its candidates for every row of a sampled block (see `smp_gather`)
-            if !self.smp_gather_cur { dev.htod_sync_copy_into(&[1i32], &mut self.smp_gather)?; self.smp_gather_cur = true; }
+            if want != self.smp_on_cur { self.htod_async(model, dptr(&self.smp_on), &[want as i32])?; self.smp_on_cur = want; }
+            if !self.smp_gather_cur { self.htod_async(model, dptr(&self.smp_gather), &[1i32])?; self.smp_gather_cur = true; }
         } else {
-            if self.head && self.smp_on_cur { dev.htod_sync_copy_into(&[0i32], &mut self.smp_on)?; self.smp_on_cur = false; }
-            if self.smp_gather_cur { dev.htod_sync_copy_into(&[0i32], &mut self.smp_gather)?; self.smp_gather_cur = false; }
+            if self.head && self.smp_on_cur { self.htod_async(model, dptr(&self.smp_on), &[0i32])?; self.smp_on_cur = false; }
+            if self.smp_gather_cur { self.htod_async(model, dptr(&self.smp_gather), &[0i32])?; self.smp_gather_cur = false; }
         }
-        dev.htod_sync_copy_into(&ids.iter().map(|x| *x as i32).collect::<Vec<i32>>(), &mut self.ids_d)?;
-        dev.htod_sync_copy_into(&pos.iter().map(|x| *x as i32).collect::<Vec<i32>>(), &mut self.pos_d)?;
+        let ids_i: Vec<i32> = ids.iter().map(|x| *x as i32).collect();
+        let pos_i: Vec<i32> = pos.iter().map(|x| *x as i32).collect();
+        self.htod_async(model, dptr(&self.ids_d), &ids_i)?;
+        self.htod_async(model, dptr(&self.pos_d), &pos_i)?;
         match self.exec {
             Some(exec) => { let r = unsafe { sys::cuGraphLaunch(exec, model.stream.stream) }; ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuGraphLaunch: {r:?}"); }
             None => self.kernels(model)?,
@@ -652,14 +723,14 @@ impl DecodeStep {
     }
 
     /// G1: as `note_commit`, but into lane `l`'s strided `counts` region.
+    /// Wave 1A: zero-alloc async H2D into persistent `commit_d` on `model.stream` (no `cuMemAlloc`/`sync` stall!).
     pub fn note_commit_lane(&mut self, model: &GpuModel, toks: &[u32], l: usize) -> Result<()> {
         if toks.is_empty() { return Ok(()); }
-        let d = model.dev.htod_sync_copy(&toks.iter().map(|x| *x as i32).collect::<Vec<i32>>())?;
-        // `counts_lane` is the base of lane l's table; nv_smp_count indexes it like the old single
-        // `counts` (one token index per committed token).
+        ensure!(toks.len() <= MAX_ROWS, "note_commit_lane: {} tokens > MAX_ROWS ({MAX_ROWS})", toks.len());
+        let toks_i: Vec<i32> = toks.iter().map(|x| *x as i32).collect();
+        self.htod_async(model, dptr(&self.commit_d), &toks_i)?;
         let base = self.counts_lane(l);
-        model.l("nv_smp_count", LaunchConfig { grid_dim: (1, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }, (&d, base, toks.len() as i32))?;
-        model.sync()?;
+        model.l("nv_smp_count", LaunchConfig { grid_dim: (1, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }, (&self.commit_d, base, toks.len() as i32))?;
         Ok(())
     }
 
@@ -1027,4 +1098,29 @@ pub fn probe_slots(dir: &str) -> Result<()> {
     if !ok { anyhow::bail!("NAIVE_SLOTS_FAIL"); }
     println!("NAIVE_SLOTS_OK");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sampler_xb_layout_covers_world8_without_overlap_and_matches_cuda() {
+        let max_w = 8usize;
+        assert!(XB_STATS + 4 * max_w <= xb_try(0), "XB_STATS overlaps XB_TRY(0) at world {max_w}");
+        for t in 0..3 {
+            let next = if t < 2 { xb_try(t + 1) } else { xb_mass(0) };
+            assert!(xb_try(t) + 4 * max_w <= next, "XB_TRY({t}) overlaps next section at world {max_w}");
+        }
+        for t in 0..3 {
+            let next = if t < 2 { xb_mass(t + 1) } else { XB_CAND };
+            assert!(xb_mass(t) + 4 * max_w <= next, "XB_MASS({t}) overlaps next section at world {max_w}");
+        }
+        assert!(XB_CAND + 2 * CAND <= XB_FLOATS);
+        let cu = include_str!("../../kernels/gpu_naive/03_gpu_sampling.cuh");
+        assert!(cu.contains("#define XB_STATS 0"));
+        assert!(cu.contains("#define XB_TRY(t) (32 + 32 * (t))"));
+        assert!(cu.contains("#define XB_MASS(t) (128 + 32 * (t))"));
+        assert!(cu.contains("#define XB_CAND 224"));
+    }
 }

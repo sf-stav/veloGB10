@@ -5,6 +5,15 @@
 use super::*;
 
 pub(crate) fn run_server(args: &[String]) {
+    // Wave 5 (C4): Elastic Sub-Cluster Pool (`--exec-mode elastic-pool`) intercepts BEFORE family dispatch
+    // so DP2xTP4 / DP2xTP3 / DP8xTP1 + prefix-aware streaming HTTP routing works universally across all 6 families!
+    if gb10_inference::opt_or_arg(args, "--exec-mode").as_deref() == Some("elastic-pool") {
+        if let Err(e) = gb10_inference::elastic_pool::run_head_pool(args) {
+            gb10_inference::boot_report::error(&format!("elastic-pool: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
     // Ported from sf-stav/veloGB10 PR#5 (Morxi): honor --rdma-dev → --rdma-dev here. The TP
     // data-plane (tp::rdma_dev / cluster run_head_ session) reads ONLY the env var; on the
     // bench/`serve` paths the flag was already folded in, but the `--server` path never set it,
@@ -52,6 +61,23 @@ pub(crate) fn run_server(args: &[String]) {
         eprintln!("error: --model-dir {model_path} does not exist on this box (TP nodes do not need it; the head does)");
         std::process::exit(2);
     }
+    // GEMMA4: a Gemma 4 pack of ANY weight format (EXL3 SC 2-7b, NVFP4, or BF16) serves through its own shell,
+    // checked BEFORE `is_exl3_pack` can claim an EXL3 Gemma 4 pack for the Qwen EXL3 trunk.
+    if gb10_inference::gemma4::serve::is_gemma4_pack(&model_path) {
+        if let Err(e) = gb10_inference::gemma4::serve::run(args, &model_path) {
+            gb10_inference::boot_report::error(&format!("gemma4 serve: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
+    // LING32: inclusionAI/Ling-3.2-air (bailing_moe_v3_vl; ModelOpt MXFP8+NVFP4 or Stock FP8-b128).
+    if gb10_inference::ling32::serve::is_ling32_pack(&model_path) {
+        if let Err(e) = gb10_inference::ling32::serve::run(args, &model_path) {
+            gb10_inference::boot_report::error(&format!("ling32 serve: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
     // INKLING2 (leg T1): an Inkling-2 pack of ANY weight format serves through its own shell, asked BEFORE `is_exl3_pack` can claim an
     // EXL3 Inkling-2 pack for the Flash-Next trunk. Every other family's path below is untouched.
     if gb10_inference::inkling2::serve::is_inkling2_pack(&model_path) {
@@ -60,6 +86,10 @@ pub(crate) fn run_server(args: &[String]) {
             gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
         }
         return;
+    }
+    if resolve_spec_source(args) == gb10_inference::batch::SpecSource::Dwarp {
+        eprintln!("error: --spec-source dwarp is supported on Inkling-2 models only");
+        std::process::exit(2);
     }
     // DSV41 (leg SV): a DeepSeek-V4.1 pack of ANY weight format serves through its own shell, asked BEFORE `is_exl3_pack` can claim
     // an EXL3 dsv41 pack for the Flash-Next trunk. Every other family's path below is untouched.

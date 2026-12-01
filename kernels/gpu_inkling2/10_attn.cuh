@@ -25,7 +25,7 @@
 #define IKA_HD 128
 #define IKA_DREL 16
 #define IKA_SUB 64           // keys per subtile
-#define IKA_KSTR 130         // padded K row stride in smem (halves): 65 words -> conflict-free row reads
+#define IKA_KSTR 136         // padded K row stride in smem (halves): 272 B = 16-B aligned for cp.async & conflict-free reads
 #define IKA_QMAX 48          // 16 rows x 3 heads per CTA
 #define IKA_QPW 6            // queries per warp (8 warps)
 
@@ -43,6 +43,7 @@ struct InkPrepArgs {
     float eps;
     float* Qf; float* Rf;               // [M][24][128], [M][24][16]
     int p0, M;
+    float* ks; float* vs;               // nullptr = FP16 KV; non-null = per-(slot, kv_head) FP32 scale for E4M3 KV
 };
 
 __device__ __forceinline__ float ika_log_scale(int pos, float alpha, float floor_) {
@@ -98,9 +99,22 @@ __device__ __forceinline__ void ika_attn_prep_body(const InkPrepArgs& a, const i
         }
         const float ss = ika_wsum(o[0] * o[0] + o[1] * o[1] + o[2] * o[2] + o[3] * o[3]);
         const float f = kv ? rsqrtf(ss / (float)IKA_HD + a.eps) : fminf(1.0f, a.qk_clip / (sqrtf(ss) + 1e-6f));
-        __half* cache = (kv ? a.vc : a.kc) + (size_t)(p & a.cap_mask) * 1024 + g * IKA_HD + 4 * lane;
-        *reinterpret_cast<__half2*>(cache) = __floats2half2_rn(o[0] * f, o[1] * f);
-        *reinterpret_cast<__half2*>(cache + 2) = __floats2half2_rn(o[2] * f, o[3] * f);
+        const float v0 = o[0] * f, v1 = o[1] * f, v2 = o[2] * f, v3 = o[3] * f;
+        float* sc_buf = kv ? a.vs : a.ks;
+        if (sc_buf == nullptr) {
+            __half* cache = (kv ? a.vc : a.kc) + (size_t)(p & a.cap_mask) * 1024 + g * IKA_HD + 4 * lane;
+            *reinterpret_cast<__half2*>(cache) = __floats2half2_rn(v0, v1);
+            *reinterpret_cast<__half2*>(cache + 2) = __floats2half2_rn(v2, v3);
+        } else {
+            const float amax = ika_wmax(fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
+            const float sc = fmaxf(amax * (1.0f / 448.0f), 1e-12f);
+            const float inv = 1.0f / sc;
+            const uint16_t q01 = ika_f32x2_to_e4m3x2(v0 * inv, v1 * inv);
+            const uint16_t q23 = ika_f32x2_to_e4m3x2(v2 * inv, v3 * inv);
+            uint8_t* cache8 = reinterpret_cast<uint8_t*>(kv ? a.vc : a.kc) + (size_t)(p & a.cap_mask) * 1024 + g * IKA_HD + 4 * lane;
+            *reinterpret_cast<uint32_t*>(cache8) = (uint32_t)q01 | ((uint32_t)q23 << 16);
+            if (lane == 0) sc_buf[(size_t)(p & a.cap_mask) * (1024 / IKA_HD) + g] = sc;
+        }
     }
     if (a.ring_write) {
         // the call's conv INPUTS go to the ring (rows p0..p0+M-1; no reader of this call touches them: M <= R-3)
@@ -126,10 +140,11 @@ struct InkAttnArgs {
     const float* Y; int ldy, os, og;     // sink / gate columns (finalize)
     uint16_t* out;                       // bf16 [M][24*128]
     float* pm; float* pl; float* pacc;   // partials [M][24][nsplit] (+[128])
+    const float* ks; const float* vs;    // nullptr = FP16 KV; non-null = per-(slot, kv_head) FP32 scales for E4M3 KV
 };
 
-// grid (nsplit, 8 kv heads, ceil(M / 16)), block 256, dynamic smem = 4*(qcap*144 + 16*80) + 64*(130+128)*2
-// bytes, qcap = 3*min(16, M) (src/inkling2/gpu/k1.rs attn_smem).
+// grid (nsplit, 8 kv heads, ceil(M / 16)), block 256, dynamic smem = 4*(qcap*144 + 16*80) + 2*64*(136+128)*2
+// bytes (2-stage cp.async double-buffered K/V tiles), qcap = 3*min(16, M) (src/inkling2/gpu/k1.rs attn_smem).
 // Body shared with the lane-batched decode entry (85_lanes.cuh): `nsplit` / `bx` / `bz` stand for gridDim.x /
 // blockIdx.x / blockIdx.z of the plain launch.
 __device__ __forceinline__ void ika_attn_body(const InkAttnArgs& a, const int nsplit, const int bx, const int bz) {
@@ -143,8 +158,10 @@ __device__ __forceinline__ void ika_attn_body(const InkAttnArgs& a, const int ns
     float* sQ = reinterpret_cast<float*>(smraw);                     // [qcap][128]
     float* sR = sQ + qcap * IKA_HD;                                   // [qcap][16]
     float* sP = sR + qcap * IKA_DREL;                                 // [16][80] proj columns
-    __half* sK = reinterpret_cast<__half*>(sP + IKA_DREL * 80);       // [64][130]
-    __half* sV = sK + IKA_SUB * IKA_KSTR;                             // [64][128]
+    __half* sK0 = reinterpret_cast<__half*>(sP + IKA_DREL * 80);      // [2][64][136]
+    __half* sK1 = sK0 + IKA_SUB * IKA_KSTR;
+    __half* sV0 = sK1 + IKA_SUB * IKA_KSTR;                           // [2][64][128]
+    __half* sV1 = sV0 + IKA_SUB * IKA_HD;
 
     for (int i = threadIdx.x; i < nq * IKA_HD; i += blockDim.x) {
         const int qi = i / IKA_HD, d = i % IKA_HD;
@@ -162,6 +179,7 @@ __device__ __forceinline__ void ika_attn_body(const InkAttnArgs& a, const int ns
     const int lo = (int)max((long long)kmin, cs);
     const int hi = (int)min((long long)P1 + 1, cs + a.chunk);       // exclusive
     const float scale = rsqrtf((float)IKA_HD);
+    const bool fp8_kv = a.ks != nullptr;
 
     float m_run[IKA_QPW], l_run[IKA_QPW], acc[IKA_QPW][4];
     #pragma unroll
@@ -170,29 +188,74 @@ __device__ __forceinline__ void ika_attn_body(const InkAttnArgs& a, const int ns
         #pragma unroll
         for (int d = 0; d < 4; ++d) acc[j][d] = 0.f;
     }
-    for (int kb = (lo / IKA_SUB) * IKA_SUB; kb < hi; kb += IKA_SUB) {
-        __syncthreads();
-        // K / V subtile (rows outside [lo, hi) are zero: never read uninitialised cache)
-        for (int i = threadIdx.x; i < IKA_SUB * 64; i += blockDim.x) {
-            const int r = i >> 6, w2 = i & 63;     // 64 half2 per row
-            const int kp = kb + r;
-            __half2 kv2 = __float2half2_rn(0.f), vv2 = __float2half2_rn(0.f);
+    const int kb0 = (lo / IKA_SUB) * IKA_SUB;
+    auto stage_kv_fp16 = [&](int kb_cur, int buf) {
+        __half* dstK = buf ? sK1 : sK0;
+        __half* dstV = buf ? sV1 : sV0;
+        for (int i = threadIdx.x; i < IKA_SUB * 16; i += blockDim.x) {
+            const int r = i >> 4, ch = i & 15, kp = kb_cur + r;
+            const bool ok = kp >= lo && kp < hi;
+            const size_t base = (size_t)((ok ? kp : lo) & a.cap_mask) * 1024 + kvh * IKA_HD + 8 * ch;
+            ika_cp16(dstK + r * IKA_KSTR + 8 * ch, a.kc + base, ok);
+            ika_cp16(dstV + r * IKA_HD + 8 * ch, a.vc + base, ok);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    auto stage_kv_fp8 = [&](int kb_cur, int buf) {
+        __half* dstK = buf ? sK1 : sK0;
+        __half* dstV = buf ? sV1 : sV0;
+        const uint8_t* kc8 = reinterpret_cast<const uint8_t*>(a.kc);
+        const uint8_t* vc8 = reinterpret_cast<const uint8_t*>(a.vc);
+        for (int i = threadIdx.x; i < IKA_SUB * 32; i += blockDim.x) {
+            const int r = i >> 5, w4 = i & 31, kp = kb_cur + r;
+            __half2 k01 = __float2half2_rn(0.f), k23 = __float2half2_rn(0.f);
+            __half2 v01 = __float2half2_rn(0.f), v23 = __float2half2_rn(0.f);
             if (kp >= lo && kp < hi) {
-                const size_t base = (size_t)(kp & a.cap_mask) * 1024 + kvh * IKA_HD + 2 * w2;
-                kv2 = *reinterpret_cast<const __half2*>(a.kc + base);
-                vv2 = *reinterpret_cast<const __half2*>(a.vc + base);
+                const unsigned slot = (unsigned)(kp & a.cap_mask);
+                const size_t base = (size_t)slot * 1024 + kvh * IKA_HD + 4 * w4;
+                const uint32_t kq = *reinterpret_cast<const uint32_t*>(kc8 + base);
+                const uint32_t vq = *reinterpret_cast<const uint32_t*>(vc8 + base);
+                const __half2 ksc = __float2half2_rn(a.ks[(size_t)slot * (1024 / IKA_HD) + kvh]);
+                const __half2 vsc = __float2half2_rn(a.vs[(size_t)slot * (1024 / IKA_HD) + kvh]);
+                const uint32_t kh0 = ika_e4m3x2_to_f16x2((uint16_t)(kq & 0xFFFFu));
+                const uint32_t kh1 = ika_e4m3x2_to_f16x2((uint16_t)(kq >> 16));
+                const uint32_t vh0 = ika_e4m3x2_to_f16x2((uint16_t)(vq & 0xFFFFu));
+                const uint32_t vh1 = ika_e4m3x2_to_f16x2((uint16_t)(vq >> 16));
+                k01 = __hmul2(*reinterpret_cast<const __half2*>(&kh0), ksc);
+                k23 = __hmul2(*reinterpret_cast<const __half2*>(&kh1), ksc);
+                v01 = __hmul2(*reinterpret_cast<const __half2*>(&vh0), vsc);
+                v23 = __hmul2(*reinterpret_cast<const __half2*>(&vh1), vsc);
             }
-            *reinterpret_cast<__half2*>(sK + r * IKA_KSTR + 2 * w2) = kv2;
-            *reinterpret_cast<__half2*>(sV + r * IKA_HD + 2 * w2) = vv2;
+            *reinterpret_cast<__half2*>(dstK + r * IKA_KSTR + 4 * w4) = k01;
+            *reinterpret_cast<__half2*>(dstK + r * IKA_KSTR + 4 * w4 + 2) = k23;
+            *reinterpret_cast<__half2*>(dstV + r * IKA_HD + 4 * w4) = v01;
+            *reinterpret_cast<__half2*>(dstV + r * IKA_HD + 4 * w4 + 2) = v23;
         }
-        // proj columns for distances dmin .. dmin+79 (dmin = P0 - (kb + 63))
+    };
+    if (!fp8_kv && kb0 < hi) stage_kv_fp16(kb0, 0);
+    int stage = 0;
+    for (int kb = kb0; kb < hi; kb += IKA_SUB, stage ^= 1) {
+        const bool has_next = (kb + IKA_SUB) < hi;
+        if (!fp8_kv) {
+            if (has_next) stage_kv_fp16(kb + IKA_SUB, stage ^ 1);
+            if (has_next) asm volatile("cp.async.wait_group 1;" ::: "memory");
+            else asm volatile("cp.async.wait_group 0;" ::: "memory");
+        } else {
+            stage_kv_fp8(kb, stage);
+        }
+        // proj columns for distances dmin .. dmin+79 (dmin = P0 - (kb + 63)); skip completely when dmin >= ext (bias == 0)
         const int dmin = P0 - (kb + IKA_SUB - 1);
-        for (int i = threadIdx.x; i < IKA_DREL * 80; i += blockDim.x) {
-            const int dd = i / 80, c = i % 80;
-            const int dist = dmin + c;
-            sP[i] = (dist >= 0 && dist < a.ext) ? a.proj[(size_t)dd * a.ext + dist] : 0.f;
+        const bool has_rel = dmin < a.ext;
+        if (has_rel) {
+            for (int i = threadIdx.x; i < IKA_DREL * 80; i += blockDim.x) {
+                const int dd = i / 80, c = i % 80;
+                const int dist = dmin + c;
+                sP[i] = (dist >= 0 && dist < a.ext) ? a.proj[(size_t)dd * a.ext + dist] : 0.f;
+            }
         }
         __syncthreads();
+        const __half* sK = stage ? sK1 : sK0;
+        const __half* sV = stage ? sV1 : sV0;
         #pragma unroll
         for (int j = 0; j < IKA_QPW; ++j) {
             const int qi = warp + 8 * j;
@@ -214,9 +277,11 @@ __device__ __forceinline__ void ika_attn_body(const InkAttnArgs& a, const int ns
                 }
                 const int dist = P - kp;
                 float b = 0.f;
-                const int col = dist - dmin;
-                #pragma unroll
-                for (int dd = 0; dd < IKA_DREL; ++dd) b = fmaf(rr[dd], sP[dd * 80 + col], b);
+                if (has_rel) {
+                    const int col = dist - dmin;
+                    #pragma unroll
+                    for (int dd = 0; dd < IKA_DREL; ++dd) b = fmaf(rr[dd], sP[dd * 80 + col], b);
+                }
                 const bool ok = kp >= lo && kp < hi && dist >= 0 && (a.window == 0 || dist < a.window);
                 s[u] = ok ? fmaf(dot, scale, b) : -INFINITY;
             }
@@ -238,6 +303,7 @@ __device__ __forceinline__ void ika_attn_body(const InkAttnArgs& a, const int ns
             }
             acc[j][0] = o0; acc[j][1] = o1; acc[j][2] = o2; acc[j][3] = o3;
         }
+        if (has_next) __syncthreads();
     }
     #pragma unroll
     for (int j = 0; j < IKA_QPW; ++j) {

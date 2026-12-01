@@ -15,7 +15,10 @@ use super::request::*;
 use super::special;
 use super::stream::*;
 
-const MODEL_DIR: &str = "/models/DeepSeek-V4.1-Flash-1017";
+fn model_dir() -> String {
+    if let Ok(d) = std::env::var("GB10_TEST_MODEL_DIR") { return d; }
+    std::env::var("HOME").map(|h| format!("{h}/models/deepseek-ai/DeepSeek-V4.1-Flash-1017")).unwrap_or_default()
+}
 
 fn j(s: &str) -> Json {
     parse_json(s).unwrap_or_else(|e| panic!("bad test json {s}: {}", e.1))
@@ -28,7 +31,7 @@ fn corpus() -> Option<Json> {
 }
 
 fn tokenizer() -> Option<tokenizers::Tokenizer> {
-    let p = PathBuf::from(MODEL_DIR).join("tokenizer.json");
+    let p = PathBuf::from(model_dir()).join("tokenizer.json");
     if !p.exists() {
         return None;
     }
@@ -576,7 +579,8 @@ fn tool_choice_rules() {
 
 #[test]
 fn special_ids_match_the_release() {
-    let dir = Path::new(MODEL_DIR);
+    let dir_s = model_dir();
+    let dir = Path::new(&dir_s);
     let Some(t) = tokenizer() else { return };
     for (s, id) in [
         ("<｜begin▁of▁sentence｜>", special::BOS_ID), (EOS_TOKEN, special::EOS_ID), ("<think>", special::THINK_START_ID),
@@ -607,8 +611,9 @@ fn tagged_text_matches_reference_shape() {
 /// The upstream template, if a copy is on this box. The generic tokenizer loads `chat_template.jinja`
 /// from the tokenizer's directory, so a scratch directory holds a link to the real tokenizer and the copy.
 fn jinja_dir() -> Option<PathBuf> {
-    let tpl = Path::new("/models/DeepSeek-V4.1-Flash-1017/chat_template.jinja");
-    let tokj = PathBuf::from(MODEL_DIR).join("tokenizer.json");
+    let home = std::env::var("HOME").ok()?;
+    let tpl = PathBuf::from(format!("{home}/extref/deepseek-upstream/chat_template.jinja"));
+    let tokj = PathBuf::from(model_dir()).join("tokenizer.json");
     if !tpl.exists() || !tokj.exists() {
         return None;
     }

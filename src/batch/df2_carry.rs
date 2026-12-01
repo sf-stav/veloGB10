@@ -68,3 +68,73 @@
     fn non_df2_source_never_carries() {
         assert!(!df2_carry_ok(ON, false, 2048, 2440, SLOT_A, Some(SLOT_A), 2240, FULL));
     }
+
+    /// Two-tier ring retention: a long prompt (> 8,192 tokens) must keep early multi-scale anchors
+    /// (512, 1024, 2048, 4096, 8192) intact while rolling tail slots cover the trailing 4,096 tokens.
+    #[test]
+    fn two_tier_ring_retains_anchors_and_tail() {
+        use super::admission::pick_ring_slot_idx;
+        use super::{RING_CKPT_K, RING_CKPT_STRIDE};
+        let mut lens = vec![0usize; RING_CKPT_K];
+        let mut cursor = 0usize;
+        for w in (RING_CKPT_STRIDE..=12800).step_by(RING_CKPT_STRIDE) {
+            let j = pick_ring_slot_idx(w, &lens, &mut cursor);
+            lens[j] = w;
+        }
+        // Early multi-scale anchors must survive past 12,800 tokens (system-prompt prefix hits!)
+        for anchor in [512, 1024, 2048, 4096, 8192] {
+            assert!(lens.contains(&anchor), "missing anchor {anchor} in {lens:?}");
+        }
+        // Rolling tail must keep exact 512-token granularity at the frontier
+        for tail in [9728, 10240, 10752, 11264, 11776, 12288, 12800] {
+            assert!(lens.contains(&tail), "missing tail {tail} in {lens:?}");
+        }
+        // A follow-up sharing 2,411 tokens after a 12,928-token prompt hits 2,048 instead of 0!
+        let best_2k = lens.iter().copied().filter(|&r| r > 0 && r <= 2411).max();
+        assert_eq!(best_2k, Some(2048));
+    }
+
+    /// Multi-slot miss allocation must use empty slots first (in ascending id order) and then
+    /// evict LRU (index 0), rather than `free_slots.pop()` which evicted MRU slot 0 on every
+    /// unrelated request (e.g. title-gen / summary / 2nd chat) while slots 1..N sat empty.
+    #[test]
+    fn pick_miss_slot_uses_empty_then_lru_when_prefix_cache_on() {
+        use super::admission::pick_miss_slot;
+        let mut free: Vec<usize> = (0..4).rev().collect(); // [3, 2, 1, 0]
+        let mut cache: Vec<Vec<u32>> = vec![Vec::new(); 4];
+
+        // Cold boot: allocates 0, finishes (push 0), then unrelated miss gets 1 (not 0!).
+        let s0 = pick_miss_slot(&mut free, &cache, true).unwrap();
+        assert_eq!(s0, 0);
+        cache[0] = vec![1, 2, 3];
+        free.push(0);
+
+        let s1 = pick_miss_slot(&mut free, &cache, true).unwrap();
+        assert_eq!(s1, 1);
+        cache[1] = vec![9, 9];
+        free.push(1);
+
+        // Hit on slot 0 refreshes slot 0 to MRU (back of free_slots).
+        let idx0 = free.iter().position(|&s| s == 0).unwrap();
+        free.remove(idx0);
+        free.push(0);
+
+        // Fill remaining empty slots 2 and 3.
+        let s2 = pick_miss_slot(&mut free, &cache, true).unwrap();
+        assert_eq!(s2, 2);
+        cache[2] = vec![4, 5];
+        free.push(2);
+
+        let s3 = pick_miss_slot(&mut free, &cache, true).unwrap();
+        assert_eq!(s3, 3);
+        cache[3] = vec![6, 7];
+        free.push(3);
+
+        // Now all 4 slots are populated; free_slots = [1, 0, 2, 3]. Miss must evict LRU = 1!
+        let evict = pick_miss_slot(&mut free, &cache, true).unwrap();
+        assert_eq!(evict, 1);
+
+        // With prefix_cache == false, keep LIFO pop() behavior.
+        let mut free_off: Vec<usize> = (0..4).rev().collect();
+        assert_eq!(pick_miss_slot(&mut free_off, &cache, false), Some(0));
+    }

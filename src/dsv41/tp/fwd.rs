@@ -123,7 +123,7 @@ impl TpLayer {
             let per = cfg.engram_head_dim;
             let orders = cfg.engram_max_ngram - 1;
             let kfull = orders * cfg.engram_heads * per;
-            let held = held_k(&ew.0).context("Engram wkv: no trellis (EXL3 expected)")? as usize;
+            let held = held_k(&ew.0).context("Engram wkv: missing resident weight / trellis")? as usize;
             if held == kfull {
                 for g in 0..orders {
                     let a = (g * cfg.engram_heads + rg.eh0) * per;
@@ -321,8 +321,12 @@ impl<'a> TpModel<'a> {
             let w = src.load_layer(g, l).with_context(|| format!("rank {rank}: layer {l}"))?;
             bytes += w.bytes;
             let tl = TpLayer::new(w, cfg, &rg, world)?;
-            crate::dsv41::weights::exl3::moe::prepare_moe(&tl.w.moe.as_ref().context("no routed experts")?.0)?;
-            crate::dsv41::weights::exl3::moe::prepare_moe(&tl.shared)?;
+            if let Some((mw, BackendKind::Exl3)) = tl.w.moe.as_ref() {
+                crate::dsv41::weights::exl3::moe::prepare_moe(mw)?;
+            }
+            if tl.w.lin(C::SharedW1).map_or(false, |w| w.1 == BackendKind::Exl3) {
+                crate::dsv41::weights::exl3::moe::prepare_moe(&tl.shared)?;
+            }
             layers.push(Some(tl));
             prog.set(bytes);
         }
@@ -509,6 +513,16 @@ impl<'a> TpModel<'a> {
         let a = km::HcPost32Args { p, xs32: frame, x32_ld: d as i64 };
         self.f.g.launch1("d41_hc_post_f32", ((d as u32).div_ceil(1024), rows as u32, 1), (256, 1, 1), 0, &a)?;
         receipts::kernel("mhc.post (reduced f32 frame)", "d41_hc_post_f32", rows);
+        Ok(out)
+    }
+
+    /// Phase 1d (Tier 2 #9): consumer-fused Velo-Fabric Collect + `d41_hc_post_f32` (zero intermediate DRAM bounce).
+    pub fn hc_post_collect(&mut self, local: u64, resid: u64, rec: u64, rows: usize) -> Result<u64> {
+        let d = self.cfg.hidden;
+        ensure!(d % 4 == 0 && local % 16 == 0, "hc_post_collect: dim {d} / frame alignment");
+        let out = self.f.b.take(rows * 4 * d * 2)?;
+        self.comm.collect_hc_post(self.cs, local, resid, rec + 16, rec + 32, out, d, rows)?;
+        receipts::kernel("mhc.post (fused collect)", "d41x_xc_collect_hc_post", rows);
         Ok(out)
     }
 
@@ -741,6 +755,16 @@ impl<'a> TpModel<'a> {
             // PD1: idx wq_b's rotated input written by the q norm
             let wi = w.lin(C::IdxWqB)?.0.clone();
             self.pd1_pre_call("idx.wq_b (PD1: rotated by the q norm)", &wi, &bf16(qr, rows, ql, ql), &bf16(iq, rows, ki::HEADS * ki::HEAD_DIM, ki::HEADS * ki::HEAD_DIM), xiq)?;
+        } else if let Some((_, xq, xs)) = self.pd1.qr_fp8.filter(|x| x.0 == l) {
+            // PD1 native FP8: reuse q_norm's fused act_quant (peek only; attn.wq_b consumes it next)
+            let wi = w.lin(C::IdxWqB)?.clone();
+            if wi.1 == BackendKind::Native {
+                let ya = bf16(iq, rows, ki::HEADS * ki::HEAD_DIM, ki::HEADS * ki::HEAD_DIM);
+                let cls = crate::dsv41::weights::native::dense::dense_quantised_ld(&self.f.g.l(), &wi.0, DevPtr(xq), DevPtr(xs), ql, ql / 32, rows, &ya, Accum::Overwrite)?;
+                receipts::count("idx.wq_b (PD1 native FP8: fused q_norm act_quant)", BackendKind::Native, "d41_fp8_gemv (pre-quantised)", rows, cls);
+            } else {
+                self.f.lin_rows("idx.wq_b", w, C::IdxWqB, None, qr, ql, ql, rows, iq, ki::HEADS * ki::HEAD_DIM, false)?;
+            }
         } else {
             self.f.lin_rows("idx.wq_b", w, C::IdxWqB, None, qr, ql, ql, rows, iq, ki::HEADS * ki::HEAD_DIM, false)?;
         }
@@ -838,6 +862,15 @@ impl<'a> TpModel<'a> {
         if let Some((_, xq)) = self.pd1.xq.take().filter(|x| x.0 == l) {
             // PD1: wq_b's rotated input written by the q norm
             self.pd1_pre_call("tp.attn.wq_b (heads; PD1: rotated by the q norm)", &wq.0, &bf16(qr, rows, ql, ql), &bf16(q, rows, nh * hd, nh * hd), xq)?;
+        } else if let Some((_, xq, xs)) = self.pd1.qr_fp8.take().filter(|x| x.0 == l) {
+            if wq.1 == BackendKind::Native {
+                let mut ya = bf16(q, rows, nh * hd, nh * hd);
+                ya.cols = nh * hd;
+                let cls = crate::dsv41::weights::native::dense::dense_quantised_ld(&self.f.g.l(), &wq.0, DevPtr(xq), DevPtr(xs), ql, ql / 32, rows, &ya, Accum::Overwrite)?;
+                receipts::count("tp.attn.wq_b (heads; PD1 native FP8: fused q_norm act_quant)", BackendKind::Native, "d41_fp8_gemv (pre-quantised)", rows, cls);
+            } else {
+                self.lin_w("tp.attn.wq_b (heads)", &wq, &bf16(qr, rows, ql, ql), &{ let mut a = bf16(q, rows, nh * hd, nh * hd); a.cols = nh * hd; a }, Accum::Overwrite)?;
+            }
         } else {
             self.lin_w("tp.attn.wq_b (heads)", &wq, &bf16(qr, rows, ql, ql), &{ let mut a = bf16(q, rows, nh * hd, nh * hd); a.cols = nh * hd; a }, Accum::Overwrite)?;
         }
@@ -847,6 +880,16 @@ impl<'a> TpModel<'a> {
         if !qrope { glue::rope_rows(self.f.g, q, nh * hd, pos, rows, nh, hd, false, &self.f.rope.q.of(compressed))?; }
         // attention
         let out = self.f.b.take(rows * nh * hd * 2)?;
+        let want_out_fp8 = self.win_lo == 0 && (self.f.wide_min == 0 || rows >= self.f.wide_min)
+            && self.layers[l].as_ref().unwrap().w.lin_sub(C::AttnWoA, self.rg.g0 as u16).is_some_and(|w| w.1 == BackendKind::Native);
+        let (out_q_opt, out_s_opt) = if want_out_fp8 {
+            let oq = self.f.b.take(rows * nh * hd)?;
+            let os = self.f.b.take(rows * (nh * hd / 32))?;
+            self.pd1.out_fp8 = Some((l, oq, os));
+            (Some((DevPtr(oq), nh * hd)), Some((DevPtr(os), nh * hd / 32)))
+        } else {
+            (None, None)
+        };
         let err = self.err_w.ptr();         // leg PF1: persistent, zeroed once (sticky)
         // one KA lane per segment of the call (its ring, linear rows, KV-source cache); the per-row lane index buffer
         // maps rows to them (a single segment: lane 0, no buffer)
@@ -868,7 +911,7 @@ impl<'a> TpModel<'a> {
         let (sp, sstride, scap) = sel.unwrap_or((0, 0, 0));
         let call = attn::AttnCall { rows, heads: nh, q: DevPtr(q), q_stride: nh * hd, sink: DevPtr(self.layers[l].as_ref().unwrap().sink), pos: DevPtr(pos), win_end: DevPtr(0), lane: lane_ptr,
                                     sel: DevPtr(sp), sel_stride: sstride, sel_cap: scap, n_sel: DevPtr(0), lanes: lsrc, out: DevPtr(out), out_stride: nh * hd,
-                                    out_q: None, out_s: None, epi: attn::EPI_ROPE | attn::EPI_AQ, rope_freq: self.f.rope.ka.of(compressed), err: DevPtr(err) };
+                                    out_q: out_q_opt, out_s: out_s_opt, epi: attn::EPI_ROPE | attn::EPI_AQ, rope_freq: self.f.rope.ka.of(compressed), err: DevPtr(err) };
         if self.win_lo > 0 {
             attn::launch_prefill_floor(self.f.g.l(), &call, self.win_lo)?;
             receipts::kernel("tp.attn.sparse (heads, window floor: opt-in replay)", "d41_attn_prefill(floor)", rows);
@@ -908,6 +951,13 @@ impl<'a> TpModel<'a> {
         self.lin_w("tp.attn.wq_b (heads)", &wq, &bf16(qr, rows, ql, ql), &{ let mut a = bf16(q, rows, nh * hd, nh * hd); a.cols = nh * hd; a }, Accum::Overwrite)?;
         glue::rope_rows(self.f.g, q, nh * hd, pos, rows, nh, hd, false, &self.f.rope.q.of(compressed))?;
         let out = self.f.b.take(rows * nh * hd * 2)?;
+        let want_out_fp8 = self.win_lo == 0 && (self.f.wide_min == 0 || rows >= self.f.wide_min)
+            && self.layers[l].as_ref().unwrap().w.lin_sub(C::AttnWoA, self.rg.g0 as u16).is_some_and(|w| w.1 == BackendKind::Native);
+        let out_fp8 = if want_out_fp8 {
+            Some((self.f.b.take(rows * nh * hd)?, self.f.b.take(rows * (nh * hd / 32))?))
+        } else {
+            None
+        };
         let err = self.err_w.ptr();
         let slot_lanes: Vec<usize> = self.segs.iter().map(|s| s.lane).collect();
         let mut lsrc = Vec::with_capacity(slot_lanes.len());
@@ -922,7 +972,8 @@ impl<'a> TpModel<'a> {
         let (sp, sstride, scap) = sel.unwrap_or((0, 0, 0));
         let call = attn::AttnCall { rows, heads: nh, q: DevPtr(q), q_stride: nh * hd, sink: DevPtr(self.layers[l].as_ref().unwrap().sink), pos: DevPtr(pos), win_end: DevPtr(0), lane: lane_ptr,
                                     sel: DevPtr(sp), sel_stride: sstride, sel_cap: scap, n_sel: DevPtr(0), lanes: lsrc, out: DevPtr(out), out_stride: nh * hd,
-                                    out_q: None, out_s: None, epi: attn::EPI_ROPE | attn::EPI_AQ, rope_freq: self.f.rope.ka.of(compressed), err: DevPtr(err) };
+                                    out_q: out_fp8.map(|(q, _)| (DevPtr(q), nh * hd)), out_s: out_fp8.map(|(_, s)| (DevPtr(s), nh * hd / 32)),
+                                    epi: attn::EPI_ROPE | attn::EPI_AQ, rope_freq: self.f.rope.ka.of(compressed), err: DevPtr(err) };
         if self.win_lo > 0 {
             attn::launch_prefill_floor(self.f.g.l(), &call, self.win_lo)?;
         } else if self.pa1.recipe && attn::recipe_covers(&call) {
@@ -940,6 +991,18 @@ impl<'a> TpModel<'a> {
         let mid = self.f.b.take(rows * ng * olr * 2)?;
         for i in 0..ng {
             let gi = self.rg.g0 + i;
+            if let Some((oq, os)) = out_fp8 {
+                let lw = self.layers[l].as_ref().unwrap().w.lin_sub(C::AttnWoA, gi as u16).context("wo_a group")?.clone();
+                if lw.1 == BackendKind::Native {
+                    let yi = bf16(mid + (i * olr * 2) as u64, rows, olr, ng * olr);
+                    let cls = crate::dsv41::weights::native::dense::dense_quantised_ld(
+                        &self.f.g.l(), &lw.0, DevPtr(oq + (i * gin) as u64), DevPtr(os + (i * (gin / 32)) as u64),
+                        nh * hd, nh * hd / 32, rows, &yi, Accum::Overwrite,
+                    )?;
+                    receipts::count("tp.attn.wo_a (groups, LAGA native FP8: epilogue act_quant)", BackendKind::Native, "d41_fp8_gemm (pre-quantised)", rows, cls);
+                    continue;
+                }
+            }
             let lw = &self.layers[l].as_ref().unwrap().w;
             self.f.lin_rows("tp.attn.wo_a (groups, LAGA)", lw, C::AttnWoA, Some(gi as u16), out + (i * gin * 2) as u64, nh * hd, gin, rows, mid + (i * olr * 2) as u64, ng * olr, false)?;
         }
@@ -960,6 +1023,7 @@ impl<'a> TpModel<'a> {
     /// input range -> FP32 partial `y` [rows][dim] (overwritten).
     pub fn wo_partial(&mut self, l: usize, out: u64, rows: usize, y: u64) -> Result<()> {
         if self.pd1_wo(l, out, rows, y)? { return Ok(()); }   // PD1: one wo_a launch for every group, wo_b without a prep
+        let out_fp8 = self.pd1.out_fp8.take().filter(|x| x.0 == l && (self.f.wide_min == 0 || rows >= self.f.wide_min));
         let (hd, d) = (self.cfg.head_dim, self.cfg.hidden);
         let (nh, ng) = (self.rg.nh, self.rg.ng);
         let olr = self.cfg.o_lora_rank;
@@ -967,6 +1031,18 @@ impl<'a> TpModel<'a> {
         let mid = self.f.b.take(rows * ng * olr * 2)?;
         for i in 0..ng {
             let gi = self.rg.g0 + i;
+            if let Some((_, oq, os)) = out_fp8 {
+                let lw = self.layers[l].as_ref().unwrap().w.lin_sub(C::AttnWoA, gi as u16).context("wo_a group")?.clone();
+                if lw.1 == BackendKind::Native {
+                    let yi = bf16(mid + (i * olr * 2) as u64, rows, olr, ng * olr);
+                    let cls = crate::dsv41::weights::native::dense::dense_quantised_ld(
+                        &self.f.g.l(), &lw.0, DevPtr(oq + (i * gin) as u64), DevPtr(os + (i * (gin / 32)) as u64),
+                        nh * hd, nh * hd / 32, rows, &yi, Accum::Overwrite,
+                    )?;
+                    receipts::count("tp.attn.wo_a (groups, native FP8: epilogue act_quant)", BackendKind::Native, "d41_fp8_gemv/gemm (pre-quantised)", rows, cls);
+                    continue;
+                }
+            }
             let lw = &self.layers[l].as_ref().unwrap().w;
             self.f.lin_rows("tp.attn.wo_a (groups)", lw, C::AttnWoA, Some(gi as u16), out + (i * gin * 2) as u64, nh * hd, gin, rows, mid + (i * olr * 2) as u64, ng * olr, false)?;
         }
@@ -1018,13 +1094,92 @@ impl<'a> TpModel<'a> {
     pub fn ffn_core(&mut self, l: usize, fin: u64, rows: usize, ids: u64, wts: u64, y: u64) -> Result<()> {
         let d = self.cfg.hidden;
         let lay = self.layers[l].as_ref().context("layer not loaded")?;
-        let mw = &lay.w.moe.as_ref().context("no routed experts")?.0;
+        let (mw, bk) = lay.w.moe.as_ref().context("no routed experts")?;
         let route = Route { ids: DevPtr(ids), weights: DevPtr(wts), top_k: mw.top_k };
         let s = Scratch { ptr: DevPtr(self.f.scr.ptr), bytes: self.f.scr.bytes };
-        // leg PF1: y is OVERWRITTEN (the decode kernels' combine writes 0 + sum; any other path zeroes y first itself), so no
-        // memset node sits between the router and the MoE call
-        let cls = moe_ex_ow(&self.f.g.l(), mw, Some(&lay.shared), &bf16(fin, rows, d, d), &route, &f32a(y, rows, d, d), s, MoePath::Auto, true)?;
-        receipts::count("tp.moe.routed+shared (inner slices)", BackendKind::Exl3, if rows <= 32 { "d41x_md_{prep,gu,dn} (fused shared)" } else { "d41x_mp_{plan,gu,dn,combine} (fused shared)" }, rows, cls);
+        match bk {
+            BackendKind::Exl3 => {
+                // leg PF1: y is OVERWRITTEN (the decode kernels' combine writes 0 + sum; any other path zeroes y first itself), so no
+                // memset node sits between the router and the MoE call
+                let cls = moe_ex_ow(&self.f.g.l(), mw, Some(&lay.shared), &bf16(fin, rows, d, d), &route, &f32a(y, rows, d, d), s, MoePath::Auto, true)?;
+                receipts::count("tp.moe.routed+shared (inner slices)", BackendKind::Exl3, if rows <= 32 { "d41x_md_{prep,gu,dn} (fused shared)" } else { "d41x_mp_{plan,gu,dn,combine} (fused shared)" }, rows, cls);
+            }
+            BackendKind::Native => {
+                // Native MXFP4 routed experts overwrite `y` directly (accumulate = false), then the FP8 inner-sliced
+                // shared expert adds its FP32 partial directly into `y` before the FFN reduce.
+                use crate::dsv41::weights::native::{dense as ndense, fp8 as nfp8, moe as nmoe};
+                let fin_fp8 = self.pd1.fin_fp8.take().filter(|x| x.0 == l);
+                let v = nmoe::view(mw)?;
+                let (sw1, sw3, sw2) = (lay.w.lin(C::SharedW1)?.clone(), lay.w.lin(C::SharedW3)?.clone(), lay.w.lin(C::SharedW2)?.clone());
+                let ns = match &sw1.0.shard { Shard::Out(r) => (r.end - r.start) as usize, _ => self.cfg.moe_inter };
+                let shared_fp8 = sw1.1 == BackendKind::Native && sw3.1 == BackendKind::Native && sw2.1 == BackendKind::Native;
+                if rows <= nmoe::launch::GROUPED_MAX_ROWS && self.f.wide_min == 0 {
+                    // Decode / verify: skip d41_mx_act_quant when hc_pre_norm_fp8 already produced (fq, fs),
+                    // then reuse the exact same (fq, fs) for grouped SharedW1+SharedW3 -> fused swiglu_quant -> SharedW2.
+                    let (fq, fs, cls) = match fin_fp8 {
+                        Some((_, q, sc)) => {
+                            let cls = nmoe::moe_view_quantised(&self.f.g.l(), &v, mw.top_k, q, sc, rows, &route, &f32a(y, rows, d, d), false, s)?;
+                            (q, sc, cls)
+                        }
+                        None => {
+                            let cls = nmoe::moe_view(&self.f.g.l(), &v, mw.top_k, &bf16(fin, rows, d, d), &route, &f32a(y, rows, d, d), false, s, Default::default())?;
+                            let sp = nmoe::launch::ScratchPlan::of(rows, mw.top_k, d, v.ns);
+                            (s.ptr.0 + sp.xq as u64, s.ptr.0 + sp.xs as u64, cls)
+                        }
+                    };
+                    receipts::count("tp.moe.routed (native MXFP4 inner slices)", BackendKind::Native,
+                                    if fin_fp8.is_some() { "d41_mx_fc1_g*+d41_mx_fc2_g* (pre-quantised)" } else { "d41_mx_act_quant+d41_mx_fc1_g*+d41_mx_fc2_g*" }, rows, cls);
+                    let mark = self.f.b.off;
+                    if shared_fp8 {
+                        let (g1, g3) = (self.f.b.take(rows * ns * 2)?, self.f.b.take(rows * ns * 2)?);
+                        let (hq, hs) = (self.f.b.take(rows * ns)?, self.f.b.take(rows * (ns / 32))?);
+                        let (y1, y3) = (bf16(g1, rows, ns, ns), bf16(g3, rows, ns, ns));
+                        let seg1 = ndense::seg_quantised_ld(&sw1.0, DevPtr(fq), DevPtr(fs), d, d / 32, rows, &y1, Accum::Overwrite)?;
+                        let seg3 = ndense::seg_quantised_ld(&sw3.0, DevPtr(fq), DevPtr(fs), d, d / 32, rows, &y3, Accum::Overwrite)?;
+                        let cls_g = nfp8::gemv_group_quantised(&self.f.g.l(), &[seg1, seg3], rows, false)?;
+                        receipts::count("tp.moe.shared_w1+w3 (native FP8 grouped, pre-quantised)", BackendKind::Native, "d41_fp8_gemv_grp_m1n*k8_bf16", rows, cls_g);
+                        nfp8::swiglu_quant(&self.f.g.l(), DevPtr(g1), DevPtr(g3), ns, ns, rows, ns, self.cfg.swiglu_limit as f32, DevPtr(hq), DevPtr(hs))?;
+                        receipts::kernel("tp.moe.shared_swiglu_quant (native FP8 fused)", "d41_fp8_swiglu_quant", rows);
+                        let cls_2 = ndense::dense_quantised_ld(&self.f.g.l(), &sw2.0, DevPtr(hq), DevPtr(hs), ns, ns / 32, rows, &f32a(y, rows, d, d), Accum::Add)?;
+                        receipts::count("tp.moe.shared_w2 (native FP8, pre-quantised fp32 add)", BackendKind::Native, "d41_fp8_gemv_f32", rows, cls_2);
+                    } else {
+                        let (g1, g3, act) = (self.f.b.take(rows * ns * 2)?, self.f.b.take(rows * ns * 2)?, self.f.b.take(rows * ns * 2)?);
+                        self.lin_w("tp.moe.shared_w1 (inner slice)", &sw1, &bf16(fin, rows, d, d), &bf16(g1, rows, ns, ns), Accum::Overwrite)?;
+                        self.lin_w("tp.moe.shared_w3 (inner slice)", &sw3, &bf16(fin, rows, d, d), &bf16(g3, rows, ns, ns), Accum::Overwrite)?;
+                        glue::swiglu(self.f.g, g1, g3, act, ns, rows, ns, self.cfg.swiglu_limit as f32)?;
+                        self.lin_w("tp.moe.shared_w2 (inner slice, fp32 add)", &sw2, &bf16(act, rows, ns, ns), &f32a(y, rows, d, d), Accum::Add)?;
+                    }
+                    self.f.b.off = mark;
+                } else {
+                    let cls = nmoe::moe_view(&self.f.g.l(), &v, mw.top_k, &bf16(fin, rows, d, d), &route, &f32a(y, rows, d, d), false, s, Default::default())?;
+                    receipts::count("tp.moe.routed (native MXFP4 inner slices)", BackendKind::Native, "d41_mx_{plan,fc1,fc2,combine}_w", rows, cls);
+                    let mark = self.f.b.off;
+                    if shared_fp8 && (self.f.wide_min == 0 || rows >= self.f.wide_min) {
+                        // Prefill: quantize fin ONCE (shared by W1 & W3) + fused swiglu_quant -> W2 (eliminates 2 full passes).
+                        let (fq, fs) = (self.f.b.take(rows * d)?, self.f.b.take(rows * (d / 32))?);
+                        nfp8::quantize(&self.f.g.l(), &bf16(fin, rows, d, d), DevPtr(fq), DevPtr(fs))?;
+                        let (g1, g3) = (self.f.b.take(rows * ns * 2)?, self.f.b.take(rows * ns * 2)?);
+                        let (hq, hs) = (self.f.b.take(rows * ns)?, self.f.b.take(rows * (ns / 32))?);
+                        let cls1 = ndense::dense_quantised_ld(&self.f.g.l(), &sw1.0, DevPtr(fq), DevPtr(fs), d, d / 32, rows, &bf16(g1, rows, ns, ns), Accum::Overwrite)?;
+                        let cls3 = ndense::dense_quantised_ld(&self.f.g.l(), &sw3.0, DevPtr(fq), DevPtr(fs), d, d / 32, rows, &bf16(g3, rows, ns, ns), Accum::Overwrite)?;
+                        receipts::count("tp.moe.shared_w1 (native FP8, shared quant)", BackendKind::Native, "d41_fp8_gemm_bf16", rows, cls1);
+                        receipts::count("tp.moe.shared_w3 (native FP8, shared quant)", BackendKind::Native, "d41_fp8_gemm_bf16", rows, cls3);
+                        nfp8::swiglu_quant(&self.f.g.l(), DevPtr(g1), DevPtr(g3), ns, ns, rows, ns, self.cfg.swiglu_limit as f32, DevPtr(hq), DevPtr(hs))?;
+                        receipts::kernel("tp.moe.shared_swiglu_quant (native FP8 fused)", "d41_fp8_swiglu_quant", rows);
+                        let cls2 = ndense::dense_quantised_ld(&self.f.g.l(), &sw2.0, DevPtr(hq), DevPtr(hs), ns, ns / 32, rows, &f32a(y, rows, d, d), Accum::Add)?;
+                        receipts::count("tp.moe.shared_w2 (native FP8, pre-quantised fp32 add)", BackendKind::Native, "d41_fp8_gemm_f32", rows, cls2);
+                    } else {
+                        let (g1, g3, act) = (self.f.b.take(rows * ns * 2)?, self.f.b.take(rows * ns * 2)?, self.f.b.take(rows * ns * 2)?);
+                        self.lin_w("tp.moe.shared_w1 (inner slice)", &sw1, &bf16(fin, rows, d, d), &bf16(g1, rows, ns, ns), Accum::Overwrite)?;
+                        self.lin_w("tp.moe.shared_w3 (inner slice)", &sw3, &bf16(fin, rows, d, d), &bf16(g3, rows, ns, ns), Accum::Overwrite)?;
+                        glue::swiglu(self.f.g, g1, g3, act, ns, rows, ns, self.cfg.swiglu_limit as f32)?;
+                        self.lin_w("tp.moe.shared_w2 (inner slice, fp32 add)", &sw2, &bf16(act, rows, ns, ns), &f32a(y, rows, d, d), Accum::Add)?;
+                    }
+                    self.f.b.off = mark;
+                }
+            }
+            BackendKind::Plain => anyhow::bail!("layer {l}: plain MoE is not supported in TP forward"),
+        }
         Ok(())
     }
 
@@ -1394,10 +1549,23 @@ impl<'a> TpModel<'a> {
             let side_a = self.pa1_mix_side(l, true, self.layers[l].as_ref().unwrap().mix_a, h, rows)?;
             if side_a.is_none() { self.mix_partial(self.layers[l].as_ref().unwrap().mix_a, h, rows, fa + (rows * d * 4) as u64)?; }
             let ain = {
-                let n = self.layers[l].as_ref().unwrap().w.param(C::AttnNorm)?.clone();
-                // PA1: pre (the previous FFN's record) was joined before that sublayer's hc_post, an earlier launch on this
-                // stream: its loads may precede the wait (layer 0's pre comes from fill_pre, the PDL predecessor: no)
-                if side_a.is_some() && l > 0 { self.pa1_pre_norm(h, pre, &n, rows)? } else { self.f.hc_pre_norm(h, pre, 24, &n, rows)? }
+                let lw = &self.layers[l].as_ref().unwrap().w;
+                let n = lw.param(C::AttnNorm)?.clone();
+                let nat_front = self.pd1.group && self.pd1_dd(rows)
+                    && lw.lin(C::AttnWqA).is_ok_and(|w| w.1 == BackendKind::Native)
+                    && lw.lin(C::AttnWkv).is_ok_and(|w| w.1 == BackendKind::Native);
+                if nat_front {
+                    let need_bf16 = compressed && (cfg.kv_source_of(l) == Some(l) || cfg.index_source_of(l) == Some(l));
+                    let (y, yq, ys) = self.hc_pre_norm_fp8(h, pre, 24, &n, rows, side_a.is_some() && l > 0, need_bf16)?;
+                    self.pd1.ain_fp8 = Some((l, yq, ys));
+                    y
+                } else if side_a.is_some() && l > 0 {
+                    // PA1: pre (the previous FFN's record) was joined before that sublayer's hc_post, an earlier launch on this
+                    // stream: its loads may precede the wait (layer 0's pre comes from fill_pre, the PDL predecessor: no)
+                    self.pa1_pre_norm(h, pre, &n, rows)?
+                } else {
+                    self.f.hc_pre_norm(h, pre, 24, &n, rows)?
+                }
             };
             self.pd1_front(l, ain, rows, compressed && cfg.kv_source_of(l) == Some(l))?;   // PD1: wq_a + wkv (+ compressor) in one launch
             let qr = self.q_lora(l, ain, rows)?;
@@ -1427,20 +1595,47 @@ impl<'a> TpModel<'a> {
             self.attn_core(l, qr, pos, rows, src, sel, fa)?;
             let pf_after = self.pd1.pf.after_reduce.at(rows);
             if !pf_after { self.pd1_pf(1, l, rows)?; }   // PD1 site B: the FFN mix fn, the router gate, the shared expert
-            // PA1: with the side mix the rider is not reduced (the frame's d floats only, unless a rider follows it)
-            self.reduce_act(fa, rows * if side_a.is_some() && a_extra == 0 { d } else { d + MIX_STRIDE + a_extra })?;
-            if pf_after { self.pd1_pf(1, l, rows)?; }
-            let rec_a = match side_a { Some(r) => { self.pa1_join()?; r } None => self.mix_finish(l, true, fa + (rows * d * 4) as u64, rows)? };
-            let xm = self.hc_post_f32(fa, h, rec_a, rows)?;
+            // PA1 + Phase 1d (#9): when side mix is active and no rider follows, stage K1, overlap pa1_join with RDMA
+            // flight, and finish with consumer-fused `hc_post_collect` (zero DRAM write/read of reduced `fa`).
+            let (rec_a, xm) = if let Some(r) = side_a {
+                if a_extra == 0 && self.comm.can_fuse_hc_post(rows * d) && self.comm.stage_act_only(self.cs, fa, rows * d)? {
+                    if pf_after { self.pd1_pf(1, l, rows)?; }
+                    self.pa1_join()?;
+                    let xm = self.hc_post_collect(fa, h, r, rows)?;
+                    (r, xm)
+                } else {
+                    self.reduce_act(fa, rows * if a_extra == 0 { d } else { d + MIX_STRIDE + a_extra })?;
+                    if pf_after { self.pd1_pf(1, l, rows)?; }
+                    self.pa1_join()?;
+                    let xm = self.hc_post_f32(fa, h, r, rows)?;
+                    (r, xm)
+                }
+            } else {
+                self.reduce_act(fa, rows * (d + MIX_STRIDE + a_extra))?;
+                if pf_after { self.pd1_pf(1, l, rows)?; }
+                let r = self.mix_finish(l, true, fa + (rows * d * 4) as u64, rows)?;
+                let xm = self.hc_post_f32(fa, h, r, rows)?;
+                (r, xm)
+            };
             // ---- FFN sublayer
             let engram_next = cfg.engram_layers.contains(&(l + 1));
             let extra = if engram_next { (hc + 1) * d } else { 0 };
             let side_f = self.pa1_mix_side(l, false, self.layers[l].as_ref().unwrap().mix_f, xm, rows)?;
             if side_f.is_none() { self.mix_partial(self.layers[l].as_ref().unwrap().mix_f, xm, rows, fb + (rows * d * 4) as u64)?; }
             let fin = {
-                let n = self.layers[l].as_ref().unwrap().w.param(C::FfnNorm)?.clone();
-                // PA1: rec_a was joined before the attention's hc_post (the launch before this one)
-                if side_f.is_some() { self.pa1_pre_norm(xm, rec_a, &n, rows)? } else { self.f.hc_pre_norm(xm, rec_a, 24, &n, rows)? }
+                let lw = &self.layers[l].as_ref().unwrap().w;
+                let n = lw.param(C::FfnNorm)?.clone();
+                let nat_ffn = self.pd1_dd(rows) && matches!(lw.moe.as_ref(), Some((_, BackendKind::Native)));
+                if nat_ffn {
+                    let (y, yq, ys) = self.hc_pre_norm_fp8(xm, rec_a, 24, &n, rows, side_f.is_some(), true)?;
+                    self.pd1.fin_fp8 = Some((l, yq, ys));
+                    y
+                } else if side_f.is_some() {
+                    // PA1: rec_a was joined before the attention's hc_post (the launch before this one)
+                    self.pa1_pre_norm(xm, rec_a, &n, rows)?
+                } else {
+                    self.f.hc_pre_norm(xm, rec_a, 24, &n, rows)?
+                }
             };
             let (rid, rw) = self.f.router(&self.layers[l].as_ref().unwrap().w, fin, rows)?;
             self.ffn_core(l, fin, rows, rid, rw, fb)?;
@@ -1451,10 +1646,27 @@ impl<'a> TpModel<'a> {
                 let li = cfg.engram_layers.iter().position(|&x| x == l + 1).unwrap();
                 self.engram_partial(l + 1, e + (li * stride) as u64, rows, fb + (rows * (d + MIX_STRIDE) * 4) as u64)?;
             }
-            self.reduce_act(fb, rows * if side_f.is_some() && extra == 0 { d } else { d + MIX_STRIDE + extra })?;
-            if pf_after { self.pd1_pf(2, l, rows)?; }
-            let rec_f = match side_f { Some(r) => { self.pa1_join()?; r } None => self.mix_finish(l, false, fb + (rows * d * 4) as u64, rows)? };
-            h = self.hc_post_f32(fb, xm, rec_f, rows)?;
+            let (rec_f, h_out) = if let Some(r) = side_f {
+                if extra == 0 && self.comm.can_fuse_hc_post(rows * d) && self.comm.stage_act_only(self.cs, fb, rows * d)? {
+                    if pf_after { self.pd1_pf(2, l, rows)?; }
+                    self.pa1_join()?;
+                    let ho = self.hc_post_collect(fb, xm, r, rows)?;
+                    (r, ho)
+                } else {
+                    self.reduce_act(fb, rows * if extra == 0 { d } else { d + MIX_STRIDE + extra })?;
+                    if pf_after { self.pd1_pf(2, l, rows)?; }
+                    self.pa1_join()?;
+                    let ho = self.hc_post_f32(fb, xm, r, rows)?;
+                    (r, ho)
+                }
+            } else {
+                self.reduce_act(fb, rows * (d + MIX_STRIDE + extra))?;
+                if pf_after { self.pd1_pf(2, l, rows)?; }
+                let r = self.mix_finish(l, false, fb + (rows * d * 4) as u64, rows)?;
+                let ho = self.hc_post_f32(fb, xm, r, rows)?;
+                (r, ho)
+            };
+            h = h_out;
             if engram_next {
                 let kvb = self.f.b.take(rows * extra * 2)?;
                 glue::add_round(self.f.g, fb + (rows * (d + MIX_STRIDE) * 4) as u64, 0, kvb, rows, extra)?;
@@ -1782,6 +1994,27 @@ impl<'a> TpModel<'a> {
         Ok(())
     }
 
+    /// Fused `hc_pre_norm` + FP8 `act_quant`: writes optional bf16 `y_norm` (when `write_bf16`) AND `(yq, ys)` E4M3/E8M0 in ONE launch.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn hc_pre_norm_fp8(&mut self, x: u64, pre: u64, pre_stride: usize, norm: &crate::dsv41::weights::DevTensor, rows: usize,
+                                  pw: bool, write_bf16: bool) -> Result<(u64, u64, u64)> {
+        let d = self.cfg.hidden;
+        let y = if write_bf16 { self.f.b.take(rows * d * 2)? } else { 0 };
+        let yq = self.f.b.take(rows * d)?;
+        let ys = self.f.b.take(rows * (d / 32))?;
+        let a = km::HcPreNormFp8Args {
+            p: km::HcPreNormArgs {
+                x, x_ld: (4 * d) as i64, pre, pre_stride: pre_stride as i64, w: norm.ptr.0, y_norm: y, yn_ld: d as i64, y_raw: 0, yr_ld: 0,
+                w_fmt: fmt_of(norm)?, dim: d as i32, rows: rows as i32, eps: self.cfg.rms_eps as f32, inv_dim: 1.0 / d as f32,
+            },
+            yq, yq_ld: d as i64, ys, ys_ld: (d / 32) as i64,
+        };
+        let entry = if pw { "d41_hc_pre_norm_pw_fp8" } else { "d41_hc_pre_norm_fp8" };
+        self.f.g.launch1(entry, (rows as u32, 1, 1), (256, 1, 1), 0, &a)?;
+        receipts::kernel("mhc.pre_norm (native FP8: + act_quant)", entry, rows);
+        Ok((y, yq, ys))
+    }
+
     pub(super) fn hc_post_into(&mut self, xs: u64, resid: u64, rec: u64, rows: usize, out: u64) -> Result<()> {
         let d = self.cfg.hidden;
         let a = km::HcPostArgs {
@@ -1790,6 +2023,20 @@ impl<'a> TpModel<'a> {
         };
         self.f.g.launch1("d41_hc_post", ((d as u32).div_ceil(1024), rows as u32, 1), (256, 1, 1), 0, &a)?;
         receipts::kernel("mhc.post", "d41_hc_post", rows);
+        Ok(())
+    }
+
+    /// Fused `add_round(frame -> bf16)` + `hc_post` writing directly to `out` (shared EXL3 + native prefill win; same bits).
+    pub(super) fn hc_post_f32_into(&mut self, frame: u64, resid: u64, rec: u64, rows: usize, out: u64) -> Result<()> {
+        let d = self.cfg.hidden;
+        ensure!(d % 4 == 0 && frame % 16 == 0, "hc_post_f32_into: dim {d} / frame alignment");
+        let p = km::HcPostArgs {
+            xs: 0, xs_ld: d as i64, resid, r_ld: (4 * d) as i64, post: rec + 16, post_stride: 24, comb: rec + 32, comb_stride: 24,
+            out, o_ld: (4 * d) as i64, dim: d as i32, rows: rows as i32,
+        };
+        let a = km::HcPost32Args { p, xs32: frame, x32_ld: d as i64 };
+        self.f.g.launch1("d41_hc_post_f32", ((d as u32).div_ceil(1024), rows as u32, 1), (256, 1, 1), 0, &a)?;
+        receipts::kernel("mhc.post (reduced f32 frame)", "d41_hc_post_f32", rows);
         Ok(())
     }
 

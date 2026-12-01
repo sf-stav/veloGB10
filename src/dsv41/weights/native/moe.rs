@@ -129,8 +129,23 @@ pub fn moe_view(l: &Launch, v: &launch::PackedView, top_k: usize, x: &Act, r: &R
     Ok(RowClass::Wide)
 }
 
-/// Host-side packing of one layer for the loader: every local expert's raw checkpoint tensors ->
-/// the two mx1 buffers (w13, w2) at a uniform stride (threads over experts).
+/// Decode-only (`rows <= 32`) MoE entry on an ALREADY-QUANTISED activation `(xq, xs)` (skips `d41_mx_act_quant`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_view_quantised(l: &Launch, v: &launch::PackedView, top_k: usize, xq: u64, xs: u64, rows: usize, r: &Route, y: &Act,
+                          accumulate: bool, s: Scratch) -> Result<RowClass> {
+    ensure!(y.dtype == ActDtype::F32 && y.cols == v.dim && y.rows == rows && y.ld >= v.dim, "MoE output must be f32 [{rows}, {}]", v.dim);
+    ensure!(r.top_k == top_k && top_k > 0, "route top_k {} != layer top_k {top_k}", r.top_k);
+    ensure!(l.stream != 0, "dsv41 launches never use the legacy default stream (AGENTS §2.1)");
+    if rows == 0 { return Ok(RowClass::of(1)); }
+    let sp = launch::ScratchPlan::of(rows, top_k, v.dim, v.ns);
+    ensure!(s.bytes >= sp.bytes && s.ptr.0 != 0, "MoE scratch {} B < {} B", s.bytes, sp.bytes);
+    launch::grouped_quantised(l.stream, l.pdl, v, xq, v.dim, xs, v.dim / 32, rows, top_k, r.ids.0, r.weights.0, y.ptr.0, y.ld, accumulate, s.ptr.0, &sp, Default::default())?;
+    Ok(RowClass::of(rows))
+}
+
+/// Host-side packing of one layer (or chunk of experts) for the loader: every local expert's raw
+/// checkpoint tensors (either full or pre-sliced to `[geom.i0, geom.i0 + geom.ns)`) -> the two mx1
+/// buffers (w13, w2) at a uniform stride (threads over experts).
 pub fn pack_layer(experts: &[reference::RawExpert], geom: &pack::ExpertGeom) -> Result<(Vec<u8>, Vec<u8>)> {
     let (e13, e2) = (geom.w13_bytes(), geom.w2_bytes());
     let mut b13 = vec![0u8; e13 * experts.len()];
@@ -143,10 +158,12 @@ pub fn pack_layer(experts: &[reference::RawExpert], geom: &pack::ExpertGeom) -> 
         for ((ex, o13), o2) in experts.chunks(chunk).zip(b13.chunks_mut(e13 * chunk)).zip(b2.chunks_mut(e2 * chunk)) {
             hs.push(sc.spawn(move || -> Result<()> {
                 for (i, e) in ex.iter().enumerate() {
-                    let (dim, inter) = (geom.dim, geom.inter);
-                    pack::pack_w13(&mut o13[i * e13..(i + 1) * e13], &pack::RawMat::new(e.w1, e.s1, inter, dim)?,
-                                   &pack::RawMat::new(e.w3, e.s3, inter, dim)?, geom)?;
-                    pack::pack_w2(&mut o2[i * e2..(i + 1) * e2], &pack::RawMat::new(e.w2, e.s2, dim, inter)?, geom)?;
+                    let (dim, inter, ns) = (geom.dim, geom.inter, geom.ns);
+                    let n13 = if e.w1.len() == ns * dim / 2 { ns } else { inter };
+                    let k2 = if e.w2.len() == dim * ns / 2 { ns } else { inter };
+                    pack::pack_w13(&mut o13[i * e13..(i + 1) * e13], &pack::RawMat::new(e.w1, e.s1, n13, dim)?,
+                                   &pack::RawMat::new(e.w3, e.s3, n13, dim)?, geom)?;
+                    pack::pack_w2(&mut o2[i * e2..(i + 1) * e2], &pack::RawMat::new(e.w2, e.s2, dim, k2)?, geom)?;
                 }
                 Ok(())
             }));

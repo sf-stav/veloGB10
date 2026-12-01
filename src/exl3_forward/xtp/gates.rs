@@ -479,11 +479,11 @@ fn gates_inner(model: &FwdModel, psc: Option<&mut PrefillScratch>, prompt: &[u32
     // `--tp-reduce-bench --mode decwvpg` arm's). At any other world > 2 it is reported SKIPPED (never a silent
     // omission: the report line names why, and the sampled rows' replicated head is what serves)
     let vp_world = model.tp_rank().map_or(0, |(_, w)| w);
-    if model.lm_head_vp.is_some() && vp_world > 2 && vp_world != 4 {
-        rep.push(format!("G-T1-v: SKIPPED at world {vp_world} — the TP-H2 row all-gather has kernels at world 2 and 4 only; \
+    if model.lm_head_vp.is_some() && vp_world > 1 && !matches!(vp_world, 2 | 3 | 4 | 6 | 8) {
+        rep.push(format!("G-T1-v: SKIPPED at world {vp_world} — the TP-H2 row all-gather supports worlds 2, 3, 4, 6, 8; \
                           sampled / penalized / ratio-rule rows take the replicated lm_head"));
     }
-    if model.lm_head_vp.is_some() && (vp_world == 2 || vp_world == 4) {
+    if model.lm_head_vp.is_some() && matches!(vp_world, 2 | 3 | 4 | 6 | 8) {
         GATE_VP_GATHER.store(true, AtOrd::Relaxed); // cleared by gates_bv_state on every exit
         {
             for n in 1..=nmax {

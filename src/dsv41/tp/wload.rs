@@ -22,7 +22,6 @@ use super::super::load::plan::{self, Hold, PlanOpts, Placement};
 use super::super::weights::{BackendKind, DenseWeight, DevPtr, DevTensor, MoeWeight, Shard, WeightPlan};
 use anyhow::{ensure, Context, Result};
 use std::collections::HashMap;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 /// Where a rank's bytes come from.
@@ -36,6 +35,8 @@ pub struct RankSrc {
     holds: Option<HashMap<u32, Hold>>,
     by_key: HashMap<String, usize>,
     plan: WeightPlan,
+    /// Persistent-fd + io_uring shard streamer (UMA-bounded 512 MiB prefetch window).
+    reader: crate::exl3::ShardReader,
     /// how the bytes were found (the boot receipt)
     pub how: String,
 }
@@ -51,9 +52,13 @@ impl RankSrc {
         let opts = m.opts()?;
         let plan = WeightPlan::from_census(&c)?;
         let by_key = plan.linears.iter().enumerate().map(|(i, p)| (p.key.clone(), i)).collect();
+        let reader = crate::exl3::ShardReader::with_window(
+            c.dir.to_str().unwrap_or(""),
+            crate::exl3::PREFETCH_WINDOW_UMA,
+        );
         let how = format!("shard dir {} (world {}, rank {}, split {}, attention whole {}, Engram wkv whole {})", dir.display(), m.world, m.rank,
                           m.expert_split, m.attn_whole, m.engram_wkv_whole);
-        Ok(RankSrc { dir: dir.to_path_buf(), c, cfg, opts, rank: m.rank, holds: None, by_key, plan, how })
+        Ok(RankSrc { dir: dir.to_path_buf(), c, cfg, opts, rank: m.rank, holds: None, by_key, plan, reader, how })
     }
 
     /// The whole pack, read through the rank's plan (strided reads; the head's fallback when no stage exists).
@@ -66,8 +71,17 @@ impl RankSrc {
         let cfg = c.cfg.clone();
         let plan = WeightPlan::from_census(&c)?;
         let by_key = plan.linears.iter().enumerate().map(|(i, p)| (p.key.clone(), i)).collect();
-        Ok(RankSrc { dir: dir.to_path_buf(), c, cfg, opts, rank, holds: Some(holds), by_key, plan,
+        let reader = crate::exl3::ShardReader::with_window(
+            c.dir.to_str().unwrap_or(""),
+            crate::exl3::PREFETCH_WINDOW_UMA,
+        );
+        Ok(RankSrc { dir: dir.to_path_buf(), c, cfg, opts, rank, holds: Some(holds), by_key, plan, reader,
                      how: format!("the pack {} read through the rank's plan (no local stage)", dir.display()) })
+    }
+
+    /// Stop background shard prefetch threads and evict Linux page cache for all opened shards.
+    pub fn evict_page_cache(&self) {
+        self.reader.evict_all();
     }
 
     pub fn world(&self) -> usize { self.opts.world }
@@ -88,28 +102,37 @@ impl RankSrc {
     }
 
     /// The rank's bytes of entry `i` (held: `held(i)` is Some) into `v`, resized to them.
-    fn read_into(&self, files: &mut HashMap<u32, std::fs::File>, i: usize, v: &mut Vec<u8>) -> Result<()> {
+    fn read_into(&self, i: usize, v: &mut Vec<u8>) -> Result<()> {
         let e = &self.c.entries[i];
-        if !files.contains_key(&e.file) {
-            let p = self.c.dir.join(&self.c.files[e.file as usize]);
-            files.insert(e.file, std::fs::File::open(&p).with_context(|| format!("open {}", p.display()))?);
-        }
-        let f = &files[&e.file];
+        let shard = &self.c.files[e.file as usize];
         match &self.holds {
             None => {
-                v.resize(e.bytes as usize, 0);
-                f.read_exact_at(v, e.offset).with_context(|| format!("read {}", e.name))?;
+                self.reader.read_bytes_into(v, shard, e.offset, e.bytes as usize, &e.name)?;
+                if e.bytes >= (4 << 20) {
+                    self.reader.evict_range(shard, e.offset as i64, e.bytes as i64);
+                }
             }
             Some(h) => {
                 let h = h.get(&(i as u32)).with_context(|| format!("{}: not held by this rank", e.name))?;
-                v.resize(h.bytes as usize, 0);
                 match &h.slice {
-                    None => f.read_exact_at(v, e.offset).with_context(|| format!("read {}", e.name))?,
+                    None => {
+                        self.reader.read_bytes_into(v, shard, e.offset, h.bytes as usize, &e.name)?;
+                        if h.bytes >= (4 << 20) {
+                            self.reader.evict_range(shard, e.offset as i64, h.bytes as i64);
+                        }
+                    }
                     Some(s) => {
                         let (off, rows, stride, len) = s.geometry();
+                        let n_bytes = h.bytes as usize;
+                        if v.len() != n_bytes { v.clear(); v.resize(n_bytes, 0); }
                         let run = (len / rows.max(1)) as usize;
                         for r in 0..rows.max(1) as usize {
-                            f.read_exact_at(&mut v[r * run..(r + 1) * run], e.offset + off + r as u64 * stride).with_context(|| format!("read {}", e.name))?;
+                            self.reader.read_exact_into(
+                                &mut v[r * run..(r + 1) * run],
+                                shard,
+                                e.offset + off + r as u64 * stride,
+                                &e.name,
+                            )?;
                         }
                     }
                 }
@@ -136,13 +159,12 @@ impl RankSrc {
         let held: Vec<(usize, u64, Vec<u64>)> = ents.iter().filter_map(|&i| self.held(i).map(|(b, s)| (i, b, s))).collect();
         let total: u64 = held.iter().map(|(_, b, _)| align(*b)).sum();
         let arena = g.buf(total.max(256) as usize)?;
-        let mut files = HashMap::new();
         let mut v: Vec<u8> = Vec::new();
         let mut off = 0u64;
         let mut dev = HashMap::new();
         for (i, b, shape) in held {
             let e = &self.c.entries[i];
-            self.read_into(&mut files, i, &mut v)?;
+            self.read_into(i, &mut v)?;
             ensure!(v.len() as u64 == b, "{}: read {} B, the plan holds {b} B", e.name, v.len());
             g.h2d(arena.ptr() + off, &v)?;
             dev.insert(i, DevTensor { role: e.role, ptr: DevPtr(arena.ptr() + off), dtype: e.dtype.clone(), shape, bytes: b });
@@ -156,8 +178,14 @@ impl RankSrc {
         ensure!(l < self.cfg.total_layers(), "layer {l}: the pack has {} trunk layers and {} DSpark stages", self.cfg.layers, self.cfg.dspark_stages);
         let c = &self.c;
         let ents: Vec<usize> = (0..c.entries.len()).filter(|&i| c.entries[i].layer == Some(l as u16) && c.entries[i].class != C::EngramTable).collect();
-        let (dev_t, arena, bytes) = self.upload(g, &ents)?;
-        let mut mods: Vec<u32> = ents.iter().filter(|&&i| dev_t.contains_key(&i)).map(|&i| c.entries[i].module).collect();
+        let native_moe = ents.iter().any(|&i| c.entries[i].class.is_routed_expert() && matches!(c.module_of(&c.entries[i]).format, LinearFormat::Fp4 { .. }));
+        let upload_ents: Vec<usize> = if native_moe {
+            ents.iter().copied().filter(|&i| !c.entries[i].class.is_routed_expert()).collect()
+        } else {
+            ents.clone()
+        };
+        let (dev_t, mut arena, mut bytes) = self.upload(g, &upload_ents)?;
+        let mut mods: Vec<u32> = upload_ents.iter().filter(|&&i| dev_t.contains_key(&i)).map(|&i| c.entries[i].module).collect();
         mods.sort_unstable();
         mods.dedup();
         let mut lin: HashMap<LinKey, (DenseWeight, BackendKind)> = HashMap::new();
@@ -185,8 +213,42 @@ impl RankSrc {
             }
             lin.insert((m.class, m.sub), (w, pl.backend));
         }
+        // Native FP8 wo_a: one [ng_res * o_lora_rank, gin] matrix -> zero-copy per-group views `(AttnWoA, Some(gi))`
+        // so both `wo_partial` and U6a LAGA (`attn_core_mid`) dispatch identically for EXL3 and native.
+        if let Some((w, b)) = lin.get(&(C::AttnWoA, None)).cloned() {
+            if b == BackendKind::Native {
+                let olr = self.cfg.o_lora_rank as u64;
+                let wt = w.tensors.iter().find(|t| t.role == Role::Weight).context("wo_a weight")?;
+                let st = w.tensors.iter().find(|t| t.role == Role::Scale).context("wo_a scale")?;
+                let (n_res, k) = (wt.shape[0], wt.shape[1]);
+                ensure!(olr % 32 == 0 && n_res % olr == 0, "layer {l}: native wo_a shape {:?} vs o_lora_rank {olr}", wt.shape);
+                let (g_start, ng) = match &w.shard {
+                    Shard::Whole => (0u64, self.cfg.o_groups as u64),
+                    Shard::Out(r) => {
+                        ensure!(r.start % olr == 0 && (r.end - r.start) % olr == 0, "layer {l}: native wo_a shard {r:?} not aligned to o_lora_rank {olr}");
+                        (r.start / olr, (r.end - r.start) / olr)
+                    }
+                    Shard::In(r) => anyhow::bail!("layer {l}: native wo_a cannot be input-sliced: {r:?}"),
+                };
+                ensure!(n_res == ng * olr, "layer {l}: native wo_a resident rows {n_res} != {ng} groups x {olr}");
+                for i in 0..ng {
+                    let gi = g_start + i;
+                    let wv = DevTensor { role: Role::Weight, ptr: DevPtr(wt.ptr.0 + i * olr * k), dtype: wt.dtype.clone(), shape: vec![olr, k], bytes: olr * k };
+                    let sv = DevTensor { role: Role::Scale, ptr: DevPtr(st.ptr.0 + i * (olr / 32) * st.shape[1]), dtype: st.dtype.clone(), shape: vec![olr / 32, st.shape[1]], bytes: (olr / 32) * st.shape[1] };
+                    let gw = DenseWeight { key: format!("{}.group{gi}", w.key), sub: Some(gi as u16), out: olr, inn: k, shard: Shard::Whole, tensors: vec![wv, sv], ..w.clone() };
+                    lin.insert((C::AttnWoA, Some(gi as u16)), (gw, b));
+                }
+            }
+        }
         let (n_routed, top_k) = self.cfg.moe_of(l);
-        let moe = if experts.is_empty() { None } else {
+        let moe = if native_moe {
+            let (mw, bufs) = self.load_native_moe_layer(g, &ents, l, n_routed, top_k)?;
+            bytes += bufs.iter().map(|b| b.bytes as u64).sum::<u64>();
+            arena.extend(bufs);
+            Some((mw, BackendKind::Native))
+        } else if experts.is_empty() {
+            None
+        } else {
             ensure!(experts.len() == n_routed, "layer {l}: {} of {n_routed} experts held (the TP forward runs the inner-width split; EP is not wired)", experts.len());
             let mut ex = Vec::with_capacity(n_routed);
             for e in 0..n_routed as u16 {
@@ -196,7 +258,93 @@ impl RankSrc {
             Some((MoeWeight { layer: l as u16, n_experts: n_routed, local: 0..n_routed, top_k, dim: self.cfg.hidden, inter: self.cfg.moe_inter,
                               swiglu_limit: self.cfg.swiglu_limit as f32, experts: ex }, moe_backend.context("experts without a backend")?))
         };
+        // Evict page cache immediately for any per-layer shard file (e.g. seg/L<NN>.safetensors)
+        // whose entries all belong to this layer so UMA MemAvailable stays high even at TP2 (~99 GB).
+        let mut layer_files: Vec<u32> = ents.iter().map(|&i| c.entries[i].file).collect();
+        layer_files.sort_unstable();
+        layer_files.dedup();
+        for fi in layer_files {
+            if c.entries.iter().all(|e| e.file != fi || e.layer == Some(l as u16)) {
+                self.reader.evict_range(&c.files[fi as usize], 0, 0);
+            }
+        }
         Ok(LayerW::from_parts(l, lin, moe, params, bytes, arena))
+    }
+
+    /// Pack this rank's native MXFP4 routed experts for layer `l` into KN2's uniform-stride `mx1` layout
+    /// (`d13`, `d2`) in 32-expert host chunks so transient host RAM stays ~200 MiB even on tight TP=3 boxes.
+    fn load_native_moe_layer(&self, g: &Gpu, ents: &[usize], l: usize, n_routed: usize, top_k: usize) -> Result<(MoeWeight, Vec<Buf>)> {
+        use super::super::weights::native::moe as nmoe;
+        let c = &self.c;
+        let mut idx: HashMap<(u16, usize, bool), usize> = HashMap::new();
+        let mut fmt = None;
+        let mut geom_range: Option<(usize, usize)> = None;
+        for &i in ents {
+            let e = &c.entries[i];
+            if !e.class.is_routed_expert() || self.held(i).is_none() { continue; }
+            let eid = e.sub.context("native expert without id")?;
+            let mat = match e.class { C::ExpertW1 => 0, C::ExpertW2 => 1, _ => 2 };
+            let is_scale = match e.role { Role::Weight => false, Role::Scale => true, r => anyhow::bail!("{}: unexpected expert tensor role {r:?}", e.name) };
+            idx.insert((eid, mat, is_scale), i);
+            if mat == 0 && !is_scale {
+                let m = &c.modules[e.module as usize];
+                if fmt.is_none() { fmt = Some(m.format.clone()); }
+                let (sh, _) = self.shard_of(m)?;
+                let rg = match sh {
+                    Shard::Whole => (0, self.cfg.moe_inter),
+                    Shard::Out(r) => (r.start as usize, (r.end - r.start) as usize),
+                    Shard::In(r) => anyhow::bail!("layer {l}: expert {eid} w1 cannot be input-sliced: {r:?}"),
+                };
+                match geom_range {
+                    None => geom_range = Some(rg),
+                    Some(prev) => ensure!(prev == rg, "layer {l}: expert {eid} slice {rg:?} != {prev:?} (native mx1 requires uniform inner slice)"),
+                }
+            }
+        }
+        let (i0, ns) = geom_range.with_context(|| format!("layer {l}: no native MXFP4 experts held"))?;
+        let geom = nmoe::pack::ExpertGeom { dim: self.cfg.hidden, inter: self.cfg.moe_inter, i0, ns };
+        geom.validate()?;
+        let (e13, e2) = (geom.w13_bytes(), geom.w2_bytes());
+        let (d13, d2) = (g.buf(e13 * n_routed)?, g.buf(e2 * n_routed)?);
+        const CHUNK: usize = 32;
+        let mut raw: Vec<[Vec<u8>; 6]> = (0..CHUNK.min(n_routed)).map(|_| Default::default()).collect();
+        for e0 in (0..n_routed).step_by(CHUNK) {
+            let e1 = (e0 + CHUNK).min(n_routed);
+            let cnt = e1 - e0;
+            for (slot_idx, e) in (e0..e1).enumerate() {
+                let eid = e as u16;
+                let mats = &mut raw[slot_idx];
+                for (slot, &(m, sc)) in [(0, false), (0, true), (2, false), (2, true), (1, false), (1, true)].iter().enumerate() {
+                    let &ei = idx.get(&(eid, m, sc)).with_context(|| format!("layer {l}: native expert {eid} mat {m} {} missing (EP is not wired)", if sc { "scale" } else { "weight" }))?;
+                    self.read_into(ei, &mut mats[slot])?;
+                }
+            }
+            let rx: Vec<nmoe::reference::RawExpert<'_>> = raw[..cnt].iter().map(|m| nmoe::reference::RawExpert {
+                w1: &m[0], s1: &m[1], w3: &m[2], s3: &m[3], w2: &m[4], s2: &m[5],
+            }).collect();
+            let (b13, b2) = nmoe::pack_layer(&rx, &geom)?;
+            drop(rx);
+            g.h2d(d13.ptr() + (e0 * e13) as u64, &b13)?;
+            g.h2d(d2.ptr() + (e0 * e2) as u64, &b2)?;
+        }
+        drop(raw);
+        // Return transient host packing buffers to the OS on unified-memory GB10 before the next layer loads.
+        unsafe { libc::malloc_trim(0); }
+        let fmt = fmt.context("native expert format")?;
+        let sh13 = if geom.is_whole() { Shard::Whole } else { Shard::Out(i0 as u64..(i0 + ns) as u64) };
+        let sh2 = if geom.is_whole() { Shard::Whole } else { Shard::In(i0 as u64..(i0 + ns) as u64) };
+        let (dim, inter) = (self.cfg.hidden as u64, self.cfg.moe_inter as u64);
+        let (e13_u, e2_u) = (e13 as u64, e2 as u64);
+        let experts = (0..n_routed as u64).map(|e| {
+            let t13 = DevTensor { role: Role::Weight, ptr: DevPtr(d13.ptr() + e * e13_u), dtype: nmoe::DT_W13.into(), shape: vec![e13_u], bytes: e13_u };
+            let t2 = DevTensor { role: Role::Weight, ptr: DevPtr(d2.ptr() + e * e2_u), dtype: nmoe::DT_W2.into(), shape: vec![e2_u], bytes: e2_u };
+            [DenseWeight { key: format!("layers.{l}.ffn.experts.{e}.w13"), class: C::ExpertW1, layer: Some(l as u16), sub: Some(e as u16), format: fmt.clone(), out: inter, inn: dim, shard: sh13.clone(), tensors: vec![t13] },
+             DenseWeight { key: format!("layers.{l}.ffn.experts.{e}.w2"), class: C::ExpertW2, layer: Some(l as u16), sub: Some(e as u16), format: fmt.clone(), out: dim, inn: inter, shard: sh2.clone(), tensors: vec![t2] },
+             DenseWeight { key: format!("layers.{l}.ffn.experts.{e}.w3"), class: C::ExpertW3, layer: Some(l as u16), sub: Some(e as u16), format: fmt.clone(), out: inter, inn: dim, shard: sh13.clone(), tensors: vec![] }]
+        }).collect();
+        let mw = MoeWeight { layer: l as u16, n_experts: n_routed, local: 0..n_routed, top_k, dim: self.cfg.hidden, inter: self.cfg.moe_inter,
+                             swiglu_limit: self.cfg.swiglu_limit as f32, experts };
+        Ok((mw, vec![d13, d2]))
     }
 
     /// The globals the trunk needs: embedding (when this rank holds it), final norm, head (the rank's vocabulary rows).
@@ -352,9 +500,12 @@ pub struct Global {
     _arena: Vec<Buf>,
 }
 
-/// The held K of an EXL3 linear's resident trellis (rows of 16 x tiles).
+/// The held K of a linear's resident weight tensor: EXL3 trellis (`shape[0] * 16`) or 2-D native/plain (`shape[1]`).
 pub fn held_k(w: &DenseWeight) -> Option<u64> {
-    w.tensors.iter().find(|t| t.role == Role::Trellis).map(|t| t.shape[0] * 16)
+    if let Some(t) = w.tensors.iter().find(|t| t.role == Role::Trellis) {
+        return Some(t.shape[0] * 16);
+    }
+    w.tensors.iter().find(|t| t.role == Role::Weight && t.shape.len() == 2).map(|t| t.shape[1])
 }
 
 pub fn is_exl3(w: &DenseWeight) -> bool { matches!(w.format, LinearFormat::Exl3 { .. }) }

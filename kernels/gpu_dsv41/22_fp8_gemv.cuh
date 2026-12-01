@@ -12,13 +12,12 @@
 #include "23_fp8_gemm_prims.cuh"
 
 template <int MT, int NT, int KS, int S, int OT>
-__device__ __forceinline__ void d41_fp8_gemv_body(const d41_fp8_args a) {
-    D41_PDL_ENTRY();
+__device__ __forceinline__ void d41_fp8_gemv_body(const d41_fp8_args& a, int local_bx) {
     extern __shared__ __align__(128) unsigned char d41_gv_smem[];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     constexpr int R = MT * 16, T = NT * 8, STG = R * 128;
     unsigned char* ring = d41_gv_smem + warp * S * STG;
-    const int nbase = a.n0 + blockIdx.x * R;
+    const int nbase = a.n0 + local_bx * R;
     const int nend = a.n0 + a.n_count;
     const unsigned char* wsrow = a.ws + (long long)(nbase >> 5) * a.ldws + a.k0b;
     const int units = (a.nkb + 3) >> 2;
@@ -63,8 +62,10 @@ __device__ __forceinline__ void d41_fp8_gemv_body(const d41_fp8_args a) {
             for (int c = 0; c < 4; ++c) acc[m][n][c] = 0.f;
 
     const int myunits = warp < units ? (units - warp + KS - 1) / KS : 0;
+    // PDL prologue: prefetch the first S - 1 static weight stages into private smem before waiting for the predecessor
     #pragma unroll
     for (int s = 0; s < S - 1; ++s) { issue(warp + s * KS, s); d41_cp_commit(); }
+    D41_PDL_ENTRY();
     XU xc, xn;
     load_x(warp, xc);
     for (int i = 0; i < myunits; ++i) {
@@ -121,8 +122,8 @@ __device__ __forceinline__ void d41_fp8_gemv_body(const d41_fp8_args a) {
 
 // smem = KS * S * MT*16*128 bytes = 48 KB for every entry (no opt-in needed)
 #define D41_GEMV_ENTRY(MT, NT, KS, S, NAME) \
-    extern "C" __global__ void __launch_bounds__(KS * 32) NAME##_bf16(const d41_fp8_args a) { d41_fp8_gemv_body<MT, NT, KS, S, 0>(a); } \
-    extern "C" __global__ void __launch_bounds__(KS * 32) NAME##_f32(const d41_fp8_args a) { d41_fp8_gemv_body<MT, NT, KS, S, 1>(a); }
+    extern "C" __global__ void __launch_bounds__(KS * 32) NAME##_bf16(const d41_fp8_args a) { d41_fp8_gemv_body<MT, NT, KS, S, 0>(a, (int)blockIdx.x); } \
+    extern "C" __global__ void __launch_bounds__(KS * 32) NAME##_f32(const d41_fp8_args a) { d41_fp8_gemv_body<MT, NT, KS, S, 1>(a, (int)blockIdx.x); }
 D41_GEMV_ENTRY(1, 1, 8, 3, d41_fp8_gemv_m1n1k8)
 D41_GEMV_ENTRY(1, 2, 8, 3, d41_fp8_gemv_m1n2k8)
 D41_GEMV_ENTRY(2, 1, 4, 3, d41_fp8_gemv_m2n1k4)
@@ -132,3 +133,36 @@ D41_GEMV_ENTRY(1, 3, 8, 3, d41_fp8_gemv_m1n3k8)
 D41_GEMV_ENTRY(1, 4, 8, 3, d41_fp8_gemv_m1n4k8)
 D41_GEMV_ENTRY(2, 3, 4, 3, d41_fp8_gemv_m2n3k4)
 D41_GEMV_ENTRY(2, 4, 4, 3, d41_fp8_gemv_m2n4k4)
+
+// Grouped FP8 GEMV: packs up to D41_FP8_GRP_MAX compatible linears (same MT/NT/KS/OT) into ONE launch.
+// Every segment runs the exact same d41_fp8_gemv_body with its local CTA index -> 100% bit-identical to
+// separate launches while eliminating launch gaps and doubling SM utilization on narrow slices (e.g. TP8 SharedW1+W3,
+// AttnWqA+AttnWkv, multi-group AttnWoA, DSpark 3-stage main_wkv).
+#define D41_FP8_GRP_MAX 8
+struct d41_fp8_grp_args {
+    d41_fp8_args seg[D41_FP8_GRP_MAX];
+    int cta_start[D41_FP8_GRP_MAX];
+    int cta_end[D41_FP8_GRP_MAX];
+    int nseg;
+    int _pad;
+};
+
+template <int MT, int NT, int KS, int S, int OT>
+__device__ __forceinline__ void d41_fp8_gemv_grp_body(const d41_fp8_grp_args& g) {
+    const int bx = (int)blockIdx.x;
+    int s = 0;
+    #pragma unroll
+    for (int i = 0; i < D41_FP8_GRP_MAX; ++i) {
+        if (i < g.nseg && bx >= g.cta_end[i]) s = i + 1;
+    }
+    if (s >= g.nseg) return;
+    d41_fp8_gemv_body<MT, NT, KS, S, OT>(g.seg[s], bx - g.cta_start[s]);
+}
+
+#define D41_GEMV_GRP_ENTRY(MT, NT, KS, S, NAME) \
+    extern "C" __global__ void __launch_bounds__(KS * 32) NAME##_bf16(const __grid_constant__ d41_fp8_grp_args a) { d41_fp8_gemv_grp_body<MT, NT, KS, S, 0>(a); } \
+    extern "C" __global__ void __launch_bounds__(KS * 32) NAME##_f32(const __grid_constant__ d41_fp8_grp_args a) { d41_fp8_gemv_grp_body<MT, NT, KS, S, 1>(a); }
+D41_GEMV_GRP_ENTRY(1, 1, 8, 3, d41_fp8_gemv_grp_m1n1k8)
+D41_GEMV_GRP_ENTRY(1, 2, 8, 3, d41_fp8_gemv_grp_m1n2k8)
+D41_GEMV_GRP_ENTRY(1, 3, 8, 3, d41_fp8_gemv_grp_m1n3k8)
+D41_GEMV_GRP_ENTRY(1, 4, 8, 3, d41_fp8_gemv_grp_m1n4k8)

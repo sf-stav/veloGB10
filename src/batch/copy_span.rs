@@ -217,6 +217,7 @@ impl BatchScheduler {
         if nacc + 1 != n {
             self.gpu.copy_gdn_slot(&self.state, snapshot + nacc, phys);
         }
+        self.record_decode_ring_ckpts(phys, main_pos, nacc, snapshot);
         match mode {
             CopyMode::Mtp => {
                 // h_prev = hidden at the last accepted position; re-prime the head over the span

@@ -681,7 +681,7 @@ mod tests {
         // insertion), run 2026-11-19. "hello" is id 33310; "hi" (6366) gives a 31-token prompt too.
         let want: [u32; 31] = [0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457, 14, 270, 4077, 270, 1990, 14, 270, 850,
                                15146, 270, 22805, 868, 128803, 33310, 128804, 128821];
-        let dir = std::path::Path::new("/models/DeepSeek-V4.1-Flash-1017");
+        let dir = std::path::Path::new("/path/to/models/deepseek-ai/DeepSeek-V4.1-Flash-1017");
         let Ok(tok) = QwenTokenizer::from_file(&dir.join("tokenizer.json").to_string_lossy()) else { eprintln!("skipped: no tokenizer at {}", dir.display()); return; };
         assert_eq!(encode(&tok, "hello", true).unwrap(), want);
         let r = tok.encode(OWNER_REPLY, false).unwrap();

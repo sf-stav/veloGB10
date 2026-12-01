@@ -22,12 +22,15 @@ const SINGLE_K2: &str = "tp_wait_add_4way_f32";
 const SINGLE_K2_GPU: &str = "tp_wait_add_4way_f32g";
 const SINGLE_K2_8: &str = "tp_wait_add_8way_f32";
 const SINGLE_K1_MB: &str = "tp_gate_copy_signal_os_mb";
-/// the primary link's proxy core and the single-stage ctx's (the engine's pinned-proxy rule)
-const TP_PROXY_CORE: i32 = 19;
-const TP_SINGLE_PROXY_CORE: i32 = 17;
-/// leg TX1: the rail-2 twin's proxy core (the engine's aux rule: 18 at world 2; the single-stage twin takes 16)
-const TP_DUAL_PROXY_CORE: i32 = 16;
-const TP_DUAL2_PROXY_CORE: i32 = 18;
+/// Velo-Fabric RDMA proxy pins on GB10: placed on split 2.8 GHz Cortex-A725 efficiency cores across BOTH
+/// clusters (Cluster 0: cores 3, 4; Cluster 1: cores 13, 14) instead of packing all four on adjacent
+/// 3.9 GHz Cortex-X925 big cores (16..19), preventing thermal_zone0 CPU spikes during high-rate decode
+/// while preserving identical NIC doorbell latency and FEAT_WFxT hardware-monitored wakes.
+const TP_PROXY_CORE: i32 = 4;
+const TP_SINGLE_PROXY_CORE: i32 = 3;
+/// leg TX1: rail-2 twin proxy cores on Cluster 1 A725 (single-stage twin = 13, primary tree twin = 14)
+const TP_DUAL_PROXY_CORE: i32 = 13;
+const TP_DUAL2_PROXY_CORE: i32 = 14;
 /// leg TX1: rail-2 TCP port offset for world 2 (same as EXL3 second rail: TP_PORT + 10).
 /// World 4/8 N-way bases are computed dynamically by `xtp::dual_single_nway_base(world)` / `xtp::rail2_nway_base(world)`.
 const TP_DUAL2_PORT_OFF: u16 = 10;
@@ -77,6 +80,22 @@ pub const PIPE_MIN_BYTES_XCHG4: usize = 384 * 1024;
 /// Phase A: default `--dsv41-tp8-rsag-min-kib` (world 8: 7.0F -> 1.75F, 4x wire reduction).
 pub const RSAG8_MIN_BYTES: usize = 256 * 1024;
 pub const RSAG8_MIN_BYTES_DUAL: usize = 128 * 1024;
+/// Wave 1 (C35): default `--velo-direct-rsag-min-kib` (wire bytes): 2-RTT GPU-recv Direct RS+AG across W in {3,4,6,8}.
+/// Empirically locked on 8× GB10 TP=8 at 128 KiB wire: 1..14-row decode/verify (9..126 KiB) stays on 1-RTT All-Peers
+/// (27 / 36 / 52-56 us) while 15..48-row batched verify (135..442 KiB) switches to 2-RTT Direct RS+AG (63 / 80 / 96 us
+/// vs 76 / 127 / 178 us = 1.83x faster at 48 rows!).
+pub const DIRECT_RSAG_MIN_BYTES: usize = 128 * 1024;
+
+/// Wave 1 (C35): whether an `n`-float frame at `world >= 3` takes single-rail 2-RTT GPU-recv Direct RS+AG.
+pub fn use_direct_rsag(n: usize, world: usize, eb: usize, min_bytes: usize, single_cap: usize) -> bool {
+    min_bytes > 0 && n * eb >= min_bytes && super::xchg::direct_rsag_fits(n, world, eb, single_cap)
+}
+/// Wave 1 (C35): whether an `n`-float frame at `world >= 3` takes dual-rail 2-RTT GPU-recv Direct RS+AG.
+pub fn use_direct_rsag_dual(n: usize, world: usize, eb: usize, min_bytes: usize, single_cap: usize) -> bool {
+    if min_bytes == 0 || n * eb < min_bytes { return false; }
+    let Some((ha, hb)) = super::xchg::dual_direct_rsag_split(n, world) else { return false; };
+    super::xchg::direct_rsag_fits(ha, world, eb, single_cap) && super::xchg::direct_rsag_fits(hb, world, eb, single_cap)
+}
 
 /// Phase A: whether an `n`-float world-8 frame takes reduce-scatter + all-gather (single-rail).
 pub fn use_rsag8(n: usize, rsag_min: usize, single_cap: usize) -> bool {
@@ -189,8 +208,12 @@ pub struct RdmaXport {
     pipe_min: usize,
     /// leg PX2: the single-stage ctx's payload bound (world 4)
     single_cap: usize,
-    /// leg PX2: world-4 frames from this many bytes take reduce-scatter + all-gather (0 = never)
+    /// leg PX2: world-4/world-8 frames from this many bytes take reduce-scatter + all-gather (0 = never)
     rsag_min: usize,
+    /// Phase 1d (#10): world-8 medium frames from this many bytes (below rsag_min) take 2x4 hierarchical (4F vs 7F; 0 = off)
+    hier_min: usize,
+    /// Wave 1 (C35): world >= 3 frames from this many wire bytes take 2-RTT GPU-recv Direct RS+AG (0 = off)
+    direct_rsag_min: usize,
     /// host addresses of the link ctxs (their abort words)
     links: Vec<usize>,
     /// the once-per-boot description of the path (engagement receipt)
@@ -238,7 +261,26 @@ impl RdmaXport {
         ensure!(!(ctx.world > 2 && (ctx.world as usize).is_power_of_two() && ctx.link.oneshot_on()), "dsv41 TP world {}: the one-shot primary link is not taken", ctx.world);
         ctx.sanity()?;
         ctx.branch_check(branch)?;
-        let (rank, world, mut link) = ctx.into_parts();
+        let (rank, world, link) = ctx.into_parts();
+        let log_tag = if matches!(branch, crate::tp::TpBranch::Dsv41) { "dsv41" } else { "velo-fabric" };
+        Self::attach_checked(dev, rank, world, link, row_bytes, log_tag, false)
+    }
+
+    /// Attach a `TpLink` whose caller already ran `sanity()` / `branch_check()` (used by EXL3 Qwen, NVFP4 Qwen,
+    /// and HY3 so all model families share one dual-rail Velo-Fabric RDMA bring-up across TP2/3/4/6/8).
+    /// When `do_boot_rendezvous` is true and `world > 2`, performs a probe-tolerant all-ranks sync after rail-1
+    /// proxy startup (preventing cold-cache shard load skew from tripping secondary-rail connect deadlines).
+    pub fn attach_checked(
+        dev: &Arc<CudaDevice>,
+        rank: i32,
+        world: i32,
+        mut link: crate::net::TpLink,
+        row_bytes: usize,
+        log_tag: &str,
+        do_boot_rendezvous: bool,
+    ) -> Result<Self> {
+        ensure!(matches!(world, 2 | 3 | 4 | 6 | 8), "velo-fabric TP transport: world {} (2, 3, 4, 6, or 8)", world);
+        ensure!(!(world > 2 && (world as usize).is_power_of_two() && link.oneshot_on()), "velo-fabric TP world {}: the one-shot primary link is not taken", world);
         let kern = crate::tp_xport::Kernels::load(dev, TP_MODULE)?;
         let f = |m: &str, n: &str| dev.get_func(m, n).with_context(|| format!("doorbell kernel {n} missing"));
         let (k1, k2) = (f(TP_MODULE, "tp_gate_copy_signal")?, f(TP_MODULE, "tp_wait_add")?);
@@ -248,7 +290,6 @@ impl RdmaXport {
         // per-epoch stamps must be switched on before it starts
         let trace_dir = crate::opts::get(crate::opt!("dsv41-xchg-trace")).filter(|d| !d.trim().is_empty());
         if trace_dir.is_some() { link.bench_config(0, true); }
-        let log_tag = if matches!(branch, crate::tp::TpBranch::Dsv41) { "dsv41" } else { "velo-fabric" };
         let gpu_recv = gpu_recv_resolve(crate::opts::var(crate::opt!("tp-gpu-recv")).ok().as_deref());
         let wire_bf16 = wire_bf16_resolve(crate::opts::get(crate::opt!("dsv41-wire-bf16")).as_deref());
         let pair = world == 2 && super::xchg::mode() == super::xchg::Mode::Pdl;
@@ -259,7 +300,31 @@ impl RdmaXport {
         let addr = link.ctx_addr();
         let peer_ip = link.peer_ip();
         std::mem::forget(link);   // the proxy owns the transport from here; the OS reclaims at exit
+        // Eagerly JIT-load the embedded `gpu_dsv41.ptx` raw module BEFORE the boot rendezvous so a node with
+        // a cold `~/.nv/ComputeCache` finishes PTX->SASS compilation before any peer enters a GPU doorbell gate
+        // (prevents 10-25s cold-JIT skew from tripping `K1_GATE_WAIT_NS` = 5s on first boot after a deploy).
+        let _ = crate::dsv41::gpu::raw_fn(super::xchg::STAGE);
+        for kname in [super::xchg::COLLECT_BF16_IO, super::xchg::COLLECTD_BF16_IO,
+                      super::xchg::COLLECT_RESNORM, super::xchg::COLLECT_F16_PF, super::xchg::COLLECTD_F16_PF,
+                      super::xchg::HIER8_STAGE, super::xchg::HIER8D_STAGE,
+                      super::xchg::HIER8_COLLECT, super::xchg::HIER8D_COLLECT,
+                      super::xchg::COLLECT_HC_POST,
+                      super::xchg::RSAG_STAGE_B16, super::xchg::RSAGD_STAGE_B16,
+                      super::xchg::RSAG_COLLECT_STAGE_B16, super::xchg::RSAGD_COLLECT_STAGE_B16,
+                      super::xchg::RSAG_GATHER_B16, super::xchg::RSAGD_GATHER_B16,
+                      super::xchg::RSAG_STAGE_F32, super::xchg::RSAGD_STAGE_F32,
+                      super::xchg::RSAG_COLLECT_STAGE_F32, super::xchg::RSAGD_COLLECT_STAGE_F32,
+                      super::xchg::RSAG_GATHER_F32, super::xchg::RSAGD_GATHER_F32] {
+            let _ = crate::dsv41::gpu::raw_fn(kname);
+        }
         crate::net::spawn_proxy(addr, TP_PROXY_CORE);
+        if do_boot_rendezvous && world > 2 {
+            // Probe-tolerant barrier: tolerates minutes of legitimate cold-cache load skew across ranks.
+            let tag = 0x5646_4252u32; // "VFBR"
+            let all = crate::net::exchange_u32s_all(&[tag, rank as u32], 4)
+                .with_context(|| format!("{log_tag} rank {rank}/{world}: boot rendezvous failed"))?;
+            ensure!(all.iter().all(|w| w[0] == tag), "{log_tag} rank {rank}/{world}: boot rendezvous tag mismatch");
+        }
         if let (Some(x), Some(d)) = (&xchg, &trace_dir) { x.start_dump(dev, d, rank as usize, addr)?; }
         let mut arrive = dev.alloc_zeros::<u32>(1)?;
         dev.memset_zeros(&mut arrive)?;   // AGENTS §2.2
@@ -295,6 +360,12 @@ impl RdmaXport {
             kib(crate::opt!("dsv41-tp4-rsag-min-kib")).map_or(RSAG_MIN_BYTES, |k| k * 1024)
         } else if world == 8 && pair_n {
             kib(crate::opt!("dsv41-tp8-rsag-min-kib")).map_or(RSAG8_MIN_BYTES, |k| k * 1024)
+        } else { 0 };
+        let hier_min = if world == 8 && pair_n {
+            kib(crate::opt!("velo-tp8-hier-min-kib")).map_or(64 * 1024, |k| k * 1024)
+        } else { 0 };
+        let direct_rsag_min = if world >= 3 && pair_n {
+            kib(crate::opt!("velo-direct-rsag-min-kib")).map_or(DIRECT_RSAG_MIN_BYTES, |k| k * 1024)
         } else { 0 };
         let mut single_addr = 0usize;
         let single = if single_on {
@@ -443,7 +514,7 @@ impl RdmaXport {
                                if single.is_some() { format!(", single-stage proxy on core {TP_SINGLE_PROXY_CORE}") } else { String::new() });
         let describe = format!("{describe} | {dual_line}{}", dual.as_ref().map_or(String::new(), |d| format!(" (rail-2 device {})", d.dev)));
         let links = [addr, single_addr, dual_addr, dual_p2_addr].into_iter().filter(|a| *a != 0).collect();
-        let out = RdmaXport { rank, world, ctx: cptr, k1, k2, k1m: (k1mf, arrive), single, dual, pipe, pipe_min, single_cap, rsag_min, links, describe, xchg };
+        let out = RdmaXport { rank, world, ctx: cptr, k1, k2, k1m: (k1mf, arrive), single, dual, pipe, pipe_min, single_cap, rsag_min, hier_min, direct_rsag_min, links, describe, xchg };
         VF_WORLD.store(world as u64, std::sync::atomic::Ordering::Relaxed);
         VF_DUAL.store(u64::from(out.dual_on()), std::sync::atomic::Ordering::Relaxed);
         VF_GPU_RECV.store(u64::from(out.xchg.as_ref().is_some_and(|x| x.gpu_recv)), std::sync::atomic::Ordering::Relaxed);
@@ -456,6 +527,360 @@ impl RdmaXport {
 
     /// True when the rail-2 twin ctx is active on this transport.
     pub fn dual_on(&self) -> bool { self.dual.is_some() }
+
+    /// True when an `n`-float all-reduce (with optional BF16 wire) takes a CUDA-graph-capturable path.
+    pub fn can_graph_all_reduce(&self, n: usize, force_bf16: bool) -> bool {
+        if n == 0 { return true; }
+        if force_bf16 && n % 4 == 0 {
+            if self.xchg.as_ref().is_some_and(|x| x.pair) {
+                let wire_bytes = n * 2;
+                if self.world == 2 && wire_bytes + 64 <= crate::tp::TP_SLOT_BYTES { return true; }
+                if self.world >= 3 && self.single.is_some() {
+                    if self.dual.as_ref().is_some_and(|d| wire_bytes >= d.min_bytes)
+                        && use_direct_rsag_dual(n, self.world, 2, self.direct_rsag_min, self.single_cap)
+                    {
+                        return true;
+                    }
+                    if use_direct_rsag(n, self.world, 2, self.direct_rsag_min, self.single_cap) { return true; }
+                    if wire_bytes + 64 <= self.single_cap { return true; }
+                }
+            }
+        }
+        if self.world >= 3 && n % 4 == 0 && self.xchg.as_ref().is_some_and(|x| x.pair) && self.single.is_some() {
+            if self.dual.as_ref().is_some_and(|d| n * 4 >= d.min_bytes)
+                && use_direct_rsag_dual(n, self.world, 4, self.direct_rsag_min, self.single_cap)
+            {
+                return true;
+            }
+            if use_direct_rsag(n, self.world, 4, self.direct_rsag_min, self.single_cap) { return true; }
+        }
+        if !self.world.is_power_of_two() {
+            return self.xchg.as_ref().is_some_and(|x| x.pair)
+                && self.single.is_some()
+                && n * 4 <= self.single_cap;
+        }
+        if n % 4 == 0 {
+            if let (Some(x), Some(_)) = (self.xchg.as_ref().filter(|x| x.pair), self.single.as_ref()) {
+                if x.world == 4 {
+                    if self.dual.as_ref().is_some_and(|d| d.pctx.is_some() && n * 4 >= d.min_bytes)
+                        && use_rsag_dual(n, self.rsag_min, self.single_cap)
+                    {
+                        return true;
+                    }
+                    if use_rsag(n, self.rsag_min, self.single_cap) { return true; }
+                } else if x.world == 8 {
+                    if self.dual.as_ref().is_some_and(|d| d.pctx.is_some() && n * 4 >= d.min_bytes)
+                        && use_rsag8_dual(n, self.rsag_min, self.single_cap)
+                    {
+                        return true;
+                    }
+                    if use_rsag8(n, self.rsag_min, self.single_cap) { return true; }
+                }
+            }
+            if n * 4 <= self.single_cap && self.single.is_some() { return true; }
+            if self.path(n * 4) != Path::Pipe { return true; }
+        }
+        false
+    }
+
+    /// Device pointer of the primary link ctx (used by EXL3 TP-G / TP-H2 on world 2).
+    pub(crate) fn primary_ctx(&self) -> u64 { self.ctx }
+
+    /// Device pointer of the dedicated single-stage ctx (world >= 3), if active.
+    pub(crate) fn single_ctx(&self) -> Option<u64> { self.single.as_ref().map(|s| s.ctx) }
+
+    /// True when the single-stage ctx uses v2 GPU-validated receive (no CPU bounce).
+    pub(crate) fn single_gpu_recv(&self) -> bool { self.single.as_ref().is_some_and(|s| s.gpu) }
+
+    /// Pipelined multi-block transport (power-of-two worlds), if active.
+    pub(crate) fn pipe_ref(&self) -> Option<&(crate::tp_xport::Kernels, crate::tp_xport::Pipe)> { self.pipe.as_ref() }
+
+    /// Single-stage payload cap in bytes.
+    pub(crate) fn single_cap_bytes(&self) -> usize { self.single_cap }
+
+    /// Fail loudly if any underlying RDMA link has aborted.
+    pub(crate) fn check_abort(&self, what: &str) -> Result<()> {
+        let c = self.abort_code();
+        ensure!(c == 0, "velo-fabric rank {}/{}: transport ABORTED (code {c:#x}) {what}", self.rank, self.world);
+        Ok(())
+    }
+
+    /// Maximum float count per single graph-capturable Velo-Fabric all-reduce call (fits inside the PDL
+    /// single-stage / slot cap on every world: 1023 KiB at TP2, 768 KiB at TP3/4/6/8).
+    pub(crate) fn graph_safe_floats(&self) -> usize {
+        let bytes = if self.world == 2 {
+            self.pipe_min
+        } else {
+            self.single_cap
+        };
+        (bytes / 4).max(4) & !3
+    }
+
+    /// Maximum float count per single graph-capturable BF16-wire Velo-Fabric all-reduce call
+    /// (2 B/elem on wire -> 2x capacity: ~512K floats at TP2, ~393K floats at TP3/4/6/8).
+    pub(crate) fn graph_safe_floats_b16(&self) -> usize {
+        let bytes = if self.world == 2 {
+            crate::tp::TP_SLOT_BYTES.saturating_sub(64)
+        } else {
+            self.single_cap.saturating_sub(64)
+        };
+        (bytes / 2).max(4) & !7
+    }
+
+    /// Phase 1b: Native BF16-in / BF16-out 1-RTT dual-rail PDL all-reduce on `raw_stream` (no bf16<->f32 scratch).
+    /// Returns `Ok(true)` when handled natively; `Ok(false)` when caller should fall back (e.g. n % 8 != 0 or > slot cap).
+    pub fn all_reduce_bf16_io_raw(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        fallback_stream: &CudaStream,
+        bf16_ptr: u64,
+        n: usize,
+    ) -> Result<bool> {
+        if n == 0 || n % 8 != 0 { return Ok(false); }
+        let Some(x) = self.xchg.as_ref().filter(|x| x.pair) else { return Ok(false); };
+        let st_u64 = if !raw_stream.is_null() { raw_stream as u64 } else { fallback_stream.stream as u64 };
+        let wire_bytes = n * 2;
+        if self.world == 2 && wire_bytes + 64 <= crate::tp::TP_SLOT_BYTES {
+            if let Some(d) = self.dual.as_ref().filter(|d| wire_bytes >= d.min_bytes) {
+                x.exchange_dual_bf16_io(st_u64, self.ctx, d.ctx, bf16_ptr, n)?;
+            } else {
+                x.exchange_bf16_io(st_u64, self.ctx, bf16_ptr, n)?;
+            }
+            return Ok(true);
+        }
+        if self.world >= 3 && wire_bytes + 64 <= self.single_cap {
+            if let Some(s) = self.single.as_ref() {
+                if let Some(d) = self.dual.as_ref().filter(|d| wire_bytes >= d.min_bytes) {
+                    x.exchange_dual_bf16_io(st_u64, s.ctx, d.ctx, bf16_ptr, n)?;
+                } else {
+                    x.exchange_bf16_io(st_u64, s.ctx, bf16_ptr, n)?;
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Resolve single- or dual-rail `(ctx1, ctx2, ha, hb)` for a single-slot exchange of `n` elements (`eb` = 2 or 4).
+    fn single_or_dual_plan(&self, n: usize, eb: usize) -> Option<(u64, Option<u64>, usize, usize)> {
+        if n == 0 || (n * eb) % 16 != 0 { return None; }
+        let _x = self.xchg.as_ref().filter(|x| x.pair)?;
+        let wire_bytes = n * eb;
+        let (ctx1, cap) = if self.world == 2 {
+            (self.ctx, crate::tp::TP_SLOT_BYTES)
+        } else {
+            (self.single.as_ref()?.ctx, self.single_cap)
+        };
+        if wire_bytes + 64 > cap { return None; }
+        if let Some(d) = self.dual.as_ref().filter(|d| wire_bytes >= d.min_bytes) {
+            let split = if eb == 2 { super::xchg::dual_split_b16(n) } else { super::xchg::dual_split(n) };
+            if let Some((ha, hb)) = split {
+                return Some((ctx1, Some(d.ctx), ha, hb));
+            }
+        }
+        Some((ctx1, None, n, 0))
+    }
+
+    /// Phase 1b (#9): true when `(n, is_fp32)` can run Stage-only + `collect_resnorm_raw` on Velo-Fabric.
+    pub fn can_fuse_resnorm(&self, n: usize, is_fp32: bool) -> bool {
+        self.single_or_dual_plan(n, if is_fp32 { 4 } else { 2 }).is_some()
+    }
+
+    /// Phase 1b (#9): launch ONLY K1 stage for a fused consumer collect (`collect_resnorm_raw`).
+    pub fn stage_only_raw(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        local_ptr: u64,
+        n: usize,
+        is_fp32: bool,
+    ) -> Result<bool> {
+        let eb = if is_fp32 { 4 } else { 2 };
+        let Some((ctx1, ctx2, ha, hb)) = self.single_or_dual_plan(n, eb) else { return Ok(false); };
+        let x = self.xchg.as_ref().unwrap();
+        x.stage_only_raw_bytes(raw_stream as u64, ctx1, ctx2, local_ptr, ha * eb, hb * eb)?;
+        Ok(true)
+    }
+
+    /// Phase 1b (#9): launch consumer-fused Collect + ResidualAdd + RMSNorm matching `stage_only_raw`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn collect_resnorm_raw(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        normed: u64,
+        residual: u64,
+        local: u64,
+        w_norm: u64,
+        h: usize,
+        batch: usize,
+        eps: f32,
+        is_fp32: bool,
+        flavor: i32,
+    ) -> Result<()> {
+        ensure!(h % 4 == 0, "velo-fabric collect_resnorm_raw: hidden {h} must be 4-aligned");
+        let n = h * batch;
+        let eb = if is_fp32 { 4 } else { 2 };
+        let (ctx1, ctx2, ha, hb) = self.single_or_dual_plan(n, eb)
+            .context("velo-fabric collect_resnorm_raw: plan mismatch with stage_only_raw")?;
+        let x = self.xchg.as_ref().unwrap();
+        x.collect_resnorm(raw_stream as u64, ctx1, ctx2.unwrap_or(0), ha, hb, normed, residual, local, w_norm,
+                          h, batch, eps, i32::from(is_fp32), flavor)
+    }
+
+    /// Phase 1b + 1c: EXL3 decode/verify folded-K1 + `collect_f16_pf` plan `(ctx1, ctx2_or_0, ha, hb)` for FP32 partials.
+    pub(crate) fn exl3_folded_plan(&self, n: usize) -> Option<(u64, u64, usize, usize)> {
+        let (c1, c2, ha, hb) = self.single_or_dual_plan(n, 4)?;
+        Some((c1, c2.unwrap_or(0), ha, hb))
+    }
+
+    /// Phase 1b + 1c: EXL3 FP32-wire -> FP16 collect with L2 weight prefetch (`pf = [p0, n0, p1, n1]`).
+    pub(crate) fn collect_f16_pf_raw(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        out_f16: u64,
+        local_f32: u64,
+        n: usize,
+        pf: [u64; 4],
+    ) -> Result<()> {
+        let (ctx1, ctx2, ha, hb) = self.single_or_dual_plan(n, 4)
+            .context("velo-fabric collect_f16_pf_raw: plan mismatch with folded K1")?;
+        let x = self.xchg.as_ref().unwrap();
+        x.collect_f16_pf(raw_stream as u64, ctx1, ctx2, out_f16, local_f32, ha, hb, pf)
+    }
+
+    /// Phase 1d (Tier 2 #9): true when an FP32 activation frame of `n` floats can fuse Collect + DSV4.1 `hc_post_f32`
+    /// without bypassing RS+AG or TP8 2x4 hierarchical.
+    pub fn can_fuse_hc_post(&self, n: usize) -> bool {
+        let bytes = n * 4;
+        if self.rsag_min > 0 && bytes >= self.rsag_min { return false; }
+        if self.world == 8 && self.hier_min > 0 && bytes >= self.hier_min { return false; }
+        let eb = if self.xchg.as_ref().is_some_and(|x| x.wire_bf16) { 2 } else { 4 };
+        if self.world >= 3 && self.direct_rsag_min > 0 && n * eb >= self.direct_rsag_min { return false; }
+        self.single_or_dual_plan(n, eb).is_some()
+    }
+
+    /// Phase 1d (Tier 2 #9): launch K1 stage-only for a fused DSV4.1 `collect_hc_post` sublayer.
+    pub fn stage_act_only(&self, stream: &CudaStream, base: u64, n: usize) -> Result<bool> {
+        if !self.can_fuse_hc_post(n) { return Ok(false); }
+        let x = self.xchg.as_ref().unwrap();
+        let eb = if x.wire_bf16 { 2 } else { 4 };
+        let Some((ctx1, ctx2, ha, hb)) = self.single_or_dual_plan(n, eb) else { return Ok(false); };
+        x.stage_only_act_f32(stream.stream as u64, ctx1, ctx2, base, ha, hb)?;
+        Ok(true)
+    }
+
+    /// Phase 1d (Tier 2 #9): finish a staged DSV4.1 sublayer reduction directly into `hc_post` output `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn collect_hc_post(
+        &self, stream: &CudaStream, local: u64, resid: u64, post: u64, comb: u64, out: u64, dim: usize, rows: usize,
+    ) -> Result<()> {
+        let x = self.xchg.as_ref().context("collect_hc_post without PDL xchg")?;
+        let eb = if x.wire_bf16 { 2 } else { 4 };
+        let (ctx1, ctx2, ha, hb) = self.single_or_dual_plan(rows * dim, eb)
+            .context("collect_hc_post: plan mismatch with stage_act_only")?;
+        x.collect_hc_post(stream.stream as u64, ctx1, ctx2.unwrap_or(0), ha, hb, local, resid, post, comb, out, dim, rows)
+    }
+
+    /// Wave 7 (C31): Consumer-fused stage+collect for Ling-3.2-Air (`ling32_res_add_rmsnorm`) on explicit `raw_stream`.
+    /// Returns `Ok(true)` when fused; `Ok(false)` when frame exceeds single/dual-stage threshold (caller uses fallback).
+    #[allow(clippy::too_many_arguments)]
+    pub fn all_reduce_ling32_resnorm_raw(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        h_inout: u64,
+        local: u64,
+        w_norm: u64,
+        y_bf16: u64,
+        y_f16: u64,
+        dim: usize,
+        batch: usize,
+        eps: f32,
+    ) -> Result<bool> {
+        let n = batch * dim;
+        if batch == 0 || dim % 4 != 0 || !self.can_fuse_hc_post(n) {
+            return Ok(false);
+        }
+        let x = self.xchg.as_ref().unwrap();
+        let eb = if x.wire_bf16 { 2 } else { 4 };
+        let Some((ctx1, ctx2, ha, hb)) = self.single_or_dual_plan(n, eb) else {
+            return Ok(false);
+        };
+        let st = raw_stream as u64;
+        x.stage_only_act_f32(st, ctx1, ctx2, local, ha, hb)?;
+        x.collect_ling32_resnorm(st, ctx1, ctx2.unwrap_or(0), ha, hb, h_inout, local, w_norm, y_bf16, y_f16, dim, batch, eps)?;
+        Ok(true)
+    }
+
+    /// Wave 7 (C31): Consumer-fused stage+collect for Gemma 4 (`g4_post_norm_add_scalar`) on explicit `raw_stream`.
+    /// Returns `Ok(true)` when fused; `Ok(false)` when frame exceeds single/dual-stage threshold or `dim > 6144`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn all_reduce_g4_postnorm_raw(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        res: u64,
+        local: u64,
+        w_norm: u64,
+        dim: usize,
+        batch: usize,
+        eps: f32,
+        layer_scalar: f32,
+    ) -> Result<bool> {
+        let n = batch * dim;
+        if batch == 0 || dim % 4 != 0 || dim > 6144 || !self.can_fuse_hc_post(n) {
+            return Ok(false);
+        }
+        let x = self.xchg.as_ref().unwrap();
+        let eb = if x.wire_bf16 { 2 } else { 4 };
+        let Some((ctx1, ctx2, ha, hb)) = self.single_or_dual_plan(n, eb) else {
+            return Ok(false);
+        };
+        let st = raw_stream as u64;
+        x.stage_only_act_f32(st, ctx1, ctx2, local, ha, hb)?;
+        x.collect_g4_postnorm(st, ctx1, ctx2.unwrap_or(0), ha, hb, res, local, w_norm, dim, batch, eps, layer_scalar)?;
+        Ok(true)
+    }
+
+    /// 1-RTT All-Gather of arbitrary 16-byte-aligned per-rank byte spans `(off_bytes, len_bytes)` inside `base`
+    /// on an explicit raw `CUstream` (supports ALL worlds {2, 3, 4, 6, 8}, equal OR uneven shards, dual-rail
+    /// GPU-validated PDL, 100% CUDA-graph capturable).
+    pub fn all_gather_bytes_raw(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        fallback_stream: &CudaStream,
+        base: u64,
+        byte_spans: &[(usize, usize)],
+    ) -> Result<usize> {
+        ensure!(byte_spans.len() == self.world, "velo-fabric all_gather_bytes_raw: {} spans for world {}", byte_spans.len(), self.world);
+        for &(off, len) in byte_spans {
+            ensure!(off % 16 == 0 && len % 16 == 0, "velo-fabric all_gather_bytes_raw: span ({off}, {len}) not 16 B aligned");
+        }
+        let st_u64 = if !raw_stream.is_null() { raw_stream as u64 } else { fallback_stream.stream as u64 };
+        if self.world >= 3 {
+            if let (Some(x), Some(s)) = (self.xchg.as_ref().filter(|x| x.pair), self.single.as_ref()) {
+                let (ctx2, dual_min) = self.dual.as_ref().map_or((None, usize::MAX), |d| (Some(d.ctx), d.min_bytes));
+                let blocks: Vec<(usize, usize)> = byte_spans.iter().map(|&(off, len)| (off / 16, (off + len) / 16)).collect();
+                return x.direct_ag_rows_multi(st_u64, s.ctx, ctx2, &[(base, 16)], &blocks, self.single_cap, dual_min);
+            }
+        } else if self.world == 2 {
+            if let Some(x) = self.xchg.as_ref().filter(|x| x.pair) {
+                let (own_off, own_len) = byte_spans[self.rank];
+                let (peer_off, peer_len) = byte_spans[1 - self.rank];
+                ensure!(own_len == peer_len, "velo-fabric world-2 all_gather_bytes_raw: uneven spans {own_len} vs {peer_len}");
+                let (ctx2, dual_min) = self.dual.as_ref().map_or((None, usize::MAX), |d| (Some(d.ctx), d.min_bytes));
+                return x.direct_ag_w2(st_u64, self.ctx, ctx2, base, own_off, peer_off, own_len, crate::tp::TP_SLOT_BYTES, dual_min);
+            }
+        }
+        let blocks: Vec<(usize, usize)> = byte_spans.iter().map(|&(off, len)| (off / 16, (off + len) / 16)).collect();
+        self.sp_all_gather_multi(fallback_stream, &[(base, 16)], &blocks)
+    }
+
+    /// True when `ptr` matches any doorbell transport ctx owned by this `RdmaXport` (primary, single-stage, or dual-rail).
+    pub(crate) fn is_doorbell_ctx(&self, ptr: u64) -> bool {
+        if ptr == 0 { return false; }
+        if ptr == self.ctx { return true; }
+        if self.single.as_ref().is_some_and(|s| s.ctx == ptr) { return true; }
+        if self.dual.as_ref().is_some_and(|d| d.ctx == ptr || d.pctx == Some(ptr)) { return true; }
+        false
+    }
 
     /// True when sequence-parallel prefill collectives (`sp_reduce_scatter` / `sp_all_gather_multi`) are supported.
     pub fn sp_ready(&self) -> bool {
@@ -474,6 +899,18 @@ impl RdmaXport {
     /// 1-RTT chunked All-to-All across all ranks (`world in {2, 3, 4, 6, 8}`, dual-rail when active).
     /// `src` holds `world` contiguous slices of `slice_bytes` (16 B multiple); `dst` receives one slice per peer.
     pub fn all_to_all(&self, stream: &CudaStream, src: u64, dst: u64, slice_bytes: usize) -> Result<()> {
+        self.all_to_all_raw(std::ptr::null_mut(), stream, src, dst, slice_bytes)
+    }
+
+    /// 1-RTT chunked All-to-All on an explicit raw `CUstream` (100% CUDA-graph capturable across worlds {2, 3, 4, 6, 8}).
+    pub fn all_to_all_raw(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        fallback_stream: &CudaStream,
+        src: u64,
+        dst: u64,
+        slice_bytes: usize,
+    ) -> Result<()> {
         let x = self.xchg.as_ref().filter(|x| x.pair).context("velo-fabric all_to_all requires PDL xchg pair")?;
         let (ctx1, slot_cap) = if self.world == 2 {
             (self.ctx, crate::tp::TP_SLOT_BYTES)
@@ -481,7 +918,8 @@ impl RdmaXport {
             (self.single.as_ref().context("velo-fabric all_to_all requires single-stage ctx")?.ctx, self.single_cap)
         };
         let (ctx2, dual_min) = self.dual.as_ref().map_or((None, usize::MAX), |d| (Some(d.ctx), d.min_bytes));
-        x.all_to_all(stream.stream as u64, ctx1, ctx2, src, dst, slice_bytes, slot_cap, dual_min)
+        let st_u64 = if !raw_stream.is_null() { raw_stream as u64 } else { fallback_stream.stream as u64 };
+        x.all_to_all(st_u64, ctx1, ctx2, src, dst, slice_bytes, slot_cap, dual_min)
     }
 
     /// Leg P7SP + Phase A + Arbitrary-W: row-block in-place FP32 reduce-scatter across `blocks` (`blocks.len() == self.world`).
@@ -521,14 +959,56 @@ impl RdmaXport {
         }
     }
 
+    /// BF16-wire row-block in-place reduce-scatter across `blocks` (2 B/elem on wire, FP32 in-place buffer).
+    /// On world >= 3 with PDL xchg + single-stage ctx (TP3/4/6/8), uses 1-RTT dual-rail GPU-recv `direct_rs_rows_bf16`
+    /// (ZERO Pipe bubbles, ZERO CPU-proxy bounce!).
+    pub fn sp_reduce_scatter_bf16(&self, stream: &CudaStream, base: u64, row_len: usize, blocks: &[(usize, usize)]) -> Result<usize> {
+        ensure!(blocks.len() == self.world, "dsv41 SP bf16 reduce-scatter: {} blocks for world {}", blocks.len(), self.world);
+        if self.world >= 3 {
+            if let (Some(x), Some(s)) = (self.xchg.as_ref().filter(|x| x.pair), self.single.as_ref()) {
+                let (ctx2, dual_min) = self.dual.as_ref().map_or((None, usize::MAX), |d| (Some(d.ctx), d.min_bytes));
+                if row_len % 256 == 0 {
+                    return x.direct_rs_rows_q8(stream.stream as u64, s.ctx, ctx2, base, row_len, blocks, self.single_cap, dual_min);
+                }
+                return x.direct_rs_rows_bf16(stream.stream as u64, s.ctx, ctx2, base, row_len, blocks, self.single_cap, dual_min);
+            }
+        }
+        let (kern, x) = self.pipe.as_ref().context("dsv41 SP bf16 reduce-scatter without pipelined transport")?;
+        if self.world == 8 {
+            let b8: crate::tp_xport::Blocks8 = std::array::from_fn(|i| blocks[i]);
+            crate::tp_xport::reduce_scatter_rows_bf16_w8(kern, stream, x, base, row_len, &b8, self.rank, None)
+                .context("dsv41 world-8 SP bf16 reduce-scatter")?;
+            let a_rows: usize = (0..8).filter(|&i| (i & 2) != (self.rank & 2)).map(|i| b8[i].1 - b8[i].0).sum();
+            let b_rows: usize = (0..2).map(|k| { let i = ((self.rank ^ 4) & 6) | k; b8[i].1 - b8[i].0 }).sum();
+            let c_rows = b8[self.rank ^ 1].1 - b8[self.rank ^ 1].0;
+            Ok((a_rows + b_rows + c_rows) * row_len * 2)
+        } else if self.world == 4 {
+            let b4: crate::tp_xport::Blocks4 = [blocks[0], blocks[1], blocks[2], blocks[3]];
+            crate::tp_xport::reduce_scatter_rows_bf16_w4(kern, stream, x, base, row_len, &b4, self.rank, None)
+                .context("dsv41 world-4 SP bf16 reduce-scatter")?;
+            let h2 = (self.rank ^ 2) >> 1;
+            let a_rows = (b4[2 * h2].1 - b4[2 * h2].0) + (b4[2 * h2 + 1].1 - b4[2 * h2 + 1].0);
+            let b_rows = b4[self.rank ^ 1].1 - b4[self.rank ^ 1].0;
+            Ok((a_rows + b_rows) * row_len * 2)
+        } else {
+            ensure!(self.world == 2, "dsv41 SP bf16 reduce-scatter: world {}", self.world);
+            let (own, peer) = (blocks[self.rank], blocks[1 - self.rank]);
+            crate::tp_xport::reduce_scatter_rows_bf16(kern, stream, x, base, row_len, own, peer, None)
+                .context("dsv41 world-2 SP bf16 reduce-scatter")?;
+            Ok((peer.1 - peer.0) * row_len * 2)
+        }
+    }
+
     /// Leg P7SP + Phase A + Arbitrary-W: row-block byte-exact all-gather of one or more row buffers (`(base, row_bytes)`) across `blocks`.
+    /// On world >= 3 with PDL xchg + single-stage ctx (TP3/4/6/8), uses 1-RTT dual-rail GPU-recv `direct_ag_rows_multi`
+    /// (ZERO Pipe bubbles, ZERO CPU-proxy bounce: 1-2 bursts instead of 24-30 bubble ticks!).
     pub fn sp_all_gather_multi(&self, stream: &CudaStream, bufs: &[(u64, usize)], blocks: &[(usize, usize)]) -> Result<usize> {
         ensure!(blocks.len() == self.world, "dsv41 SP all-gather: {} blocks for world {}", blocks.len(), self.world);
-        if !self.world.is_power_of_two() {
-            let x = self.xchg.as_ref().filter(|x| x.pair).context("velo-fabric direct SP AG requires PDL xchg pair")?;
-            let s = self.single.as_ref().context("velo-fabric direct SP AG requires single-stage ctx")?;
-            let (ctx2, dual_min) = self.dual.as_ref().map_or((None, usize::MAX), |d| (Some(d.ctx), d.min_bytes));
-            return x.direct_ag_rows_multi(stream.stream as u64, s.ctx, ctx2, bufs, blocks, self.single_cap, dual_min);
+        if self.world >= 3 {
+            if let (Some(x), Some(s)) = (self.xchg.as_ref().filter(|x| x.pair), self.single.as_ref()) {
+                let (ctx2, dual_min) = self.dual.as_ref().map_or((None, usize::MAX), |d| (Some(d.ctx), d.min_bytes));
+                return x.direct_ag_rows_multi(stream.stream as u64, s.ctx, ctx2, bufs, blocks, self.single_cap, dual_min);
+            }
         }
         let (kern, x) = self.pipe.as_ref().context("dsv41 SP all-gather without pipelined transport")?;
         let rb_sum: usize = bufs.iter().map(|b| b.1).sum();
@@ -586,8 +1066,94 @@ impl RdmaXport {
         n: usize,
         wide_row_len: Option<usize>,
     ) -> Result<()> {
-        let capturing = !raw_stream.is_null();
-        let st_u64 = if capturing { raw_stream as u64 } else { fallback_stream.stream as u64 };
+        self.all_reduce_raw_impl(raw_stream, fallback_stream, base, n, wide_row_len, false)
+    }
+
+    /// BF16-wire variant of `all_reduce_raw` (2 B/elem on wire, canonical FP32 sum in `base`):
+    /// lossless for BF16 activation partials (NVFP4/Dense Qwen), halves wire traffic across TP2/3/4/6/8,
+    /// and stays on 1-RTT dual-rail GPU-validated PDL up to `single_cap` (avoids 3–4 RTT FP32 RS+AG on decode/verify).
+    pub fn all_reduce_raw_b16(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        fallback_stream: &CudaStream,
+        base: u64,
+        n: usize,
+        wide_row_len: Option<usize>,
+    ) -> Result<()> {
+        self.all_reduce_raw_impl(raw_stream, fallback_stream, base, n, wide_row_len, true)
+    }
+
+    fn all_reduce_raw_impl(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        fallback_stream: &CudaStream,
+        base: u64,
+        n: usize,
+        wide_row_len: Option<usize>,
+        force_bf16: bool,
+    ) -> Result<()> {
+        let capturing = if raw_stream.is_null() {
+            false
+        } else {
+            let mut st = cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+            unsafe { cudarc::driver::sys::cuStreamIsCapturing(raw_stream, &mut st) == cudarc::driver::sys::CUresult::CUDA_SUCCESS
+                && st == cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE }
+        };
+        let st_u64 = if !raw_stream.is_null() { raw_stream as u64 } else { fallback_stream.stream as u64 };
+        // Fast BF16-wire PDL path (2 B/elem on wire, canonical FP32 sum): serves ALL worlds {2,3,4,6,8},
+        // 100% CUDA-graph capturable. Wave 1 (C35): world >= 3 frames >= direct_rsag_min take 2-RTT GPU-recv
+        // Direct RS+AG (1.75F at W=8 vs 7F = 4x less wire; 1.67F at W=6 vs 5F = 3x less wire)!
+        if force_bf16 && n % 4 == 0 {
+            if let Some(x) = self.xchg.as_ref().filter(|x| x.pair) {
+                let wire_bytes = n * 2;
+                if self.world == 2 && wire_bytes + 64 <= crate::tp::TP_SLOT_BYTES {
+                    if let Some(d) = self.dual.as_ref().filter(|d| wire_bytes >= d.min_bytes) {
+                        return x.exchange_dual_b16(st_u64, self.ctx, d.ctx, base, n)
+                            .context("velo-fabric world-2 dual-rail bf16 pair");
+                    }
+                    return x.exchange_b16(st_u64, self.ctx, base, n)
+                        .context("velo-fabric world-2 bf16 pair");
+                }
+                if self.world >= 3 {
+                    if let Some(s) = self.single.as_ref() {
+                        if let Some(d) = self.dual.as_ref().filter(|d| wire_bytes >= d.min_bytes) {
+                            if use_direct_rsag_dual(n, self.world, 2, self.direct_rsag_min, self.single_cap) {
+                                return x.direct_rsag_dual(st_u64, s.ctx, d.ctx, base, n, true)
+                                    .with_context(|| format!("velo-fabric world-{} dual-rail direct RS+AG bf16", x.world));
+                            }
+                        }
+                        if use_direct_rsag(n, self.world, 2, self.direct_rsag_min, self.single_cap) {
+                            return x.direct_rsag(st_u64, s.ctx, base, n, true)
+                                .with_context(|| format!("velo-fabric world-{} direct RS+AG bf16", x.world));
+                        }
+                        if wire_bytes + 64 <= self.single_cap {
+                            if let Some(d) = self.dual.as_ref().filter(|d| wire_bytes >= d.min_bytes) {
+                                return x.exchange_dual_b16(st_u64, s.ctx, d.ctx, base, n)
+                                    .with_context(|| format!("velo-fabric world-{} dual-rail bf16 pair", x.world));
+                            }
+                            return x.exchange_b16(st_u64, s.ctx, base, n)
+                                .with_context(|| format!("velo-fabric world-{} bf16 pair", x.world));
+                        }
+                    }
+                }
+            }
+        }
+        // Wave 1 (C35): Universal exact-FP32 2-RTT GPU-recv Direct RS+AG across ALL worlds {3, 4, 6, 8}
+        // (0-ULP bit-exact to canonical tree/one-shot; replaces 4-RTT CPU-bounce tree RS+AG up to ~1.5 MiB).
+        if self.world >= 3 && n % 4 == 0 {
+            if let (Some(x), Some(s)) = (self.xchg.as_ref().filter(|x| x.pair), self.single.as_ref()) {
+                if let Some(d) = self.dual.as_ref().filter(|d| n * 4 >= d.min_bytes) {
+                    if use_direct_rsag_dual(n, self.world, 4, self.direct_rsag_min, self.single_cap) {
+                        return x.direct_rsag_dual(st_u64, s.ctx, d.ctx, base, n, false)
+                            .with_context(|| format!("velo-fabric world-{} dual-rail direct RS+AG fp32", x.world));
+                    }
+                }
+                if use_direct_rsag(n, self.world, 4, self.direct_rsag_min, self.single_cap) {
+                    return x.direct_rsag(st_u64, s.ctx, base, n, false)
+                        .with_context(|| format!("velo-fabric world-{} direct RS+AG fp32", x.world));
+                }
+            }
+        }
         // Arbitrary non-power-of-two world (TP3 / TP6): 1-stage PDL up to single_cap (handles any positive float
         // count including e.g. 6 floats = 24 B for TP3 rows=1 sampler reduce, even inside CUDA graph capture),
         // and 2-RTT direct RS+AG above single_cap.
@@ -633,6 +1199,15 @@ impl RdmaXport {
                     if use_rsag8(n, self.rsag_min, self.single_cap) {
                         return x.rsag8(st_u64, self.ctx, s.ctx, base, n)
                             .context("velo-fabric world-8 RS+AG");
+                    }
+                    // Phase 1d (#10): TP8 2x4 hierarchical medium-frame (4F vs 7F wire, 2 RTTs, bit-exact)
+                    if self.hier_min > 0 && n * 4 >= self.hier_min && n * 4 + 64 <= self.single_cap {
+                        if let Some(d) = self.dual.as_ref().filter(|d| n * 4 >= d.min_bytes) {
+                            return x.hier2x4_dual(st_u64, s.ctx, d.ctx, base, n)
+                                .context("velo-fabric world-8 dual-rail 2x4 hierarchical");
+                        }
+                        return x.hier2x4(st_u64, s.ctx, base, n)
+                            .context("velo-fabric world-8 2x4 hierarchical");
                     }
                 }
             }
@@ -726,12 +1301,120 @@ impl RdmaXport {
         Ok(())
     }
 
+    /// Chunk wide BF16 prefill all-reduces across ALL worlds {2, 3, 4, 6, 8} through 2-RTT dual-rail GPU-recv
+    /// BF16 Direct RS+AG (or 1-RTT dual-rail BF16 pair at world=2), avoiding legacy FP32 Ring Pipe / FP32 wide AR.
+    fn try_chunked_bf16_all_reduce(&self, stream: &CudaStream, base: u64, n: usize) -> Result<bool> {
+        if n % 4 != 0 { return Ok(false); }
+        let Some(x) = self.xchg.as_ref().filter(|x| x.pair) else { return Ok(false); };
+        if self.world >= 3 {
+            let Some(s) = self.single.as_ref() else { return Ok(false); };
+            if self.direct_rsag_min == 0 { return Ok(false); }
+            let g = 8 * self.world;
+            let chunk = if self.dual.is_some() {
+                let mut c = (self.single_cap / g) * g;
+                while c > 0 && !use_direct_rsag_dual(c, self.world, 2, 1, self.single_cap) { c = c.saturating_sub(g); }
+                c
+            } else {
+                let mut c = ((self.single_cap / 2) / g) * g;
+                while c > 0 && !use_direct_rsag(c, self.world, 2, 1, self.single_cap) { c = c.saturating_sub(g); }
+                c
+            };
+            if chunk < g { return Ok(false); }
+            let mut done = 0usize;
+            while done < n {
+                let rem = n - done;
+                let step = if rem > chunk {
+                    chunk
+                } else if rem >= g && rem % g != 0 && rem * 2 > 256 * 1024 {
+                    (rem / g) * g
+                } else {
+                    rem
+                };
+                let ptr = base + (done * 4) as u64;
+                if let Some(d) = self.dual.as_ref().filter(|d| step * 2 >= d.min_bytes) {
+                    if use_direct_rsag_dual(step, self.world, 2, self.direct_rsag_min, self.single_cap) {
+                        x.direct_rsag_dual(stream.stream as u64, s.ctx, d.ctx, ptr, step, true)
+                            .context("dsv41 prefill chunked dual-rail bf16 direct RS+AG")?;
+                        done += step;
+                        continue;
+                    }
+                    if step * 2 + 64 <= self.single_cap {
+                        x.exchange_dual_act(stream.stream as u64, s.ctx, d.ctx, ptr, step)
+                            .context("dsv41 prefill tail dual-rail bf16 pair")?;
+                        done += step;
+                        continue;
+                    }
+                }
+                if use_direct_rsag(step, self.world, 2, self.direct_rsag_min, self.single_cap) {
+                    x.direct_rsag(stream.stream as u64, s.ctx, ptr, step, true)
+                        .context("dsv41 prefill chunked bf16 direct RS+AG")?;
+                    done += step;
+                    continue;
+                }
+                if step * 2 + 64 <= self.single_cap {
+                    x.exchange_act(stream.stream as u64, s.ctx, ptr, step)
+                        .context("dsv41 prefill tail bf16 pair")?;
+                    done += step;
+                    continue;
+                }
+                // Fallback for any unexpected odd tail: let caller finish remainder if done==0, else direct/pipe
+                if done == 0 { return Ok(false); }
+                if !self.world.is_power_of_two() {
+                    let (ctx2, dual_min) = self.dual.as_ref().map_or((None, usize::MAX), |d| (Some(d.ctx), d.min_bytes));
+                    x.direct_wide_allreduce(stream.stream as u64, s.ctx, ctx2, ptr, n - done, self.single_cap, dual_min)?;
+                } else {
+                    let (kern, px) = self.pipe.as_ref().unwrap();
+                    crate::tp_xport::reduce_pipe(kern, stream, px, crate::tp_xport::Io::f32_inplace(ptr), n - done)
+                        .context("pipelined all-reduce tail")?;
+                }
+                return Ok(true);
+            }
+            return Ok(true);
+        }
+        if self.world == 2 {
+            let chunk = ((crate::tp::TP_SLOT_BYTES.saturating_sub(64)) / 2) & !7;
+            if chunk >= 4096 {
+                let mut done = 0usize;
+                while done < n {
+                    let step = (n - done).min(chunk);
+                    let ptr = base + (done * 4) as u64;
+                    if let Some(d) = self.dual.as_ref().filter(|d| step * 2 >= d.min_bytes) {
+                        x.exchange_dual_act(stream.stream as u64, self.ctx, d.ctx, ptr, step)
+                            .context("dsv41 world-2 prefill chunked dual-rail bf16")?;
+                    } else {
+                        x.exchange_act(stream.stream as u64, self.ctx, ptr, step)
+                            .context("dsv41 world-2 prefill chunked bf16")?;
+                    }
+                    done += step;
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn all_reduce_impl(&self, stream: &CudaStream, base: u64, n: usize, allow_bf16: bool) -> Result<()> {
         let use_bf16 = allow_bf16 && self.xchg.as_ref().map_or(false, |x| x.pair && x.wire_bf16);
-        // leg PX2 + Phase 1D + Phase A: wide world-4 / world-8 frames as reduce-scatter + all-gather.
-        // At world 4, opt-in BF16 1-stage sends 1.5F in 1 RTT (same bytes as FP32 rsag in 3 RTTs), so skip rsag.
-        // At world 8, FP32 rsag8 sends 1.75F vs 3.5F for 1-stage BF16 (2x less wire), so keep rsag8 even with wire_bf16 on.
-        if let (Some(x), Some(s)) = (self.xchg.as_ref().filter(|x| x.pair && !(use_bf16 && x.world == 4)), self.single.as_ref()) {
+        // Wave 1 (C35): Universal 2-RTT GPU-recv Direct RS+AG across ALL worlds {3, 4, 6, 8} (both FP32 & BF16).
+        if self.world >= 3 && n % 4 == 0 {
+            if let (Some(x), Some(s)) = (self.xchg.as_ref().filter(|x| x.pair), self.single.as_ref()) {
+                let eb = if use_bf16 { 2 } else { 4 };
+                if let Some(d) = self.dual.as_ref().filter(|d| n * eb >= d.min_bytes) {
+                    if use_direct_rsag_dual(n, self.world, eb, self.direct_rsag_min, self.single_cap) {
+                        return x.direct_rsag_dual(stream.stream as u64, s.ctx, d.ctx, base, n, use_bf16)
+                            .with_context(|| format!("dsv41 world-{} dual-rail direct RS+AG", x.world));
+                    }
+                }
+                if use_direct_rsag(n, self.world, eb, self.direct_rsag_min, self.single_cap) {
+                    return x.direct_rsag(stream.stream as u64, s.ctx, base, n, use_bf16)
+                        .with_context(|| format!("dsv41 world-{} direct RS+AG", x.world));
+                }
+            }
+        }
+        // leg PX2 + Phase 1D + Phase A: wide world-4 / world-8 FP32 frames as reduce-scatter + all-gather.
+        // When use_bf16 is active, 2-RTT BF16 Direct RS+AG (above) already handles >= direct_rsag_min (2x less wire,
+        // half the RTTs) while < direct_rsag_min stays on 1-RTT dual-rail BF16 exchange_dual_act below.
+        if let (Some(x), Some(s)) = (self.xchg.as_ref().filter(|x| x.pair && !use_bf16), self.single.as_ref()) {
             if x.world == 4 {
                 if let Some(d) = self.dual.as_ref().filter(|d| d.pctx.is_some() && n * 4 >= d.min_bytes) {
                     if use_rsag_dual(n, self.rsag_min, self.single_cap) {
@@ -751,6 +1434,14 @@ impl RdmaXport {
                 }
                 if use_rsag8(n, self.rsag_min, self.single_cap) {
                     return x.rsag8(stream.stream as u64, self.ctx, s.ctx, base, n).context("dsv41 world-8 reduce-scatter + all-gather");
+                }
+                if !use_bf16 && self.hier_min > 0 && n % 4 == 0 && n * 4 >= self.hier_min && n * 4 + 64 <= self.single_cap {
+                    if let Some(d) = self.dual.as_ref().filter(|d| n * 4 >= d.min_bytes) {
+                        return x.hier2x4_dual(stream.stream as u64, s.ctx, d.ctx, base, n)
+                            .context("dsv41 world-8 dual-rail 2x4 hierarchical");
+                    }
+                    return x.hier2x4(stream.stream as u64, s.ctx, base, n)
+                        .context("dsv41 world-8 2x4 hierarchical");
                 }
             }
         }
@@ -773,6 +1464,9 @@ impl RdmaXport {
                     .with_context(|| format!("velo-fabric world-{} pair", x.world));
             }
             ensure!(n % 4 == 0, "velo-fabric TP all-reduce: {n} floats is not a 16 B multiple");
+            if use_bf16 && self.try_chunked_bf16_all_reduce(stream, base, n)? {
+                return Ok(());
+            }
             let (ctx2, dual_min) = self.dual.as_ref().map_or((None, usize::MAX), |d| (Some(d.ctx), d.min_bytes));
             return x.direct_wide_allreduce(stream.stream as u64, s.ctx, ctx2, base, n, self.single_cap, dual_min);
         }
@@ -780,6 +1474,9 @@ impl RdmaXport {
         let c1 = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 };
         match self.path(n * 4) {
             Path::Pipe => {
+                if use_bf16 && self.try_chunked_bf16_all_reduce(stream, base, n)? {
+                    return Ok(());
+                }
                 let (kern, x) = self.pipe.as_ref().unwrap();
                 crate::tp_xport::reduce_pipe(kern, stream, x, crate::tp_xport::Io::f32_inplace(base), n).context("pipelined all-reduce")
             }

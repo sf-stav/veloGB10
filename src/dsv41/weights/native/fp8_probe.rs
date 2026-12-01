@@ -102,7 +102,14 @@ fn dense_weight(l: &Lin) -> DenseWeight {
 pub fn run(dir: &Path) -> Result<Vec<String>> {
     let dev = CudaDevice::new(0).context("CudaDevice::new(0)")?;
     crate::dsv41::gpu::load_module(&dev)?;
-    let stream = *dev.cu_stream() as u64;
+    // Blocking stream (AGENTS §2.1): orders against cudarc's NULL-stream alloc_zeros / htod / dtoh.
+    let mut raw_stream: cudarc::driver::sys::CUstream = std::ptr::null_mut();
+    let sr = unsafe { cudarc::driver::sys::cuStreamCreate(&mut raw_stream, cudarc::driver::sys::CUstream_flags::CU_STREAM_DEFAULT as u32) };
+    ensure!(sr == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "cuStreamCreate: {sr:?}");
+    struct StreamGuard(cudarc::driver::sys::CUstream);
+    impl Drop for StreamGuard { fn drop(&mut self) { unsafe { let _ = cudarc::driver::sys::cuStreamDestroy_v2(self.0); } } }
+    let _stream_guard = StreamGuard(raw_stream);
+    let stream = raw_stream as u64;
     let l = Launch { stream, pdl: false };
     let idx: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("model.safetensors.index.json")).context("model.safetensors.index.json (use the NATIVE checkpoint dir)")?)?;
     let mut out = vec![format!("fp8 probe: {} entry kernels in band 20, native dir {}", fp8::FNS.len(), dir.display())];
@@ -193,6 +200,83 @@ pub fn run(dir: &Path) -> Result<Vec<String>> {
         out.push(format!("{:<34} batch invariance: every row of the 1,2,3,6,8,12,16,17,24,32-row calls equals the 32-row call bitwise (split-K family); 33 and 64 rows likewise (GEMM family)", lin.key));
     }
     if checked == 0 { bail!("no outputs were checked"); }
+    // (5) Grouped FP8 GEMV bitwise equality vs individual GEMVs across rows 1, 6, 12, 24, 32
+    {
+        let (dw0, dw1) = (dense_weight(&lins[0]), dense_weight(&lins[2])); // wq_a (1280) + wkv (512), both K = 5120
+        let k = lins[0].k;
+        let x = make_x(32, k, 777);
+        let xb: Vec<u16> = x.iter().map(|v| bf16_bits(*v)).collect();
+        let gx = dev.htod_sync_copy(&xb)?;
+        let gq = dev.alloc_zeros::<u8>(32 * k)?;
+        let gsc = dev.alloc_zeros::<u8>(32 * (k / 32))?;
+        for rows in [1usize, 6, 12, 24, 32] {
+            fp8::quantize(&l, &Act { ptr: DevPtr(*gx.device_ptr() as u64), rows, cols: k, ld: k, dtype: ActDtype::Bf16 },
+                          DevPtr(*gq.device_ptr() as u64), DevPtr(*gsc.device_ptr() as u64))?;
+            let (r0, r1) = (dev.alloc_zeros::<u16>(rows * lins[0].n)?, dev.alloc_zeros::<u16>(rows * lins[2].n)?);
+            let (g0, g1) = (dev.alloc_zeros::<u16>(rows * lins[0].n)?, dev.alloc_zeros::<u16>(rows * lins[2].n)?);
+            let yr0 = Act { ptr: DevPtr(*r0.device_ptr() as u64), rows, cols: lins[0].n, ld: lins[0].n, dtype: ActDtype::Bf16 };
+            let yr1 = Act { ptr: DevPtr(*r1.device_ptr() as u64), rows, cols: lins[2].n, ld: lins[2].n, dtype: ActDtype::Bf16 };
+            let yg0 = Act { ptr: DevPtr(*g0.device_ptr() as u64), rows, cols: lins[0].n, ld: lins[0].n, dtype: ActDtype::Bf16 };
+            let yg1 = Act { ptr: DevPtr(*g1.device_ptr() as u64), rows, cols: lins[2].n, ld: lins[2].n, dtype: ActDtype::Bf16 };
+            dense::dense_quantised_ld(&l, &dw0, DevPtr(*gq.device_ptr() as u64), DevPtr(*gsc.device_ptr() as u64), k, k / 32, rows, &yr0, Accum::Overwrite)?;
+            dense::dense_quantised_ld(&l, &dw1, DevPtr(*gq.device_ptr() as u64), DevPtr(*gsc.device_ptr() as u64), k, k / 32, rows, &yr1, Accum::Overwrite)?;
+            let s0 = dense::seg_quantised_ld(&dw0, DevPtr(*gq.device_ptr() as u64), DevPtr(*gsc.device_ptr() as u64), k, k / 32, rows, &yg0, Accum::Overwrite)?;
+            let s1 = dense::seg_quantised_ld(&dw1, DevPtr(*gq.device_ptr() as u64), DevPtr(*gsc.device_ptr() as u64), k, k / 32, rows, &yg1, Accum::Overwrite)?;
+            fp8::gemv_group_quantised(&l, &[s0, s1], rows, false)?;
+            dev.synchronize()?;
+            ensure!(dev.dtoh_sync_copy(&r0)? == dev.dtoh_sync_copy(&g0)?, "grouped GEMV seg0 rows={rows} differs from individual GEMV");
+            ensure!(dev.dtoh_sync_copy(&r1)? == dev.dtoh_sync_copy(&g1)?, "grouped GEMV seg1 rows={rows} differs from individual GEMV");
+        }
+        out.push("grouped FP8 GEMV (wq_a + wkv): bitwise equal to individual GEMV for rows 1, 6, 12, 24, 32".into());
+    }
+    // (6) Fused d41_fp8_swiglu_quant bitwise equality vs d41f_swiglu + d41_fp8_act_quant_bf16
+    {
+        let (rows, n) = (37usize, 288usize);
+        let ga: Vec<u16> = make_x(rows, n, 1234).iter().map(|v| bf16_bits(*v)).collect();
+        let ua: Vec<u16> = make_x(rows, n, 5678).iter().map(|v| bf16_bits(*v)).collect();
+        let (gg, gu) = (dev.htod_sync_copy(&ga)?, dev.htod_sync_copy(&ua)?);
+        let gact = dev.alloc_zeros::<u16>(rows * n)?;
+        let (q_ref, s_ref) = (dev.alloc_zeros::<u8>(rows * n)?, dev.alloc_zeros::<u8>(rows * (n / 32))?);
+        let (q_fus, s_fus) = (dev.alloc_zeros::<u8>(rows * n)?, dev.alloc_zeros::<u8>(rows * (n / 32))?);
+        let sw_args = crate::dsv41::fwd::glue::SwigluArgs {
+            g: *gg.device_ptr() as u64, u: *gu.device_ptr() as u64, out: *gact.device_ptr() as u64,
+            ldg: n as i64, ldu: n as i64, ldo: n as i64, rows: rows as i32, n: n as i32, limit: 10.0, pad: 0,
+        };
+        crate::dsv41::gpu::launch_args("d41f_swiglu", ((n as u32).div_ceil(256), rows as u32, 1), (256, 1, 1), 0, stream, &sw_args)?;
+        fp8::quantize(&l, &Act { ptr: DevPtr(*gact.device_ptr() as u64), rows, cols: n, ld: n, dtype: ActDtype::Bf16 },
+                      DevPtr(*q_ref.device_ptr() as u64), DevPtr(*s_ref.device_ptr() as u64))?;
+        fp8::swiglu_quant(&l, DevPtr(*gg.device_ptr() as u64), DevPtr(*gu.device_ptr() as u64), n, n, rows, n, 10.0,
+                          DevPtr(*q_fus.device_ptr() as u64), DevPtr(*s_fus.device_ptr() as u64))?;
+        dev.synchronize()?;
+        ensure!(dev.dtoh_sync_copy(&q_ref)? == dev.dtoh_sync_copy(&q_fus)?, "d41_fp8_swiglu_quant q differs from d41f_swiglu + act_quant");
+        ensure!(dev.dtoh_sync_copy(&s_ref)? == dev.dtoh_sync_copy(&s_fus)?, "d41_fp8_swiglu_quant sc differs from d41f_swiglu + act_quant");
+        out.push(format!("fused d41_fp8_swiglu_quant ({rows}x{n}): bitwise equal to d41f_swiglu + d41_fp8_act_quant_bf16"));
+    }
+    // (7) Fused d41_rmsnorm_fp8 bitwise equality vs d41_rmsnorm + d41_fp8_act_quant_bf16
+    {
+        let (rows, dim) = (17usize, 1280usize);
+        let xa: Vec<u16> = make_x(rows, dim, 2468).iter().map(|v| bf16_bits(*v)).collect();
+        let wa: Vec<f32> = make_x(1, dim, 1357);
+        let (gx, gw) = (dev.htod_sync_copy(&xa)?, dev.htod_sync_copy(&wa)?);
+        let (yr, yf) = (dev.alloc_zeros::<u16>(rows * dim)?, dev.alloc_zeros::<u16>(rows * dim)?);
+        let (qr, sr) = (dev.alloc_zeros::<u8>(rows * dim)?, dev.alloc_zeros::<u8>(rows * (dim / 32))?);
+        let (qf, sf) = (dev.alloc_zeros::<u8>(rows * dim)?, dev.alloc_zeros::<u8>(rows * (dim / 32))?);
+        let base = crate::dsv41::gpu::mixers::RmsNormArgs {
+            x: *gx.device_ptr() as u64, x_ld: dim as i64, w: *gw.device_ptr() as u64, y: *yr.device_ptr() as u64, y_ld: dim as i64,
+            w_fmt: 3, dim: dim as i32, rows: rows as i32, eps: 1e-20, inv_dim: 1.0 / dim as f32,
+        };
+        crate::dsv41::gpu::launch_args("d41_rmsnorm", (rows as u32, 1, 1), (256, 1, 1), 0, stream, &base)?;
+        fp8::quantize(&l, &Act { ptr: DevPtr(*yr.device_ptr() as u64), rows, cols: dim, ld: dim, dtype: ActDtype::Bf16 },
+                      DevPtr(*qr.device_ptr() as u64), DevPtr(*sr.device_ptr() as u64))?;
+        let mut fus = crate::dsv41::gpu::mixers::RmsNormFp8Args { p: base, yq: *qf.device_ptr() as u64, yq_ld: dim as i64, ys: *sf.device_ptr() as u64, ys_ld: (dim / 32) as i64 };
+        fus.p.y = *yf.device_ptr() as u64;
+        crate::dsv41::gpu::launch_args("d41_rmsnorm_fp8", (rows as u32, 1, 1), (256, 1, 1), 0, stream, &fus)?;
+        dev.synchronize()?;
+        ensure!(dev.dtoh_sync_copy(&yr)? == dev.dtoh_sync_copy(&yf)?, "d41_rmsnorm_fp8 bf16 y differs from d41_rmsnorm");
+        ensure!(dev.dtoh_sync_copy(&qr)? == dev.dtoh_sync_copy(&qf)?, "d41_rmsnorm_fp8 q differs from d41_rmsnorm + act_quant");
+        ensure!(dev.dtoh_sync_copy(&sr)? == dev.dtoh_sync_copy(&sf)?, "d41_rmsnorm_fp8 sc differs from d41_rmsnorm + act_quant");
+        out.push(format!("fused d41_rmsnorm_fp8 ({rows}x{dim}): bitwise equal to d41_rmsnorm + d41_fp8_act_quant_bf16"));
+    }
     out.push(format!("{checked} sampled outputs checked against the reference scheme"));
     out.push("DSV41_KN1_FP8_OK".into());
     Ok(out)

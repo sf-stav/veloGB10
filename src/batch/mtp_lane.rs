@@ -201,6 +201,7 @@ impl BatchScheduler {
             // contiguous: slot (snapshot + t) holds the post-state of verify column t.
             self.gpu.copy_gdn_slot(&self.state, snapshot + nacc, phys);
         }
+        self.record_decode_ring_ckpts(phys, main_pos, nacc, snapshot);
 
         // h_prev = hidden at the last accepted position (vout column nacc).
         self.gpu.copy_hidden_col(*self.mtp_h_prev[phys].device_ptr(), &vout, nacc);
@@ -539,6 +540,7 @@ impl BatchScheduler {
             // contiguous: slot (snapshot + t) holds the post-state of verify column t.
             self.gpu.copy_gdn_slot(&self.state, snapshot + nacc, phys);
         }
+        self.record_decode_ring_ckpts(phys, main_pos, nacc, snapshot);
 
         // ---- h_prev = hidden at the last accepted position (vout column nacc). ----
         self.gpu.copy_hidden_col(*self.mtp_h_prev[phys].device_ptr(), &vout, nacc);

@@ -18,15 +18,26 @@ use super::sink::SinkCfg;
 use crate::dsv41::chat::special::EOS_ID;
 use crate::tokenizer::QwenTokenizer;
 
-const MODEL_DIR: &str = "/models/DeepSeek-V4.1-Flash-1017";
+fn model_dirs() -> Vec<String> {
+    let mut dirs = Vec::new();
+    if let Ok(d) = std::env::var("GB10_TEST_MODEL_DIR") { dirs.push(d); }
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(format!("{home}/models/deepseek-ai/DeepSeek-V4.1-Flash-1017"));
+        dirs.push(format!("{home}/models/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram"));
+    }
+    dirs
+}
 
 fn tokenizer() -> Option<Arc<QwenTokenizer>> {
-    let p = format!("{MODEL_DIR}/tokenizer.json");
-    if !std::path::Path::new(&p).exists() {
-        eprintln!("[dsv41 serve tests] {p} not found: skipping (lab fixture)");
-        return None;
+    let dirs = model_dirs();
+    for dir in &dirs {
+        let p = format!("{dir}/tokenizer.json");
+        if std::path::Path::new(&p).exists() {
+            return Some(Arc::new(QwenTokenizer::from_file(&p).expect("tokenizer")));
+        }
     }
-    Some(Arc::new(QwenTokenizer::from_file(&p).expect("tokenizer")))
+    eprintln!("[dsv41 serve tests] tokenizer.json not found in {dirs:?}: skipping (set GB10_TEST_MODEL_DIR)");
+    None
 }
 
 /// What the stub says for a prompt: its decoded text in, the reply text out.
@@ -44,9 +55,10 @@ struct Knobs {
     delay_ms: u64,
     keepalive: u64,
     keepalive_data: bool,
+    loop_detect: Option<(usize, usize)>,
 }
 impl Default for Knobs {
-    fn default() -> Self { Knobs { lanes: 2, prefix: false, sink: None, sink_tok: None, second: None, delay_ms: 0, keepalive: 0, keepalive_data: false } }
+    fn default() -> Self { Knobs { lanes: 2, prefix: false, sink: None, sink_tok: None, second: None, delay_ms: 0, keepalive: 0, keepalive_data: false, loop_detect: Some((300, 3)) } }
 }
 
 async fn start(tok: &Arc<QwenTokenizer>, script: Script, k: Knobs) -> Srv {
@@ -80,7 +92,7 @@ async fn start(tok: &Arc<QwenTokenizer>, script: Script, k: Knobs) -> Srv {
     };
     let app = Arc::new(App {
         settings, tok: tok.clone(), engine: handle, max_model_len: 8192, created: 1,
-        http: HttpOpts { max_waiting: 256, backlog: 65_536, keepalive_secs: k.keepalive, keepalive_data: k.keepalive_data },
+        http: HttpOpts { max_waiting: 256, backlog: 65_536, keepalive_secs: k.keepalive, keepalive_data: k.keepalive_data, loop_detect: k.loop_detect },
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -874,4 +886,44 @@ async fn min_tokens_and_ignore_eos_work_on_chat_and_text_completions() {
     let (_, _, mbody) = http(srv.addr, "GET", "/metrics", None).await;
     assert!(mbody.contains("velogb10_dsv41_min_tokens_requests_total"), "{mbody}");
     assert!(mbody.contains("velogb10_dsv41_ignore_eos_requests_total"), "{mbody}");
+}
+
+#[tokio::test]
+async fn wp08_loop_detector_and_reasoning_tokens_details() {
+    let Some(tok) = tokenizer() else { return };
+    // 1. reasoning_tokens populated in usage.completion_tokens_details when reasoning is emitted
+    let srv_r = start(&tok, Box::new(|_| "plan carefully</think>42".into()), Knobs::default()).await;
+    let (st, _, body) = http(srv_r.addr, "POST", "/v1/chat/completions", Some(&json!({
+        "model": "dsv41-test", "messages": user("compute"), "thinking": true
+    }))).await;
+    assert_eq!(st, 200, "{body}");
+    let vr: Value = serde_json::from_str(&body).unwrap();
+    assert!(vr["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap() > 0, "{body}");
+
+    // 2. WP08 LoopDetector stops a repeating reply with finish_reason="stop", stop_reason="loop_detected"
+    let srv_l = start(
+        &tok,
+        Box::new(|_| "loop ".repeat(40)),
+        Knobs { loop_detect: Some((18, 3)), ..Knobs::default() },
+    ).await;
+    for stream in [false, true] {
+        let (st, _, body) = http(srv_l.addr, "POST", "/v1/chat/completions", Some(&json!({
+            "model": "dsv41-test", "messages": user("repeat"), "thinking": false, "stream": stream
+        }))).await;
+        assert_eq!(st, 200, "stream={stream} body={body}");
+        if !stream {
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["choices"][0]["finish_reason"], "stop");
+            assert_eq!(v["choices"][0]["stop_reason"], "loop_detected");
+        } else {
+            let frames: Vec<Value> = body.split("\n\n")
+                .filter_map(|f| f.strip_prefix("data: "))
+                .filter(|d| *d != "[DONE]")
+                .map(|d| serde_json::from_str(d).unwrap())
+                .collect();
+            let fin = frames.iter().find(|j| j["choices"].get(0).and_then(|c| c.get("finish_reason")).map_or(false, |v| !v.is_null())).unwrap();
+            assert_eq!(fin["choices"][0]["finish_reason"], "stop");
+            assert_eq!(fin["choices"][0]["stop_reason"], "loop_detected");
+        }
+    }
 }

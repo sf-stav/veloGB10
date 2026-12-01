@@ -40,6 +40,7 @@ fn main() {
         .warnings(false)
         .compile("net_shim");
     println!("cargo:rustc-link-lib=ibverbs");
+    println!("cargo:rustc-link-lib=mlx5");
 
     let nvcc = PathBuf::from(&cuda_home).join("bin/nvcc");
     let kernel_dir = PathBuf::from("kernels");
@@ -87,6 +88,10 @@ fn main() {
         // INKLING2 (PLAN/INKLING2_MINI_PORT.md): the Inkling-2 family module; sections are kernels/gpu_inkling2/*.cuh
         // (bands per leg, see the .cu). sm_121a for the FP4 / FP8 expert paths. Loaded by src/inkling2/gpu/ only.
         ("gpu_inkling2.cu", "gpu_inkling2.ptx", "sm_121a"),
+        // GEMMA4: Google Gemma 4 family module (kernels/gpu_gemma4/*.cuh, sm_121a PDL). Loaded by src/gemma4/gpu/ only.
+        ("gpu_gemma4.cu", "gpu_gemma4.ptx", "sm_121a"),
+        // LING32: inclusionAI/Ling-3.2-air (`bailing_moe_v3_vl`) module (ModelOpt MXFP8+NVFP4 + Stock FP8-b128 + KDA + Gated MLA).
+        ("gpu_ling32.cu", "gpu_ling32.ptx", "sm_121a"),
     ];
 
     for (src_name, _, _) in &kernels {
@@ -438,67 +443,204 @@ fn main() {
         return;
     }
 
-    for (src_name, dst_name, arch) in &kernels {
-        let src = kernel_dir.join(src_name);
-        let dst = out_dir.join(dst_name);
-        if !src.exists() {
-            panic!("{} is missing but the binary loads {}", src.display(), dst_name);
-        }
-        let out = Command::new(&nvcc)
-            .args([
-                &format!("--gpu-architecture={arch}"),
-                "--ptx",
-                "--default-stream=per-thread",
-                "-O3",
-                "-Inative",
-                &format!("-DKERNEL_BUILD_ID=0x{build_id}ULL"),
-                "-o",
-            ])
-            .arg(&dst)
-            .arg(&src)
-            .output()
-            .unwrap_or_else(|e| panic!("failed to run {}: {e}", nvcc.display()));
+    // Parallel per-module cached PTX builder:
+    // - Computes a per-target input hash `(src, sections, tp_doorbell.h, arch, extra_flags, nvcc_ver)`
+    //   stored in `src/ptx/<dst>.meta.ptx` (ignored by `.gitignore` `*.ptx`, shared across profiles!).
+    // - Fast Path A (Rust-only edit): `mod_hash` & `build_id` match and `dst` exists -> 0 nvcc calls (~0.01s)!
+    // - Fast Path B (other `.cu` edited, THIS `.cu` unchanged): `mod_hash` matches and `dst` exists ->
+    //   re-stamps the single `mov.b64 %rd, <i64>;` literal inside `.entry *kernel_build_id(` in ~2 ms
+    //   (byte-identical to nvcc; falls back to full nvcc if not uniquely matched).
+    // - Compile Path C (`.cu`/`.cuh` changed or cold): runs nvcc in parallel across Grace cores (largest first!).
+    let nvcc_ver = Command::new(&nvcc)
+        .arg("--version")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let doorbell_bytes = std::fs::read("native/tp_doorbell.h").unwrap_or_default();
+    let build_id_u64 = u64::from_str_radix(&build_id, 16).expect("build_id hex");
 
-        if !out.status.success() {
-            panic!(
-                "nvcc failed on {} -- the build must NOT proceed on the stale {}:\n{}",
-                src.display(),
-                dst.display(),
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
+    struct PtxJob {
+        src_name: &'static str,
+        dst_name: &'static str,
+        arch: &'static str,
+        extra: &'static [&'static str],
+        mod_hash: String,
+        uses_build_id: bool,
+        weight: u64,
     }
+    let mut jobs: Vec<PtxJob> = Vec::with_capacity(kernels.len() + 1);
+    let mut push_job = |src_name: &'static str, dst_name: &'static str, arch: &'static str, extra: &'static [&'static str]| {
+        let src_path = kernel_dir.join(src_name);
+        if !src_path.exists() {
+            panic!("{} is missing but the binary loads {}", src_path.display(), dst_name);
+        }
+        let mut mh: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |b: &[u8]| {
+            for &x in b {
+                mh ^= x as u64;
+                mh = mh.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(arch.as_bytes());
+        for f in extra { mix(f.as_bytes()); }
+        mix(nvcc_ver.as_bytes());
+        mix(&doorbell_bytes);
+        let main_bytes = std::fs::read(&src_path).unwrap_or_else(|e| panic!("read {}: {e}", src_path.display()));
+        let mut uses_build_id = main_bytes.windows(15).any(|w| w == b"KERNEL_BUILD_ID");
+        let mut weight = main_bytes.len() as u64;
+        mix(&main_bytes);
+        for sec in kernel_sections(src_name) {
+            let sb = std::fs::read(&sec).unwrap_or_else(|e| panic!("read {sec}: {e}"));
+            if !uses_build_id && sb.windows(15).any(|w| w == b"KERNEL_BUILD_ID") {
+                uses_build_id = true;
+            }
+            weight += sb.len() as u64;
+            mix(sec.as_bytes());
+            mix(&sb);
+        }
+        jobs.push(PtxJob {
+            src_name,
+            dst_name,
+            arch,
+            extra,
+            mod_hash: format!("{mh:016x}"),
+            uses_build_id,
+            weight,
+        });
+    };
+    for &(src_name, dst_name, arch) in &kernels {
+        push_job(src_name, dst_name, arch, &[]);
+    }
+    // TurboQuant b=3 K variant (GB10_KV_TQ=3): `gpu_batch.cu -DTQ_B3`
+    push_job("gpu_batch.cu", "gpu_batch_b3.ptx", "sm_121", &["-DTQ_B3"]);
 
-    // TurboQuant b=3 K variant (GB10_KV_TQ=3): the same gpu_batch.cu compiled with -DTQ_B3 (K
-    // codes at 3 bits -> 68-B rows). Loaded INSTEAD of gpu_batch.ptx only when GB10_KV_TQ=3;
-    // gpu_batch.ptx stays the golden-anchored b=2 build. Same KERNEL_BUILD_ID (same source
-    // bytes), so the assert_kernel_build_id handshake covers both files.
-    {
-        let src = kernel_dir.join("gpu_batch.cu");
-        let dst = out_dir.join("gpu_batch_b3.ptx");
-        let out = Command::new(&nvcc)
-            .args([
-                "--gpu-architecture=sm_121",
-                "--ptx",
-                "--default-stream=per-thread",
-                "-O3",
-                "-Inative",
-                "-DTQ_B3",
-                &format!("-DKERNEL_BUILD_ID=0x{build_id}ULL"),
-                "-o",
-            ])
-            .arg(&dst)
-            .arg(&src)
-            .output()
-            .unwrap_or_else(|e| panic!("failed to run {nvcc:?} for gpu_batch_b3.ptx: {e}"));
-        if !out.status.success() {
-            panic!(
-                "nvcc failed on gpu_batch.cu (-DTQ_B3) -- the b=3 build must NOT proceed on the stale {}:\n{}",
-                dst.display(),
-                String::from_utf8_lossy(&out.stderr)
-            );
+    // Largest source trees first so heavy modules (`exl3_bench.cu`, `gpu_dsv41.cu`, `gpu_inkling2.cu`) start immediately.
+    jobs.sort_by(|a, b| b.weight.cmp(&a.weight));
+
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let max_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .min(12)
+        .min(jobs.len().max(1));
+
+    let errors: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|sc| {
+        for _ in 0..max_workers {
+            sc.spawn(|| loop {
+                let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= jobs.len() { break; }
+                let job = &jobs[i];
+                let src = kernel_dir.join(job.src_name);
+                let dst = out_dir.join(job.dst_name);
+                let meta = out_dir.join(format!("{}.meta.ptx", job.dst_name));
+
+                if dst.exists() {
+                    if let Ok(mtxt) = std::fs::read_to_string(&meta) {
+                        let mut parts = mtxt.split_whitespace();
+                        if let (Some(prev_mod), Some(prev_bid)) = (parts.next(), parts.next()) {
+                            if prev_mod == job.mod_hash {
+                                if prev_bid == build_id || !job.uses_build_id {
+                                    // Fast Path A: exact hit — touch nothing!
+                                    continue;
+                                }
+                                if let Ok(old_u64) = u64::from_str_radix(prev_bid, 16) {
+                                    if let Ok(ptx_txt) = std::fs::read_to_string(&dst) {
+                                        if let Some(patched) = restamp_ptx_build_id(&ptx_txt, old_u64, build_id_u64) {
+                                            if std::fs::write(&dst, patched).is_ok() {
+                                                let _ = std::fs::write(&meta, format!("{} {}\n", job.mod_hash, build_id));
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Compile Path C: run nvcc into a temp file then rename atomically so interrupted builds never leave truncated PTX.
+                let tmp = out_dir.join(format!("{}.tmp.{}.ptx", job.dst_name, std::process::id()));
+                let mut cmd = Command::new(&nvcc);
+                cmd.args([
+                    &format!("--gpu-architecture={}", job.arch),
+                    "--ptx",
+                    "--default-stream=per-thread",
+                    "-O3",
+                    "-Inative",
+                ]);
+                for f in job.extra { cmd.arg(f); }
+                cmd.arg(format!("-DKERNEL_BUILD_ID=0x{build_id}ULL"))
+                    .arg("-o")
+                    .arg(&tmp)
+                    .arg(&src);
+                match cmd.output() {
+                    Ok(out) if out.status.success() => {
+                        if let Err(e) = std::fs::rename(&tmp, &dst) {
+                            let _ = std::fs::remove_file(&tmp);
+                            errors.lock().unwrap().push(format!("rename {} -> {}: {e}", tmp.display(), dst.display()));
+                        } else {
+                            let _ = std::fs::write(&meta, format!("{} {}\n", job.mod_hash, build_id));
+                        }
+                    }
+                    Ok(out) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        errors.lock().unwrap().push(format!(
+                            "nvcc failed on {} ({:?}) -- the build must NOT proceed on stale {}:\n{}",
+                            src.display(),
+                            job.extra,
+                            dst.display(),
+                            String::from_utf8_lossy(&out.stderr)
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        errors.lock().unwrap().push(format!("failed to run {} for {}: {e}", nvcc.display(), job.dst_name));
+                    }
+                }
+            });
         }
+    });
+    let errs = errors.into_inner().unwrap();
+    if !errs.is_empty() {
+        panic!("{}", errs.join("\n\n"));
     }
+}
+
+/// Safely re-stamp the single 64-bit `KERNEL_BUILD_ID` immediate inside `.entry *kernel_build_id(...) { ... }`
+/// when a module's `.cu`/`.cuh` sources are byte-for-byte unchanged and only another module changed the global stamp.
+/// Returns `None` unless the old literal matches uniquely inside the entry body (triggering a full `nvcc` fallback).
+fn restamp_ptx_build_id(ptx: &str, old_id: u64, new_id: u64) -> Option<String> {
+    let mut search_from = 0usize;
+    let mut entry_at = None;
+    while let Some(pos) = ptx[search_from..].find("kernel_build_id(") {
+        let abs = search_from + pos;
+        let line_start = ptx[..abs].rfind('\n').map_or(0, |n| n + 1);
+        if ptx[line_start..abs].contains(".entry ") {
+            if entry_at.is_some() {
+                return None; // ambiguous: >1 kernel_build_id entry -> fall back to nvcc
+            }
+            entry_at = Some(abs);
+        }
+        search_from = abs + "kernel_build_id(".len();
+    }
+    let at = entry_at?;
+    let body_start = at + ptx[at..].find('{')?;
+    let body_end = body_start + ptx[body_start..].find('}')?;
+    let body = &ptx[body_start..body_end];
+    let old_lit = format!("{};", old_id as i64);
+    let new_lit = format!("{};", new_id as i64);
+    if body.matches(&old_lit).count() != 1 {
+        return None;
+    }
+    let rel = body.find(&old_lit)?;
+    let abs = body_start + rel;
+    let mut out = String::with_capacity(ptx.len() + 4);
+    out.push_str(&ptx[..abs]);
+    out.push_str(&new_lit);
+    out.push_str(&ptx[abs + old_lit.len()..]);
+    Some(out)
 }
 
 /// SPLIT1 Wave 3: the section files of an include-split kernel, `kernels/<stem>/*.cuh` for `<stem>.cu`, as

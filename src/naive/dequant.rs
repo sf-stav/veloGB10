@@ -170,7 +170,7 @@ mod tests {
     /// Real pack: layer 0's padded V rows and padded indexer columns dequantize to ~0.
     #[test]
     fn real_pack_padding_dequantizes_to_zero() {
-        let dir = "/mnt/models/NaiveAI/Naive-N0.5-Flash-exl3-3.5bpw-vllm";
+        let dir = "/path/to/models/NaiveAI/Naive-N0.5-Flash-exl3-3.5bpw-vllm";
         if !std::path::Path::new(dir).join("model.safetensors.index.json").is_file() { eprintln!("skip: pack not present"); return; }
         let p = NaivePack::open(dir).unwrap();
         let q = p.quad("model.layers.0.self_attn.indexer.weights_proj").unwrap();

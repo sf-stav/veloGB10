@@ -417,6 +417,13 @@ struct ChatCompletionRequest {
     /// non-object value, or a non-bool `enable_thinking`, is a loud 400 — never accepted-and-ignored.
     #[serde(default)]
     chat_template_kwargs: Option<serde_json::Value>,
+    /// OpenAI/DeepSeek top-level thinking toggle (`bool`, `"on"|"off"|"enabled"|"disabled"`,
+    /// or `{"type": "enabled" | "disabled"}`) mapped onto `chat_template_kwargs.enable_thinking`.
+    #[serde(default)]
+    thinking: Option<serde_json::Value>,
+    /// Top-level `enable_thinking` alias (mapped onto `chat_template_kwargs.enable_thinking` when absent).
+    #[serde(default)]
+    enable_thinking: Option<bool>,
     /// OpenAI's current name for the output cap (`max_tokens` is the deprecated alias). When both
     /// are sent it WINS, as in vLLM (`max_completion_tokens or max_tokens`). It used to be dropped
     /// by serde, so a client sending max_completion_tokens=65536 next to a default max_tokens was
@@ -684,6 +691,9 @@ struct CompletionRequest {
     frequency_penalty: Option<f32>,
     #[serde(default)]
     min_p: Option<f32>,
+    /// OpenAI `/v1/completions` `echo`: prepend the prompt text to the returned completion text.
+    #[serde(default)]
+    echo: bool,
 }
 
 pub fn create_router(state: AppState) -> Router {

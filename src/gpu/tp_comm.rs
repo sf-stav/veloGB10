@@ -62,6 +62,37 @@ impl GpuModel {
 
     pub(super) fn tp_all_reduce_bf16(&self, buf: &mut B, n: usize) {
         let buf_ptr = *buf.device_ptr();
+        if let Some(fab) = &self.tp_fabric {
+            // Phase 1b: native BF16-direct stage/collect (no bf16<->f32 kernels or tp_f32_scratch DRAM bounce).
+            let chunk = (fab.graph_safe_floats_b16() & !7).max(8);
+            let mut off = 0usize;
+            while off < n {
+                let c = (n - off).min(chunk);
+                let bp = buf_ptr + (off * 2) as u64;
+                if c % 8 == 0 && fab.all_reduce_bf16_io_raw(self.stream.stream, &self.stream, bp, c)
+                    .expect("velo-fabric native bf16_io all-reduce")
+                {
+                    off += c;
+                    continue;
+                }
+                let sp = self.tp_f32_scratch_ptr();
+                let c_fb = c.min(self.tp_f32_scratch.len());
+                unsafe {
+                    self.k.bf16tof32.clone().unwrap().launch_on_stream(&self.stream,
+                        cudarc::driver::LaunchConfig { grid_dim: grid(c_fb), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                        (sp, bp, c_fb as i32)).unwrap();
+                }
+                fab.all_reduce_raw_b16(self.stream.stream, &self.stream, sp, c_fb, None)
+                    .expect("velo-fabric bf16 all-reduce");
+                unsafe {
+                    self.k.f32tobf16.clone().unwrap().launch_on_stream(&self.stream,
+                        cudarc::driver::LaunchConfig { grid_dim: grid(c_fb), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                        (bp, sp, c_fb as i32)).unwrap();
+                }
+                off += c_fb;
+            }
+            return;
+        }
         // One block on purpose: the flag spin must have a single spinner, and the copy/add is
         // bandwidth-trivial — keeping the wait kernel low-occupancy reserves ~no SM capacity (R3d).
         // CHUNKED: prefill reduces hidden * prompt_len, which is unbounded and can exceed a ring slot by
@@ -151,6 +182,18 @@ impl GpuModel {
     /// None is returned — `buf` holds the full-rank result and the caller keeps the unfused norm
     /// launch (chunk boundaries are not even row-aligned, so per-row fusion cannot span barriers).
     pub(super) fn tp_all_reduce_bf16_k1(&self, buf: &mut B, n: usize) -> Option<FusedLocal> {
+        if let Some(fab) = &self.tp_fabric {
+            if fab.can_fuse_resnorm(n, false) {
+                let bp = *buf.device_ptr();
+                if fab.stage_only_raw(self.stream.stream, bp, n, false)
+                    .expect("velo-fabric bf16 fused K1 stage")
+                {
+                    return Some(FusedLocal::Bf16Buf);
+                }
+            }
+            self.tp_all_reduce_bf16(buf, n);
+            return None;
+        }
         if self.tp_world > 2 {
             // R10: the fused epilogue kernel performs the LAST round's exchange (it reads the peer
             // slot for its epoch), so this runs the other rounds-1 as full prelim exchanges into the
@@ -188,6 +231,18 @@ impl GpuModel {
     /// `out` is the bf16 sink K2 would have written (unused by the fused kernel, kept alive by the
     /// caller); the local partial is the FP32 `partial`.
     pub(super) fn tp_all_reduce_fp32_k1(&self, out: &mut B, partial: &S, n: usize) -> Option<FusedLocal> {
+        if let Some(fab) = &self.tp_fabric {
+            if fab.can_fuse_resnorm(n, true) {
+                let pp = *partial.device_ptr();
+                if fab.stage_only_raw(self.stream.stream, pp, n, true)
+                    .expect("velo-fabric fp32 fused K1 stage")
+                {
+                    return Some(FusedLocal::F32Buf);
+                }
+            }
+            self.tp_all_reduce_fp32(out, partial, n);
+            return None;
+        }
         if self.tp_world > 2 {
             // R10: see tp_all_reduce_bf16_k1 — prelim rounds accumulate the fp32 partial into the
             // persistent scratch, the final K1 ships it, tp_reduce_resnorm_b finishes in mode 1.
@@ -252,6 +307,26 @@ impl GpuModel {
     /// which is why the slots were sized for FP32 from day one.
     pub(super) fn tp_all_reduce_fp32(&self, out: &mut B, partial: &S, n: usize) {
         let (o, p) = (*out.device_ptr(), *partial.device_ptr());
+        if let Some(fab) = &self.tp_fabric {
+            let sp = self.tp_f32_scratch_ptr();
+            let chunk = self.tp_f32_scratch.len().min(self.tp_chunk_elems(4)).min(fab.graph_safe_floats()).max(4) & !3;
+            let mut off = 0usize;
+            while off < n {
+                let c = (n - off).min(chunk);
+                let (oc, pc) = (o + (off * 2) as u64, p + (off * 4) as u64);
+                let r = unsafe { cudarc::driver::sys::cuMemcpyDtoDAsync_v2(sp, pc, c * 4, self.stream.stream) };
+                assert_eq!(r, cudarc::driver::sys::CUresult::CUDA_SUCCESS, "velo-fabric fp32 copy: {r:?}");
+                fab.all_reduce_raw(self.stream.stream, &self.stream, sp, c, None)
+                    .expect("velo-fabric fp32 all-reduce");
+                unsafe {
+                    self.k.f32tobf16.clone().unwrap().launch_on_stream(&self.stream,
+                        cudarc::driver::LaunchConfig { grid_dim: grid(c), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                        (oc, sp, c as i32)).unwrap();
+                }
+                off += c;
+            }
+            return;
+        }
         let k2 = if self.tp_gpu_recv_on() { "tp_wait_add_g" } else { "tp_wait_add" };
         // R10 (world>2): a logical all-reduce needs `rounds` exchanges (see tp_all_reduce_bf16).
         // Round 0 ships the fp32 partial, mode-2 K2 accumulates into the persistent fp32 scratch;
@@ -302,6 +377,17 @@ impl GpuModel {
     /// Raw-pointer variant (same mode-2 no-rounding f32 gather), for callers holding a persistent
     /// scratch behind &self rather than a CudaSlice they can borrow.
     fn tp_all_reduce_f32_ptr(&self, p: u64, n: usize) {
+        if let Some(fab) = &self.tp_fabric {
+            let chunk = fab.graph_safe_floats();
+            let mut off = 0usize;
+            while off < n {
+                let c = (n - off).min(chunk);
+                fab.all_reduce_raw(self.stream.stream, &self.stream, p + (off * 4) as u64, c, None)
+                    .expect("velo-fabric f32 all-reduce");
+                off += c;
+            }
+            return;
+        }
         let chunk = self.tp_chunk_elems(4).max(1);
         let k2 = if self.tp_gpu_recv_on() { "tp_wait_add_g" } else { "tp_wait_add" };
         let rounds = if self.tp_world > 2 { self.tp_world.trailing_zeros() as usize } else { 1 };
@@ -496,6 +582,19 @@ impl GpuModel {
     /// 1 = Q (FFN site, sum_sq from the ROUNDED residual — bit-exact to add_residual_b + rmsnorm_b).
     fn launch_tp_reduce_resnorm(&self, pool: &mut Pool, normed_ptr: u64, res_ptr: u64, fr: FusedReduce,
                                 w: &S, h: usize, batch: usize, flavor: i32) {
+        if let Some(fab) = &self.tp_fabric {
+            let local = match &fr.partial {
+                Some(p) => d(p),
+                None => d(&fr.sink),
+            };
+            fab.collect_resnorm_raw(
+                self.stream.stream, normed_ptr, res_ptr, local, d(w),
+                h, batch, self.cfg.rms_eps, fr.mode != 0, flavor,
+            ).expect("velo-fabric collect_resnorm");
+            pool.release_bf16(fr.sink, h * batch);
+            if let Some(p) = fr.partial { pool.release(p, h * batch); }
+            return;
+        }
         // The kernel DERIVES the wire length from (n, fp32_mode) — the K1 at these sites shipped
         // exactly n*elem_bytes, so no nbytes arg is needed (tp_wait_add_g's SPMD derivation).
         // R10 world>2 mode 1: the fp32 local is the PERSISTENT fp32 scratch (the prelim rounds'

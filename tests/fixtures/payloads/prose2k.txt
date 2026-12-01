@@ -1,0 +1,65 @@
+# S-A3-O — IN-ROUND RESIDUAL: GDN rank-1 ring commit (3.0 → 1.05 ms), paired chains, expert-queue premise falsified; decomposition says the war is ROUND TIME
+
+**Track:** A3 · **Session:** S-A3-o · **Date:** 2026-09-24 · **Scope:** EXL3 only.
+**Final deploy:** `84f75ac` → binary `f917d30eb3bfcd8d` (engine code = `357a804`, binary
+`0ec0dd8a25b88d7d`, on which every gate + the ids16 ladder ran; `84f75ac` adds only a bench-
+harness scratch-sizing fix). Published with `build_stable.sh` (see §8 on `--smoke`), staged
+byte-identical `.11`/`.13`/`.14` `stable_build` + `tp4_gate`; deployed-dir LOSSLESS boot on `.14`.
+Model `~/models/Qwen3.8-Flash-Next-exl3-3.05bpw`; `.13` measures / `.14` gates; both idle-checked
+(0 compute apps) before every banked number.
+
+## 0. Outcome
+
+| | S-A3-n close | **S-A3-o** | brief target |
+|---|---:|---:|---:|
+| **d5 MTP** (ids16, 500 tok, `bench-mtp` wall) | 55.0 tok/s (round 64.1 ms) | **57.8 tok/s (61.2 ms)** | |
+| d5 **steady-state** (emitted/round ÷ median round) | 3.78 / 64.1 = 59.0 | **3.78 / 61.2 = 61.8** | rival 3.96 / 47.9 = 82.7 |
+| d2 MTP | 52.0 (47.9 ms) | **54.4 (45.6 ms)** | |
+| plain | 26.5 | **27.1** | |
+| m=6 verify window (captured) | 56.4 ms | **53.3 ms** | |
+| routed experts in-round (m=6) | 16.5 ms | **16.06 ms** | ≤13 (stretch 12) — **NOT met; ≤12 is below the byte floor (§2)** |
+| `xq_gdn_commit` | 3.01 ms | **1.05 ms** (ring) | ~1 ms ✓ |
+| chains (m=6, GEMM rows) | 10.7 ms + aux | −0.5 ms (pairs); big rows **near class** (§3) | −2 ms or "near floor" → **near floor** |
+
+**vs rival 82.7 steady-state: 61.8 = 0.75×** (the `bench-mtp` wall figure 57.8 = 0.70× includes a
+16-token sequential prefill + the first eager round + graph capture; §4 correction). Every landed
+change is **bitwise**: acceptance/prefix on every rung equals the records (d5 55.6%/2.780, d2
+83.2%/1.665, bench-mtp d2 75.0%/1.500 ×5), and each factor has its own bit check (§1).
+
+## 1. Factor table — one factor per capture (d5 ids16 nsys, 53 verify rounds; `rounds4.py` + `chains_inround.py`)
+
+| # | factor | numerics check | in-round row | window | d5 wall | verdict |
+|---|---|---|---|---:|---:|---|
+| — | baseline (S-A3-n `san_fin`) | — | experts 16.51 | 56.43 | 55.0/55.6 | — |
+| D | `GB10_EXL3_ESEL_HIST` live-expert histogram | diag only | **m=6 mean 35.5** (12–60, 6336 calls) — not 23–28 | — | 55.6 | **LANDED** `7fbc2d0` |
+| O1 | A-once body prefetches its first 8 windows at CTA start | L2 hint, bitwise | experts 16.51→16.31; plain gate+up 83.8→75.9 µs | 56.09 | 55.7 | **LANDED** `7fbc2d0` |
+| O2a | window loads register-pipelined 2 steps ahead | bitwise | experts 16.31→**16.60** | 55.97 | 55.6 | **REVERTED** — per-warp demand latency is not the limit |
+| O3 | A-once 3-bit body as its own entry `xq_gemm_grouped_a1b3`, `__launch_bounds__(256,3)`: 80 regs (shared entry = **96 regs → 2 CTAs/SM**, not "66") | binv grouped section + a1b3 **bitwise** m 1..16 | down 112.4→108.3 µs/call; **gate+up 227→229 µs (unchanged)** | 56.13 | 55.6 | **LANDED** `7fbc2d0` |
+| G1 | GDN commit from the verify's **rank-1 ring** (§5) | `GB10_EXL3_GDN_RING_CHECK`: 1800 layer-commits, **0 bits differ** | commit 3.01→1.39 | 54.63 | 56.8 | **LANDED** `f09868d` |
+| G2 | ring commit coalesced (lane = column, rows in regs) | same check, 0 bits differ | commit 1.39→**1.05** (29 µs/layer ≈ 217 GB/s on 6.3 MB) | 53.24 | 57.5 | **LANDED** `f09868d` |
+| C1 | same-input chain **pairs** (shared gate\|up, attn k\|v) in one launch per stage | `GB10_EXL3_CHAIN_PAIR_CHECK`: 17,500 pairs, **0 mismatches** | kernel-busy 52.71→52.19 | 53.30 | 57.9 | **LANDED** `357a804` |
+
+A/B escapes (all diagnostics, default = new path): `GB10_EXL3_A1B3=0`, `GB10_EXL3_GDN_RING=0`,
+`GB10_EXL3_CHAIN_PAIR=0`.
+
+## 2. Item 1 — persistent expert queue: **falsified with numbers (not built)**
+
+The S-A3-n premise was "~2 waves where 1.5 is ideal (23–28 live experts, 24 warps/SM)". Three of
+its inputs were wrong, and the mechanism it targets does not move the row:
+
+1. **Live experts at m=6 = 35.5 mean** (histogram, 6336 MoE calls), not 23–28. The in-round rows
+   were therefore already at **190 GB/s (80% RL)**, not ~134: gate+up 43.6 MB / 229 µs, down
+   21.8 MB / 115 µs.
+2. **The shared grouped entry uses 96 registers → 2 CTAs/SM (16 warps), not 3.** O3 gave the
+   served body its own 80-reg entry at 3 CTAs/SM, moving gate+up from 3.7 → 2.47 waves:
+   **gate+up time did not change (227 → 229 µs)**. Wave quantization is not the loss.
+3. **Per-warp latency is not the loss either** — O2a (2 loads in flight per warp) was slower.
+4. **Standalone at the exact in-round shape** (`--bench-exl3-gemm --exl3-grouped-e 71`, 355 CTAs,
+   43.6 MB cold): 206 µs = **212 GB/s**; down ×36 (22.1 MB): **228 GB/s**. In-round: 193 / 202.
+   The residual in-round penalty is ~7–10% and is **not expert-specific** — lm_head shows the same
+   (~200 standalone vs 186 in-round). A same-granularity persistent queue cannot beat the hardware
+   block scheduler on a row that is insensitive to wave count; the only remaining lever it offers
+   is ramp, which O1 already took.
+
+**Target arithmetic:** 48 layers × 35.5 experts × 1.84 MB = 3.14 GB/round → **13.2 ms at 238 GB/s,
+13.8 ms at the body's 228 G

@@ -12,8 +12,7 @@ impl GpuModel {
         // im/factor, and the row-parallel partials are summed by the all-reduce. world==1 = full,
         // unsharded. `sharded` is the CALLER's authoritative per-tensor signal (the MTP head passes
         // false — its weights are replicated), so the divisor is per-call, never a global read.
-        let div = if sharded { self.ffn_shard_factor() } else { 1 };
-        let im = self.cfg.intermediate_size / div;
+        let im = if sharded { self.eff_inter() } else { self.cfg.intermediate_size };
         // Phase-8 F9 FIX: the W8A8 prefill lane pads tokens to a 64 multiple (tp64) and its GEMM
         // WRITES pad rows — gate/up must be sized to tp64*im or the kernel writes past the pool
         // bucket (batch=468: tp64=512, 512*8704 > next_pow2(468*8704) by 512KB — silent
@@ -139,8 +138,8 @@ impl GpuModel {
                 qkv = Some(qkvb); z = Some(zb); b = Some(bb); a = Some(ab);
             }
         }
-        // qkv/z/b/a row geometry: packed (conv_dim / nh*vd / nh) or fused views (mtot + segment offs).
-        let (qkv_stride, ba_stride): (usize, usize) = if fused_qkv.is_some() { (mtot, mtot) } else { (conv_dim, nh) };
+        // qkv/z/b/a row geometry: packed (conv_dim / nh*vd / nh_src) or fused views (mtot + segment offs).
+        let (qkv_stride, ba_stride): (usize, usize) = if fused_qkv.is_some() { (mtot, mtot) } else { (conv_dim, nh_src) };
         let (qkv_ptr, z_ptr): (u64, u64) = match &fused_qkv {
             Some(f) => (d(f), d(f)),
             None => (d(qkv.as_ref().expect("qkv")), d(z.as_ref().expect("z"))),
@@ -150,10 +149,9 @@ impl GpuModel {
         let (b_ptr, a_ptr): (u64, u64) = match &fused_qkv {
             Some(f) => (d(f) + ((conv_dim + value_dim + h0) as u64) * 2,
                         d(f) + ((conv_dim + value_dim + nh_src + h0) as u64) * 2),
-            // Split path: b/a are replicated-full — offset to THIS rank's head band (one row
-            // per head, bf16). world==1 → rank 0 → offset 0, byte-identical to before.
-            None => (d(b.as_ref().expect("b")) + (self.tp_rank as usize * nh * 2) as u64,
-                     d(a.as_ref().expect("a")) + (self.tp_rank as usize * nh * 2) as u64),
+            // Split path: b/a are replicated-full — offset by h0 (0 when GDN is replicated, e.g. TP3/TP6).
+            None => (d(b.as_ref().expect("b")) + (h0 * 2) as u64,
+                     d(a.as_ref().expect("a")) + (h0 * 2) as u64),
         };
         blaunch!(self, "conv1d_b", grid(batch*conv_dim), (256,1,1), 0, (qkv_ptr, conv_ptr, d(&la.conv1d), conv_dim as i32, ck as i32, batch as i32, slot_ids_ptr, qkv_stride as i32));
         // NEGATIVE CONTROL (--tp-head-proof-fault=1): deliberately launch the state kernel at the
@@ -182,8 +180,8 @@ impl GpuModel {
                            {nk_launch} (global {gnk}), conv_dim {conv_dim}, value_dim {value_dim}");
             });
             if !fault {
-                assert_eq!(nh_launch, gnh / self.gdn_shard_factor(), "delta_step_b launched {nh_launch} value heads, expected local {}", gnh / self.gdn_shard_factor());
-                assert_eq!(nk_launch, gnk / self.gdn_shard_factor(), "delta_step_b launched {nk_launch} key heads, expected local {}", gnk / self.gdn_shard_factor());
+                assert_eq!(nh_launch, self.eff_lin_v_heads(), "delta_step_b launched {nh_launch} value heads, expected local {}", self.eff_lin_v_heads());
+                assert_eq!(nk_launch, self.eff_lin_k_heads(), "delta_step_b launched {nk_launch} key heads, expected local {}", self.eff_lin_k_heads());
             }
             assert_eq!(conv_dim, self.eff_conv_dim(), "conv1d_b grid not local");
             assert_eq!(value_dim, self.eff_value_dim(), "rmsnorm_gated_b extent not local");
@@ -330,7 +328,7 @@ impl GpuModel {
             // (K1-only + tp_reduce_resnorm_b) when they are single-barrier; the FFN site needs the
             // fused-residual config too (§4 — its unfused add_residual_b + rmsnorm_b chain has a
             // different rounding placement, so a fused run with the unfused config is not bit-equal).
-            let reduce_fuse = Self::tp_reduce_fuse_on();
+            let reduce_fuse = self.tp_reduce_fuse_on();
             let mixer = match layer.layer_type {
                 LayerType::LinearAttention => {
                     let conv_ptr = *state.conv_state[li].as_ref().unwrap().device_ptr();
@@ -486,23 +484,68 @@ impl GpuModel {
         // stale value where a zero is required would corrupt the sum. One extra all-reduce per
         // main-head forward; its barrier count is a pure function of (v, batch, payload), identical
         // on both ranks by construction (SPMD). Non-TP / tied / unsharded paths are untouched.
-        if self.tp_world > 1 && self.lm_head_sharded {
+        if self.tp_world > 1 && self.lm_head_sharded && self.vocab_shard_factor() > 1 {
             if let Some(w) = &self.lm_head {
-                let hv = v / self.shard_factor();
+                let rank = self.tp_rank.max(0) as usize;
+                let world = self.tp_world as usize;
+                let (v_off, hv) = self.vocab_span_for_rank(rank);
                 let mut half = pool.get_bf16(hv * batch);
                 self.gemm_act(w, hidden, &mut half, h, hv, batch);
+                // Velo-Fabric 1-RTT BF16 All-Gather (supports equal & uneven TP=3/TP=6 vocab splits,
+                // 100% CUDA-graph capturable, replaces 21x FP32 all-reduce chunks on DF2 N=16!).
+                if let Some(fab) = &self.tp_fabric {
+                    let spans: Vec<(usize, usize)> = (0..world).map(|r_idx| self.vocab_span_for_rank(r_idx)).collect();
+                    let byte_spans: Vec<(usize, usize)> = spans.iter()
+                        .map(|&(off_r, len_r)| (off_r * batch * 2, len_r * batch * 2))
+                        .collect();
+                    let stage = pool.get_bf16(v * batch);
+                    let stage_ptr = *stage.device_ptr() as u64;
+                    let (my_off, my_bytes) = byte_spans[rank];
+                    let r = unsafe {
+                        cudarc::driver::sys::cuMemcpyDtoDAsync_v2(
+                            stage_ptr + my_off as u64,
+                            *half.device_ptr() as u64,
+                            my_bytes,
+                            self.stream.stream,
+                        )
+                    };
+                    assert_eq!(r, cudarc::driver::sys::CUresult::CUDA_SUCCESS, "lm_head ag stage copy: {r:?}");
+                    pool.release_bf16(half, hv * batch);
+                    fab.all_gather_bytes_raw(self.stream.stream, &self.stream, stage_ptr, &byte_spans)
+                        .expect("velo-fabric lm_head bf16 all-gather");
+                    if batch == 1 {
+                        return stage;
+                    }
+                    let logits = pool.get_bf16(v * batch);
+                    let full = *logits.device_ptr() as u64;
+                    for r_idx in 0..world {
+                        let (off_r, len_r) = spans[r_idx];
+                        let cp = cudarc::driver::sys::CUDA_MEMCPY2D {
+                            srcXInBytes: 0, srcY: 0,
+                            srcMemoryType: cudarc::driver::sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+                            srcHost: std::ptr::null(), srcDevice: stage_ptr + byte_spans[r_idx].0 as u64,
+                            srcArray: std::ptr::null_mut(), srcPitch: len_r * 2,
+                            dstXInBytes: off_r * 2, dstY: 0,
+                            dstMemoryType: cudarc::driver::sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+                            dstHost: std::ptr::null_mut(), dstDevice: full,
+                            dstArray: std::ptr::null_mut(), dstPitch: v * 2,
+                            WidthInBytes: len_r * 2, Height: batch,
+                        };
+                        let res = unsafe { cudarc::driver::sys::cuMemcpy2DAsync_v2(&cp, self.stream.stream) };
+                        assert_eq!(res, cudarc::driver::sys::CUresult::CUDA_SUCCESS, "lm_head ag 2D unpack rank {r_idx}: {res:?}");
+                    }
+                    pool.release_bf16(stage, v * batch);
+                    return logits;
+                }
                 let mut logits = pool.get_bf16(v * batch);
                 let full = *logits.device_ptr() as u64;
                 self.memset_compute_stream(full, v * batch * 2);
-                let rank = self.tp_rank.max(0) as usize;
-                // Strided D2D: per batch column n, copy half[n*hv .. +hv] to
-                // logits[n*v + rank*hv .. +hv]. One 2D copy, queued on the compute stream.
                 let cp = cudarc::driver::sys::CUDA_MEMCPY2D {
                     srcXInBytes: 0, srcY: 0,
                     srcMemoryType: cudarc::driver::sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
                     srcHost: std::ptr::null(), srcDevice: *half.device_ptr() as u64,
                     srcArray: std::ptr::null_mut(), srcPitch: hv * 2,
-                    dstXInBytes: rank * hv * 2, dstY: 0,
+                    dstXInBytes: v_off * 2, dstY: 0,
                     dstMemoryType: cudarc::driver::sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
                     dstHost: std::ptr::null_mut(), dstDevice: full,
                     dstArray: std::ptr::null_mut(), dstPitch: v * 2,
@@ -543,23 +586,68 @@ impl GpuModel {
         // reuse does not re-zero); the 2D copy places half[n*hv .. +hv] at logits[n*v + rank*hv].
         // Barrier count is a pure function of (v, batch, chunk) — SPMD-safe; capture-safe (the
         // mode is a constant per call site). Wide batches keep the documented bf16 fallback below.
-        if self.tp_world > 1 && self.lm_head_sharded && batch <= MAX_VERIFY {
+        if self.tp_world > 1 && self.lm_head_sharded && self.vocab_shard_factor() > 1 && batch <= MAX_VERIFY {
             if let Some(W::Bf16(wb)) = &self.lm_head {
-                let hv = v / self.shard_factor();
-                let mut half = pool.get(hv * batch);
+                let rank = self.tp_rank.max(0) as usize;
+                let world = self.tp_world as usize;
+                let (v_off, hv) = self.vocab_span_for_rank(rank);
+                let half = pool.get(hv * batch);
                 let smem = (batch * 256 * 4) as u32;
                 blaunch!(self, "gemm_binv_f32_b", (hv as u32,1,1), (256,1,1), smem,
                     (d(&half), d(wb), d(hidden), hv as i32, h as i32, batch as i32));
+                if let Some(fab) = &self.tp_fabric {
+                    let spans: Vec<(usize, usize)> = (0..world).map(|r_idx| self.vocab_span_for_rank(r_idx)).collect();
+                    let byte_spans: Vec<(usize, usize)> = spans.iter()
+                        .map(|&(off_r, len_r)| (off_r * batch * 4, len_r * batch * 4))
+                        .collect();
+                    let stage = pool.get(v * batch);
+                    let stage_ptr = *stage.device_ptr() as u64;
+                    let (my_off, my_bytes) = byte_spans[rank];
+                    let r = unsafe {
+                        cudarc::driver::sys::cuMemcpyDtoDAsync_v2(
+                            stage_ptr + my_off as u64,
+                            *half.device_ptr() as u64,
+                            my_bytes,
+                            self.stream.stream,
+                        )
+                    };
+                    assert_eq!(r, cudarc::driver::sys::CUresult::CUDA_SUCCESS, "lm_head f32 ag stage copy: {r:?}");
+                    pool.release(half, hv * batch);
+                    fab.all_gather_bytes_raw(self.stream.stream, &self.stream, stage_ptr, &byte_spans)
+                        .expect("velo-fabric lm_head f32 all-gather");
+                    if batch == 1 {
+                        return stage;
+                    }
+                    let logits = pool.get(v * batch);
+                    let full = *logits.device_ptr() as u64;
+                    for r_idx in 0..world {
+                        let (off_r, len_r) = spans[r_idx];
+                        let cp = cudarc::driver::sys::CUDA_MEMCPY2D {
+                            srcXInBytes: 0, srcY: 0,
+                            srcMemoryType: cudarc::driver::sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+                            srcHost: std::ptr::null(), srcDevice: stage_ptr + byte_spans[r_idx].0 as u64,
+                            srcArray: std::ptr::null_mut(), srcPitch: len_r * 4,
+                            dstXInBytes: off_r * 4, dstY: 0,
+                            dstMemoryType: cudarc::driver::sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+                            dstHost: std::ptr::null_mut(), dstDevice: full,
+                            dstArray: std::ptr::null_mut(), dstPitch: v * 4,
+                            WidthInBytes: len_r * 4, Height: batch,
+                        };
+                        let res = unsafe { cudarc::driver::sys::cuMemcpy2DAsync_v2(&cp, self.stream.stream) };
+                        assert_eq!(res, cudarc::driver::sys::CUresult::CUDA_SUCCESS, "lm_head f32 ag 2D unpack rank {r_idx}: {res:?}");
+                    }
+                    pool.release(stage, v * batch);
+                    return logits;
+                }
                 let mut logits = pool.get(v * batch);
                 let full = *logits.device_ptr() as u64;
                 self.memset_compute_stream(full, v * batch * 4);
-                let rank = self.tp_rank.max(0) as usize;
                 let cp = cudarc::driver::sys::CUDA_MEMCPY2D {
                     srcXInBytes: 0, srcY: 0,
                     srcMemoryType: cudarc::driver::sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
                     srcHost: std::ptr::null(), srcDevice: *half.device_ptr() as u64,
                     srcArray: std::ptr::null_mut(), srcPitch: hv * 4,
-                    dstXInBytes: rank * hv * 4, dstY: 0,
+                    dstXInBytes: v_off * 4, dstY: 0,
                     dstMemoryType: cudarc::driver::sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
                     dstHost: std::ptr::null_mut(), dstDevice: full,
                     dstArray: std::ptr::null_mut(), dstPitch: v * 4,

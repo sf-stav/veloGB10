@@ -72,14 +72,17 @@ impl GpuModel {
     /// chain has a DIFFERENT rounding placement, so a fused run with the unfused config would not
     /// be bit-equal); the mixer site is not (its norm kernel is always the fused flavor-S one).
     /// Both ranks resolve from the same shipped config (SPMD). DEFAULT OFF until the §12 battery.
-    pub(super) fn tp_reduce_fuse_on() -> bool {
-        static R: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    pub(super) fn tp_reduce_fuse_on(&self) -> bool {
+        static R: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
             if let Ok(v) = crate::opts::var(crate::opt!("tp-reduce-fuse")) {
-                return v != "0";
+                let s = v.trim().to_ascii_lowercase();
+                return Some(!matches!(s.as_str(), "0" | "off" | "false"));
             }
-            crate::tp::tp_config().map(|c| c.reduce_fuse.unwrap_or(false)).unwrap_or(false)
+            crate::tp::tp_config().and_then(|c| c.reduce_fuse)
         });
-        *R
+        // Phase 1b (#9): default ON when running on Velo-Fabric (bit-exact `d41x_xc_collect_resnorm`,
+        // saves 3 launches + DRAM bounce per reduction site across TP2/3/4/6/8); legacy TP keeps default OFF.
+        (*R).unwrap_or(self.tp_fabric.is_some())
     }
 
     /// E16: first batch width that routes to the device-only grouped-MoE path (the crossover A/B

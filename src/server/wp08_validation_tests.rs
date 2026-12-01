@@ -40,3 +40,25 @@
         assert!(PenParams::new(0.9, 0.0, 0.0, 1024, 1024).is_some());
         assert!(PenParams::new(1.0, -0.5, 0.0, 16, 0).is_some());
     }
+
+    #[test]
+    fn chat_request_deserializes_thinking_object_and_bool() {
+        let j1 = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "disabled"}
+        });
+        let r1: super::ChatCompletionRequest = serde_json::from_value(j1).unwrap();
+        assert_eq!(r1.thinking.as_ref().and_then(|v| v.get("type")).and_then(|v| v.as_str()), Some("disabled"));
+        assert!(!r1.unused_fields.contains_key("thinking"));
+
+        let j2 = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": false,
+            "enable_thinking": false
+        });
+        let r2: super::ChatCompletionRequest = serde_json::from_value(j2).unwrap();
+        assert_eq!(r2.thinking, Some(serde_json::Value::Bool(false)));
+        assert_eq!(r2.enable_thinking, Some(false));
+        assert!(!r2.unused_fields.contains_key("thinking"));
+        assert!(!r2.unused_fields.contains_key("enable_thinking"));
+    }

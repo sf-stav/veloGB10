@@ -125,7 +125,7 @@ enum SplitPlan {
 
 /// Even 128-aligned split of `dim` into W parts if possible, else the uneven 128-block deal
 /// (ceil-first), else None (dim not a multiple of 128). Returns (ranges per rank, even?).
-pub(super) fn split_128(dim: usize, w: usize) -> Option<(Vec<Vec<(usize, usize)>>, bool)> {
+pub(in crate::exl3_forward) fn split_128(dim: usize, w: usize) -> Option<(Vec<Vec<(usize, usize)>>, bool)> {
     if dim % 128 != 0 { return None; }
     let blocks = dim / 128;
     if blocks < w { return None; }

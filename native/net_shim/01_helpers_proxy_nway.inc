@@ -139,8 +139,8 @@ uint64_t net_proxy_park_ns(void) { return __atomic_load_n(&g_proxy_park_ns, __AT
 #define TP_OWED_PARK_NS   10000ull   /* each WFET's counter deadline: bounds one park, not the service of off-line work */
 
 typedef struct { uint64_t idle_ns, idle_since, park_t0, park_start, win_t0; unsigned ticks, wakes; int parked;
-                 /* --proxy-owed-wait wfet (aarch64 + FEAT_WFxT only) */
-                 uint64_t owed_t0, owed_spin_ticks, owed_park_ticks; int owed_park; } ProxyIdle;
+                 /* --proxy-owed-wait wfet & debt-free WFET clock-gating (aarch64 + FEAT_WFxT only) */
+                 uint64_t owed_t0, idle_t0, owed_spin_ticks, owed_park_ticks, idle_ticks; int owed_park, idle_wfet; } ProxyIdle;
 
 #if defined(__aarch64__)
 #ifndef HWCAP2_WFXT
@@ -200,12 +200,14 @@ static void proxy_idle_init(ProxyIdle* s, int owed_kind) {
     int wfxt = 0;
 #if defined(__aarch64__)
     wfxt = (getauxval(AT_HWCAP2) & HWCAP2_WFXT) != 0;
-    if (g_opt_proxy_owed && owed_kind && wfxt) {
+    if (wfxt && (s->idle_ns || (g_opt_proxy_owed && owed_kind))) {
         uint64_t hz = proxy_cntfrq();
         s->owed_spin_ticks = hz * TP_OWED_SPIN_NS / 1000000000ull;
         s->owed_park_ticks = hz * TP_OWED_PARK_NS / 1000000000ull;
+        s->idle_ticks      = hz * (uint64_t)g_opt_proxy_idle_us / 1000000ull;
         if (!s->owed_park_ticks) s->owed_park_ticks = 1;
-        s->owed_park = 1;
+        if (g_opt_proxy_owed && owed_kind) s->owed_park = 1;
+        if (s->idle_ns) s->idle_wfet = 1;
     }
 #endif
     if (s->owed_park)
@@ -240,7 +242,7 @@ static inline void proxy_idle_step(ProxyIdle* s, int did_work, int owed, volatil
             __atomic_fetch_add(&g_proxy_park_ns, now_ns() - s->park_t0, __ATOMIC_RELAXED);
             s->parked = 0;
         }
-        s->idle_since = 0; s->ticks = 0;
+        s->idle_since = 0; s->idle_t0 = 0; s->ticks = 0;
         if (did_work) { s->owed_t0 = 0; return; }
 #if defined(__aarch64__)
         if (s->owed_park && owed_watch) { proxy_owed_park(s, owed_watch, owed_seen); return; }
@@ -249,21 +251,44 @@ static inline void proxy_idle_step(ProxyIdle* s, int did_work, int owed, volatil
         cpu_relax();
         return;
     }
-    s->owed_t0 = 0;
-    if (!s->idle_ns) { cpu_relax(); return; }
     if (!s->parked) {
-        // Read the clock only every 1024 idle spins: the first idle iterations after work stay a plain
-        // load + yield, exactly as before.
-        if (((++s->ticks) & 0x3FF) == 0) {
-            uint64_t t = now_ns();
-            if (!s->idle_since) s->idle_since = t;
-            else if (t - s->idle_since >= s->idle_ns) {
-                s->parked = 1; s->park_t0 = t; s->park_start = t; s->win_t0 = t; s->wakes = 0;
+#if defined(__aarch64__)
+        /* Between rapid decode/prefill collectives (owed == 0, inter-collective gaps 5..300 us < idle_ns),
+         * clock-gate in hardware-monitored WFET after TP_OWED_SPIN_NS (5 us) on FEAT_WFxT regardless of
+         * --proxy-owed-wait, instead of burning 100% CPU spinning until idle_ns (300 us). A GPU store to
+         * GPU_READY over NVLink-C2C wakes LDXR+WFET in ~70 ns, and we still enter s->parked cleanly at
+         * idle_ticks (300 us) so proxy_parks & deep sleep keep exact semantics. */
+        if (s->idle_wfet && watch) {
+            uint64_t t = proxy_cntvct();
+            if (!s->idle_t0) s->idle_t0 = t;
+            ++s->ticks;
+            uint64_t dt = t - s->idle_t0;
+            if (dt < s->owed_spin_ticks) { cpu_relax(); return; }
+            if (dt >= s->idle_ticks) {
+                uint64_t ns = now_ns();
+                s->parked = 1; s->park_t0 = ns; s->park_start = ns; s->win_t0 = ns; s->wakes = 0;
                 __atomic_fetch_add(&g_proxy_parks, 1, __ATOMIC_RELAXED);
+            } else {
+                proxy_wait_ge(watch, seen, t + s->owed_park_ticks);
+                return;
             }
+        } else
+#endif
+        {
+            s->owed_t0 = 0; s->idle_t0 = 0;
+            if (!s->idle_ns) { cpu_relax(); return; }
+            // Read the clock only every 1024 idle spins: the first idle iterations after work stay a plain
+            // load + yield, exactly as before.
+            if (((++s->ticks) & 0x3FF) == 0) {
+                uint64_t t = now_ns();
+                if (!s->idle_since) s->idle_since = t;
+                else if (t - s->idle_since >= s->idle_ns) {
+                    s->parked = 1; s->park_t0 = t; s->park_start = t; s->win_t0 = t; s->wakes = 0;
+                    __atomic_fetch_add(&g_proxy_parks, 1, __ATOMIC_RELAXED);
+                }
+            }
+            if (!s->parked) { cpu_relax(); return; }
         }
-        cpu_relax();
-        return;
     }
     // Two depths. The first second of quiet waits with WFE: the core clock-gates (no OS sleep, so /proc
     // still counts it as running) and wakes the instant the GPU posts — right for the long gaps INSIDE a

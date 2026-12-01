@@ -92,7 +92,8 @@ impl Exl3Scheduler {
         };
         let snapb = self.model.pool_snap_bytes()?;
         let ckb = self.model.ckpt_bytes();
-        let ckt = ck_pos.len() as u64 * ckb;
+        let pol_snapb = self.model.pool_policy_snap_bytes()?;
+        let pol_ckt = ck_pos.len() as u64 * self.model.pool_policy_ckpt_bytes();
         let r1 = self.model.pool_rows_for(n);
         let grid = self.model.pool_row_grid();
         // the entry whose rows this lane's leading rows are (same lineage): only the rows after them are copied. Its
@@ -103,7 +104,7 @@ impl Exl3Scheduler {
         });
         if let Some((id, _)) = parent { if let Some(i) = self.pool.index_of(id) { self.pool.touch(i); } }
         let need = |m: &FwdModel, p: &Option<(u64, usize)>| -> Result<u64> {
-            Ok(m.pool_rows_bytes(p.map_or(0, |x| x.1), r1)? + snapb + ckt)
+            Ok(m.pool_rows_bytes(p.map_or(0, |x| x.1), r1)? + pol_snapb + pol_ckt)
         };
         let mut bytes = need(&self.model, &parent)?;
         if !self.pool.fits(bytes) {

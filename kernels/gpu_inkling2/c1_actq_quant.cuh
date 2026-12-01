@@ -10,7 +10,7 @@ __device__ __forceinline__ void ink2q_nv4_quant_body(const void* __restrict__ xi
                                                      uint8_t* __restrict__ scales, float* __restrict__ amax_out,
                                                      int rows, const int* __restrict__ nrows_dev, int nmul) {
     constexpr int kThreads = ink2q_split_threads(K), kSplit = ink2q_split(K), E = 16 / kSplit;
-    static_assert(K % 64 == 0 && kSplit > 1 && E == 4, "ink2q_nv4_quant: width");
+    static_assert(K % 64 == 0 && (E == 4 || E == 8), "ink2q_nv4_quant: width");
     __shared__ float red[2][kThreads / 32];
     if (nrows_dev) rows = *nrows_dev * nmul;
     const int block = threadIdx.x / kSplit, part = threadIdx.x % kSplit;
@@ -23,13 +23,27 @@ __device__ __forceinline__ void ink2q_nv4_quant_body(const void* __restrict__ xi
         if (active) {
             const size_t o = (size_t)row * K + block * 16 + part * E;
             if constexpr (IN_F32) {
-                const float4 f = *reinterpret_cast<const float4*>(reinterpret_cast<const float*>(xin) + o);
-                v[0] = ink2q_bf(f.x); v[1] = ink2q_bf(f.y); v[2] = ink2q_bf(f.z); v[3] = ink2q_bf(f.w);
+                const float4* fp = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(xin) + o);
+                if constexpr (E == 4) {
+                    const float4 f = fp[0];
+                    v[0] = ink2q_bf(f.x); v[1] = ink2q_bf(f.y); v[2] = ink2q_bf(f.z); v[3] = ink2q_bf(f.w);
+                } else {
+                    const float4 f0 = fp[0], f1 = fp[1];
+                    v[0] = ink2q_bf(f0.x); v[1] = ink2q_bf(f0.y); v[2] = ink2q_bf(f0.z); v[3] = ink2q_bf(f0.w);
+                    v[4] = ink2q_bf(f1.x); v[5] = ink2q_bf(f1.y); v[6] = ink2q_bf(f1.z); v[7] = ink2q_bf(f1.w);
+                }
             } else {
-                const uint2 raw = *reinterpret_cast<const uint2*>(reinterpret_cast<const __nv_bfloat16*>(xin) + o);
-                const __nv_bfloat16* h = reinterpret_cast<const __nv_bfloat16*>(&raw);
+                if constexpr (E == 4) {
+                    const uint2 raw = *reinterpret_cast<const uint2*>(reinterpret_cast<const __nv_bfloat16*>(xin) + o);
+                    const __nv_bfloat16* h = reinterpret_cast<const __nv_bfloat16*>(&raw);
 #pragma unroll
-                for (int i = 0; i < E; ++i) v[i] = __bfloat162float(h[i]);
+                    for (int i = 0; i < 4; ++i) v[i] = __bfloat162float(h[i]);
+                } else {
+                    const uint4 raw = *reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(xin) + o);
+                    const __nv_bfloat16* h = reinterpret_cast<const __nv_bfloat16*>(&raw);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) v[i] = __bfloat162float(h[i]);
+                }
             }
         }
         float block_max = ink2q_part_max<E>(v);
@@ -39,7 +53,11 @@ __device__ __forceinline__ void ink2q_nv4_quant_body(const void* __restrict__ xi
         ink2q_quantize_part<E>(v, amax, block_max, packed, scale);
         if (active) {
             if (threadIdx.x == 0) amax_out[row] = amax;
-            *reinterpret_cast<uint16_t*>(codes + (size_t)row * (K / 2) + block * 8 + part * (E / 2)) = uint16_t(packed);
+            if constexpr (E == 4) {
+                *reinterpret_cast<uint16_t*>(codes + (size_t)row * (K / 2) + block * 8 + part * 2) = uint16_t(packed);
+            } else {
+                *reinterpret_cast<uint32_t*>(codes + (size_t)row * (K / 2) + block * 8 + part * 4) = packed;
+            }
             if (part == 0) scales[(size_t)row * (K / 16) + block] = scale;
         }
     }
@@ -99,9 +117,12 @@ __device__ __forceinline__ void ink2q_mx8_quant_body(const void* __restrict__ xi
         INK2_PDL_ENTRY();                                                                                              \
         ink2q_mx8_quant_body<K, F32>(x, codes, exps, rows, nrows_dev, nmul);                                           \
     }
+INK2Q_NV4_QUANT(ink2q_nv4_quant_f4608, 4608, true)
+INK2Q_NV4_QUANT(ink2q_nv4_quant_b4608, 4608, false)
 INK2Q_NV4_QUANT(ink2q_nv4_quant_f2304, 2304, true)
 INK2Q_NV4_QUANT(ink2q_nv4_quant_b2304, 2304, false)
 INK2Q_NV4_QUANT(ink2q_nv4_quant_b1152, 1152, false)
+INK2Q_NV4_QUANT(ink2q_nv4_quant_b768, 768, false)
 INK2Q_NV4_QUANT(ink2q_nv4_quant_b640, 640, false)
 INK2Q_NV4_QUANT(ink2q_nv4_quant_b576, 576, false)
 INK2Q_NV4_QUANT(ink2q_nv4_quant_b512, 512, false)
@@ -110,9 +131,12 @@ INK2Q_NV4_QUANT(ink2q_nv4_quant_b320, 320, false)
 INK2Q_NV4_QUANT(ink2q_nv4_quant_b256, 256, false)
 INK2Q_NV4_QUANT(ink2q_nv4_quant_b192, 192, false)
 INK2Q_NV4_QUANT(ink2q_nv4_quant_b128, 128, false)
+INK2Q_MX8_QUANT(ink2q_mx8_quant_f4608, 4608, true)
+INK2Q_MX8_QUANT(ink2q_mx8_quant_b4608, 4608, false)
 INK2Q_MX8_QUANT(ink2q_mx8_quant_f2304, 2304, true)
 INK2Q_MX8_QUANT(ink2q_mx8_quant_b2304, 2304, false)
 INK2Q_MX8_QUANT(ink2q_mx8_quant_b1152, 1152, false)
+INK2Q_MX8_QUANT(ink2q_mx8_quant_b768, 768, false)
 INK2Q_MX8_QUANT(ink2q_mx8_quant_b640, 640, false)
 INK2Q_MX8_QUANT(ink2q_mx8_quant_b576, 576, false)
 INK2Q_MX8_QUANT(ink2q_mx8_quant_b512, 512, false)
@@ -163,11 +187,11 @@ extern "C" __global__ void __launch_bounds__(256) ink2q_gamma(const int* __restr
     INK2_PDL_ENTRY();
     for (int i = threadIdx.x; i < nzero; i += blockDim.x) gam[i] = 0.0f;
     __syncthreads();
-    for (int p = threadIdx.x; p < pairs; p += blockDim.x) gam[rowidx[p]] = wts[p];
+    for (int p = threadIdx.x; p < pairs; p += blockDim.x) { const int r = rowidx[p]; if (r >= 0) gam[r] = wts[p]; }
 }
 // Prefill version: grid-stride, no zeroing (every compact row is routed).
 extern "C" __global__ void __launch_bounds__(256) ink2q_gamma_pf(const int* __restrict__ rowidx, const float* __restrict__ wts,
                                                                 float* __restrict__ gam, int pairs) {
     INK2_PDL_ENTRY();
-    for (int p = blockIdx.x * blockDim.x + threadIdx.x; p < pairs; p += gridDim.x * blockDim.x) gam[rowidx[p]] = wts[p];
+    for (int p = blockIdx.x * blockDim.x + threadIdx.x; p < pairs; p += gridDim.x * blockDim.x) { const int r = rowidx[p]; if (r >= 0) gam[r] = wts[p]; }
 }

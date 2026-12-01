@@ -1,13 +1,12 @@
-//! DSV4.1 (leg I0): the rank map — TP2 / TP4 / TP8 -> ranks -> boxes -> what each rank owns
+//! DSV4.1 (leg I0): the rank map — TP2 / TP4 / TP8 -> ranks -> nodes -> what each rank owns
 //! (Engram heads, routed / DSpark experts, attention output groups, vocab rows) — as ONE table in
 //! code, plus the Engram bucket layout the byte accounting needs.
 //!
-//! Boxes (owner rulings 2026-10-26 / 2026-11-18): `.11` is the head of every topology. TP2 = `.11`
-//! + `.13`; TP4 = `.11 .12 .13 .14`; TP8 = `.11`..`.18`. Engram tables are sharded by head
-//! (the unit is one Engram head h = 0..7: its n-gram columns in every Engram layer): TP8 rank r
-//! holds head r, TP4 {2r, 2r+1}, TP2 {4r..4r+3}. The split of everything else here is the plan's
-//! PRELIMINARY one (EP experts, attention by `o_groups`, vocab-parallel head, the rest
-//! replicated); leg T0 owns the final design and refines `Split` / `split_of` in census.
+//! Nodes (RFC 5737 documentation addresses): `node-0` is the head of every topology. Engram tables
+//! are sharded by head (the unit is one Engram head h = 0..7: its n-gram columns in every Engram
+//! layer): TP8 rank r holds head r, TP4 {2r, 2r+1}, TP2 {4r..4r+3}. The split of everything else
+//! here is the plan's PRELIMINARY one (EP experts, attention by `o_groups`, vocab-parallel head,
+//! the rest replicated); leg T0 owns the final design and refines `Split` / `split_of` in census.
 
 use crate::dsv41::config::Dsv41Config;
 use std::ops::Range;
@@ -25,20 +24,20 @@ impl Posture {
     pub fn name(self) -> &'static str { match self { Posture::Tp1 => "TP1", Posture::Tp2 => "TP2", Posture::Tp3 => "TP3", Posture::Tp4 => "TP4", Posture::Tp6 => "TP6", Posture::Tp8 => "TP8" } }
 }
 
-/// One rank's box in the lab topology (RoCE rail-1 address; rank 0 is always the head).
+/// One rank's placeholder node entry (RFC 5737 documentation addresses; rank 0 is always the head).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RankBox { pub rank: usize, pub addr: &'static str, pub host: &'static str }
 
-const B11: (&str, &str) = ("<peer-ip>", "<node-name>");
-const B12: (&str, &str) = ("<peer-ip>", "<node-name>");
-const B13: (&str, &str) = ("<peer-ip>", "<node-name>");
-const B14: (&str, &str) = ("<peer-ip>", "<node-name>");
-const B15: (&str, &str) = ("<peer-ip>", "<node-name>");
-const B16: (&str, &str) = ("<peer-ip>", "<node-name>");
-const B17: (&str, &str) = ("<peer-ip>", "<node-name>");
-const B18: (&str, &str) = ("<peer-ip>", "<node-name>");
+const B11: (&str, &str) = ("192.0.2.11", "node-0");
+const B12: (&str, &str) = ("192.0.2.12", "node-1");
+const B13: (&str, &str) = ("192.0.2.13", "node-2");
+const B14: (&str, &str) = ("192.0.2.14", "node-3");
+const B15: (&str, &str) = ("192.0.2.15", "node-4");
+const B16: (&str, &str) = ("192.0.2.16", "node-5");
+const B17: (&str, &str) = ("192.0.2.17", "node-6");
+const B18: (&str, &str) = ("192.0.2.18", "node-7");
 
-/// THE box table: posture -> boxes in rank order. Rank 0 = head = `.11`.
+/// Placeholder node table for offline census / dry-run reports: posture -> nodes in rank order.
 pub fn boxes(p: Posture) -> &'static [(&'static str, &'static str)] {
     match p {
         Posture::Tp1 => &[B11],
@@ -196,10 +195,10 @@ mod tests {
         let t8 = rank_map(&c, Posture::Tp8);
         for (r, s) in t8.iter().enumerate() { assert_eq!(s.engram_heads, r..r + 1); assert_eq!(s.experts.len(), 48); assert_eq!(s.o_groups.len(), 1); }
         let t4 = rank_map(&c, Posture::Tp4);
-        assert_eq!(t4.iter().map(|s| s.addr).collect::<Vec<_>>(), ["<peer-ip>", "<peer-ip>", "<peer-ip>", "<peer-ip>"]);
+        assert_eq!(t4.iter().map(|s| s.addr).collect::<Vec<_>>(), ["192.0.2.11", "192.0.2.12", "192.0.2.13", "192.0.2.14"]);
         for (r, s) in t4.iter().enumerate() { assert_eq!(s.engram_heads, 2 * r..2 * r + 2); assert_eq!(s.experts.len(), 96); }
         let t2 = rank_map(&c, Posture::Tp2);
-        assert_eq!(t2[1].addr, "<peer-ip>");
+        assert_eq!(t2[1].addr, "192.0.2.13");
         assert_eq!(t2[1].engram_heads, 4..8);
         assert_eq!(t2[0].experts, 0..192);
         assert_eq!(t2[1].vocab, 64640..129280);

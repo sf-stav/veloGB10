@@ -5,21 +5,21 @@
 // Loads and conversions
 // ------------------------------------------------------------------------------------------------
 
-// Streaming weight loads: read-only, not allocated in L1 (each weight byte is used once per launch).
+// Streaming weight loads: read-only, L1+L2 evict_first (LDG.E.EF.CONSTANT, 0 extra regs/spills).
 __device__ __forceinline__ uint2 xf_ldw2(const void* p) {
     uint2 v;
-    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+    asm volatile("ld.global.cs.nc.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
     return v;
 }
 __device__ __forceinline__ uint4 xf_ldw4(const void* p) {
     uint4 v;
-    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+    asm volatile("ld.global.cs.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
 }
 __device__ __forceinline__ uint32_t xf_ldw1(const void* p) {
     uint32_t v;
-    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    asm volatile("ld.global.cs.nc.u32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
 }
 // Activation loads: cached (every warp of the CTA, and every CTA, reads the same few rows).
@@ -101,6 +101,27 @@ __device__ __forceinline__ uint32_t xf_hmul2(uint32_t a, uint32_t b) {
 // ks >  1, mode FIXUP (cnt != nullptr): slab as above; the last-arriving CTA of this N-tile sums
 //                slabs 0..ks-1 in ascending order into Y (f16) / Yf (fp32) and re-arms cnt[tile].
 // ------------------------------------------------------------------------------------------------
+// Store two adjacent columns (n, n + 1) of row `row` into Y (f16) or Yf (f32).
+// Fast path (N even, n even): single 4-B __half2 / 8-B float2 store (unchanged codegen).
+// Odd-N path (e.g. GDN in_proj_a|b at TP=6 where N = 9): scalar stores guarded by n + 1 < N,
+// avoiding both OOB writes at n = N - 1 and misaligned vector stores on odd rows.
+__device__ __forceinline__ void xf_store_pair(
+        __half* __restrict__ Y, float* __restrict__ Yf, int row, int N, int n, float v0, float v1) {
+    if ((N & 1) == 0) {
+        if (Yf) *reinterpret_cast<float2*>(&Yf[(size_t)row * N + n]) = make_float2(v0, v1);
+        else    *reinterpret_cast<__half2*>(&Y[(size_t)row * N + n]) = __floats2half2_rn(v0, v1);
+    } else {
+        const size_t idx = (size_t)row * N + n;
+        if (Yf) {
+            Yf[idx] = v0;
+            if (n + 1 < N) Yf[idx + 1] = v1;
+        } else {
+            Y[idx] = __float2half_rn(v0);
+            if (n + 1 < N) Y[idx + 1] = __float2half_rn(v1);
+        }
+    }
+}
+
 __device__ __forceinline__ void xf_dense_epilogue(float acc[2][4], int M, int N, int n0w, bool warp_live,
                                                   int ks, float* __restrict__ ws, unsigned* __restrict__ cnt,
                                                   __half* __restrict__ Y, float* __restrict__ Yf, float osc) {
@@ -118,13 +139,8 @@ __device__ __forceinline__ void xf_dense_epilogue(float acc[2][4], int M, int N,
         for (int h = 0; h < 2; ++h) {
             const int n = n0w + 8 * h + 2 * tig;
             if (n >= N) continue;
-            if (Yf) {
-                if (t0 < M) *reinterpret_cast<float2*>(&Yf[(size_t)t0 * N + n]) = make_float2(acc[h][0], acc[h][1]);
-                if (t1 < M) *reinterpret_cast<float2*>(&Yf[(size_t)t1 * N + n]) = make_float2(acc[h][2], acc[h][3]);
-            } else {
-                if (t0 < M) *reinterpret_cast<__half2*>(&Y[(size_t)t0 * N + n]) = __floats2half2_rn(acc[h][0], acc[h][1]);
-                if (t1 < M) *reinterpret_cast<__half2*>(&Y[(size_t)t1 * N + n]) = __floats2half2_rn(acc[h][2], acc[h][3]);
-            }
+            if (t0 < M) xf_store_pair(Y, Yf, t0, N, n, acc[h][0], acc[h][1]);
+            if (t1 < M) xf_store_pair(Y, Yf, t1, N, n, acc[h][2], acc[h][3]);
         }
         return;
     }
@@ -134,8 +150,8 @@ __device__ __forceinline__ void xf_dense_epilogue(float acc[2][4], int M, int N,
         for (int h = 0; h < 2; ++h) {
             const int n = n0w + 8 * h + 2 * tig;
             if (n >= N) continue;
-            if (t0 < M) *reinterpret_cast<float2*>(&ws[((size_t)s * M + t0) * N + n]) = make_float2(acc[h][0], acc[h][1]);
-            if (t1 < M) *reinterpret_cast<float2*>(&ws[((size_t)s * M + t1) * N + n]) = make_float2(acc[h][2], acc[h][3]);
+            if (t0 < M) xf_store_pair(nullptr, ws, s * M + t0, N, n, acc[h][0], acc[h][1]);
+            if (t1 < M) xf_store_pair(nullptr, ws, s * M + t1, N, n, acc[h][2], acc[h][3]);
         }
     }
     if (cnt == nullptr) return;
@@ -156,12 +172,20 @@ __device__ __forceinline__ void xf_dense_epilogue(float acc[2][4], int M, int N,
         const int t = it / 64, n = nbase + 2 * (it % 64);
         if (n >= N) continue;
         float a = 0.f, b = 0.f;
-        for (int q = 0; q < ks; ++q) {
-            const float2 v = __ldcg(reinterpret_cast<const float2*>(&ws[((size_t)q * M + t) * N + n]));
-            a += v.x; b += v.y;
+        if ((N & 1) == 0) {
+            for (int q = 0; q < ks; ++q) {
+                const float2 v = __ldcg(reinterpret_cast<const float2*>(&ws[((size_t)q * M + t) * N + n]));
+                a += v.x; b += v.y;
+            }
+        } else {
+            const bool has_b = (n + 1 < N);
+            for (int q = 0; q < ks; ++q) {
+                const size_t idx = ((size_t)q * M + t) * N + n;
+                a += __ldcg(&ws[idx]);
+                if (has_b) b += __ldcg(&ws[idx + 1]);
+            }
         }
-        if (Yf) *reinterpret_cast<float2*>(&Yf[(size_t)t * N + n]) = make_float2(a, b);
-        else    *reinterpret_cast<__half2*>(&Y[(size_t)t * N + n]) = __floats2half2_rn(a, b);
+        xf_store_pair(Y, Yf, t, N, n, a, b);
     }
     if (threadIdx.x == 0) cnt[blockIdx.x] = 0u;   // re-arm (stream-ordered: the next launch sees 0)
 }
@@ -217,13 +241,14 @@ __device__ __forceinline__ void xf_mx8_gemm_dev(
         const int KB = K >> 6;
         const int kbs = KB / ks;
         const int b0 = blockIdx.y * kbs, b1 = b0 + kbs;
+        const bool m_le8 = (M <= 8);
         const int ta = min(gid, M - 1), tb = min(gid + 8, M - 1);
         const __half* xa = X + (size_t)ta * K + 8 * tig;
         const __half* xb = X + (size_t)tb * K + 8 * tig;
         const uint8_t* wt = W + (size_t)tile * KB * 1024 + lane * 16;
         const uint8_t* st = S + (size_t)tile * KB * 32 + tig * 8;
         for (int b = b0; b < b1; b += U) {
-            uint4 w0[U], w1[U], xa0[U], xa1[U], xb0[U], xb1[U];
+            uint4 w0[U], w1[U];
             uint2 sc[U];
             #pragma unroll
             for (int u = 0; u < U; ++u) {
@@ -231,20 +256,24 @@ __device__ __forceinline__ void xf_mx8_gemm_dev(
                     w0[u] = xf_ldw4(wt + (size_t)(b + u) * 1024);
                     w1[u] = xf_ldw4(wt + (size_t)(b + u) * 1024 + 512);
                     sc[u] = __ldg(reinterpret_cast<const uint2*>(st + (size_t)(b + u) * 32));
-                    const int k = (b + u) * 64;
-                    xa0[u] = xf_lda4(xa + k); xa1[u] = xf_lda4(xa + k + 32);
-                    xb0[u] = xf_lda4(xb + k); xb1[u] = xf_lda4(xb + k + 32);
                 }
             }
             #pragma unroll
-            for (int u = 0; u < U; ++u)
-                if (b + u < b1) xf_mx8_block(acc, w0[u], w1[u], sc[u], xa0[u], xa1[u], xb0[u], xb1[u]);
+            for (int u = 0; u < U; ++u) {
+                if (b + u < b1) {
+                    const int k = (b + u) * 64;
+                    const uint4 xa0 = xf_lda4(xa + k), xa1 = xf_lda4(xa + k + 32);
+                    const uint4 xb0 = m_le8 ? xa0 : xf_lda4(xb + k);
+                    const uint4 xb1 = m_le8 ? xa1 : xf_lda4(xb + k + 32);
+                    xf_mx8_block(acc, w0[u], w1[u], sc[u], xa0, xa1, xb0, xb1);
+                }
+            }
         }
     }
     xf_dense_epilogue(acc, M, N, n0w, live, ks, ws, cnt, Y, Yf, 1.0f);
 }
 
-extern "C" __global__ __launch_bounds__(256) void xf_mx8_gemm(
+extern "C" __global__ __launch_bounds__(256, 2) void xf_mx8_gemm(
         const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, const __half* __restrict__ X,
         __half* __restrict__ Y, float* __restrict__ Yf, float* __restrict__ ws, unsigned* __restrict__ cnt,
         int M, int K, int N, int ks) {
@@ -265,7 +294,7 @@ struct XfPair {   // by value; the host twin is fp4l_fwd::XfPair (repr(C), the s
     float* ws[2];
     unsigned* cnt[2];   // nullptr when ks == 1
 };
-extern "C" __global__ __launch_bounds__(256) void xf_mx8_gemm_x2(
+extern "C" __global__ __launch_bounds__(256, 2) void xf_mx8_gemm_x2(
         const XfPair p, const __half* __restrict__ X, int M, int K, int N, int ks) {
     XF_PDL_ENTRY();
     // member select by ternaries: a runtime index into the by-value param arrays would copy them to local memory
@@ -368,13 +397,8 @@ __device__ __forceinline__ void xf_mx8_wide_body(const uint8_t* __restrict__ W, 
         for (int h = 0; h < 2; ++h) {
             const int n = n0w + 8 * h + 2 * tig;
             if (n >= N) continue;
-            if (Yf) {
-                if (ta < M) *reinterpret_cast<float2*>(&Yf[(size_t)ta * N + n]) = make_float2(acc[mt][h][0], acc[mt][h][1]);
-                if (tb < M) *reinterpret_cast<float2*>(&Yf[(size_t)tb * N + n]) = make_float2(acc[mt][h][2], acc[mt][h][3]);
-            } else {
-                if (ta < M) *reinterpret_cast<__half2*>(&Y[(size_t)ta * N + n]) = __floats2half2_rn(acc[mt][h][0], acc[mt][h][1]);
-                if (tb < M) *reinterpret_cast<__half2*>(&Y[(size_t)tb * N + n]) = __floats2half2_rn(acc[mt][h][2], acc[mt][h][3]);
-            }
+            if (ta < M) xf_store_pair(Y, Yf, ta, N, n, acc[mt][h][0], acc[mt][h][1]);
+            if (tb < M) xf_store_pair(Y, Yf, tb, N, n, acc[mt][h][2], acc[mt][h][3]);
         }
     }
 }
@@ -525,13 +549,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void xf_mx8_tc(const uint8_t* __
                 const int n = n0 + wn * 32 + jt * 16 + h * 8 + 2 * tig;
                 if (n >= N) continue;
                 const float* a = acc[mi][jt][h];
-                if (Yf) {
-                    if (ta < M) *reinterpret_cast<float2*>(&Yf[(size_t)ta * N + n]) = make_float2(a[0], a[1]);
-                    if (tb < M) *reinterpret_cast<float2*>(&Yf[(size_t)tb * N + n]) = make_float2(a[2], a[3]);
-                } else {
-                    if (ta < M) *reinterpret_cast<__half2*>(&Y[(size_t)ta * N + n]) = __floats2half2_rn(a[0], a[1]);
-                    if (tb < M) *reinterpret_cast<__half2*>(&Y[(size_t)tb * N + n]) = __floats2half2_rn(a[2], a[3]);
-                }
+                if (ta < M) xf_store_pair(Y, Yf, ta, N, n, a[0], a[1]);
+                if (tb < M) xf_store_pair(Y, Yf, tb, N, n, a[2], a[3]);
             }
     }
 }
@@ -593,7 +612,7 @@ __device__ __forceinline__ void xf_nv4_moe_body(
         const uint8_t* __restrict__ W, const uint8_t* __restrict__ S, const float* __restrict__ GS,
         const __half* __restrict__ X, long long x_slot_stride, __half* __restrict__ Y,
         const int* __restrict__ idxmap, const int* __restrict__ esel, int M, int K, int N, int nsplit) {
-    constexpr int U = 4;
+    constexpr int U = 2;
     const int slot = blockIdx.y;
     if (slot >= *esel) return;
     const int e = idxmap[slot];
@@ -604,6 +623,7 @@ __device__ __forceinline__ void xf_nv4_moe_body(
     const uint8_t* wt = W + (size_t)e * N * (K >> 1) + (size_t)tile * KB * 1024 + lane * 16;
     const uint8_t* st = S + (size_t)e * N * (K >> 4) + (size_t)tile * KB * 128 + lane * 4;
     const __half* Xs = X + (size_t)slot * x_slot_stride;
+    const bool m_le8 = (M <= 8);
     const int ta = min(gid, M - 1), tb = min(gid + 8, M - 1);
     const __half* xa = Xs + (size_t)ta * K + 16 * tig;
     const __half* xb = Xs + (size_t)tb * K + 16 * tig;
@@ -627,10 +647,16 @@ __device__ __forceinline__ void xf_nv4_moe_body(
         for (int u = 0; u < U; ++u) {
             if (b + u < KB) {
                 const int k = (b + u) * 128;
+                const uint4 a0 = xf_lda4(xa + k), a1 = xf_lda4(xa + k + 8);
+                const uint4 b0 = m_le8 ? a0 : xf_lda4(xb + k);
+                const uint4 b1 = m_le8 ? a1 : xf_lda4(xb + k + 8);
                 xf_nv4_step<CVT>(acc, w0[u].x, w0[u].y, w1[u].x, w1[u].y, sc[u] & 0xFF, (sc[u] >> 16) & 0xFF,
-                                 xf_lda4(xa + k), xf_lda4(xa + k + 8), xf_lda4(xb + k), xf_lda4(xb + k + 8));
+                                 a0, a1, b0, b1);
+                const uint4 a2 = xf_lda4(xa + k + 64), a3 = xf_lda4(xa + k + 72);
+                const uint4 b2 = m_le8 ? a2 : xf_lda4(xb + k + 64);
+                const uint4 b3 = m_le8 ? a3 : xf_lda4(xb + k + 72);
                 xf_nv4_step<CVT>(acc, w0[u].z, w0[u].w, w1[u].z, w1[u].w, (sc[u] >> 8) & 0xFF, sc[u] >> 24,
-                                 xf_lda4(xa + k + 64), xf_lda4(xa + k + 72), xf_lda4(xb + k + 64), xf_lda4(xb + k + 72));
+                                 a2, a3, b2, b3);
             }
         }
     }

@@ -16,15 +16,19 @@
 // invariance: a verify row equals its decode). Contract: rw % 1024 == 0 (32 slabs of whole groups), lr % 32 == 0,
 // lr <= 480, m <= 16. ws: (KS + 1) * 16 * lr fp32 (the partials, then s).
 // ------------------------------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(256, 2)
+extern "C" __global__ void __launch_bounds__(256, 3)
 xf_hc_fuse_b32(__half* __restrict__ dd, __half* __restrict__ uu, const __half* __restrict__ hn,
                const uint16_t* __restrict__ w_down, const uint16_t* __restrict__ w_up, float* __restrict__ ws,
                cuda::atomic<int, cuda::thread_scope_device>* bar, float hcn, int lr, int rw, int m) {
     XF_PDL_ENTRY();
-    constexpr int KS = 32, UA = 5, UB = 5, SR_PAD = 32;
+    constexpr int KS = 32, UA = 2, UB = 2, SR_PAD = 32;
     __shared__ __align__(16) __half sb[16 * 512];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
-    const int nw = gridDim.x * 8, gw = blockIdx.x * 8 + warp;
+    const int nw = gridDim.x * 8;
+    // Stride across CTAs first (warp * gridDim.x + blockIdx.x) so every SM gets an equal share
+    // of items when gridDim.x = per_sm * SM_count (e.g. 96 or 144 on 48 SMs instead of 80!).
+    const int gw = warp * gridDim.x + blockIdx.x;
+    const bool m_le8 = (m <= 8);
     const int ta = min(gid, m - 1), tb = min(gid + 8, m - 1);
     // ---- phase A: down [lr][rw]
     {
@@ -41,22 +45,21 @@ xf_hc_fuse_b32(__half* __restrict__ dd, __half* __restrict__ uu, const __half* _
                 for (int r = 0; r < 4; ++r) acc[h][r] = 0.f;
             const int g0 = slab * gps, g1 = g0 + gps;
             for (int g = g0; g < g1; g += UA) {
-                uint4 b0[UA], b1[UA], xa4[UA], xb4[UA];
+                uint4 b0[UA], b1[UA];
                 #pragma unroll
                 for (int u = 0; u < UA; ++u) {
                     if (g + u < g1) {
                         b0[u] = xf_ldw4(wt + (size_t)(g + u) * 512);
                         b1[u] = xf_ldw4(wt + (size_t)(g + u) * 512 + 256);
-                        xa4[u] = xf_lda4(xa + (g + u) * 32);
-                        xb4[u] = xf_lda4(xb + (g + u) * 32);
                     }
                 }
                 #pragma unroll
                 for (int u = 0; u < UA; ++u) {
                     if (g + u < g1) {
                         uint4 ah, al, bh, bl;
-                        xf_split4(xa4[u], ah, al);
-                        xf_split4(xb4[u], bh, bl);
+                        xf_split4(xf_lda4(xa + (g + u) * 32), ah, al);
+                        if (m_le8) { bh = ah; bl = al; }
+                        else { xf_split4(xf_lda4(xb + (g + u) * 32), bh, bl); }
                         xf_bf_group(acc[0], ah, al, bh, bl, b0[u]);
                         xf_bf_group(acc[1], ah, al, bh, bl, b1[u]);
                     }
@@ -81,8 +84,8 @@ xf_hc_fuse_b32(__half* __restrict__ dd, __half* __restrict__ uu, const __half* _
     }
     __threadfence();
     xf_grid_barrier_gen(bar, gridDim.x);
-    // ---- phase R: dd = f16(sum of the slabs, ascending); s = f16(silu(dd / hcn)) -> ws[KS*16*lr ..] (rows < m)
-    float* sg = ws + (size_t)KS * 16 * lr;
+    // ---- phase R: dd = f16(sum of the slabs, ascending); s = f16(silu(dd / hcn)) -> sg (half)
+    __half* sg = reinterpret_cast<__half*>(ws + (size_t)KS * 16 * lr);
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < m * lr; i += gridDim.x * blockDim.x) {
         const int r = i / lr, n = i - r * lr;
         float acc = 0.f;
@@ -90,14 +93,14 @@ xf_hc_fuse_b32(__half* __restrict__ dd, __half* __restrict__ uu, const __half* _
         for (int q = 0; q < KS; ++q) acc += __ldcg(&ws[((size_t)q * 16 + r) * lr + n]);
         const __half d = __float2half_rn(acc);
         dd[(size_t)r * lr + n] = d;
-        sg[(size_t)r * lr + n] = __half2float(__float2half_rn(xf_silu(__half2float(d) / hcn)));
+        sg[(size_t)r * lr + n] = __float2half_rn(xf_silu(__half2float(d) / hcn));
     }
     __threadfence();
     xf_grid_barrier_gen(bar, gridDim.x);
     const int SR = lr + SR_PAD;
     for (int i = threadIdx.x; i < m * lr; i += blockDim.x) {
         const int r = i / lr, n = i - r * lr;
-        sb[r * SR + n] = __float2half_rn(__ldcg(&sg[(size_t)r * lr + n]));
+        sb[r * SR + n] = __ldcg(&sg[(size_t)r * lr + n]);
     }
     __syncthreads();
     // ---- phase B: up [rw][lr]
@@ -129,7 +132,8 @@ xf_hc_fuse_b32(__half* __restrict__ dd, __half* __restrict__ uu, const __half* _
                     if (g + u < GB) {
                         uint4 ah, al, bh, bl;
                         xf_split4(*reinterpret_cast<const uint4*>(sa + (g + u) * 32), ah, al);
-                        xf_split4(*reinterpret_cast<const uint4*>(sbb + (g + u) * 32), bh, bl);
+                        if (m_le8) { bh = ah; bl = al; }
+                        else { xf_split4(*reinterpret_cast<const uint4*>(sbb + (g + u) * 32), bh, bl); }
                         xf_bf_group(acc[0], ah, al, bh, bl, b0[u]);
                         xf_bf_group(acc[1], ah, al, bh, bl, b1[u]);
                     }

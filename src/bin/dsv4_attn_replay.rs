@@ -1,7 +1,7 @@
 //! dsv4_attn_replay — lane-3A/3C GPU oracle-replay driver (SWA/CSA/HCA trunk layers).
 //!
 //! GPU twin of `src/bin/dsv4_replay.rs` (same CLI contract):
-//!   dsv4_attn_replay --bundle /mnt/models/DeepSeek-V4-Flash-DSpark \
+//!   dsv4_attn_replay --bundle /path/to/models/DeepSeek-V4-Flash-DSpark \
 //!       --piece {swa|csa|hca} --in <dir-with-{ids,pre.x,dec*.x}.npy> \
 //!       --out <dir-to-write-{pre.y,dec*.y,attn_out,...}.npy>
 //!

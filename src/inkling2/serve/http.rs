@@ -36,6 +36,8 @@ pub struct Settings {
     pub effort: Option<String>,
     /// `--image-max-tokens`: the per-image LM token cap (above it an image is downscaled)
     pub image_max_tokens: usize,
+    /// WP08 `--loop-detect`: `Some((window, min_reps))` (default `Some((300, 3))`) or `None` when disabled.
+    pub loop_detect: Option<(usize, usize)>,
 }
 
 pub struct App {
@@ -48,6 +50,7 @@ pub struct App {
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/completions", post(completions))
         .route("/v1/models", get(models))
         .route("/v1/models/*id", get(model_one))
         .route("/v1/tokenize", post(tokenize))
@@ -200,7 +203,33 @@ fn num(v: Option<&Value>, what: &str) -> Result<Option<f64>, ApiError> {
     match v { None | Some(Value::Null) => Ok(None), Some(x) => x.as_f64().map(Some).ok_or_else(|| ApiError::bad(format!("'{what}' must be a number"))) }
 }
 
-struct Plan { rendered: Rendered, max_new: usize, temperature: f32, top_p: f32, top_k: usize, seed: Option<u64>, stream: bool, include_usage: bool }
+fn parse_stops(v: Option<&Value>) -> Result<Vec<String>, ApiError> {
+    match v {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(s)) => Ok(if s.is_empty() { Vec::new() } else { vec![s.clone()] }),
+        Some(Value::Array(a)) => {
+            let mut out = Vec::with_capacity(a.len());
+            for it in a {
+                let s = it.as_str().ok_or_else(|| ApiError::bad("'stop' entries must be strings"))?;
+                if !s.is_empty() { out.push(s.to_string()); }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(ApiError::bad("'stop' must be a string or a list of strings")),
+    }
+}
+
+struct Plan {
+    rendered: Rendered,
+    max_new: usize,
+    temperature: f32,
+    top_p: f32,
+    top_k: usize,
+    seed: Option<u64>,
+    stops: Vec<String>,
+    stream: bool,
+    include_usage: bool,
+}
 
 fn plan(body: &str, a: &App) -> Result<Plan, ApiError> {
     let v: Value = serde_json::from_str(body).map_err(|e| ApiError::bad(format!("the request body is not valid JSON ({e})")))?;
@@ -222,9 +251,67 @@ fn plan(body: &str, a: &App) -> Result<Plan, ApiError> {
     if !(temperature >= 0.0) || !(top_p > 0.0 && top_p <= 1.0) { return Err(ApiError::bad("'temperature' must be >= 0 and 'top_p' in (0, 1]")); }
     let top_k = num(v.get("top_k"), "top_k")?.map_or(a.settings.top_k, |x| if x <= 0.0 { 0 } else { x as usize });
     let seed = num(v.get("seed"), "seed")?.map(|x| x as u64);
+    let stops = parse_stops(v.get("stop"))?;
     let stream = matches!(v.get("stream"), Some(Value::Bool(true)));
     let include_usage = v.get("stream_options").and_then(|o| o.get("include_usage")).and_then(|x| x.as_bool()).unwrap_or(true);
-    Ok(Plan { rendered, max_new: asked.min(room), temperature, top_p, top_k, seed, stream, include_usage })
+    Ok(Plan { rendered, max_new: asked.min(room), temperature, top_p, top_k, seed, stops, stream, include_usage })
+}
+
+struct TextPlan {
+    prompt_ids: Vec<u32>,
+    echo_text: Option<String>,
+    max_new: usize,
+    temperature: f32,
+    top_p: f32,
+    top_k: usize,
+    seed: Option<u64>,
+    stops: Vec<String>,
+    stream: bool,
+    include_usage: bool,
+}
+
+fn plan_completion(body: &str, a: &App) -> Result<TextPlan, ApiError> {
+    let v: Value = serde_json::from_str(body).map_err(|e| ApiError::bad(format!("the request body is not valid JSON ({e})")))?;
+    if !v.is_object() { return Err(ApiError::bad("the request body must be a JSON object")); }
+    let echo = matches!(v.get("echo"), Some(Value::Bool(true)));
+    let (prompt_ids, echo_text) = match v.get("prompt") {
+        Some(Value::String(s)) => {
+            let ids = a.tok.encode(s, true).map_err(|e| ApiError::bad(format!("tokenizer: {e:#}")))?;
+            (ids, echo.then(|| s.clone()))
+        }
+        Some(Value::Array(items)) => {
+            let vocab = a.tok.vocab_size();
+            let mut ids = Vec::with_capacity(items.len());
+            for it in items {
+                match it.as_u64() {
+                    Some(id) if (id as usize) < vocab => ids.push(id as u32),
+                    _ => return Err(ApiError::bad(format!("'prompt' ids must be integers in [0, {vocab})"))),
+                }
+            }
+            let et = if echo { Some(a.tok.decode(&ids, false).unwrap_or_default()) } else { None };
+            (ids, et)
+        }
+        _ => return Err(ApiError::bad("'prompt' must be a string or a list of token ids")),
+    };
+    if prompt_ids.is_empty() { return Err(ApiError::bad("the prompt is empty")); }
+    if prompt_ids.len() + 1 > a.settings.max_seq_len {
+        return Err(ApiError::bad(format!(
+            "this model's context is {} tokens; the prompt has {} (no room to generate)",
+            a.settings.max_seq_len, prompt_ids.len()
+        )).code("context_length_exceeded"));
+    }
+    let room = a.settings.max_seq_len.saturating_sub(prompt_ids.len());
+    let asked = num(v.get("max_tokens"), "max_tokens")?.map(|x| x as usize).or(a.settings.default_max_tokens).unwrap_or(16);
+    if asked == 0 { return Err(ApiError::bad("'max_tokens' must be at least 1")); }
+    let temperature = num(v.get("temperature"), "temperature")?.map_or(a.settings.temperature, |x| x as f32);
+    let top_p = num(v.get("top_p"), "top_p")?.map_or(a.settings.top_p, |x| x as f32);
+    if !(temperature >= 0.0) || !(top_p > 0.0 && top_p <= 1.0) { return Err(ApiError::bad("'temperature' must be >= 0 and 'top_p' in (0, 1]")); }
+    let top_k = num(v.get("top_k"), "top_k")?.map_or(a.settings.top_k, |x| if x <= 0.0 { 0 } else { x as usize });
+    let seed = num(v.get("seed"), "seed")?.map(|x| x as u64);
+    let stops = parse_stops(v.get("stop"))?;
+    let stream = matches!(v.get("stream"), Some(Value::Bool(true)));
+    let include_usage = v.get("stream_options").and_then(|o| o.get("include_usage")).and_then(|x| x.as_bool()).unwrap_or(true);
+    Ok(TextPlan { prompt_ids, echo_text, max_new: asked.min(room), temperature, top_p, top_k, seed, stops, stream, include_usage })
 }
 
 fn count_request(p: &Plan) {
@@ -249,6 +336,44 @@ fn forward_error(e: &anyhow::Error) -> Response {
 
 enum Msg { Frame(String), Err(anyhow::Error), End }
 
+fn spawn_sse_stream(mut rx: mpsc::UnboundedReceiver<Msg>, first: Option<Msg>) -> Response {
+    let (btx, brx) = mpsc::channel::<Result<String, Infallible>>(256);
+    tokio::spawn(async move {
+        let mut pending = first;
+        loop {
+            let msg = if let Some(m) = pending.take() {
+                m
+            } else {
+                match tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv()).await {
+                    Ok(Some(m)) => m,
+                    Ok(None) => break,
+                    Err(_) => {
+                        if btx.send(Ok(": keep-alive\n\n".to_string())).await.is_err() { break; }
+                        continue;
+                    }
+                }
+            };
+            match msg {
+                Msg::Frame(s) => { if btx.send(Ok(s)).await.is_err() { break; } }
+                Msg::Err(e) => {
+                    let err_frame = format!(
+                        "data: {}\n\n",
+                        serde_json::json!({"error": {"message": format!("{e:#}"), "type": "server_error", "code": "engine_error"}})
+                    );
+                    let _ = btx.send(Ok(err_frame)).await;
+                    let _ = btx.send(Ok(o::DONE.to_string())).await;
+                    break;
+                }
+                Msg::End => break,
+            }
+        }
+    });
+    let mut r = Response::new(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(brx)));
+    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    r
+}
+
 async fn chat(State(a): State<Arc<App>>, body: String) -> Response {
     let a2 = a.clone();
     let p = match tokio::task::spawn_blocking(move || plan(&body, &a2)).await {
@@ -260,7 +385,7 @@ async fn chat(State(a): State<Arc<App>>, body: String) -> Response {
     let (cid, created, model) = (format!("chatcmpl-{:x}", rand_id()), a.created, a.settings.model_name.clone());
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let stream = p.stream;
-    let prompt_n = p.rendered.prompt_ids.len();
+    let is_stub = a.forward.name() == "not-built";
     let a3 = a.clone();
     let (cid2, model2) = (cid.clone(), model.clone());
     tokio::task::spawn_blocking(move || run(a3, p, tx, cid2, created, model2));
@@ -272,22 +397,44 @@ async fn chat(State(a): State<Arc<App>>, body: String) -> Response {
         m::inc(&m::NON_STREAMED);
         return json_response(200, text.unwrap_or_default());
     }
-    // streaming: an error before the first frame is an HTTP error, never an empty stream
-    let first = match rx.recv().await { Some(Msg::Err(e)) => return forward_error(&e), Some(x) => x, None => Msg::End };
+    if is_stub {
+        let first = match rx.recv().await { Some(Msg::Err(e)) => return forward_error(&e), Some(x) => x, None => Msg::End };
+        m::inc(&m::STREAMED);
+        return spawn_sse_stream(rx, Some(first));
+    }
     m::inc(&m::STREAMED);
-    let _ = (cid, model, prompt_n);
-    let (btx, brx) = mpsc::channel::<Result<String, Infallible>>(256);
-    tokio::spawn(async move {
-        let mut msg = first;
-        loop {
-            match msg { Msg::Frame(s) => { if btx.send(Ok(s)).await.is_err() { break; } } Msg::Err(_) | Msg::End => break }
-            msg = match rx.recv().await { Some(x) => x, None => break };
+    spawn_sse_stream(rx, None)
+}
+
+async fn completions(State(a): State<Arc<App>>, body: String) -> Response {
+    let a2 = a.clone();
+    let p = match tokio::task::spawn_blocking(move || plan_completion(&body, &a2)).await {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => { m::inc(&m::REQ_BAD); return api_error(&e); }
+        Err(_) => { m::inc(&m::REQ_BAD); return api_error(&ApiError::bad("request preparation panicked")); }
+    };
+    m::add(&m::PROMPT_TOKENS, p.prompt_ids.len() as u64);
+    let (cid, created, model) = (format!("cmpl-{:x}", rand_id()), a.created, a.settings.model_name.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
+    let stream = p.stream;
+    let is_stub = a.forward.name() == "not-built";
+    let a3 = a.clone();
+    tokio::task::spawn_blocking(move || run_completion(a3, p, tx, cid, created, model));
+    if !stream {
+        let mut text = None;
+        while let Some(msg) = rx.recv().await {
+            match msg { Msg::Frame(s) => text = Some(s), Msg::Err(e) => return forward_error(&e), Msg::End => break }
         }
-    });
-    let mut r = Response::new(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(brx)));
-    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    r
+        m::inc(&m::NON_STREAMED);
+        return json_response(200, text.unwrap_or_default());
+    }
+    if is_stub {
+        let first = match rx.recv().await { Some(Msg::Err(e)) => return forward_error(&e), Some(x) => x, None => Msg::End };
+        m::inc(&m::STREAMED);
+        return spawn_sse_stream(rx, Some(first));
+    }
+    m::inc(&m::STREAMED);
+    spawn_sse_stream(rx, None)
 }
 
 fn rand_id() -> u64 {
@@ -295,10 +442,14 @@ fn rand_id() -> u64 {
     n ^ (std::process::id() as u64).rotate_left(32)
 }
 
-/// The blocking part of a request: the forward drives the assembler; frames go to the response.
+/// The blocking part of a chat request: the forward drives the assembler + WP08 LoopDetector; frames go to the response.
 fn run(a: Arc<App>, p: Plan, tx: mpsc::UnboundedSender<Msg>, cid: String, created: i64, model: String) {
-    let mut asm = Assembler::new(&a.tok, p.rendered.catalogue.clone(), p.rendered.parse.clone());
-    let job = Job::from_rendered(&p.rendered, p.max_new, p.temperature, p.top_p, p.top_k, p.seed);
+    let mut asm = Assembler::with_stops(&a.tok, p.rendered.catalogue.clone(), p.rendered.parse.clone(), p.stops.clone());
+    let mut loop_det = a.settings.loop_detect.map(|(w, r)| crate::loop_detect::LoopDetector::for_stop_on_loop(w, r));
+    let mut looped = false;
+    let cached_tok = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut job = Job::from_rendered(&p.rendered, p.max_new, p.temperature, p.top_p, p.top_k, p.seed);
+    job.cached_tokens = Some(cached_tok.clone());
     let prompt_n = p.rendered.prompt_ids.len();
     let mut all: Vec<Delta> = Vec::new();
     let mut sent_role = false;
@@ -314,30 +465,122 @@ fn run(a: Arc<App>, p: Plan, tx: mpsc::UnboundedSender<Msg>, cid: String, create
                         if tx.send(Msg::Frame(o::delta_chunk(&cid, created, &model, &d))).is_err() { return false; }
                     } else { all.push(d); }
                 }
-                !asm.parser_done()
+                if asm.stopped() || asm.parser_done() {
+                    return false;
+                }
+                if !o::is_structural(id) {
+                    if let Some(det) = loop_det.as_mut() {
+                        if det.feed(id) {
+                            let period = det.fundamental_period().or_else(|| det.period()).unwrap_or(0);
+                            crate::boot_report::warn(&format!(
+                                "inkling2 loop_detected ({cid}): stopped after {} tokens (period={period})",
+                                det.total()
+                            ));
+                            looped = true;
+                            return false;
+                        }
+                    }
+                }
+                true
             }
         }
     };
     let res = a.forward.generate(&job, &mut emit);
     drop(emit);
     if let Some(e) = bad { m::inc(&m::REQ_ENGINE_ERR); asm.abort(); let _ = tx.send(Msg::Err(e)); return; }
-    let end = match res { Ok(e) => e, Err(e) => { let _ = tx.send(Msg::Err(e)); return; } };
+    let raw_end = match res { Ok(e) => e, Err(e) => { let _ = tx.send(Msg::Err(e)); return; } };
+    let end = if looped { super::forward::End::LoopDetected } else if asm.stopped() { super::forward::End::Stop } else { raw_end };
     let tail = asm.finish(end);
     o::count_stats(asm.stats());
     let completion = asm.tokens;
+    let reasoning_tokens = asm.reasoning_tokens;
     m::add(&m::GEN_TOKENS, completion as u64);
     let calls = asm.calls();
     m::inc(match o::finish_reason(end, calls) { "tool_calls" => &m::FINISH_TOOLS, "length" => &m::FINISH_LENGTH, _ => &m::FINISH_STOP });
     m::inc(&m::REQ_OK);
+    let cached_n = cached_tok.load(std::sync::atomic::Ordering::Relaxed);
     if streaming {
         if !sent_role { let _ = tx.send(Msg::Frame(o::role_chunk(&cid, created, &model))); }
         for d in tail { let _ = tx.send(Msg::Frame(o::delta_chunk(&cid, created, &model, &d))); }
         let _ = tx.send(Msg::Frame(o::finish_chunk(&cid, created, &model, end, calls)));
-        if p.include_usage { let _ = tx.send(Msg::Frame(o::usage_chunk(&cid, created, &model, prompt_n, completion))); }
+        if p.include_usage { let _ = tx.send(Msg::Frame(o::usage_chunk_full(&cid, created, &model, prompt_n, completion, reasoning_tokens, cached_n))); }
         let _ = tx.send(Msg::Frame(o::DONE.to_string()));
     } else {
         all.extend(tail);
-        let _ = tx.send(Msg::Frame(o::chat_json(&cid, created, &model, &all, end, prompt_n, completion).to_string()));
+        let _ = tx.send(Msg::Frame(o::chat_json_full(&cid, created, &model, &all, end, prompt_n, completion, reasoning_tokens, cached_n).to_string()));
+    }
+    let _ = tx.send(Msg::End);
+}
+
+fn run_completion(a: Arc<App>, p: TextPlan, tx: mpsc::UnboundedSender<Msg>, cid: String, created: i64, model: String) {
+    let mut dec = a.tok.stream_decoder();
+    let mut matcher = o::TextStopMatcher::new(p.stops.clone());
+    let mut loop_det = a.settings.loop_detect.map(|(w, r)| crate::loop_detect::LoopDetector::for_stop_on_loop(w, r));
+    let mut looped = false;
+    let mut tokens = 0usize;
+    let mut full_text = p.echo_text.clone().unwrap_or_default();
+    let mut echo_pending = p.echo_text.clone();
+    let streaming = p.stream;
+    let prompt_n = p.prompt_ids.len();
+    let job = Job {
+        prompt: &p.prompt_ids,
+        image_splices: &[],
+        vision: None,
+        max_new: p.max_new,
+        temperature: p.temperature,
+        top_p: p.top_p,
+        top_k: p.top_k,
+        seed: p.seed,
+        cached_tokens: None,
+    };
+    let mut emit = |id: u32| -> bool {
+        tokens += 1;
+        if o::is_structural(id) {
+            return id != super::super::chat::special::EOS;
+        }
+        let piece = dec.push(id);
+        let out = matcher.push(&piece);
+        if !out.is_empty() {
+            if streaming {
+                if let Some(e) = echo_pending.take() {
+                    if tx.send(Msg::Frame(o::text_delta_chunk(&cid, created, &model, &e))).is_err() { return false; }
+                }
+                if tx.send(Msg::Frame(o::text_delta_chunk(&cid, created, &model, &out))).is_err() { return false; }
+            } else {
+                full_text.push_str(&out);
+            }
+        }
+        if matcher.stopped { return false; }
+        if let Some(det) = loop_det.as_mut() {
+            if det.feed(id) {
+                let period = det.fundamental_period().or_else(|| det.period()).unwrap_or(0);
+                crate::boot_report::warn(&format!(
+                    "inkling2 completions loop_detected ({cid}): stopped after {} tokens (period={period})",
+                    det.total()
+                ));
+                looped = true;
+                return false;
+            }
+        }
+        true
+    };
+    let res = a.forward.generate(&job, &mut emit);
+    drop(emit);
+    let raw_end = match res { Ok(e) => e, Err(e) => { let _ = tx.send(Msg::Err(e)); return; } };
+    let end = if looped { super::forward::End::LoopDetected } else if matcher.stopped { super::forward::End::Stop } else { raw_end };
+    let tail = matcher.finish();
+    m::add(&m::GEN_TOKENS, tokens as u64);
+    m::inc(if end == super::forward::End::Length { &m::FINISH_LENGTH } else { &m::FINISH_STOP });
+    m::inc(&m::REQ_OK);
+    if streaming {
+        if let Some(e) = echo_pending.take() { let _ = tx.send(Msg::Frame(o::text_delta_chunk(&cid, created, &model, &e))); }
+        if !tail.is_empty() { let _ = tx.send(Msg::Frame(o::text_delta_chunk(&cid, created, &model, &tail))); }
+        let _ = tx.send(Msg::Frame(o::text_finish_chunk(&cid, created, &model, end)));
+        if p.include_usage { let _ = tx.send(Msg::Frame(o::text_usage_chunk(&cid, created, &model, prompt_n, tokens))); }
+        let _ = tx.send(Msg::Frame(o::DONE.to_string()));
+    } else {
+        full_text.push_str(&tail);
+        let _ = tx.send(Msg::Frame(o::text_completion_json(&cid, created, &model, &full_text, end, prompt_n, tokens).to_string()));
     }
     let _ = tx.send(Msg::End);
 }

@@ -237,3 +237,257 @@ extern "C" __global__ void __cluster_dims__(8, 1, 1) __launch_bounds__(288) ink_
     }
     cl.sync();
 }
+
+// =============================================================================
+// Inkling-2-Small (D = 4608, 48 physical layers -> up to 9 AttnRes inputs: 8 blocks + partial).
+// Mini's ink_attnres / ink_attnres_cl / ink_attnres_cl_norm above stay 100% untouched.
+// =============================================================================
+#define IKA_AR10_MAXV 10
+#define IKA_AR10_MAXQ 3
+
+struct InkArArgs10 {
+    const float* v[IKA_AR10_MAXV];
+    int nv;
+    const float* q; int nq;
+    float* out[IKA_AR10_MAXQ];
+    int D;
+};
+
+struct InkArNormArgs10 {
+    InkArArgs10 ar;
+    const float* nw[IKA_AR10_MAXQ];
+    uint16_t* ob[IKA_AR10_MAXQ];
+    float* of[IKA_AR10_MAXQ];
+    float eps;
+};
+
+// Single-CTA general AttnRes (nv <= 10, nq <= 3, D % 256 == 0). grid (M), block 256.
+extern "C" __global__ __launch_bounds__(256) void ink_attnres_10(const InkArArgs10 a) {
+    INK2_PDL_ENTRY();
+    constexpr int STR = 1 + IKA_AR10_MAXQ;
+    constexpr int NV = IKA_AR10_MAXV * STR;
+    __shared__ float red[8 * NV];
+    __shared__ float tot[NV];
+    __shared__ float pw[IKA_AR10_MAXQ][IKA_AR10_MAXV];
+    const int t = blockIdx.x;
+    const int D = a.D;
+    float part[NV];
+    #pragma unroll
+    for (int i = 0; i < NV; ++i) part[i] = 0.f;
+    for (int c = threadIdx.x; c < D; c += 256) {
+        float qv[IKA_AR10_MAXQ];
+        #pragma unroll
+        for (int i = 0; i < IKA_AR10_MAXQ; ++i) qv[i] = i < a.nq ? a.q[(size_t)i * D + c] : 0.f;
+        #pragma unroll
+        for (int j = 0; j < IKA_AR10_MAXV; ++j) {
+            const float x = j < a.nv ? a.v[j][(size_t)t * D + c] : 0.f;
+            part[j * STR] = fmaf(x, x, part[j * STR]);
+            #pragma unroll
+            for (int i = 0; i < IKA_AR10_MAXQ; ++i) part[j * STR + 1 + i] = fmaf(qv[i], x, part[j * STR + 1 + i]);
+        }
+    }
+    ika_bsum_tot<NV, 8>(part, red, tot);
+    float rinv[IKA_AR10_MAXV];
+    #pragma unroll
+    for (int j = 0; j < IKA_AR10_MAXV; ++j) rinv[j] = j < a.nv ? rsqrtf(tot[j * STR] / (float)D + 1e-6f) : 0.f;
+    if (threadIdx.x == 0) {
+        const float sc = rsqrtf((float)D);
+        #pragma unroll
+        for (int i = 0; i < IKA_AR10_MAXQ; ++i) {
+            float s[IKA_AR10_MAXV], m = -INFINITY;
+            #pragma unroll
+            for (int j = 0; j < IKA_AR10_MAXV; ++j) {
+                s[j] = j < a.nv ? tot[j * STR + 1 + i] * rinv[j] * sc : -INFINITY;
+                m = fmaxf(m, s[j]);
+            }
+            float sum = 0.f;
+            #pragma unroll
+            for (int j = 0; j < IKA_AR10_MAXV; ++j) { s[j] = j < a.nv ? expf(s[j] - m) : 0.f; sum += s[j]; }
+            #pragma unroll
+            for (int j = 0; j < IKA_AR10_MAXV; ++j) pw[i][j] = s[j] / sum * rinv[j];
+        }
+    }
+    __syncthreads();
+    for (int c = threadIdx.x; c < D; c += 256) {
+        float x[IKA_AR10_MAXV];
+        #pragma unroll
+        for (int j = 0; j < IKA_AR10_MAXV; ++j) x[j] = j < a.nv ? a.v[j][(size_t)t * D + c] : 0.f;
+        #pragma unroll
+        for (int i = 0; i < IKA_AR10_MAXQ; ++i) {
+            float o = 0.f;
+            #pragma unroll
+            for (int j = 0; j < IKA_AR10_MAXV; ++j) o = fmaf(pw[i][j], x[j], o);
+            if (i < a.nq) a.out[i][(size_t)t * D + c] = o;
+        }
+    }
+}
+
+// 8-CTA cluster AttnRes for D = 4608 (2 channels/thread x 288 threads x 8 CTAs = 4608, nv <= 10, nq <= 3).
+// grid (8, M), cluster (8, 1, 1), block 288.
+extern "C" __global__ void __cluster_dims__(8, 1, 1) __launch_bounds__(288) ink_attnres_cl_4608(const InkArArgs10 a) {
+    INK2_PDL_ENTRY();
+    namespace cg = cooperative_groups;
+    cg::cluster_group cl = cg::this_cluster();
+    constexpr int STR = 1 + IKA_AR10_MAXQ;
+    constexpr int NV = IKA_AR10_MAXV * STR;
+    __shared__ float red[9 * NV];
+    __shared__ float mine[NV];
+    __shared__ float tot[NV];
+    __shared__ float pw[IKA_AR10_MAXQ][IKA_AR10_MAXV];
+    const int t = blockIdx.y, D = a.D;
+    const int c0 = blockIdx.x * 576 + threadIdx.x;
+    const int c1 = c0 + 288;
+    float x0[IKA_AR10_MAXV], x1[IKA_AR10_MAXV], q0[IKA_AR10_MAXQ], q1[IKA_AR10_MAXQ];
+    #pragma unroll
+    for (int j = 0; j < IKA_AR10_MAXV; ++j) {
+        x0[j] = j < a.nv ? a.v[j][(size_t)t * D + c0] : 0.f;
+        x1[j] = j < a.nv ? a.v[j][(size_t)t * D + c1] : 0.f;
+    }
+    #pragma unroll
+    for (int i = 0; i < IKA_AR10_MAXQ; ++i) {
+        q0[i] = i < a.nq ? a.q[(size_t)i * D + c0] : 0.f;
+        q1[i] = i < a.nq ? a.q[(size_t)i * D + c1] : 0.f;
+    }
+    float part[NV];
+    #pragma unroll
+    for (int j = 0; j < IKA_AR10_MAXV; ++j) {
+        part[j * STR] = fmaf(x1[j], x1[j], x0[j] * x0[j]);
+        #pragma unroll
+        for (int i = 0; i < IKA_AR10_MAXQ; ++i) part[j * STR + 1 + i] = fmaf(q1[i], x1[j], q0[i] * x0[j]);
+    }
+    ika_bsum_tot<NV, 9>(part, red, mine);
+    cl.sync();
+    if (threadIdx.x < NV) {
+        float s = 0.f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) s += cl.map_shared_rank(mine, r)[threadIdx.x];
+        tot[threadIdx.x] = s;
+    }
+    __syncthreads();
+    if (threadIdx.x < IKA_AR10_MAXQ) {
+        const int i = threadIdx.x;
+        const float sc = rsqrtf((float)D);
+        float rinv[IKA_AR10_MAXV], s[IKA_AR10_MAXV], m = -INFINITY;
+        #pragma unroll
+        for (int j = 0; j < IKA_AR10_MAXV; ++j) {
+            rinv[j] = j < a.nv ? rsqrtf(tot[j * STR] / (float)D + 1e-6f) : 0.f;
+            s[j] = j < a.nv ? tot[j * STR + 1 + i] * rinv[j] * sc : -INFINITY;
+            m = fmaxf(m, s[j]);
+        }
+        float sum = 0.f;
+        #pragma unroll
+        for (int j = 0; j < IKA_AR10_MAXV; ++j) { s[j] = j < a.nv ? expf(s[j] - m) : 0.f; sum += s[j]; }
+        #pragma unroll
+        for (int j = 0; j < IKA_AR10_MAXV; ++j) pw[i][j] = s[j] / sum * rinv[j];
+    }
+    cl.sync();
+    #pragma unroll
+    for (int i = 0; i < IKA_AR10_MAXQ; ++i) {
+        if (i < a.nq) {
+            float o0 = 0.f, o1 = 0.f;
+            #pragma unroll
+            for (int j = 0; j < IKA_AR10_MAXV; ++j) {
+                o0 = fmaf(pw[i][j], x0[j], o0);
+                o1 = fmaf(pw[i][j], x1[j], o1);
+            }
+            a.out[i][(size_t)t * D + c0] = o0;
+            a.out[i][(size_t)t * D + c1] = o1;
+        }
+    }
+}
+
+// Fused 8-CTA cluster AttnRes + RMSNorm for D = 4608 (nv <= 10, nq <= 3). grid (8, M), cluster (8, 1, 1), block 288.
+extern "C" __global__ void __cluster_dims__(8, 1, 1) __launch_bounds__(288) ink_attnres_cl_norm_4608(const InkArNormArgs10 p) {
+    INK2_PDL_ENTRY();
+    namespace cg = cooperative_groups;
+    cg::cluster_group cl = cg::this_cluster();
+    const InkArArgs10& a = p.ar;
+    constexpr int STR = 1 + IKA_AR10_MAXQ;
+    constexpr int NV = IKA_AR10_MAXV * STR;
+    __shared__ float red[9 * NV];
+    __shared__ float mine[NV];
+    __shared__ float tot[NV];
+    __shared__ float pw[IKA_AR10_MAXQ][IKA_AR10_MAXV];
+    const int t = blockIdx.y, D = a.D;
+    const int c0 = blockIdx.x * 576 + threadIdx.x;
+    const int c1 = c0 + 288;
+    float x0[IKA_AR10_MAXV], x1[IKA_AR10_MAXV], q0[IKA_AR10_MAXQ], q1[IKA_AR10_MAXQ];
+    #pragma unroll
+    for (int j = 0; j < IKA_AR10_MAXV; ++j) {
+        x0[j] = j < a.nv ? a.v[j][(size_t)t * D + c0] : 0.f;
+        x1[j] = j < a.nv ? a.v[j][(size_t)t * D + c1] : 0.f;
+    }
+    #pragma unroll
+    for (int i = 0; i < IKA_AR10_MAXQ; ++i) {
+        q0[i] = i < a.nq ? a.q[(size_t)i * D + c0] : 0.f;
+        q1[i] = i < a.nq ? a.q[(size_t)i * D + c1] : 0.f;
+    }
+    float part[NV];
+    #pragma unroll
+    for (int j = 0; j < IKA_AR10_MAXV; ++j) {
+        part[j * STR] = fmaf(x1[j], x1[j], x0[j] * x0[j]);
+        #pragma unroll
+        for (int i = 0; i < IKA_AR10_MAXQ; ++i) part[j * STR + 1 + i] = fmaf(q1[i], x1[j], q0[i] * x0[j]);
+    }
+    ika_bsum_tot<NV, 9>(part, red, mine);
+    cl.sync();
+    if (threadIdx.x < NV) {
+        float s = 0.f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) s += cl.map_shared_rank(mine, r)[threadIdx.x];
+        tot[threadIdx.x] = s;
+    }
+    __syncthreads();
+    if (threadIdx.x < IKA_AR10_MAXQ) {
+        const int i = threadIdx.x;
+        const float sc = rsqrtf((float)D);
+        float rinv[IKA_AR10_MAXV], s[IKA_AR10_MAXV], m = -INFINITY;
+        #pragma unroll
+        for (int j = 0; j < IKA_AR10_MAXV; ++j) {
+            rinv[j] = j < a.nv ? rsqrtf(tot[j * STR] / (float)D + 1e-6f) : 0.f;
+            s[j] = j < a.nv ? tot[j * STR + 1 + i] * rinv[j] * sc : -INFINITY;
+            m = fmaxf(m, s[j]);
+        }
+        float sum = 0.f;
+        #pragma unroll
+        for (int j = 0; j < IKA_AR10_MAXV; ++j) { s[j] = j < a.nv ? expf(s[j] - m) : 0.f; sum += s[j]; }
+        #pragma unroll
+        for (int j = 0; j < IKA_AR10_MAXV; ++j) pw[i][j] = s[j] / sum * rinv[j];
+    }
+    cl.sync();
+    float o0[IKA_AR10_MAXQ] = {0.f, 0.f, 0.f};
+    float o1[IKA_AR10_MAXQ] = {0.f, 0.f, 0.f};
+    float ss[IKA_AR10_MAXQ] = {0.f, 0.f, 0.f};
+    #pragma unroll
+    for (int i = 0; i < IKA_AR10_MAXQ; ++i) {
+        if (i < a.nq) {
+            float v0 = 0.f, v1 = 0.f;
+            #pragma unroll
+            for (int j = 0; j < IKA_AR10_MAXV; ++j) {
+                v0 = fmaf(pw[i][j], x0[j], v0);
+                v1 = fmaf(pw[i][j], x1[j], v1);
+            }
+            o0[i] = v0; o1[i] = v1;
+            ss[i] = fmaf(v1, v1, v0 * v0);
+        }
+    }
+    ika_bsum_tot<IKA_AR10_MAXQ, 9>(ss, red, mine);
+    cl.sync();
+    if (threadIdx.x < IKA_AR10_MAXQ) {
+        float s = 0.f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) s += cl.map_shared_rank(mine, r)[threadIdx.x];
+        tot[threadIdx.x] = rsqrtf(s / (float)D + p.eps);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < IKA_AR10_MAXQ; ++i) {
+        if (i < a.nq) {
+            const float y0 = p.nw[i] ? p.nw[i][c0] * (o0[i] * tot[i]) : (o0[i] * tot[i]);
+            const float y1 = p.nw[i] ? p.nw[i][c1] * (o1[i] * tot[i]) : (o1[i] * tot[i]);
+            if (p.ob[i]) { p.ob[i][(size_t)t * D + c0] = ika_f2b(y0); p.ob[i][(size_t)t * D + c1] = ika_f2b(y1); }
+            if (p.of[i]) { p.of[i][(size_t)t * D + c0] = y0; p.of[i][(size_t)t * D + c1] = y1; }
+        }
+    }
+    cl.sync();
+}

@@ -74,6 +74,27 @@ impl FwdModel {
                 xqlaunch!(l, "exl3_had_svh", (m as u32 * (q.n as u32 / 128), 1, 1), (32, 1, 1), 0, (&*yraw, &q.svh, &mut *y, q.n))?;
                 return Ok(false);
             }
+            if let Some((c1, c2, arrive, nb1, nb2)) = tp.vf_dec_plan(mn) {
+                // Phase 1b + 1c: producer-folded K1 into Velo-Fabric single/dual rail + FP16 collect with L2 prefetch
+                let yp = *yraw.device_ptr() as u64;
+                if q.ks > 1 {
+                    let kb = (q.k as u32) / 16;
+                    anyhow::ensure!(kb % q.ks == 0, "chain ks {} does not divide kb {}", q.ks, kb);
+                    anyhow::ensure!(q.ks as usize * mn <= ws.len(), "chain_ws too small: need {} have {}", q.ks as usize * mn, ws.len());
+                    xqlaunch!(l, "exl3_hmma_gemm_ks", ((q.n as u32) / 128, q.ks, 1), (256, 1, 1), 0,
+                             (&q.tr, &mut *xh, ws, m as i32, q.k, q.n, q.k2))?;
+                    xqlaunch_raw!(l, "xq_ks_combine_f32_k1d", g(mn), (256, 1, 1), 0,
+                                  (c1, c2, nb1, nb2, ws, part, m as i32, q.n, q.ks as i32, arrive))?;
+                } else {
+                    xqlaunch!(l, "exl3_hmma_gemm", ((q.n as u32) / 128, 1, 1), (256, 1, 1), 0,
+                             (&q.tr, &mut *xh, &mut *yraw, m as i32, q.k, q.n, q.k2))?;
+                    xqlaunch_raw!(l, "xq_cvt_f16_f32_k1d", g(mn), (256, 1, 1), 0,
+                                  (c1, c2, nb1, nb2, part, yp, mn as i32, arrive))?;
+                }
+                tp.vf_dec_collect_f16(l, yp, part, mn)?;
+                xqlaunch!(l, "exl3_had_svh", (m as u32 * (q.n as u32 / 128), 1, 1), (32, 1, 1), 0, (&*yraw, &q.svh, &mut *y, q.n))?;
+                return Ok(false);
+            }
             if q.ks > 1 {
                 let kb = (q.k as u32) / 16;
                 anyhow::ensure!(kb % q.ks == 0, "chain ks {} does not divide kb {}", q.ks, kb);
@@ -185,6 +206,13 @@ impl FwdModel {
                 xqlaunch!(l, "xq_ks_combine_f32_k1l", g(mn), (256, 1, 1), 0,
                          (tp.dec_ctx(), ws, part, m as i32, q.n, ks, arrive))?;
                 tp.dec_sum_finish(l, d, yp, part, mn)?;
+                copy_rows(0, m)?;
+                return Ok(false);
+            }
+            if let Some((c1, c2, arrive, nb1, nb2)) = tp.vf_dec_plan(mn) {
+                xqlaunch_raw!(l, "xq_ks_combine_f32_k1d", g(mn), (256, 1, 1), 0,
+                              (c1, c2, nb1, nb2, ws, part, m as i32, q.n, ks, arrive))?;
+                tp.vf_dec_collect_f16(l, yp, part, mn)?;
                 copy_rows(0, m)?;
                 return Ok(false);
             }

@@ -641,6 +641,7 @@ impl<'a> TpServe<'a> {
 
     /// The node side: follow the head's ops until `Shutdown`.
     pub fn follow(&mut self, say: &mut dyn FnMut(String)) -> Result<()> {
+        crate::net::pin_thread(5);
         let mut n = 0u64;
         let (mut parks, mut parked) = (0u64, std::time::Duration::ZERO);
         loop {
@@ -691,6 +692,7 @@ pub fn boot_rank<'a>(g: &'a Gpu, cs: &'a cudarc::driver::CudaStream, cfg: &'a Ds
         say(format!("rank {rank}: decode / verify calls and DSpark draft steps run as CUDA graphs (captured per shape, replayed at every context)"));
     }
     m.load_stages(src)?;
+    src.evict_page_cache();
     say(format!("rank {rank}: DSpark stages 40-42 + main_proj loaded; weights {:.2} GiB, {:.0} s", m.weights_bytes as f64 / 1073741824.0, t0.elapsed().as_secs_f64()));
     m.barrier(0x5345)?;
     // INT12: the hc side stream only when every rank holds hc_fn whole (else off on every rank, one line, counted): after the
@@ -1747,7 +1749,11 @@ pub fn run(dev: &Arc<CudaDevice>, comm: &TpComm, src: &RankSrc, model_dir: &Path
     let cfg: Dsv41Config = src.cfg.clone();
     super::mem::phase("start");
     crate::dsv41::gpu::load_module(dev)?;
+    let _ = crate::l2_pin::init_persisting_l2(dev);
     let cs = crate::gpu::fork_blocking_stream(dev);
+    if let Ok(fv) = comm.frame(super::frame::Site::Attn(0), 1) {
+        crate::l2_pin::pin_stream_window(cs.stream, fv.ptr, crate::l2_pin::target_bytes(), 1.0);
+    }
     let g = Gpu { dev: dev.clone(), stream: cs.stream as u64 };
     let mut s = boot_rank(&g, &cs, &cfg, comm, src, model_dir, engram_dir, so, say)?;
     // leg HT1: the idle tier on the session's control connection (the head decides when; a node only obeys `Park`)

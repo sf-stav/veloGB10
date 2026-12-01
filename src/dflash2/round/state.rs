@@ -60,6 +60,28 @@ impl Df2Round {
     pub(super) fn tp_ar_bf16(&self, ptr: u64, n: usize) {
         let Some(ar) = &self.ar else { panic!("df2 tp_ar_bf16: no AR ctx (unsharded round)") };
         debug_assert!(ar.world > 2, "df2 round shard engages only at world > 2");
+        if let Some(fab) = &ar.fabric {
+            let chunk = (fab.graph_safe_floats_b16() & !7).max(8);
+            let mut off = 0usize;
+            while off < n {
+                let c = (n - off).min(chunk);
+                let bp = ptr + (off * 2) as u64;
+                if c % 8 == 0 && fab.all_reduce_bf16_io_raw(self.stream.stream, &self.stream, bp, c)
+                    .expect("df2 velo-fabric native bf16_io all-reduce")
+                {
+                    off += c;
+                    continue;
+                }
+                let sp = ar.f32_scratch;
+                let c_fb = c.min(((crate::tp::TP_SLOT_BYTES - 64) & !7) / 4);
+                klaunch!(self, "bf16tof32", grid(c_fb), (256, 1, 1), 0, (sp, bp, c_fb as i32));
+                fab.all_reduce_raw_b16(self.stream.stream, &self.stream, sp, c_fb, None)
+                    .expect("df2 velo-fabric bf16 all-reduce");
+                klaunch!(self, "f32tobf16", grid(c_fb), (256, 1, 1), 0, (bp, sp, c_fb as i32));
+                off += c_fb;
+            }
+            return;
+        }
         if ar.oneshot && n * 2 <= ar.payload_bytes.max(1) {
             klaunch!(self, "tp_gate_copy_signal", (1u32, 1, 1), (1024, 1, 1), 0,
                 (ar.ctx_dptr, ptr, (n * 2) as u32));

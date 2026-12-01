@@ -25,6 +25,7 @@
 #define _GNU_SOURCE
 #include "tp_doorbell.h"
 #include <infiniband/verbs.h>
+#include <infiniband/mlx5dv.h>
 #include <cuda_runtime.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +41,7 @@
 #include <arpa/inet.h>
 #include <sys/auxv.h>   /* CPUIDLE: getauxval(AT_HWCAP) & HWCAP_EVTSTRM */
 #include <sys/prctl.h>  /* CPUIDLE: PR_SET_TIMERSLACK for the proxy's idle sleeps */
+#include <sys/mman.h>   /* C36: mmap + MADV_HUGEPAGE 2 MiB THP backing for RDMA MRs */
 
 static inline void net_shim_log_prefix(void) {
     struct timespec ts;
@@ -128,9 +130,11 @@ typedef struct NetCtx {
     struct ibv_mr*      mr;
     unsigned            max_inline;  // negotiated QP max_inline_data (512 -> 256 -> 64)
 
-    void*    hbuf;            // cudaHostAlloc host ptr: [flags][len_local][len_peer][send_ring][recv_ring]
+    void*    hbuf;            // cudaHostAlloc or THP mmap+cudaHostRegister host ptr
     void*    dbuf;            // matching CUDA device ptr
     size_t   region_bytes;
+    int      hbuf_mmap;       // C36: 1 iff hbuf was allocated via 2 MiB-aligned mmap+MADV_HUGEPAGE+cudaHostRegister
+    size_t   hbuf_map_bytes;  // munmap length when hbuf_mmap == 1
     unsigned slot_stride;     // per-slot bytes, sized for the FP32 payload (round-3)
     unsigned payload_bytes;   // DEFAULT payload bytes (K1 nbytes==0: bf16 hidden*2, or fp32 hidden*4)
 

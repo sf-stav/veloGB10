@@ -362,11 +362,52 @@ impl FwdModel {
     }
 
     // ---------------------------------------------------------- PFXPOOL: the prefix pool
-    /// Bytes one pool entry of `tokens` cached positions takes on THIS rank (the spill regions, the draft head's planes
-    /// included). A pure function of the boot geometry — identical on every rank of a symmetric TP split, which the
-    /// boot agree hash checks — so the replicated pool policy can account with it.
+    /// PFXPOOL: bytes one pool entry of `tokens` cached positions takes on THIS rank (the spill regions, the draft head's planes
+    /// included).
     pub fn pool_entry_bytes(&self, tokens: usize) -> Result<u64> {
         Ok(self.spill_regions(0, tokens)?.iter().map(|(_, b)| *b as u64).sum())
+    }
+
+    /// Extra GDN recurrent-state bytes on rank 0 (the max-GDN-head rank) over this rank (0 on all symmetric TP=1/2/4/8
+    /// splits; positive on the trailing ranks of uneven TP=3/TP=6 GDN splits so prefix-pool policy accounting and
+    /// `tp_boot_agree` stay 100% rank-invariant).
+    fn pool_policy_gdn_pad_bytes(&self) -> u64 {
+        let Some(tp) = self.tp.as_ref() else { return 0 };
+        let Ok(r0_tc) = xtp::trunk_cfg_rank(&self.cfg, 0, tp.world as usize) else { return 0 };
+        let n_gdn = self.s_state.len().min(self.conv_state.len()) as u64;
+        if n_gdn == 0 { return 0; }
+        let gdn_bytes = |c: &crate::qwen::Config| -> u64 {
+            let conv = ((c.key_dim() * 2 + c.value_dim()) * c.conv_kernel * 4) as u64; // f32 conv ring (PrefixSnap.conv)
+            let s = (c.lin_num_v_heads * c.lin_k_dim * c.lin_v_dim * 4) as u64;        // f32 state
+            n_gdn * (conv + s)
+        };
+        gdn_bytes(&r0_tc).saturating_sub(gdn_bytes(&self.tc))
+    }
+
+    /// Rank-invariant upper-bound pool entry bytes for replicated prefix-pool policy & `tp_boot_agree`
+    /// (identical to `pool_entry_bytes` on symmetric TP=1/2/4/8; uses rank 0's GDN state size on uneven TP=3/TP=6).
+    pub fn pool_policy_entry_bytes(&self, tokens: usize) -> Result<u64> {
+        Ok(self.pool_entry_bytes(tokens)? + self.pool_policy_gdn_pad_bytes())
+    }
+
+    /// Rank-invariant upper-bound snapshot bytes for replicated prefix-pool policy (`>= pool_snap_bytes()`).
+    pub fn pool_policy_snap_bytes(&self) -> Result<u64> {
+        Ok(self.pool_snap_bytes()? + self.pool_policy_gdn_pad_bytes())
+    }
+
+    /// Rank-invariant upper-bound WP16 checkpoint bytes for replicated prefix-pool policy (`>= ckpt_bytes()`).
+    pub fn pool_policy_ckpt_bytes(&self) -> u64 {
+        let Some(tp) = self.tp.as_ref() else { return self.ckpt_bytes() };
+        let Ok(r0_tc) = xtp::trunk_cfg_rank(&self.cfg, 0, tp.world as usize) else { return self.ckpt_bytes() };
+        let n_gdn = self.s_state.len().min(self.conv_state.len());
+        let l = crate::exl3_forward::wp16::CkptLayout {
+            n_gdn,
+            per_conv: (r0_tc.key_dim() * 2 + r0_tc.value_dim()) * r0_tc.conv_kernel,
+            per_s: r0_tc.lin_num_v_heads * r0_tc.lin_k_dim * r0_tc.lin_v_dim,
+            ple_words: 10240 * 9 / 2,
+            carry_words: r0_tc.hc_count.max(1) * r0_tc.hidden_size,
+        };
+        l.bytes() as u64
     }
 
     /// PFXPOOL: an uninitialised device buffer of `bytes` (the pool's entry slab).

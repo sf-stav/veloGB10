@@ -1,84 +1,66 @@
-# Qwen 3.8 27B NVFP4 — step-by-step setup
+# Qwen 3.8 27B (NVFP4, FP8 & EXL3 + DFlash 2) — step-by-step setup
 
-This guide walks through bringing up the **Qwen3.8 27B NVFP4** model with **DFlash 2** speculative
-decoding on veloGB10, in three deployment shapes: **single node**, **TP=2**, and **TP=4**. It covers
-the required files on each machine, the exact launch commands, and the log lines you should expect.
+This guide walks through bringing up **Qwen3.8-27B** (NVFP4, stock FP8, or EXL3) paired with **DFlash 2** speculative decoding on **veloGB10** across **single node (TP=1)**, **TP=2**, and **TP=4**.
 
-- **Target model:** `doth4580/Qwen3.8-27B-NVFP4-FULL` — https://huggingface.co/doth4580/Qwen3.8-27B-NVFP4-FULL
-- **Drafter (requires download):** `doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED` —
-  https://huggingface.co/doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED — an NVFP4 drafter that is
-  slightly faster than the bf16 one.
-- **Full context:** launch with `--max-seq-len 262144` (the model's full 256K).
+- **Target model packs (choose one — all verified on Hugging Face):**
+  - **[doth4580/Qwen3.8-27B-NVFP4-FULL](https://huggingface.co/doth4580/Qwen3.8-27B-NVFP4-FULL)** *(recommended)* — `16.3 GB` (`15.2 GiB`, 2 shards). Built and tuned specifically for veloGB10's Blackwell NVFP4 kernels.
+  - **[Qwen/Qwen3.8-27B-FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8)** — `30.9 GB` (`28.8 GiB`). Official upstream FP8 checkpoint.
+  - **[doth4580/Qwen3.8-27B-exl3-3.05bpw](https://huggingface.co/doth4580/Qwen3.8-27B-exl3-3.05bpw)** — `13.6 GB` (`12.7 GiB`, also available in `1.5bpw`, `2.0bpw`, `3.5bpw` under `doth4580`). Served via the EXL3 backend.
+- **Speculative drafter (strongly recommended for NVFP4 & FP8, passed with `--spec-source dflash2 --draft-dir`):**
+  - **[doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED](https://huggingface.co/doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED)** *(recommended)* — `1.63 GB` (`1.52 GiB`). Baked NVFP4 DFlash 2 drafter; faster than BF16 and block-agnostic (`--df2-block 16` or `8`).
+  - **[doth4580/Qwen3.8-27B-DFlash2](https://huggingface.co/doth4580/Qwen3.8-27B-DFlash2)** — `3.85 GB` (`3.58 GiB`). Original BF16 DFlash 2 drafter (point `--draft-dir` at it if preferred).
+- **Supported topologies:** **TP=1** (single 128 GB DGX Spark), **TP=2**, and **TP=4**.
+- **Full context:** trained up to **262,144 tokens (256K)** (`--max-seq-len 262144`).
 
-> **Use only our quantized models.** Both the target model and the drafter are published from this
-> account, and both are built and tuned specifically for the veloGB10 engine. An alternative for the
-> target is to run `--quantize all` on the original Qwen bf16 model — the result is identical to our
-> NVFP4 artifact.
-
-> **The older bf16 drafter still works.** `doth4580/Qwen3.8-27B-DFlash2` remains valid — point
-> `--draft-dir` at it instead. The examples below use the newer NVFP4 drafter.
+> **The head ships both target shards and drafter weights automatically — you do not copy models to the node machines.**
+> Only the head needs the downloaded model and drafter directories. Each peer node receives only its needed shards into `~/.cache/gb10_tp`.
 
 ---
 
 ## 1. The files you need
 
-### Binary + PTX (every machine)
+### Binary (every machine)
 
-The engine is **the binary + a `src/ptx/` directory of kernel artifacts**. The binary loads the PTX
-relative to its **current working directory**, so run it from a directory that contains both. The
-binary is ~27 MB; the PTX files total ~37 MB. Do not mismatch a binary with foreign PTX — the
-engine refuses to start on a build-id mismatch.
+`gb10_inference` is a **single self-contained static binary** with all Blackwell (`sm_121a`) CUDA PTX kernels embedded inside — no separate `src/ptx/` folder is required. Copy the exact same binary to the head and every peer node. Head and nodes **must** run the same build.
 
-On every machine (nodes included), the directory must look like this:
+### Model pack & DFlash 2 drafter (head only)
 
-```
-.
-├── gb10_inference
-└── src
-    └── ptx
-        ├── exl3_bench.ptx
-        ├── fused_decode.ptx
-        ├── gemm_nvfp4.ptx
-        ├── gpu_batch.ptx
-        ├── gpu_batch_b3.ptx
-        ├── gpu_dflash.ptx
-        ├── gpu_dspark.ptx
-        ├── gpu_dsv4.ptx
-        ├── gpu_dsv4_attn.ptx
-        ├── gpu_dsv4_comp.ptx
-        ├── gpu_kernels.ptx
-        ├── gpu_mxfp4.ptx
-        ├── gpu_mxfp4_moe.ptx
-        ├── gpu_vision.ptx
-        ├── gpu_w4a4.ptx
-        ├── mxfp4_bench.ptx
-        ├── rms_norm.ptx
-        └── silu_gate.ptx
+Download the target model and DFlash 2 drafter onto the **head** machine using the Hugging Face CLI (`pip install -U huggingface_hub`):
+
+#### Option A — Qwen3.8-27B NVFP4 + NVFP4 DFlash 2 *(recommended)*
+
+```bash
+hf download doth4580/Qwen3.8-27B-NVFP4-FULL \
+  --local-dir ./Qwen3.8-27B-NVFP4-FULL
+
+hf download doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED \
+  --local-dir ./Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED
 ```
 
-**Copy the binary and the `src/ptx/` directory to each node machine.**
+#### Option B — Official Qwen3.8-27B FP8 + NVFP4 DFlash 2
 
-### The drafter (on every machine that will serve)
+```bash
+hf download Qwen/Qwen3.8-27B-FP8 \
+  --local-dir ./Qwen3.8-27B-FP8
 
-The DFlash 2 drafter checkpoint must be present locally:
+hf download doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED \
+  --local-dir ./Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED
+```
 
-- `Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED/` — `config.json`, `model.safetensors`,
-  `nvfp4.safetensors`, `README.md`, `LICENSE` (the full directory as downloaded from
-  `doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED`). This is the NVFP4 drafter the examples use.
-- The older bf16 drafter still works: `Qwen3.8-27B-DFlash2/` — `config.json`, `model.safetensors`,
-  `README.md`, `dl.log` (as downloaded from `doth4580/Qwen3.8-27B-DFlash2`). Point `--draft-dir` at
-  it instead; nothing else changes.
+#### Option C — Qwen3.8-27B EXL3 3.05 bpw
 
-### The target model (head only)
-
-You do **not** need to copy the target model to the node machines. The head ships what each node
-needs automatically (see §4). Only the **head** needs the full model directory plus the drafter.
+```bash
+hf download doth4580/Qwen3.8-27B-exl3-3.05bpw \
+  --local-dir ./Qwen3.8-27B-exl3-3.05bpw
+```
 
 ---
 
-## 2. Start the node(s)
+## 2. Start the nodes (multi-node TP=2 / TP=4 only)
 
-On each node machine, first ensure the directory from §1 is in place (binary + `src/ptx/`), then run:
+> **Single machine (TP=1) needs no node process.** Skip directly to §3 and use the TP=1 command.
+
+On **each peer machine**, start one worker node process before starting the head:
 
 ```bash
 ./gb10_inference --node --port 29500
@@ -86,214 +68,149 @@ On each node machine, first ensure the directory from §1 is in place (binary + 
 
 Expected output:
 
+```text
+[node-resident] 2026-11-30 12:00:00 supervisor up on port 29500 — one process per head session; kill this process to stop the node
+[node] 2026-11-30 12:00:00 <hostname> ready: discovery on UDP 29499, control on TCP 29500, cache ~/.cache/gb10_tp
 ```
-[node-resident] supervisor up on port 29500 — one process per head session; kill this process to stop the node
-[node] <hostname> ready: discovery on UDP 29499, control on TCP 29500, cache ~/.cache/gb10_tp
-```
 
-At this point the nodes are waiting for the head to launch.
-
-For the examples below we assume nodes are running at:
-
-- **TP=4:** `192.0.2.12:29500`, `192.0.2.13:29500`, `192.0.2.14:29500`
-- **TP=2:** `192.0.2.12:29500`
-
-> **You do NOT need to copy the model to the nodes.** Required model shards and files are transferred
-> automatically by the head, and in most cases only the files that are actually needed are copied —
-> not necessarily the whole model.
+Nodes require **no model path and no other flags**. Replace the example RFC 5737 `192.0.2.x` peer addresses below with your own node IPs.
 
 ---
 
 ## 3. Bring up the server on the head
 
-Ensure the head directory has the binary + `src/ptx/`, the target model directory, and the drafter
-directory. For this example, copy the models next to the binary, each in its own subdirectory:
+### Part A — Qwen3.8-27B NVFP4 + DFlash 2 (single user, peak speed)
 
-```
-.
-├── 3.8-27b-nvfp4-full-all
-│   ├── LICENSE
-│   ├── README.md
-│   ├── chat_template.jinja
-│   ├── config.json
-│   ├── generation_config.json
-│   ├── merges.txt
-│   ├── model-00001.safetensors
-│   ├── model-00002.safetensors
-│   ├── model.safetensors.index.json
-│   ├── preprocessor_config.json
-│   ├── tokenizer.json
-│   ├── tokenizer_config.json
-│   └── vocab.json
-├── Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED
-│   ├── LICENSE
-│   ├── README.md
-│   ├── config.json
-│   ├── model.safetensors
-│   └── nvfp4.safetensors
-├── gb10_inference
-└── src
-    └── ptx
-        └── ... (as in §1)
-```
-
-`3.8-27b-nvfp4-full-all` is the main model directory;
-`Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED` is the DFlash 2 drafter directory (the older bf16
-`Qwen3.8-27B-DFlash2` directory works equally well here). In a single-node or TP deployment, verify
-the full directory tree from §1 and these two model directories before launching.
-
-### TP=4 (three nodes + head)
+#### Single machine (TP=1)
 
 ```bash
-./gb10_inference --server \
-  --model-dir ~/veloGB10/3.8-27b-nvfp4-full-all \
-  --tp 4 \
-  --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
-  --port 9000 \
-  --kv-cache k8v8 \
-  --max-seq-len 262144 \
-  --max-batch 1 \
-  --max-tokens 65536 \
-  --prefix-cache on \
-  --default-presence-penalty 0.0 \
-  --mtp=auto \
-  --fp8-prefill on \
-  --reasoning-effort low \
-  --df2-block 16 \
-  --df2-round-shard on \
-  --spec-source dflash2 \
-  --draft-dir ~/models/maurienne-ai/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED
+./gb10_inference --server --port 9000 \
+  --model-dir ./Qwen3.8-27B-NVFP4-FULL \
+  --kv-cache k8v8 --max-seq-len 262144 --max-batch 1 --max-tokens 65536 \
+  --prefix-cache on --default-presence-penalty 0.0 \
+  --mtp auto --fp8-prefill on --reasoning-effort low \
+  --df2-block 16 --df2-round-shard on \
+  --spec-source dflash2 --draft-dir ./Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED
 ```
 
-### TP=2 (one node + head)
+#### TP=2 (1 node + head)
 
 ```bash
-./gb10_inference --server \
-  --model-dir ~/veloGB10/3.8-27b-nvfp4-full-all \
-  --tp 2 \
-  --nodes 192.0.2.12:29500 \
-  --port 9000 \
-  --kv-cache k8v8 \
-  --max-seq-len 262144 \
-  --max-batch 1 \
-  --max-tokens 65536 \
-  --prefix-cache on \
-  --default-presence-penalty 0.0 \
-  --mtp=auto \
-  --fp8-prefill on \
-  --reasoning-effort low \
-  --df2-block 16 \
-  --df2-round-shard on \
-  --spec-source dflash2 \
-  --draft-dir ~/models/maurienne-ai/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED
+./gb10_inference --server --port 9000 \
+  --model-dir ./Qwen3.8-27B-NVFP4-FULL \
+  --tp 2 --nodes 192.0.2.12:29500 \
+  --kv-cache k8v8 --max-seq-len 262144 --max-batch 1 --max-tokens 65536 \
+  --prefix-cache on --default-presence-penalty 0.0 \
+  --mtp auto --fp8-prefill on --reasoning-effort low \
+  --df2-block 16 --df2-round-shard on \
+  --spec-source dflash2 --draft-dir ./Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED
 ```
 
-### Single node
+#### TP=4 (3 nodes + head)
 
 ```bash
-./gb10_inference --server \
-  --model-dir ~/veloGB10/3.8-27b-nvfp4-full-all \
-  --port 9000 \
-  --kv-cache k8v8 \
-  --max-seq-len 262144 \
-  --max-batch 1 \
-  --max-tokens 65536 \
-  --prefix-cache on \
-  --default-presence-penalty 0.0 \
-  --mtp=auto \
-  --fp8-prefill on \
-  --reasoning-effort low \
-  --df2-block 16 \
-  --df2-round-shard on \
-  --spec-source dflash2 \
-  --draft-dir ~/models/maurienne-ai/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED
+./gb10_inference --server --port 9000 \
+  --model-dir ./Qwen3.8-27B-NVFP4-FULL \
+  --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
+  --kv-cache k8v8 --max-seq-len 262144 --max-batch 1 --max-tokens 65536 \
+  --prefix-cache on --default-presence-penalty 0.0 \
+  --mtp auto --fp8-prefill on --reasoning-effort low \
+  --df2-block 16 --df2-round-shard on \
+  --spec-source dflash2 --draft-dir ./Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED
 ```
 
-### Enabling concurrency with `--max-batch`
+### Part B — Multi-user concurrency (`--max-batch 4` or `8`)
 
-All three examples above use `--max-batch 1` (one request handled at a time — maximum per-request
-speed). To serve **multiple concurrent clients** instead, raise `--max-batch` to the number of
-simultaneous requests you want to handle, e.g.:
+Raise `--max-batch` to serve multiple concurrent clients simultaneously (`--kv-cache k8v8` works with any batch size; note that on the NVFP4 trunk, when more than 1 request is active simultaneously, active lanes run as a plain batch without per-request DFlash2 speculation):
 
 ```bash
-./gb10_inference --server \
-  --model-dir ~/veloGB10/3.8-27b-nvfp4-full-all \
-  --tp 4 \
-  --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
-  --port 9000 \
-  --max-seq-len 262144 \
-  --max-batch 4 \
-  --max-tokens 65536 \
-  --prefix-cache on \
-  --default-presence-penalty 0.0 \
-  --mtp=auto \
-  --fp8-prefill on \
-  --reasoning-effort low \
-  --df2-block 16 \
-  --df2-round-shard on \
-  --spec-source dflash2 \
-  --draft-dir ~/models/maurienne-ai/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED
+./gb10_inference --server --port 9000 \
+  --model-dir ./Qwen3.8-27B-NVFP4-FULL \
+  --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
+  --kv-cache k8v8 --max-seq-len 262144 --max-batch 8 --max-tokens 65536 \
+  --prefix-cache on --default-presence-penalty 0.0 \
+  --mtp auto --fp8-prefill on --reasoning-effort low \
+  --df2-block 16 --df2-round-shard on \
+  --spec-source dflash2 --draft-dir ./Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED
 ```
 
-> The concurrency example leaves `--kv-cache` at its default. Since v0.7.2 `k8v8` (used in the
-> single-request examples) also works with `--max-batch` greater than 1 — earlier versions refused it.
+### Part C — Official Qwen3.8-27B FP8 + DFlash 2
 
-- `--max-batch N` is the max concurrent sequences (lanes) the server will run. With `N > 1` the
-  scheduler batches the concurrent greedy lanes into a single verify forward, so you trade a little
-  per-request latency for much higher aggregate throughput across clients.
-- With DFlash 2 the drafter serves one request at a time: above one lane the requests run as a plain
-  batch (no per-request speculation), and a request that shared a batched step does not resume
-  speculating for the rest of that request.
-- Memory scales with the batch: the KV cache is allocated per-lane, so `--max-batch 8` costs roughly
-  8× the KV memory of `--max-batch 1` at the same `--max-seq-len`.
+Identical to Part A, except point `--model-dir` at `./Qwen3.8-27B-FP8` and set **`--df2-round-shard off`**:
+
+```bash
+./gb10_inference --server --port 9000 \
+  --model-dir ./Qwen3.8-27B-FP8 \
+  --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
+  --kv-cache k8v8 --max-seq-len 262144 --max-batch 1 --max-tokens 65536 \
+  --prefix-cache on --default-presence-penalty 0.0 \
+  --mtp auto --fp8-prefill on --reasoning-effort low \
+  --df2-block 16 --df2-round-shard off \
+  --spec-source dflash2 --draft-dir ./Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED
+```
+
+### Part D — Qwen3.8-27B EXL3 3.05 bpw
+
+```bash
+./gb10_inference --server --port 9000 \
+  --model-dir ./Qwen3.8-27B-exl3-3.05bpw \
+  --max-seq-len 262144 --max-batch 4 --max-tokens 65536 \
+  --prefix-cache on
+```
+
+*(Add `--tp 2 --nodes 192.0.2.12:29500` or `--tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500` for multi-node.)*
 
 ### What you should see
 
-During the head bring-up you should see lines like:
-
-```
-[tp] config installed: world=4 shard_mixers=true shard_mtp=true graph=false ...
-[head] <hostname> — building manifest for ~/veloGB10/3.8-27b-nvfp4-full-all (world 4) ...
-[head] manifest '3.8-27b-nvfp4-full-all': 39 artifacts, 48.95 GB
-[head] draft manifest 'Qwen3.8-27B-DFlash2': 6 artifacts, 3.85 GB — ships to every node
-[head] 192.0.2.12 (rank 1) needs 0 / 13 artifacts (0.00 GB)
-[head] 192.0.2.12 (rank 1) READY — model at ~/.cache/gb10_tp/models/3.8-27b-nvfp4-full-all (0.00 GB in 0.0s = 0.00 GB/s)
-[head] shipped config to 192.0.2.12 (rank 1/4)
-[head] 192.0.2.12 drafter: 5 / 6 artifacts (3.85 GB)
-[head] 192.0.2.12 drafter READY at ~/.cache/gb10_tp/models/Qwen3.8-27B-DFlash2 (3.85 GB in 7.6s)
-...
+```text
 [head] 3 node(s) synced; all control streams RETAINED for the serving session
-[tp] rank 0/4 — bringing up RDMA data-plane link on rocep1s0f1 (listening) ...
 [tp] rank 0/4 — link UP
 [tp] rank 0/4 — data-plane all-reduce link SANE
-[df2] DFlash2 round RESIDENT (spec-source=dflash2-auto) — serving via the S4F integrated round (b==1 lanes); MTP remains the fallback (standing directive)
+[df2] DFlash2 round RESIDENT (spec-source=dflash2) — serving via the S4F integrated round (b==1 lanes); MTP remains the fallback
 TP -- all 3 node(s) READY; binding HTTP
 OpenAI-compatible server running on http://0.0.0.0:9000
-Serving model: 3.8-27b-nvfp4-full-all  (GET /v1/models)
-POST /v1/chat/completions   max_batch=1  default max_tokens=65536
+Serving model: Qwen3.8-27B-NVFP4-FULL  (GET /v1/models)
 ```
 
-Once you see the final three lines, the server is up and you can connect with any OpenAI-compatible
-client.
+Verify with a quick chat request:
 
-**Checking the nodes connected properly** — look for the `READY` lines listing your node IPs:
-
-- **TP=4:** three `READY` lines (ranks 1, 2, 3) — if you get all 3, your nodes are configured correctly.
-- **TP=2:** one `READY` line for rank 1.
-
-**Checking DFlash 2 is enabled** — look for this line:
-
-```
-[df2] DFlash2 round RESIDENT (spec-source=dflash2-auto) — serving via the S4F integrated round (b==1 lanes); MTP remains the fallback (standing directive)
+```bash
+curl -s http://127.0.0.1:9000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen3.8-27B-NVFP4-FULL","temperature":0,"max_tokens":64,"messages":[{"role":"user","content":"What is 17 * 23? Answer with the number only."}]}'
 ```
 
 ---
 
-## 4. Notes
+## 4. Performance
 
-- **First load is slower.** The first time the model loads, the engine creates caches for various
-  things. Subsequent loads are significantly faster.
-- **Model transfer is automatic.** The head transfers model shards and config to the nodes on demand;
-  in most cases only the needed files are copied, not the whole model.
-- **Cache management.** The engine caches transferred model blobs on the node at
-  `~/.cache/gb10_tp`. To inspect or reclaim that cache, see **MANAGING_CACHE.md**.
+Measured live on 4× NVIDIA GB10 (`TP=4`, `doth4580/Qwen3.8-27B-NVFP4-FULL` + MTP, `--max-batch 8`, `--max-seq-len 262144`, `--prefix-cache on`):
+
+| Metric (`TP=4`, `Qwen3.8-27B-NVFP4-FULL`) | Measured Result |
+| --- | ---: |
+| **Warm Boot** | `56.1 s` |
+| **Code Greedy (`T=0`) / Sampled (`T=0.85`)** | **`56.0`** / `40.3 tok/s` *(bundled MTP; higher with DFlash2 `b=1`)* |
+| **Story Greedy / Sampled** | **`50.4`** / `42.9 tok/s` |
+| **`8K` / `32K` / `64K` / `128K` Prefill (`tok/s`)** | **`2,053`** / **`1,931`** / **`1,518`** / **`1,493`** |
+| **`8K` / `32K` / `64K` / `128K` Decode (`tok/s`)** | **`40.0`** / **`35.2`** / **`27.8`** / **`30.6`** |
+| **8-Concurrent (`c=8`) Agg Sustained / E2E** | **`228.0`** / **`214.0 tok/s`** |
+
+---
+
+## 5. Key Flags & Notes
+
+- **DFlash 2 block size (`--df2-block 16|8`):** `16` drafts 16 tokens per round (`8` is the other supported width). The NVFP4 DFlash 2 artifact works with both widths unchanged.
+- **FP8 prefill (`--fp8-prefill on`):** Accelerates dense prompt prefill on Blackwell FP8 tensor cores.
+- **Presence penalty (`--default-presence-penalty 0.0`):** Overrides the trunk's `1.5` default when you want neutral sampling.
+- **Reasoning effort (`--reasoning-effort no_think|low|medium|high|xhigh`):** Sets the server default; clients can also override per request via `thinking` or `enable_thinking`.
+- **OpenAI API & prefix cache:** Supports `/v1/chat/completions`, `/v1/completions` (including `echo: true`), `tools`, `stop`, and two-tier prefix caching (`--prefix-cache on`).
+- **Cache management:** Peer nodes cache transferred shards at `~/.cache/gb10_tp`; see [MANAGING_CACHE.md](MANAGING_CACHE.md).
+- **No environment variables:** All configuration is passed via CLI flags and automatically shipped from the head to every peer node.
+
+---
+
+## 6. Credits & References
+
+- **Base Model & Official FP8:** Qwen Team (Alibaba) ([`Qwen/Qwen3.8-27B-FP8`](https://huggingface.co/Qwen/Qwen3.8-27B-FP8)).
+- **NVFP4, EXL3 & DFlash 2 Packs:** [`doth4580/Qwen3.8-27B-NVFP4-FULL`](https://huggingface.co/doth4580/Qwen3.8-27B-NVFP4-FULL), [`doth4580/Qwen3.8-27B-exl3-3.05bpw`](https://huggingface.co/doth4580/Qwen3.8-27B-exl3-3.05bpw), [`doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED`](https://huggingface.co/doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED), and [`doth4580/Qwen3.8-27B-DFlash2`](https://huggingface.co/doth4580/Qwen3.8-27B-DFlash2).
+- **Companion Guides:** [QWEN_35_36_FAMILY_SETUP.md](QWEN_35_36_FAMILY_SETUP.md), [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md).

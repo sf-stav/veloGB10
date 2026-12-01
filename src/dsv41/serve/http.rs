@@ -33,6 +33,8 @@ pub struct HttpOpts {
     pub keepalive_secs: u64,
     /// `--sse-keepalive-frame data`
     pub keepalive_data: bool,
+    /// WP08 `--loop-detect`: `Some((window, min_reps))` (default `Some((300, 3))`) or `None`.
+    pub loop_detect: Option<(usize, usize)>,
 }
 
 pub struct App {
@@ -322,9 +324,13 @@ struct Reply {
     call_ids: Vec<String>,
     cached: usize,
     tokens: usize,
+    reasoning_tokens: usize,
     first_tok: Option<Instant>,
     finish: Option<Finish>,
     failed: Option<String>,
+    /// WP08 streaming loop detector (`--loop-detect`)
+    loop_det: Option<crate::loop_detect::LoopDetector>,
+    looped: bool,
     /// `--scrub-tool-secrets`: redacts SERVED text only (the model's context and the parser's input are untouched)
     scrub: Option<crate::tool_scrub::Scrubber>,
     /// `--tool-trace`: the reply's raw bytes
@@ -333,11 +339,13 @@ struct Reply {
 }
 
 impl Reply {
-    fn new(p: &Prepared) -> Self { Self::with_scrub(p, crate::tool_scrub::Mode::from_opt()) }
+    fn new(p: &Prepared, loop_cfg: Option<(usize, usize)>) -> Self { Self::with_scrub(p, crate::tool_scrub::Mode::from_opt(), loop_cfg) }
 
-    fn with_scrub(p: &Prepared, mode: crate::tool_scrub::Mode) -> Self {
+    fn with_scrub(p: &Prepared, mode: crate::tool_scrub::Mode, loop_cfg: Option<(usize, usize)>) -> Self {
         Reply { asm: Assembler::new(p.parse.clone(), p.catalogue.clone(), p.stop_strings.clone()), call_ids: Vec::new(), cached: 0, tokens: 0,
-                first_tok: None, finish: None, failed: None,
+                reasoning_tokens: 0, first_tok: None, finish: None, failed: None,
+                loop_det: loop_cfg.map(|(w, r)| crate::loop_detect::LoopDetector::for_stop_on_loop(w, r)),
+                looped: false,
                 scrub: p.scrub_msgs.as_ref().map(|m| crate::tool_scrub::Scrubber::new(mode, m)), raw: Vec::new(), trace_on: p.trace.is_some() }
     }
 
@@ -382,7 +390,22 @@ impl Reply {
                 self.first_tok.get_or_insert_with(Instant::now);
                 if self.trace_on { self.raw.extend_from_slice(&tok.token_bytes(t, false)); }
                 let ds = self.asm.push_token(tok, t);
+                if ds.iter().any(|d| matches!(d, Delta::Reasoning(_))) {
+                    self.reasoning_tokens += 1;
+                }
                 self.note_calls(&ds);
+                if !self.asm.stopped() {
+                    if let Some(det) = self.loop_det.as_mut() {
+                        if det.feed(t) {
+                            let period = det.fundamental_period().or_else(|| det.period()).unwrap_or(0);
+                            crate::boot_report::warn(&format!(
+                                "dsv41 loop_detected: stopped after {} tokens (period={period})",
+                                det.total()
+                            ));
+                            self.looped = true;
+                        }
+                    }
+                }
                 ds
             }
             Out::Done { finish, .. } => {
@@ -402,12 +425,16 @@ impl Reply {
     }
 
     fn finish_reason(&self) -> &'static str {
-        if self.asm.stopped() { return "stop"; }
+        if self.asm.stopped() || self.looped { return "stop"; }
         match self.finish {
             Some(Finish::Length) => "length",
             _ if !self.asm.calls.is_empty() => "tool_calls",
             _ => "stop",
         }
+    }
+
+    fn stop_reason(&self) -> Option<&'static str> {
+        if self.looped { Some("loop_detected") } else { None }
     }
 
     /// Book the finished request into the counters and the request log line.
@@ -442,16 +469,20 @@ impl Reply {
                           p.think_budget, self.asm.calls.len(), st.rejected.len());
     }
 
-    fn usage(&self, p: &Prepared) -> Usage { Usage { prompt: p.prompt_ids.len(), completion: self.tokens, cached: self.cached } }
+    fn usage(&self, p: &Prepared) -> Usage { Usage { prompt: p.prompt_ids.len(), completion: self.tokens, cached: self.cached, reasoning: self.reasoning_tokens } }
 }
 
 async fn full_reply(app: Arc<App>, p: Prepared, mut rx: mpsc::UnboundedReceiver<Out>, cancel: Arc<AtomicBool>, t0: Instant) -> Response {
     let mut guard = CancelGuard(cancel.clone(), true);
-    let mut r = Reply::new(&p);
+    let mut r = Reply::new(&p, app.http.loop_detect);
     while let Some(out) = rx.recv().await {
         let done = matches!(out, Out::Done { .. } | Out::Failed(_));
         r.on_out(out, &app.tok);
-        if r.asm.stopped() && !done { cancel.store(true, Ordering::SeqCst); let _ = r.on_out(Out::Done { finish: Finish::Stop, prompt_tokens: 0, completion_tokens: 0 }, &app.tok); break; }
+        if (r.asm.stopped() || r.looped) && !done {
+            cancel.store(true, Ordering::SeqCst);
+            let _ = r.on_out(Out::Done { finish: Finish::Stop, prompt_tokens: 0, completion_tokens: 0 }, &app.tok);
+            break;
+        }
         if done { break; }
     }
     guard.1 = false;
@@ -462,7 +493,7 @@ async fn full_reply(app: Arc<App>, p: Prepared, mut rx: mpsc::UnboundedReceiver<
     if r.finish.is_none() {
         return api_error(&ApiError { status: 500, kind: "server_error", code: Some("engine_error"), message: "the engine ended the request without a result".into() });
     }
-    r.account(&p, t0, r.asm.stopped());
+    r.account(&p, t0, r.asm.stopped() || r.looped);
     if let Some(sc) = r.scrub.as_ref() {
         r.asm.reasoning = sc.scrub_full(&r.asm.reasoning).into_owned();
         r.asm.content = sc.scrub_full(&r.asm.content).into_owned();
@@ -472,10 +503,10 @@ async fn full_reply(app: Arc<App>, p: Prepared, mut rx: mpsc::UnboundedReceiver<
         let mut text = p.echo_text.clone().unwrap_or_default();
         text.push_str(&r.asm.reasoning);
         text.push_str(&r.asm.content);
-        return json_response(200, o::text_completion_json(&o::new_id("cmpl-"), app.created_now(), &p.model, &text, r.finish_reason(), &r.usage(&p)));
+        return json_response(200, o::text_completion_json_sr(&o::new_id("cmpl-"), app.created_now(), &p.model, &text, r.finish_reason(), r.stop_reason(), &r.usage(&p)));
     }
     let cid = o::new_id("chatcmpl-");
-    let body = o::completion_json(&cid, app.created_now(), &p.model, &r.asm, &r.call_ids, r.finish_reason(), &r.usage(&p));
+    let body = o::completion_json_sr(&cid, app.created_now(), &p.model, &r.asm, &r.call_ids, r.finish_reason(), r.stop_reason(), &r.usage(&p));
     json_response(200, body)
 }
 
@@ -493,7 +524,7 @@ fn stream_reply(app: Arc<App>, p: Prepared, mut rx: mpsc::UnboundedReceiver<Out>
         let cid = o::new_id(if text { "cmpl-" } else { "chatcmpl-" });
         let created = app.created_now();
         let model = p.model.clone();
-        let mut r = Reply::new(&p);
+        let mut r = Reply::new(&p, app.http.loop_detect);
         // a completion has no role chunk: it counts as sent, and its first frame follows the first token all the same
         let mut role_sent = text;
         let mut echo_pending = p.echo_text.clone();
@@ -554,8 +585,8 @@ fn stream_reply(app: Arc<App>, p: Prepared, mut rx: mpsc::UnboundedReceiver<Out>
                     }
                 }
             }
-            if r.asm.stopped() && !done {
-                // a stop string matched: end the reply here and free the lane
+            if (r.asm.stopped() || r.looped) && !done {
+                // a stop string or WP08 loop detector matched: end the reply here and free the lane
                 cancel.store(true, Ordering::SeqCst);
                 let _ = r.on_out(Out::Done { finish: Finish::Stop, prompt_tokens: 0, completion_tokens: 0 }, &app.tok);
                 break;
@@ -579,15 +610,16 @@ fn stream_reply(app: Arc<App>, p: Prepared, mut rx: mpsc::UnboundedReceiver<Out>
             }
         }
         let fr = r.finish_reason();
+        let sr = r.stop_reason();
         if text {
-            send!(sse(&o::text_final_chunk(&cid, created, &model, fr)));
+            send!(sse(&o::text_final_chunk_sr(&cid, created, &model, fr, sr)));
             if p.include_usage { send!(sse(&o::text_usage_chunk(&cid, created, &model, &r.usage(&p)))); }
         } else {
-            send!(sse(&o::final_chunk(&cid, created, &model, fr)));
+            send!(sse(&o::final_chunk_sr(&cid, created, &model, fr, sr)));
             if p.include_usage { send!(sse(&o::usage_chunk(&cid, created, &model, &r.usage(&p)))); }
         }
         send!(Bytes::from_static(b"data: [DONE]\n\n"));
-        r.account(&p, t0, r.asm.stopped());
+        r.account(&p, t0, r.asm.stopped() || r.looped);
         if !alive { cancel.store(true, Ordering::SeqCst); }
     });
     let mut resp = Response::new(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(brx)));

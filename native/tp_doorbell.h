@@ -144,12 +144,18 @@
  * The length itself is always an 8 B multiple (the wire length is rounded up; K2 reads exactly c elems,
  * so <= 4 pad bytes at the tail end of the payload are harmless). */
 #define TP_LEN_EPOCHS     4096   /* power of two; >> R so ring reuse is never close (see net_shim.c)  */
-/* Bit 19 inside the 20-bit tag carries the All-to-All mode flag (bits 0..18 encode wire_bytes>>3 up to 4 MiB). */
-#define TP_LEN_FLAG_A2A   (1ull << 19)
-#define TP_LEN_TAG(e, w)  (((unsigned long long)(e) << 20) | (((unsigned long long)(w)) >> 3))
-#define TP_LEN_TAG_EPOCH(t)  ((t) >> 20)
-#define TP_LEN_TAG_BYTES(t)  (((t) & ((1ull << 19) - 1)) << 3)
-#define TP_LEN_TAG_IS_A2A(t) (((t) & TP_LEN_FLAG_A2A) != 0)
+/* Bits 17..19 inside the 20-bit tag carry collective routing flags; bits 0..16 encode wire_bytes>>3
+ * up to 1,048,568 B (1 MiB - 8 B, strictly >= TP_SLOT_BYTES - 64 and SINGLE_CAP_BYTES_XCHG4). */
+#define TP_LEN_FLAG_A2A    (1ull << 19)
+#define TP_LEN_FLAG_HIER1  (1ull << 18)  /* Phase 1d (#10): TP8 2x4 hop 1 (partner rank ^ 2, 1F wire) */
+#define TP_LEN_FLAG_HIER2  (1ull << 17)  /* Phase 1d (#10): TP8 2x4 hop 2 (4-group rank & 2, 3F wire) */
+#define TP_LEN_FLAGS_MASK  (TP_LEN_FLAG_A2A | TP_LEN_FLAG_HIER1 | TP_LEN_FLAG_HIER2)
+#define TP_LEN_TAG(e, w)   (((unsigned long long)(e) << 20) | (((unsigned long long)(w)) >> 3))
+#define TP_LEN_TAG_EPOCH(t)    ((t) >> 20)
+#define TP_LEN_TAG_BYTES(t)    (((t) & ((1ull << 17) - 1)) << 3)
+#define TP_LEN_TAG_IS_A2A(t)   (((t) & TP_LEN_FLAG_A2A) != 0)
+#define TP_LEN_TAG_IS_HIER1(t) (((t) & TP_LEN_FLAG_HIER1) != 0)
+#define TP_LEN_TAG_IS_HIER2(t) (((t) & TP_LEN_FLAG_HIER2) != 0)
 
 /* MR-registered region layout: [flags][len_local][len_peer][send_ring R*stride][recv_ring R*stride].
  * `stride` is a runtime value (align64(fp32_capacity + TP_TAIL_BYTES)) — slots are sized for the FP32

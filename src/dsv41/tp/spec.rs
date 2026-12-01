@@ -194,8 +194,12 @@ impl TpModel<'_> {
             let w = src.load_layer(self.f.g, l).with_context(|| format!("DSpark stage {s}"))?;
             self.weights_bytes += w.bytes;
             let tl = TpLayer::new(w, cfg, &self.rg, self.world)?;
-            crate::dsv41::weights::exl3::moe::prepare_moe(&tl.w.moe.as_ref().context("DSpark stage without routed experts")?.0)?;
-            crate::dsv41::weights::exl3::moe::prepare_moe(&tl.shared)?;
+            if let Some((mw, BackendKind::Exl3)) = tl.w.moe.as_ref() {
+                crate::dsv41::weights::exl3::moe::prepare_moe(mw)?;
+            }
+            if tl.w.lin(C::SharedW1).map_or(false, |w| w.1 == BackendKind::Exl3) {
+                crate::dsv41::weights::exl3::moe::prepare_moe(&tl.shared)?;
+            }
             self.layers.push(Some(tl));
         }
         self.main_proj = Some(self.layers[cfg.layers].as_ref().unwrap().w.lin(C::DsMainProj)?.clone());
@@ -234,36 +238,90 @@ impl TpModel<'_> {
         let (d, hd, nh) = (cfg.hidden, cfg.head_dim, self.rg.nh);
         let (fa, fb) = (self.frames[0].ptr(), self.frames[1].ptr());
         self.mix_partial(self.layers[l].as_ref().unwrap().mix_a, xs, rows, fa + (rows * d * 4) as u64)?;
-        let an = self.layers[l].as_ref().unwrap().w.param(C::AttnNorm)?.clone();
-        let ax = self.f.hc_pre_norm(xs, pre, ps, &an, rows)?;
-        let qr = if rows <= 32 {
-            self.q_lora(l, ax, rows)?
-        } else {
-            let qr = self.f.b.take(rows * cfg.q_lora_rank * 2)?;
-            for r0 in (0..rows).step_by(32) {
-                let rn = (rows - r0).min(32);
-                let qri = self.q_lora(l, ax + (r0 * d * 2) as u64, rn)?;
-                self.f.g.d2d(qr + (r0 * cfg.q_lora_rank * 2) as u64, qri, rn * cfg.q_lora_rank * 2)?;
-            }
-            qr
-        };
-        let q = self.f.b.take(rows * nh * hd * 2)?;
-        let wq = self.layers[l].as_ref().unwrap().wq_b.clone();
-        for r0 in (0..rows).step_by(32) {
-            let rn = (rows - r0).min(32);
-            glue::linear(self.f.g, "tp.ds.attn.wq_b (heads)", &wq,
-                         &bf16(qr + (r0 * cfg.q_lora_rank * 2) as u64, rn, cfg.q_lora_rank, cfg.q_lora_rank),
-                         &{ let mut a = bf16(q + (r0 * nh * hd * 2) as u64, rn, nh * hd, nh * hd); a.cols = nh * hd; a },
-                         Accum::Overwrite, &self.f.scr)?;
-        }
-        glue::rope_rows(self.f.g, q, nh * hd, sp.bpos.ptr(), rows, nh, hd, false, &self.f.rope.q.plain)?;
-        // the block's own keys (replicated: every rank attends with them)
-        let raw = self.f.b.take(rows * SLOT_Q * 2)?;
-        for r0 in (0..rows).step_by(32) {
-            let rn = (rows - r0).min(32);
+        let nat_stage = rows <= 32 && self.f.wide_min == 0 && {
             let lw = &self.layers[l].as_ref().unwrap().w;
-            self.f.lin_rows("tp.ds.blk_wkv", lw, C::AttnWkv, None, ax + (r0 * d * 2) as u64, d, d, rn, raw + (r0 * SLOT_Q * 2) as u64, SLOT_Q, false)?;
-        }
+            lw.lin(C::AttnWqA).is_ok_and(|w| w.1 == BackendKind::Native)
+                && lw.lin(C::AttnWkv).is_ok_and(|w| w.1 == BackendKind::Native)
+                && self.layers[l].as_ref().unwrap().wq_b.1 == BackendKind::Native
+        };
+        let an = self.layers[l].as_ref().unwrap().w.param(C::AttnNorm)?.clone();
+        let (ax, q, raw) = if nat_stage {
+            // Native FP8 DSpark stage fast path: hc_pre_norm_fp8 -> grouped wq_a+wkv -> d41_rmsnorm_fp8 -> pre-quantised wq_b.
+            let (_, axq, axs) = self.hc_pre_norm_fp8(xs, pre, ps, &an, rows, false, false)?;
+            let ql = cfg.q_lora_rank;
+            let qa = self.f.b.take(rows * ql * 2)?;
+            let raw = self.f.b.take(rows * SLOT_Q * 2)?;
+            let (wqa, wkv) = {
+                let lw = &self.layers[l].as_ref().unwrap().w;
+                (lw.lin(C::AttnWqA)?.0.clone(), lw.lin(C::AttnWkv)?.0.clone())
+            };
+            let s0 = crate::dsv41::weights::native::dense::seg_quantised_ld(&wqa, DevPtr(axq), DevPtr(axs), d, d / 32, rows, &bf16(qa, rows, ql, ql), Accum::Overwrite)?;
+            let s1 = crate::dsv41::weights::native::dense::seg_quantised_ld(&wkv, DevPtr(axq), DevPtr(axs), d, d / 32, rows, &bf16(raw, rows, SLOT_Q, SLOT_Q), Accum::Overwrite)?;
+            crate::dsv41::weights::native::fp8::gemv_group_quantised(&self.f.g.l(), &[s0, s1], rows, false)?;
+            let (qr_q, qr_s) = (self.f.b.take(rows * ql)?, self.f.b.take(rows * (ql / 32))?);
+            let qn = self.layers[l].as_ref().unwrap().w.param(C::AttnQNorm)?;
+            let nr = km::RmsNormFp8Args {
+                p: km::RmsNormArgs {
+                    x: qa, x_ld: ql as i64, w: qn.ptr.0, y: 0, y_ld: ql as i64, w_fmt: fmt_of(qn)?,
+                    dim: ql as i32, rows: rows as i32, eps: cfg.rms_eps as f32, inv_dim: 1.0 / ql as f32,
+                },
+                yq: qr_q, yq_ld: ql as i64, ys: qr_s, ys_ld: (ql / 32) as i64,
+            };
+            self.f.g.launch1("d41_rmsnorm_fp8", (rows as u32, 1, 1), (256, 1, 1), 0, &nr)?;
+            let q = self.f.b.take(rows * nh * hd * 2)?;
+            let wq = self.layers[l].as_ref().unwrap().wq_b.0.clone();
+            let mut ya = bf16(q, rows, nh * hd, nh * hd);
+            ya.cols = nh * hd;
+            crate::dsv41::weights::native::dense::dense_quantised_ld(&self.f.g.l(), &wq, DevPtr(qr_q), DevPtr(qr_s), ql, ql / 32, rows, &ya, Accum::Overwrite)?;
+            (0u64, q, raw)
+        } else {
+            let ax = self.f.hc_pre_norm(xs, pre, ps, &an, rows)?;
+            if rows <= 32 {
+                // PD1 for EXL3 DSpark stages: grouped wq_a + wkv in ONE launch + producer-side q_norm rotation for wq_b.
+                self.pd1_front(l, ax, rows, false)?;
+            }
+            let qr = if rows <= 32 {
+                self.q_lora(l, ax, rows)?
+            } else {
+                let qr = self.f.b.take(rows * cfg.q_lora_rank * 2)?;
+                for r0 in (0..rows).step_by(32) {
+                    let rn = (rows - r0).min(32);
+                    let qri = self.q_lora(l, ax + (r0 * d * 2) as u64, rn)?;
+                    self.f.g.d2d(qr + (r0 * cfg.q_lora_rank * 2) as u64, qri, rn * cfg.q_lora_rank * 2)?;
+                }
+                qr
+            };
+            let q = self.f.b.take(rows * nh * hd * 2)?;
+            let wq = self.layers[l].as_ref().unwrap().wq_b.clone();
+            if let Some((_, xq)) = self.pd1.xq.take().filter(|x| x.0 == l && rows <= 32) {
+                let mut ya = bf16(q, rows, nh * hd, nh * hd);
+                ya.cols = nh * hd;
+                self.pd1_pre_call("tp.ds.attn.wq_b (heads; PD1: rotated by q_norm)", &wq.0, &bf16(qr, rows, cfg.q_lora_rank, cfg.q_lora_rank), &ya, xq)?;
+            } else {
+                for r0 in (0..rows).step_by(32) {
+                    let rn = (rows - r0).min(32);
+                    glue::linear(self.f.g, "tp.ds.attn.wq_b (heads)", &wq,
+                                 &bf16(qr + (r0 * cfg.q_lora_rank * 2) as u64, rn, cfg.q_lora_rank, cfg.q_lora_rank),
+                                 &{ let mut a = bf16(q + (r0 * nh * hd * 2) as u64, rn, nh * hd, nh * hd); a.cols = nh * hd; a },
+                                 Accum::Overwrite, &self.f.scr)?;
+                }
+            }
+            let raw = match self.pd1.kv_raw.take().filter(|x| x.0 == l && rows <= 32) {
+                Some((_, p)) => p,
+                None => {
+                    let raw = self.f.b.take(rows * SLOT_Q * 2)?;
+                    for r0 in (0..rows).step_by(32) {
+                        let rn = (rows - r0).min(32);
+                        let lw = &self.layers[l].as_ref().unwrap().w;
+                        self.f.lin_rows("tp.ds.blk_wkv", lw, C::AttnWkv, None, ax + (r0 * d * 2) as u64, d, d, rn, raw + (r0 * SLOT_Q * 2) as u64, SLOT_Q, false)?;
+                    }
+                    raw
+                }
+            };
+            (ax, q, raw)
+        };
+        let _ = ax;
+        glue::rope_rows(self.f.g, q, nh * hd, sp.bpos.ptr(), rows, nh, hd, false, &self.f.rope.q.plain)?;
         let norm = self.layers[l].as_ref().unwrap().w.param(C::AttnKvNorm)?;
         self.f.g.launch1("d41_ds_kv_rows", (rows as u32, 1, 1), (128, 1, 1), 0,
                          &KvArgs { kv_raw: raw, norm_w: norm.ptr.0, inv_freq: sp.freq.ptr(), pos: sp.bpos.ptr(), chunk_q: sp.blk_q.ptr(), chunk_s: sp.blk_s.ptr(),
@@ -274,11 +332,19 @@ impl TpModel<'_> {
                             ext: Some((DevPtr(sp.blk_q.ptr() + (ln * BLOCK * SLOT_Q) as u64), DevPtr(sp.blk_s.ptr() + (ln * BLOCK * SLOT_S) as u64), BLOCK)) }
         }).collect();
         let o = self.f.b.take(rows * nh * hd * 2)?;
+        let (oq_opt, os_opt) = if nat_stage && self.layers[l].as_ref().unwrap().w.lin_sub(C::AttnWoA, self.rg.g0 as u16).is_some_and(|w| w.1 == BackendKind::Native) {
+            let oq = self.f.b.take(rows * nh * hd)?;
+            let os = self.f.b.take(rows * (nh * hd / 32))?;
+            self.pd1.out_fp8 = Some((l, oq, os));
+            (Some((DevPtr(oq), nh * hd)), Some((DevPtr(os), nh * hd / 32)))
+        } else {
+            (None, None)
+        };
         let err = self.f.b.take(4)?;
         self.f.g.memset(err, 4, 0)?;
         let call = attn::AttnCall { rows, heads: nh, q: DevPtr(q), q_stride: nh * hd, sink: DevPtr(self.layers[l].as_ref().unwrap().sink), pos: DevPtr(sp.bpos.ptr()),
                                     win_end: DevPtr(sp.bwend.ptr()), lane: DevPtr(sp.blane.ptr()), sel: DevPtr(0), sel_stride: 0, sel_cap: 0, n_sel: DevPtr(0),
-                                    lanes, out: DevPtr(o), out_stride: nh * hd, out_q: None, out_s: None, epi: attn::EPI_ROPE | attn::EPI_AQ,
+                                    lanes, out: DevPtr(o), out_stride: nh * hd, out_q: oq_opt, out_s: os_opt, epi: attn::EPI_ROPE | attn::EPI_AQ,
                                     rope_freq: self.f.rope.ka.plain, err: DevPtr(err) };
         attn::launch_prefill(self.f.g.l(), &call)?;
         receipts::kernel("tp.ds.attn (ring window + block keys, heads)", "d41_attn_prefill", rows);
@@ -288,12 +354,16 @@ impl TpModel<'_> {
         }
         self.reduce_act(fa, rows * (d + MIX_STRIDE))?;
         let rec_a = self.mix_finish(l, true, fa + (rows * d * 4) as u64, rows)?;
-        let ao = self.f.b.take(rows * d * 2)?;
-        glue::add_round(self.f.g, fa, 0, ao, rows, d)?;
-        let hm = self.f.hc_post(ao, xs, rec_a, rows)?;
+        let hm = self.hc_post_f32(fa, xs, rec_a, rows)?;
         self.mix_partial(self.layers[l].as_ref().unwrap().mix_f, hm, rows, fb + (rows * d * 4) as u64)?;
         let fnm = self.layers[l].as_ref().unwrap().w.param(C::FfnNorm)?.clone();
-        let fin = self.f.hc_pre_norm(hm, rec_a, 24, &fnm, rows)?;
+        let fin = if nat_stage && matches!(self.layers[l].as_ref().unwrap().w.moe.as_ref(), Some((_, BackendKind::Native))) {
+            let (y, yq, ys) = self.hc_pre_norm_fp8(hm, rec_a, 24, &fnm, rows, false, true)?;
+            self.pd1.fin_fp8 = Some((l, yq, ys));
+            y
+        } else {
+            self.f.hc_pre_norm(hm, rec_a, 24, &fnm, rows)?
+        };
         let (rid, rw) = self.f.router(&self.layers[l].as_ref().unwrap().w, fin, rows)?;
         for r0 in (0..rows).step_by(32) {
             let rn = (rows - r0).min(32);
@@ -301,9 +371,7 @@ impl TpModel<'_> {
         }
         self.reduce_act(fb, rows * (d + MIX_STRIDE))?;
         let rec_f = self.mix_finish(l, false, fb + (rows * d * 4) as u64, rows)?;
-        let fo = self.f.b.take(rows * d * 2)?;
-        glue::add_round(self.f.g, fb, 0, fo, rows, d)?;
-        let xo = self.f.hc_post(fo, hm, rec_f, rows)?;
+        let xo = self.hc_post_f32(fb, hm, rec_f, rows)?;
         Ok((xo, rec_f))
     }
 }
@@ -442,6 +510,24 @@ impl<'a> TpSpec<'a> {
                 let scr = Scratch { ptr: DevPtr(m.f.scr.ptr), bytes: m.f.scr.bytes };
                 dense_dec::run_group(&m.f.g.l(), &calls, scr)?;
                 receipts::kernel("tp.ds.main_wkv (PD1: 3 DSpark stages grouped)", "d41x_dd_prep+d41x_dd_a*_k* (grouped)", rn);
+                return Ok(());
+            }
+            if [w0, w1, w2].iter().all(|w| w.1 == BackendKind::Native) {
+                let (w0c, w1c, w2c) = (w0.0.clone(), w1.0.clone(), w2.0.clone());
+                let mark = m.f.b.off;
+                let (xq, xs) = (m.f.b.take(rn * d)?, m.f.b.take(rn * (d / 32))?);
+                crate::dsv41::weights::native::fp8::quantize(&m.f.g.l(), &x, DevPtr(xq), DevPtr(xs))?;
+                let ys: [crate::dsv41::weights::Act; 3] = std::array::from_fn(|s| {
+                    bf16(raw_all + ((s * total_rows + r0) * SLOT_Q * 2) as u64, rn, SLOT_Q, SLOT_Q)
+                });
+                let segs = [
+                    crate::dsv41::weights::native::dense::seg_quantised_ld(&w0c, DevPtr(xq), DevPtr(xs), d, d / 32, rn, &ys[0], Accum::Overwrite)?,
+                    crate::dsv41::weights::native::dense::seg_quantised_ld(&w1c, DevPtr(xq), DevPtr(xs), d, d / 32, rn, &ys[1], Accum::Overwrite)?,
+                    crate::dsv41::weights::native::dense::seg_quantised_ld(&w2c, DevPtr(xq), DevPtr(xs), d, d / 32, rn, &ys[2], Accum::Overwrite)?,
+                ];
+                crate::dsv41::weights::native::fp8::gemv_group_quantised(&m.f.g.l(), &segs, rn, false)?;
+                m.f.b.off = mark;
+                receipts::kernel("tp.ds.main_wkv (PD1 native FP8: 3 DSpark stages grouped)", "d41_fp8_gemv_grp_m1n*k8_bf16", rn);
                 return Ok(());
             }
         }

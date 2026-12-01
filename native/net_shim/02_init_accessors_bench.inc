@@ -98,6 +98,70 @@ static void* host_alloc_with_retry(size_t bytes) {
     return NULL;
 }
 
+// C36: allocate RDMA/GPU ring arena on 2 MiB THP hugepages (mmap + MADV_HUGEPAGE + cudaHostRegister),
+// cutting CX-7 MTT and Grace/GB10 TLB entries by 512x vs 4 KiB cudaHostAlloc. Falls back cleanly to
+// cudaHostAlloc on any error or when bytes < 2 MiB.
+static void* host_alloc_thp_mapped(size_t bytes, int* out_mmap, size_t* out_map_bytes) {
+    *out_mmap = 0;
+    *out_map_bytes = 0;
+    const size_t HP = 2u << 20;
+    if (bytes >= HP) {
+        size_t map_bytes = (bytes + HP - 1u) & ~(HP - 1u);
+        void* raw = mmap(NULL, map_bytes + HP, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw != MAP_FAILED) {
+            uintptr_t base = (uintptr_t)raw;
+            uintptr_t aligned = (base + HP - 1u) & ~(uintptr_t)(HP - 1u);
+            size_t head = (size_t)(aligned - base);
+            size_t tail = (base + map_bytes + HP) - (aligned + map_bytes);
+            if (head) munmap(raw, head);
+            if (tail) munmap((void*)(aligned + map_bytes), tail);
+            void* p = (void*)aligned;
+            (void)madvise(p, map_bytes, MADV_HUGEPAGE);
+            memset(p, 0, map_bytes);
+            cudaError_t err = cudaHostRegister(p, map_bytes, cudaHostRegisterMapped | cudaHostRegisterPortable);
+            if (err == cudaSuccess) {
+                *out_mmap = 1;
+                *out_map_bytes = map_bytes;
+                return p;
+            }
+            munmap(p, map_bytes);
+        }
+    }
+    void* p = host_alloc_with_retry(bytes);
+    if (p) memset(p, 0, bytes);
+    return p;
+}
+
+static void host_free_mapped(void* p, int is_mmap, size_t map_bytes) {
+    if (!p) return;
+    if (is_mmap) {
+        cudaHostUnregister(p);
+        munmap(p, map_bytes);
+    } else {
+        cudaFreeHost(p);
+    }
+}
+
+// C18: ConnectX-7 CQE64 + hardware CQE compression (cuts 64 B RTT -0.63..-1.26 us & halves CQE PCIe DMA).
+// Falls back transparently to standard ibv_create_cq on non-mlx5 HCAs.
+static struct ibv_cq* create_hot_cq(struct ibv_context* ctx, int cqe) {
+    struct ibv_cq_init_attr_ex cqa;
+    memset(&cqa, 0, sizeof(cqa));
+    cqa.cqe = cqe;
+    cqa.wc_flags = IBV_WC_STANDARD_FLAGS;
+    struct mlx5dv_cq_init_attr mca;
+    memset(&mca, 0, sizeof(mca));
+    mca.comp_mask = MLX5DV_CQ_INIT_ATTR_MASK_COMPRESSED_CQE | MLX5DV_CQ_INIT_ATTR_MASK_CQE_SIZE;
+    mca.cqe_comp_res_format = MLX5DV_CQE_RES_FORMAT_HASH;
+    mca.cqe_size = 64;
+    struct ibv_cq_ex* cqx = mlx5dv_create_cq(ctx, &cqa, &mca);
+    if (cqx) return ibv_cq_ex_to_cq(cqx);
+    mca.comp_mask = MLX5DV_CQ_INIT_ATTR_MASK_CQE_SIZE;
+    cqx = mlx5dv_create_cq(ctx, &cqa, &mca);
+    if (cqx) return ibv_cq_ex_to_cq(cqx);
+    return ibv_create_cq(ctx, cqe, NULL, NULL, 0);
+}
+
 static NetCtx* net_init_world2(int rank, const char* peer_ip, int tcp_port, const char* dev_name,
                                int gid_idx, int fp32_capacity_bytes, int payload_bytes) {
     // PR #15: pin the calling thread to device 0 before any cudaHostAlloc — the shim can be
@@ -136,22 +200,31 @@ static NetCtx* net_init_world2(int rank, const char* peer_ip, int tcp_port, cons
     if (!dev){ LOGE("device %s not found", dev_name); return NULL; }
     c->ctx = ibv_open_device(dev);
     c->pd  = ibv_alloc_pd(c->ctx);
-    // R2b: the hot path gets its own CQ so it never shares a wr_id/opcode namespace with the retained
-    // startup WITH_IMM channel (whose recv WQEs stay posted — un-posting them would resurrect RNR).
-    c->cq_send    = ibv_create_cq(c->ctx, 256, NULL, NULL, 0);
+    // R2b + C18: the hot path gets its own CQE64 compressed CQ so it never shares a wr_id/opcode
+    // namespace with the retained startup WITH_IMM channel (whose recv WQEs stay posted).
+    c->cq_send    = create_hot_cq(c->ctx, 256);
     c->cq_startup = ibv_create_cq(c->ctx, 256, NULL, NULL, 0);
     if (!c->ctx || !c->pd || !c->cq_send || !c->cq_startup){ LOGE("ctx/pd/cq"); return NULL; }
 
-    if ((c->hbuf = (char*)host_alloc_with_retry(c->region_bytes)) == NULL){
-        LOGE("cudaHostAlloc(%zu)", c->region_bytes); return NULL; }
-    memset(c->hbuf, 0, c->region_bytes);
-    if (cudaHostGetDevicePointer(&c->dbuf, c->hbuf, 0) != cudaSuccess){ LOGE("devptr"); return NULL; }
+    if ((c->hbuf = (char*)host_alloc_thp_mapped(c->region_bytes, &c->hbuf_mmap, &c->hbuf_map_bytes)) == NULL){
+        LOGE("host_alloc_thp_mapped(%zu)", c->region_bytes); return NULL; }
     // I7: NO IBV_ACCESS_RELAXED_ORDERING. The per-MR flag is the actual switch on mlx5 (PCIe DevCtl
     // RlxdOrd+ is only "permitted"); leaving it off keeps remote writes strongly ordered, which is what
     // the CPU-bounce receive relies on. The tail-epoch guard below is the runtime proof.
     c->mr = ibv_reg_mr(c->pd, c->hbuf, c->region_bytes,
         IBV_ACCESS_LOCAL_WRITE|IBV_ACCESS_REMOTE_WRITE|IBV_ACCESS_REMOTE_READ);
-    if (!c->mr){ LOGE("reg_mr on cudaHostAlloc buffer (%s)", strerror(errno)); return NULL; }
+    if (!c->mr && c->hbuf_mmap) {
+        // Fallback if ibv_reg_mr rejected THP-registered memory: retry with standard cudaHostAlloc.
+        host_free_mapped(c->hbuf, c->hbuf_mmap, c->hbuf_map_bytes);
+        c->hbuf_mmap = 0; c->hbuf_map_bytes = 0;
+        if ((c->hbuf = (char*)host_alloc_with_retry(c->region_bytes)) == NULL){
+            LOGE("cudaHostAlloc(%zu)", c->region_bytes); return NULL; }
+        memset(c->hbuf, 0, c->region_bytes);
+        c->mr = ibv_reg_mr(c->pd, c->hbuf, c->region_bytes,
+            IBV_ACCESS_LOCAL_WRITE|IBV_ACCESS_REMOTE_WRITE|IBV_ACCESS_REMOTE_READ);
+    }
+    if (!c->mr){ LOGE("reg_mr on host buffer (%s)", strerror(errno)); return NULL; }
+    if (cudaHostGetDevicePointer(&c->dbuf, c->hbuf, 0) != cudaSuccess){ LOGE("devptr"); return NULL; }
 
     // Device ctx: mapped pinned so the host can read the device epoch counter (I8/Q4 tripwire).
     if ((c->dev_ctx_h = (tp_dev_ctx*)host_alloc_with_retry(sizeof(tp_dev_ctx))) == NULL){
@@ -297,17 +370,25 @@ static NetCtx* net_init_nway(int rank, int world, const char* const* peer_ips,
     if (!dev){ LOGE("device %s not found", dev_name); return NULL; }
     c->ctx = ibv_open_device(dev);
     c->pd  = ibv_alloc_pd(c->ctx);
-    c->cq_send    = ibv_create_cq(c->ctx, 512, NULL, NULL, 0);
+    c->cq_send    = create_hot_cq(c->ctx, 512);
     c->cq_startup = ibv_create_cq(c->ctx, 256, NULL, NULL, 0);
     if (!c->ctx || !c->pd || !c->cq_send || !c->cq_startup){ LOGE("ctx/pd/cq"); return NULL; }
 
-    if ((c->hbuf = (char*)host_alloc_with_retry(c->region_bytes)) == NULL){
-        LOGE("cudaHostAlloc(%zu)", c->region_bytes); return NULL; }
-    memset(c->hbuf, 0, c->region_bytes);
-    if (cudaHostGetDevicePointer(&c->dbuf, c->hbuf, 0) != cudaSuccess){ LOGE("devptr"); return NULL; }
+    if ((c->hbuf = (char*)host_alloc_thp_mapped(c->region_bytes, &c->hbuf_mmap, &c->hbuf_map_bytes)) == NULL){
+        LOGE("host_alloc_thp_mapped(%zu)", c->region_bytes); return NULL; }
     c->mr = ibv_reg_mr(c->pd, c->hbuf, c->region_bytes,
         IBV_ACCESS_LOCAL_WRITE|IBV_ACCESS_REMOTE_WRITE|IBV_ACCESS_REMOTE_READ);
-    if (!c->mr){ LOGE("reg_mr on cudaHostAlloc buffer (%s)", strerror(errno)); return NULL; }
+    if (!c->mr && c->hbuf_mmap) {
+        host_free_mapped(c->hbuf, c->hbuf_mmap, c->hbuf_map_bytes);
+        c->hbuf_mmap = 0; c->hbuf_map_bytes = 0;
+        if ((c->hbuf = (char*)host_alloc_with_retry(c->region_bytes)) == NULL){
+            LOGE("cudaHostAlloc(%zu)", c->region_bytes); return NULL; }
+        memset(c->hbuf, 0, c->region_bytes);
+        c->mr = ibv_reg_mr(c->pd, c->hbuf, c->region_bytes,
+            IBV_ACCESS_LOCAL_WRITE|IBV_ACCESS_REMOTE_WRITE|IBV_ACCESS_REMOTE_READ);
+    }
+    if (!c->mr){ LOGE("reg_mr on host buffer (%s)", strerror(errno)); return NULL; }
+    if (cudaHostGetDevicePointer(&c->dbuf, c->hbuf, 0) != cudaSuccess){ LOGE("devptr"); return NULL; }
 
     if ((c->dev_ctx_h = (tp_dev_ctx*)host_alloc_with_retry(sizeof(tp_dev_ctx))) == NULL){
         LOGE("cudaHostAlloc(dev_ctx)"); return NULL; }

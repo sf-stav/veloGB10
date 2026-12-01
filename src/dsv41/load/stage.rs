@@ -111,25 +111,55 @@ pub fn stage(root: &Path, files: &[PlanFile], source: &str, world: usize, rank: 
     let prog = super::progress(super::Phase::Stage, Some(rank_label), total);
     prog.add(have);
     let mut sizes = serde_json::Map::new();
+    let mut todo: Vec<(&PlanFile, PathBuf)> = Vec::new();
     for f in files {
         let dst = part.join(&f.logical);
         let size = RankPlan::file_size(f)?;
         sizes.insert(f.logical.clone(), size.into());
         if std::fs::metadata(&dst).map(|m| m.len()).ok() == Some(size) { continue; } // finished before an interruption
-        std::fs::create_dir_all(dst.parent().unwrap())?;
-        let tmp = PathBuf::from(format!("{}.tmp", dst.display()));
-        {
-            let out = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp).with_context(|| tmp.display().to_string())?);
-            let mut w = Counted { inner: out, prog: &prog };
-            match &f.src {
-                PlanSrc::Segment(ps) => write_segment(ps, &mut w)?,
-                PlanSrc::Whole(p) => { let mut r = std::fs::File::open(p)?; std::io::copy(&mut r, &mut w)?; }
-                PlanSrc::Bytes(b) => w.write_all(b)?,
-                PlanSrc::Generated(g) => g.write_to(&mut w)?,
+        if let Some(parent) = dst.parent() { std::fs::create_dir_all(parent)?; }
+        todo.push((f, dst));
+    }
+    if !todo.is_empty() {
+        // Stage up to 4 independent layer files in parallel to saturate NVMe read/write queue depth while bounding RAM.
+        let n_workers = todo.len().min(4);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+        std::thread::scope(|sc| {
+            for _ in 0..n_workers {
+                sc.spawn(|| {
+                    while !failed.load(std::sync::atomic::Ordering::Relaxed) {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= todo.len() { break; }
+                        let (f, dst) = &todo[i];
+                        let res = (|| -> Result<()> {
+                            let tmp = PathBuf::from(format!("{}.tmp", dst.display()));
+                            {
+                                let out = std::io::BufWriter::with_capacity(4 << 20, std::fs::File::create(&tmp).with_context(|| tmp.display().to_string())?);
+                                let mut w = Counted { inner: out, prog: &prog };
+                                match &f.src {
+                                    PlanSrc::Segment(ps) => write_segment(ps, &mut w)?,
+                                    PlanSrc::Whole(p) => { let mut r = std::fs::File::open(p)?; std::io::copy(&mut r, &mut w)?; }
+                                    PlanSrc::Bytes(b) => w.write_all(b)?,
+                                    PlanSrc::Generated(g) => g.write_to(&mut w)?,
+                                }
+                                w.flush()?;
+                            }
+                            std::fs::rename(&tmp, dst)?;
+                            Ok(())
+                        })();
+                        if let Err(e) = res {
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            let mut guard = first_err.lock().unwrap();
+                            if guard.is_none() { *guard = Some(e); }
+                            break;
+                        }
+                    }
+                });
             }
-            w.flush()?;
-        }
-        std::fs::rename(&tmp, &dst)?;
+        });
+        if let Some(e) = first_err.into_inner().unwrap() { return Err(e); }
     }
     std::fs::write(part.join(MARK), serde_json::to_vec_pretty(&serde_json::Value::Object(sizes))?)?;
     let _ = std::fs::remove_dir_all(&dir);

@@ -401,7 +401,11 @@ impl BulkLink {
                         break;
                     }
                 }
-                f.flush()
+                f.flush()?;
+                if size >= (4 << 20) {
+                    crate::cluster::flush_and_evict_file_cache(&f);
+                }
+                Ok(())
             });
 
             let mut left = size;

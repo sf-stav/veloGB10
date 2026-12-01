@@ -51,6 +51,7 @@ pub mod spec;
 pub mod sq1;
 pub mod tpk;
 pub mod width;
+pub mod wire_quant_probe;
 pub mod wload;
 pub mod xchg;
 pub mod xprobe;

@@ -1,5 +1,121 @@
 # Changelog
 
+## v0.8.2 — Gemma 4, Ling-3.2-Air, Inkling-2-Small, DSV4.1 native quant, Velo-Fabric TP 2/3/4/6/8, elastic pool, faster loads
+
+A large feature release on top of v0.8.1: three new model families (Gemma 4,
+Ling-3.2-Air, Inkling-2-Small with EXL3 and native NVFP4/MXFP8), DeepSeek-V4.1-Flash
+stock native FP8/MXFP4 TP, unified Velo-Fabric tensor parallelism across every family
+on arbitrary TP=2/3/4/6/8 topologies, multi-replica elastic serving, much faster
+model loading (io_uring, PR #54), and many speculative-decoding, serving, and
+reliability improvements across all supported families.
+
+### Community contributions
+
+- **[PR #54](https://github.com/sf-stav/veloGB10/pull/54) — faster model loading across all
+  families (io_uring ShardReader, direct u16 reads, reusable host buffers):** reads EXL3/DSV4.1/
+  FP4-Local/Ling-3.2-Air/Inkling-2/Gemma-4 tensors into reused host buffers and streams shards
+  with io_uring, with UMA page-cache eviction after load (POSIX_FADV_DONTNEED) so staging a model
+  no longer evicts other models or OOMs the GB10 CudaDevice. Verified byte-exact greedy parity and
+  faster cold loads on GB10: DSV4.1-Flash TP8 NVMe 1.55 -> 4.42 GB/s (2.85x; 23 s -> 10 s weights),
+  Ling-3.2-Air TP1 (75 GB) 85.4 s -> 60.9 s (1.40x), Inkling-2-Mini TP1 19.4 s -> 14.0 s weights
+  (boot 23.9 s -> 17.8 s), Gemma-4 26B-A4B SATA 58.3 s -> 46.7 s (1.25x). Thanks to
+  [@jeffpeng3](https://github.com/jeffpeng3) for the PR.
+
+### New model families
+
+- **Gemma 4 (31B dense & 26B-A4B MoE)** — full family support: native Blackwell sm_121a NVFP4
+  (W4A4 OMMA), BF16, and 2-7 bpw EXL3 backends; vision (ViT + pooler/RoPE/norm); Velo-Fabric
+  TP=1/2/3/4/6/8; TC FlashAttention-2 HD=256/512 prefill (5,280+ tok/s on 31B NVFP4),
+  L2-superblocked HD=512 prefill, sliding TC Split-KV, 0-spill HD=512 attention; lossless
+  `--kv-cache bf12` & FP8 KV; coupled Gumbel-Max DFlash/DFlash2 speculation (multi-lane,
+  4/6-MSE NVFP4 drafter + draft LM head, `--gemma4-draft-dtype`); Copy-Span Tier 1/2 and the
+  Grace-CPU Suffix Drafter; full boot progress and production certification. See
+  `GEMMA_4_SETUP.md`.
+- **Ling-3.2-Air** — full family support: ModelOpt MXFP8+NVFP4 and stock FP8-b128 (F8_E8M0 scales);
+  Velo-Fabric TP=1-8 with shard shipping; vision (GPU ViT + projector on an isolated stream, exact
+  M-RoPE centering, TP splice & lockstep); NextN/MTP v2 speculation (NVFP4 draft LM head,
+  device-chained DDS, 1-RTT GPU sampling, 1-RPC MtpRound); cp.async MLA v2 and 64-query
+  ldmatrix Split-K MLA prefill (5.0-6.2x at 64K); Blackwell BF16-MMA shared-KV TC Split-K MLA;
+  Hydragen shared-prefix batched MLA (`--hydragen-attn`, +31.4% live at c=16); C46-MLA Helix
+  sequence-sharded KV; lossless `--kv-cache bf12` (default) / FP8 / NVFP4 KV; lossless sparse-KV
+  MTP drafting (`--self-spec-sparse-kv`); and the Grace-CPU Suffix Drafter. See `LING_32_AIR_SETUP.md`.
+- **Inkling-2-Small (EXL3 & native NVFP4/MXFP8)** — Velo-Fabric TP=1/2/3/4/6/8 (up to 1M context,
+  14.6-16 s warm TP=8 boot with stage-cache), 5L/8-tap MTP, `shard_hashes` support
+  (new `gen_shard_hashes` tool), lossless BF12 attention + head, Blackwell TC 6Q verify
+  (82+ tok/s at 495K context), 5/5 Hyperflare sweep (0-ULP lossless), and opt-in load-time
+  MXFP8->NVFP4 4/6-MSE transcode (`--inkling2-mxfp8-to-nvfp4`) with tail-expert pruning
+  (`--inkling2-tail-skip`). See `INKLING_2_SMALL_SETUP.md`.
+- **DeepSeek-V4.1-Flash stock native FP8/MXFP4** — full TP=3/4/6/8 support on Velo-Fabric, packed
+  strided shard shipping with fast Rank-0 local staging, EXL3 DSpark PD1 with fused
+  `hc_post_f32` / `collect_hc_post`, 0-spill `hc_pre_norm_fp8`, chunked BF16 Direct RS+AG prefill,
+  and 1-RTT BF16 verify. See `DEEPSEEK_V41_FLASH_SETUP.md`.
+- **Qwen3.8-Flash-Next FP4-Local** — odd-N support in dense MXFP8/F16/BF16 GEMM epilogues
+  (unlocks TP=6), plus 0-spill `xf_bf16_tc` / `xf_bf16_small`, 2-CTA `xf_mx8_gemm`, and 96-CTA
+  balanced `xf_hc_fuse_b32`. See `QWEN_38_FLASH_NEXT_FP4_LOCAL_SETUP.md`.
+
+### Velo-Fabric, cluster scaling & elastic serving
+
+- **Unified Velo-Fabric TP across all families** — NaiveAI, Qwen (EXL3 & NVFP4/Dense), and HY3
+  now run on Velo-Fabric with arbitrary TP=2/3/4/6/8 topologies (see `VELO_FABRIC.md`).
+- **Velo-Fabric transport & collective waves** — TP=8 2x4 hierarchical collectives
+  (`--velo-tp8-hier-min-kib`), 2-RTT Direct RS+AG (`--velo-direct-rsag-min-kib`), CQE64+COMP_HASH,
+  2 MiB THP RDMA MRs, native BF16-direct stage/collect, consumer-fused Collect+ResNorm
+  (36 regs, 0 spills), Q8_64 SP reduce-scatter across Ling-3.2-Air/Inkling-2/DSV4.1/Gemma 4,
+  RHT32 EDEN & Pre-Quant SP MoE AG, LightHead/Calibrated shards (`--shard-balance light-head`,
+  `--tp-heavy-ranks`), MemSyncDomain, WFET proxy idle by default (`--proxy-owed-wait wfet`,
+  eliminating the decode CPU proxy thermal spike), and head stage-cache.
+- **Elastic sub-cluster pool (`--exec-mode elastic-pool`)** — run multiple DPxTP replicas
+  (e.g. DP2xTP4, DP4xTP2, DP2xTP3, DP8xTP1) behind a prefix-affinity streaming HTTP router
+  with a two-tier decode/short-turn prefix cache; see `BEST_WAYS_TO_RUN.md`.
+- **Cluster cache management** — wildcard glob support (`*`, `?`) in `--cached-models-remove`.
+
+### Speculative decoding & drafters
+
+- **Inkling-2-Mini `DotH-DWarp-v1` drafter** — uniform `--spec-source dwarp` + `--draft-dir`
+  integration (TP=1-8), CUDA-graphed 4-layer backbone, standalone NVFP4 copy, plausibility-gated
+  Carry-Over Edit (q>=0.05), lossless adaptive `dyn_k` Markov pruning, HwCost scoring, and
+  batched `draft_multi` (c>1). See `INKLING_2_MINI_SETUP.md`.
+- **Naive-N0.5-Flash speculation waves 1-6** — TP=3/6 unlock, drafter/append CUDA graphs,
+  zero-alloc async H2D, Velo-Fabric dual-rail BF16 activation wire (`--naive-wire-bf16`),
+  BPB-specialized chunked-K/live-row MoE and zero-sync MoE tile worklist, 3-RTT sampler
+  collapse (32 -> 3 multilane), Top-S L2 Markov shortlist (`--naive-draft-shortlist`), 4/6-MSE
+  NVFP4 drafter (`--naive-draft-dtype`), fused-Hadamard & fused-QKV wide prefill GEMMs,
+  HMMA prefill router, and chunked BF16 Direct RS+AG prefill.
+- **Universal Grace-CPU Suffix Drafter & Copy-Span** — across Ling-3.2-Air, Gemma 4, and
+  Inkling-2; opt-in AdaMoE expert pruning (`--moe-prune adamoe`), Kelly-Stall scheduling,
+  Sarathi chunked prefill, and Inkling-2-Mini WFD.
+
+### Loading, build & performance
+
+- **Fast io_uring shard loading across all families** (PR #54) — see Community contributions above.
+- **0-spill kernel sweeps & BM64 W8A8 / TC router optimizations** across Ling-3.2-Air,
+  Inkling-2, DSV4.1, Gemma 4, FP4-Local, and Naive.
+- **Build system** — parallel cached PTX compilation + restamp, static PTX embedding, LLD
+  linker, and a `[profile.fast]` for incremental dev builds.
+
+### Serving, API & reliability
+
+- **Multi-family release certification** — WP08 LoopDetector, stop sequences,
+  `/v1/completions` with `echo: true` (streamed & non-streamed) and `<bos>` prepending, the
+  thinking switch, SSE keepalive, `reasoning_tokens` & `cached_tokens` usage reporting, Core-5
+  pinning, and batch prefix-cache empty-first + LRU slot allocation with exact-512 ring snapshot.
+- **Fixes** — Inkling-2 2x weight RAM leak (htod_sync_copy), Inkling-2 swapped `(gqa, nq)`
+  router args (unblocking Inkling-2-Small on TP1-6), Inkling-2 chat `State::Header` guard and
+  `effort=0` tool-prefix preservation, Ling-3.2-Air non-greedy sampling corruption (exact
+  3-stage radix top-64 + strict (0,1) Gumbel + per-request seed), streaming tool_call/think
+  newline ratchet, Chunk-64 KDA warp sync race, exact-prompt prefix cache hits, Gemma 4 global
+  proportional RoPE pair offset and sliding KV ring aliasing, SP prefill cross-stream race and
+  empty tail rank, and Naive `W>=6` sampler XB overlap.
+
+### Documentation
+
+- **12 public setup guides** — updated `BEST_WAYS_TO_RUN.md` (complete model setup index with
+  quick-start recipes per family), `DEEPSEEK_V41_FLASH_SETUP.md`, `INKLING_2_MINI_SETUP.md`,
+  `HY3_SETUP.md`, `NAIVE_N0.5_FLASH_SETUP.md`, `QWEN_27B_SETUP.md`,
+  `QWEN_38_FLASH_NEXT_SETUP.md`, and new `GEMMA_4_SETUP.md`, `INKLING_2_SMALL_SETUP.md`,
+  `LING_32_AIR_SETUP.md`, `QWEN_35_36_FAMILY_SETUP.md`, and
+  `QWEN_38_FLASH_NEXT_FP4_LOCAL_SETUP.md`.
+
 ## v0.8.1 — `--gpu-wait` fixes, `--proxy-owed-wait`, KV-spill pre-D2H budgeting, Inkling-2 1M context
 
 A focused patch release on top of v0.8.0: adds exact pre-D2H KV-spill snapshot

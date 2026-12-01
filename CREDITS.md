@@ -28,6 +28,10 @@ We would like to thank the following people for their contributions to this proj
 - [@ccgauvin94](https://github.com/ccgauvin94) — [#19](https://github.com/sf-stav/veloGB10/issues/19) (YaRN support) and the confirmation of [#10](https://github.com/sf-stav/veloGB10/issues/10).
 - [@ablake4427](https://github.com/ablake4427) — [#45](https://github.com/sf-stav/veloGB10/issues/45) (TP=2 pairwise rendezvous before back-to-back agrees, fixing `--spec-arm-meter v2` agree stall) and [#46](https://github.com/sf-stav/veloGB10/issues/46) (least-recently-released free lane selection on unscoped admission fallback). Fixed in v0.8.0.
 
+- **@jeffpeng3** (GitHub) — [PR #54](https://github.com/sf-stav/veloGB10/pull/54): reading EXL3
+  tensors into reused host buffers and streaming shards with io_uring, generalized across all
+  model families in v0.8.2 with byte-exact greedy parity and 1.25x-2.85x faster cold loads.
+
 - **bddh** (NVIDIA developer forum) — the payloads and the notes on how tool-call arguments that quote tool calls are read, which drove the parser work of v0.7.4.
 - **TimoGoetze** (NVIDIA developer forum) — the llama-benchy tables that showed the first streamed chunk arriving long before any output (fixed in v0.7.4) and the concurrency numbers behind the lane-packing work.
 - **cdzinpin** (NVIDIA developer forum) — the server logs behind the speculation re-arm fix (v0.7.4).

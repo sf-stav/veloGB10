@@ -54,6 +54,13 @@ impl PlainTensor {
         f.read_exact(&mut buf).with_context(|| format!("read {} B @{} of {path}", self.n_bytes, self.offset))?;
         Ok(buf)
     }
+
+    /// The tensor as little-endian u16 words through the load's shared shard fds, straight into
+    /// the destination (no `Vec<u8>` + conversion pass — the stored F16 weights already are u16
+    /// words). Only valid for 2-byte-element dtypes; the caller picks by `dtype`.
+    pub(super) fn read_u16(&self, r: &crate::exl3::ShardReader) -> Result<Vec<u16>> {
+        r.read_u16_at(&self.shard, self.offset, self.n_bytes, "plain tensor")
+    }
 }
 
 /// S-A3-i: exact f16 bits -> f32 (indexer layernorms load as f32 for QsaParams).
@@ -118,12 +125,6 @@ pub(super) fn to_f16_bits(raw: &[u8], dtype: &str) -> Result<Vec<u16>> {
         }
         other => bail!("unsupported plain dtype {other}"),
     }
-}
-
-pub(super) fn le_f16_bits(raw: &[u8]) -> Vec<u16> {
-    raw.chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect()
 }
 
 pub(super) fn bf16_to_f32(raw: &[u8]) -> Vec<f32> {

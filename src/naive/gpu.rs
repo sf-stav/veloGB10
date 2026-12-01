@@ -25,20 +25,25 @@ pub const FNS: &[&str] = &[
     "nv_ks_combine",
     "nv_gemm_grouped_xh",
     // S3b layer glue
-    "nv_embed", "nv_rmsnorm", "nv_add_f16", "nv_rope_rows", "nv_kv_write", "nv_attn_swa",
+    "nv_embed", "nv_rmsnorm", "nv_add_rmsnorm", "nv_add_f16", "nv_rope_rows", "nv_kv_write", "nv_attn_swa",
     "nv_idx_q", "nv_idx_k", "nv_idx_score", "nv_idx_score_wide", "nv_topk", "nv_attn_dsa_split", "nv_attn_combine",
-    "nv_router_logits", "nv_router_topk", "nv_moe_route", "nv_had_suh_multi", "nv_had_svh_multi",
+    "nv_router_logits", "nv_router_logits_wide", "nv_router_topk", "nv_moe_route", "nv_router_topk_route", "nv_had_suh_multi", "nv_had_svh_multi",
     "nv_silu_mul", "nv_moe_combine",
     // S5 TP glue
     "nv_cvt_f16_f32", "nv_add_f32", "nv_cols_copy",
-    // S6 GEMM variants
+    // S6 GEMM variants + Wave 3/6 specialized chunked-K / fused GEMMs
     "nv_gemm_nostage", "nv_gemm_grouped_ks", "nv_ks_combine_grouped", "nv_gemm_a1ks", "nv_gemm_grouped_a1ks",
-    "nv_ks_combine_had", "nv_ks_combine_grouped_had", "nv_rope_kv",
-    // S6b wide prefill GEMM
+    "nv_ks_combine_had", "nv_ks_combine_grouped_had", "nv_rope_kv", "nv_rope_kv_strided",
+    "nv_gemm_grouped_gu_a1c_56", "nv_gemm_grouped_dn_a1c_56", "nv_gemm_tri_a1c_56", "nv_gemm_tri_a1c_96", "nv_gemm_a1c_56", "nv_gemm_a1c_96",
+    // S6b wide prefill GEMM + Wave 5A/6 high-occupancy BPB=56/96 fused-svh prefill + zero-sync tile list
     "nv_gemm_wide", "nv_gemm_wide_grouped", "nv_attn_swa_grp", "nv_attn_dsa_split_grp",
-    "nv_zero_i32", "nv_moe_hist", "nv_moe_offsets", "nv_moe_gather_had", "nv_had_svh_rows", "nv_had_suh_rows_silu", "nv_moe_gather_combine",
-    // S6 F8 fast sampler
+    "nv_zero_i32", "nv_moe_hist", "nv_moe_offsets", "nv_moe_tile_list",
+    "nv_gemm_wide_56_mt2", "nv_gemm_wide_56_mt4", "nv_gemm_wide_96_mt2", "nv_gemm_wide_96_mt4",
+    "nv_gemm_wide_grouped_56_mt2", "nv_gemm_wide_grouped_56_mt4",
+    "nv_moe_gather_had", "nv_had_svh_rows", "nv_had_suh_rows_silu", "nv_moe_gather_combine",
+    // S6 F8 fast sampler + Wave 4A 3-RTT batched collapse
     "nv_smp_prep", "nv_smp_stats", "nv_smp_z", "nv_smp_z2", "nv_smp_gumbel", "nv_smp_pick", "nv_smp_mass", "nv_smp_mass2", "nv_smp_accept",
+    "nv_smp_gumbel3", "nv_smp_pick3", "nv_smp_mass3", "nv_smp_mass3_reduce", "nv_smp_accept3",
     "nv_smp_cands_out", "nv_smp_sample_cands", "nv_smp_note", "nv_smp_count", "nv_spec_accept_rows", "nv_rows_pack", "nv_rng_rows",
 ];
 
@@ -157,6 +162,54 @@ pub fn fuse_on() -> bool { NAIVE_FUSE.load(std::sync::atomic::Ordering::Relaxed)
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NvFuse { pub svh: u64, pub y: u64, pub out32: u64, pub cnt: u64 }
 unsafe impl cudarc::driver::DeviceRepr for NvFuse {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NvRouteOut {
+    pub slotmap: u64,
+    pub idxmap: u64,
+    pub esel: u64,
+    pub row_mask: u64,
+    pub offs_g: u64,
+    pub offs_u: u64,
+    pub offs_d: u64,
+    pub g_words: u64,
+    pub u_words: u64,
+    pub d_words: u64,
+    pub local_of: u64,
+}
+unsafe impl cudarc::driver::DeviceRepr for NvRouteOut {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NvGuPack {
+    pub g_tr: u64,
+    pub u_tr: u64,
+    pub offs_g: u64,
+    pub offs_u: u64,
+    pub suh_g: u64,
+    pub suh_u: u64,
+    pub svh_g: u64,
+    pub svh_u: u64,
+    pub yg: u64,
+    pub yu: u64,
+    pub cnt: u64,
+}
+unsafe impl cudarc::driver::DeviceRepr for NvGuPack {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NvTriPack {
+    pub tr: [u64; 3],
+    pub suh: [u64; 3],
+    pub svh: [u64; 3],
+    pub y: [u64; 3],
+    pub ws: [u64; 3],
+    pub n_tiles: [i32; 3],
+    pub _pad: i32,
+    pub cnt: u64,
+}
+unsafe impl cudarc::driver::DeviceRepr for NvTriPack {}
 /// Fused-combine counters per model: one i32 per (expert, n-tile) of the widest grouped launch.
 pub const FUSE_COUNTERS: usize = 8192;
 
@@ -185,8 +238,22 @@ pub fn chain_plan(k: usize, n: usize) -> (usize, bool) {
     let kb = k / 16;
     if tiles == 0 || kb == 0 { return (1, true); }
     if tiles >= 512 { return (if kb % 2 == 0 { 2 } else { 1 }, false); }
+    // Keep (kb / ks) a multiple of 8 (128-column window) so staged-A fused suh (nv_gemm_a1ks)
+    // always engages, including non-power-of-two slices at TP=3/6 (e.g. k=384, 2688, 2816).
+    let k128 = kb / 8;
     let mut ks = 1usize;
-    while tiles * ks * 2 <= 512 && kb % (ks * 2) == 0 && kb / (ks * 2) >= 16 { ks *= 2; }
+    if k128 > 0 && kb % 8 == 0 {
+        while tiles * ks * 2 <= 512 && k128 % (ks * 2) == 0 && kb / (ks * 2) >= 16 { ks *= 2; }
+        if ks == 1 && k128 > 1 && tiles < 256 {
+            // Non-power-of-two k128 (e.g. dense down k=2688 -> k128=21, k=2816 -> k128=22):
+            // pick the largest divisor d of k128 with tiles*d <= 512 and chunk >= 16 k-tiles.
+            let mut best = 1usize;
+            for d in 2..=k128 {
+                if k128 % d == 0 && tiles * d <= 512 && kb / d >= 16 { best = d; }
+            }
+            ks = best;
+        }
+    }
     (ks, true)
 }
 
@@ -203,12 +270,10 @@ pub fn chain_ks(k: usize, n: usize) -> usize {
     ks
 }
 
-fn le_u16(raw: &[u8]) -> Vec<u16> { raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect() }
-
 pub fn upload_quad(dev: &Arc<CudaDevice>, pack: &NaivePack, q: &Quad) -> Result<GpuQuad> {
-    let tr = le_u16(&q.trellis.read_bytes(&pack.dir)?);
-    let suh = le_u16(&q.suh.read_bytes(&pack.dir)?);
-    let svh = le_u16(&q.svh.read_bytes(&pack.dir)?);
+    let tr = pack.reader.read_u16_meta(&q.trellis)?;
+    let suh = pack.reader.read_u16_meta(&q.suh)?;
+    let svh = pack.reader.read_u16_meta(&q.svh)?;
     ensure!(tr.len() == (q.k / 16) * (q.n / 16) * q.bits.words(), "{}: trellis length", q.name);
     Ok(GpuQuad {
         name: q.name.clone(),
@@ -414,7 +479,7 @@ pub fn probe_gemm(dir: &str) -> Result<()> {
         let t0 = std::time::Instant::now();
         let gq = upload_quad(&dev, &pack, q)?;
         let w_cpu_bits = super::frac::decode_trellis_host(
-            &le_u16(&q.trellis.read_bytes(&pack.dir)?).iter().map(|x| *x as i16).collect::<Vec<i16>>(), q.k / 16, q.n / 16, q.bits);
+            &pack.reader.read_u16_meta(&q.trellis)?.iter().map(|x| *x as i16).collect::<Vec<i16>>(), q.k / 16, q.n / 16, q.bits);
         let w_gpu_bits = decode_dump(&dev, &gq)?;
         let bad = w_cpu_bits.iter().zip(&w_gpu_bits).filter(|(a, b)| a != b).count();
         let decode_ok = bad == 0;
@@ -464,8 +529,8 @@ pub fn probe_gemm(dir: &str) -> Result<()> {
         let g3 = upload_quad(&dev, &pack, e3)?;
         let g7 = upload_quad(&dev, &pack, e7)?;
         let words = (k / 16) * (n / 16) * g3.bpb;
-        let mut stacked = le_u16(&e3.trellis.read_bytes(&pack.dir)?);
-        stacked.extend(le_u16(&e7.trellis.read_bytes(&pack.dir)?));
+        let mut stacked = pack.reader.read_u16_meta(&e3.trellis)?;
+        stacked.extend(pack.reader.read_u16_meta(&e7.trellis)?);
         let base = dev.htod_sync_copy(&stacked)?;
         let offs = dev.htod_sync_copy(&[0u64, words as u64])?;
         let esel = dev.htod_sync_copy(&[2i32])?;

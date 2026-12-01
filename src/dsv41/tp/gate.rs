@@ -1,5 +1,5 @@
 //! DSV4.1 TP (leg TP): the per-layer gate AT TP (plan Revision 5): every trunk layer of the full model, fed its
-//! DUMPED input from REFb (`/mnt/models/dsv41/ref/`), never a chain. Every rank runs the same sequence (every
+//! DUMPED input from REFb (`/path/to/models/dsv41/ref/`), never a chain. Every rank runs the same sequence (every
 //! reduce is a collective); rank 0 prints. The points are SL's (`fwd::gate`), with SL's EXL3 tolerances
 //! (`fwd::cmp::tol`), now through the TP split:
 //!

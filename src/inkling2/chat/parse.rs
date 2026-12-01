@@ -28,8 +28,11 @@ pub struct ParseOptions {
     pub separate_reasoning: bool,
     /// Report at most this many calls (`parallel_tool_calls: false` is 1); the rest are dropped and counted.
     pub max_calls: Option<usize>,
+    /// Start directly inside `<|message_model|><|content_text|>` (set when the prompt already appended that opener
+    /// for `reasoning_effort == 0` without tools).
+    pub start_in_text: bool,
 }
-impl Default for ParseOptions { fn default() -> Self { Self { separate_reasoning: true, max_calls: None } } }
+impl Default for ParseOptions { fn default() -> Self { Self { separate_reasoning: true, max_calls: None, start_in_text: false } } }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedCall { pub name: String, /** JSON object text */ pub arguments: String }
@@ -80,7 +83,14 @@ pub struct ReplyParser {
 }
 
 impl ReplyParser {
-    pub fn new(cat: Catalogue, opt: ParseOptions) -> Self { Self { cat, opt, st: State::Boundary { skipping: false }, stats: Stats::default() } }
+    pub fn new(cat: Catalogue, opt: ParseOptions) -> Self {
+        let st = if opt.start_in_text {
+            State::Body { model: true, kind: Kind::Text, header: String::new(), buf: String::new(), unframed: true }
+        } else {
+            State::Boundary { skipping: false }
+        };
+        Self { cat, opt, st, stats: Stats::default() }
+    }
 
     pub fn is_done(&self) -> bool { matches!(self.st, State::Done) }
 
@@ -114,7 +124,19 @@ impl ReplyParser {
             },
             // ---- header ----
             (State::Header { .. }, Tok::Special(sp::EOS)) => State::Done,
-            (State::Header { model, mut text }, Tok::Text(s)) => { text.push_str(s); State::Header { model, text } }
+            (State::Header { model, mut text }, Tok::Text(s)) => {
+                text.push_str(s);
+                // Guard (Strata #6620): if Inkling-2 emits `<|message_model|>` followed directly by prose
+                // without `<|content_text|>`, never swallow the reply inside Header forever — flush as unframed text.
+                if model && (text.contains('\n') || text.len() > 128) {
+                    self.stats.headerless_text += 1;
+                    let mut b = State::Body { model: true, kind: Kind::Text, header: String::new(), buf: String::new(), unframed: true };
+                    self.body_text(&mut b, &text, out);
+                    b
+                } else {
+                    State::Header { model, text }
+                }
+            }
             (State::Header { model, text }, Tok::Special(id)) => match id {
                 _ if is_content_kind(id) => State::Body { model, kind: kind_of(id), header: text, buf: String::new(), unframed: false },
                 sp::MESSAGE_MODEL => State::Header { model: true, text: String::new() },

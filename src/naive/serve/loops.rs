@@ -23,8 +23,10 @@ fn seed_of(req: &BatchRequest) -> u64 {
 // ---------------------------------------------------------------------------------------------
 
 /// Run one request on the head: ship Admit, prefill, then sample / ship / stream token by token.
-pub(super) fn serve_one(eng: &mut Engine, req: BatchRequest, stop_ids: &[u32], nodes: &mut [std::net::TcpStream]) -> Result<()> {
+pub(super) fn serve_one(eng: &mut Engine, req: BatchRequest, stop_ids: &[u32], loop_detect: Option<(usize, usize)>, nodes: &mut [std::net::TcpStream]) -> Result<()> {
     crate::think_budget::note_unsupported(req.thinking_budget, "Naive"); // THINKBUDGET1
+    let mut loop_det = loop_detect.map(|(w, r)| crate::loop_detect::LoopDetector::for_stop_on_loop(w, r));
+    let mut loop_cancel = false;
     let t0 = std::time::Instant::now();
     let prompt = req.prompt.clone();
     let room = eng.max_pos.saturating_sub(prompt.len());
@@ -103,6 +105,14 @@ pub(super) fn serve_one(eng: &mut Engine, req: BatchRequest, stop_ids: &[u32], n
                 // `node [..]/false, head [..]/true` -- identical tokens, the head stopped one round early)
                 if req.tx.send(TokEvent::Tok(tok)).is_err() { reason = "cancelled"; }
                 generated.push(tok); emitted.push(tok);
+                if let Some(det) = loop_det.as_mut() {
+                    if det.feed(tok) {
+                        let period = det.fundamental_period().or_else(|| det.period()).unwrap_or(0);
+                        crate::boot_report::warn(&format!("naive loop_detected: stopped after {} tokens (period={period})", det.total()));
+                        reason = "loop_detected";
+                        loop_cancel = true;
+                    }
+                }
                 if generated.len() >= max_new { stop = true; break; }
             }
             if c || cancel { stop = true; }
@@ -113,7 +123,7 @@ pub(super) fn serve_one(eng: &mut Engine, req: BatchRequest, stop_ids: &[u32], n
             pos += a + 1;
             t = *committed.last().unwrap();
             cancel = c;
-            eng.set_cancel_all(req.tx.is_closed())?;
+            eng.set_cancel_all(req.tx.is_closed() || loop_cancel)?;
             if pos + eng.block > eng.max_pos { reason = "length"; break 'rounds; }
         }
         let _ = req.tx.send(TokEvent::Finish { reason: reason.into() });
@@ -134,10 +144,20 @@ pub(super) fn serve_one(eng: &mut Engine, req: BatchRequest, stop_ids: &[u32], n
         for n in nodes.iter_mut() { crate::cluster::send_json(n, &Ctl::Tok { t, stop: last })?; }
         if is_stop { reason = "stop"; break; }
         if req.tx.send(TokEvent::Tok(t)).is_err() { reason = "cancelled"; }
-        else { generated.push(t); }
+        else {
+            generated.push(t);
+            if let Some(det) = loop_det.as_mut() {
+                if det.feed(t) {
+                    let period = det.fundamental_period().or_else(|| det.period()).unwrap_or(0);
+                    crate::boot_report::warn(&format!("naive loop_detected: stopped after {} tokens (period={period})", det.total()));
+                    reason = "loop_detected";
+                    loop_cancel = true;
+                }
+            }
+        }
         if last { break; }
         // the client's departure is seen by the NEXT step's exchange (one step late, on every rank)
-        eng.dec.set_cancel(&eng.model, req.tx.is_closed())?;
+        eng.dec.set_cancel(&eng.model, req.tx.is_closed() || loop_cancel)?;
         let ts = std::time::Instant::now();
         (t, cancel) = eng.decode_step(t, pos)?;
         step_secs += ts.elapsed().as_secs_f64();
@@ -154,7 +174,7 @@ pub(super) fn serve_one(eng: &mut Engine, req: BatchRequest, stop_ids: &[u32], n
 /// G1: one active request on the head.
 struct HLane { req: BatchRequest, slot: usize, pos: usize, t: u32, gen: usize, max_new: usize, owner: bool, t0: std::time::Instant,
                ttft: f64, prompt_len: usize, steps: usize, rounds: usize, accepted: usize, reason: &'static str, last: Vec<u32>,
-               spec: LaneSpec, guard: SpecGuard }
+               spec: LaneSpec, guard: SpecGuard, loop_det: Option<crate::loop_detect::LoopDetector> }
 
 /// G1: a lane's own speculation state (admission order id, sampler knobs, seed, its accept-draw round counter); loaded
 /// into the engine when the lane speculates alone. Every rank keeps the same, in the same order.
@@ -179,7 +199,7 @@ fn lane_spec_load(eng: &mut Engine, ls: &LaneSpec) -> Result<()> {
 /// speculative round of the single-stream path. The nodes are pure followers (`node_lanes`): the head ships every
 /// decision (finishes, admissions, the step kind) before the step, so no rank decides anything on its own.
 pub(super) fn serve_lanes(eng: &mut Engine, srx: &mut tokio::sync::mpsc::UnboundedReceiver<BatchRequest>, stop_ids: &[u32],
-               nodes: &mut [std::net::TcpStream]) -> Result<bool> {
+               loop_detect: Option<(usize, usize)>, nodes: &mut [std::net::TcpStream]) -> Result<bool> {
     let n_l = eng.lanes;
     let mut act: Vec<HLane> = Vec::new();
     let mut free: Vec<usize> = (0..n_l).rev().collect();
@@ -234,6 +254,73 @@ pub(super) fn serve_lanes(eng: &mut Engine, srx: &mut tokio::sync::mpsc::Unbound
             admits.push(LAdmit { lane, slot, prompt: prompt.clone(), max_new, seed, sp: sample_params(&r), owner, reuse, snap });
             new_lanes.push((r, slot, max_new, owner, prompt.len()));
         }
+        if fin_now.is_empty() && admits.is_empty() && !act.is_empty() {
+            // Wave 1A: steady-state fast path — coalesce `LIter { [], [] } + LStep { [], kind, check }`
+            // into ONE TCP message (`Ctl::LQuick`), halving control-plane syscalls/RTT per round.
+            let solo_spec = act.len() == 1 && (act[0].owner || eng.per_lane_ctx()) && eng.ver.is_some();
+            let kind: u8 = if solo_spec { if act[0].guard.speculate() { 1 } else { 2 } } else { 0 };
+            let check: Vec<Vec<u32>> = act.iter().map(|l| l.last.clone()).collect();
+            send_all(nodes, &Ctl::LQuick { kind, check })?;
+            let outs: Vec<(Vec<u32>, usize)> = match kind {
+                1 => {
+                    let (t, pos, slot) = (act[0].t, act[0].pos, act[0].slot);
+                    eng.set_slot_all(slot)?;
+                    lane_spec_load(eng, &act[0].spec)?;
+                    let (drafts, conf) = eng.draft(t, pos)?;
+                    let k = eng.pick_width(&conf);
+                    let (committed, a, _) = eng.spec_round(Some((&drafts, k)), t, pos)?;
+                    act[0].guard.observe(a);
+                    act[0].spec.smp_round = eng.smp_round;
+                    act[0].rounds += 1; act[0].accepted += a;
+                    if !eng.last_round_plain() { eng.dec.note_commit_lane(&eng.model, &committed, 0)?; }
+                    vec![(committed, a)]
+                }
+                2 => {
+                    let (t, pos, slot) = (act[0].t, act[0].pos, act[0].slot);
+                    eng.set_slot_all(slot)?;
+                    lane_spec_load(eng, &act[0].spec)?;
+                    let (nt, _) = eng.plain_step_spec(t, pos)?;
+                    vec![(vec![nt], 0)]
+                }
+                _ => {
+                    let ids: Vec<u32> = act.iter().map(|l| l.t).collect();
+                    let pos: Vec<usize> = act.iter().map(|l| l.pos).collect();
+                    let slots: Vec<usize> = act.iter().map(|l| l.slot).collect();
+                    let owner = act.iter().position(|l| l.owner);
+                    let toks = eng.step_lanes(&ids, &pos, &slots, owner)?;
+                    toks.into_iter().map(|t| (vec![t], 0)).collect()
+                }
+            };
+            // deliver + stop rules (shared with non-quick path)
+            for (j, (toks, a)) in outs.into_iter().enumerate() {
+                let l = &mut act[j];
+                l.steps += 1;
+                let mut done = false;
+                for &tok in &toks {
+                    let is_stop = stop_ids.contains(&tok) && !l.req.ignore_eos && l.gen + 1 > l.req.min_new;
+                    if is_stop { l.reason = "stop"; done = true; break; }
+                    if l.req.tx.send(TokEvent::Tok(tok)).is_err() { l.reason = "cancelled"; done = true; break; }
+                    l.gen += 1;
+                    if let Some(det) = l.loop_det.as_mut() {
+                        if det.feed(tok) {
+                            let period = det.fundamental_period().or_else(|| det.period()).unwrap_or(0);
+                            crate::boot_report::warn(&format!("naive lane loop_detected: stopped after {} tokens (period={period})", det.total()));
+                            l.reason = "loop_detected";
+                            done = true;
+                            break;
+                        }
+                    }
+                    if l.gen >= l.max_new { l.reason = "length"; done = true; break; }
+                }
+                l.pos += a + 1;
+                l.t = *toks.last().unwrap();
+                l.last = toks;
+                if l.req.tx.is_closed() { l.reason = "cancelled"; done = true; }
+                if l.pos + eng.block + 1 > eng.max_pos { l.reason = "length"; done = true; }
+                if done { fin.push(j); }
+            }
+            continue;
+        }
         send_all(nodes, &Ctl::LIter { fin: fin_now, admits: admits.clone() })?;
         // 3. prefill every admitted request into its slot, sample its first token
         let mut drop: Vec<usize> = Vec::new();
@@ -250,7 +337,8 @@ pub(super) fn serve_lanes(eng: &mut Engine, srx: &mut tokio::sync::mpsc::Unbound
             next_id += 1;
             let mut l = HLane { req: r, slot, pos: plen, t, gen: 0, max_new, owner, t0, ttft: t0.elapsed().as_secs_f64(), prompt_len: plen,
                                 steps: 0, rounds: 0, accepted: 0, reason: "length", last: vec![t],
-                                spec, guard: SpecGuard::with_every(eng.guard.0, eng.guard.1, eng.guard.2) };
+                                spec, guard: SpecGuard::with_every(eng.guard.0, eng.guard.1, eng.guard.2),
+                                loop_det: loop_detect.map(|(w, r)| crate::loop_detect::LoopDetector::for_stop_on_loop(w, r)) };
             let is_stop = stop_ids.contains(&t) && !l.req.ignore_eos && l.req.min_new == 0;
             if is_stop { l.reason = "stop"; drop.push(a.lane); }
             else {
@@ -315,6 +403,15 @@ pub(super) fn serve_lanes(eng: &mut Engine, srx: &mut tokio::sync::mpsc::Unbound
                 if is_stop { l.reason = "stop"; done = true; break; }
                 if l.req.tx.send(TokEvent::Tok(tok)).is_err() { l.reason = "cancelled"; done = true; break; }
                 l.gen += 1;
+                if let Some(det) = l.loop_det.as_mut() {
+                    if det.feed(tok) {
+                        let period = det.fundamental_period().or_else(|| det.period()).unwrap_or(0);
+                        crate::boot_report::warn(&format!("naive lane loop_detected: stopped after {} tokens (period={period})", det.total()));
+                        l.reason = "loop_detected";
+                        done = true;
+                        break;
+                    }
+                }
                 if l.gen >= l.max_new { l.reason = "length"; done = true; break; }
             }
             l.pos += a + 1;
@@ -336,26 +433,32 @@ pub(super) fn node_lanes(eng: &mut Engine, stream: &mut std::net::TcpStream, fir
     let mut msg = Some(first);
     loop {
         let m = match msg.take() { Some(m) => m, None => crate::cluster::recv_json::<Ctl>(stream).context("control stream (head gone?)")? };
-        let (fin, admits) = match m { Ctl::LIter { fin, admits } => (fin, admits), Ctl::Shutdown => return Ok(()), other => bail!("lanes: unexpected {other:?}") };
-        for &j in &fin { let last = act.len() - 1; if j != last { eng.copy_lane(last, j)?; } act.swap_remove(j); }
-        if admits.is_empty() && act.is_empty() && !fin.is_empty() {
-            // the head's request channel closed after these finishes (its last LIter); keep following
-        }
-        for a in &admits {
-            ensure!(a.lane == act.len(), "lanes: admitted lane {} but {} active", a.lane, act.len());
-            eng.dec.begin_request_lane(&eng.model, &a.sp, a.seed, &a.prompt, a.lane)?;
-            eng.set_slot_all(a.slot)?;
-            if eng.per_lane_ctx() { eng.ctx_make_live(a.lane)?; }
-            let row = eng.prefill_resume(a.slot, &a.prompt, a.reuse, a.snap, a.owner || eng.per_lane_ctx())?.context("node prefill without logits")?;
-            let (t, _) = eng.dec.sample_row_lane(&eng.model, row, a.lane)?;
-            let spec = LaneSpec { id: next_id, sp: a.sp, seed: a.seed, smp_round: 0 };
-            next_id += 1;
-            act.push(NLane { slot: a.slot, pos: a.prompt.len(), t, owner: a.owner, last: vec![t], spec });
-        }
-        let (drop, kind, check) = match crate::cluster::recv_json::<Ctl>(stream)? {
-            Ctl::LStep { drop, kind, check } => (drop, kind, check),
+        let (drop, kind, check) = match m {
+            Ctl::LQuick { kind, check } => (Vec::new(), kind, check),
+            Ctl::LIter { fin, admits } => {
+                for &j in &fin { let last = act.len() - 1; if j != last { eng.copy_lane(last, j)?; } act.swap_remove(j); }
+                if admits.is_empty() && act.is_empty() && !fin.is_empty() {
+                    // the head's request channel closed after these finishes (its last LIter); keep following
+                }
+                for a in &admits {
+                    ensure!(a.lane == act.len(), "lanes: admitted lane {} but {} active", a.lane, act.len());
+                    eng.dec.begin_request_lane(&eng.model, &a.sp, a.seed, &a.prompt, a.lane)?;
+                    eng.set_slot_all(a.slot)?;
+                    if eng.per_lane_ctx() { eng.ctx_make_live(a.lane)?; }
+                    let row = eng.prefill_resume(a.slot, &a.prompt, a.reuse, a.snap, a.owner || eng.per_lane_ctx())?.context("node prefill without logits")?;
+                    let (t, _) = eng.dec.sample_row_lane(&eng.model, row, a.lane)?;
+                    let spec = LaneSpec { id: next_id, sp: a.sp, seed: a.seed, smp_round: 0 };
+                    next_id += 1;
+                    act.push(NLane { slot: a.slot, pos: a.prompt.len(), t, owner: a.owner, last: vec![t], spec });
+                }
+                match crate::cluster::recv_json::<Ctl>(stream)? {
+                    Ctl::LStep { drop, kind, check } => (drop, kind, check),
+                    Ctl::Shutdown => return Ok(()),
+                    other => bail!("lanes: unexpected {other:?} before a step"),
+                }
+            }
             Ctl::Shutdown => return Ok(()),
-            other => bail!("lanes: unexpected {other:?} before a step"),
+            other => bail!("lanes: unexpected {other:?}"),
         };
         for &j in &drop { let last = act.len() - 1; if j != last { eng.copy_lane(last, j)?; } act.swap_remove(j); }
         if kind == 255 { continue; }

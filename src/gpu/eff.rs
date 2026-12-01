@@ -41,41 +41,45 @@ impl GpuModel {
         shared_expert_shard_factor_for(&self.cfg, self.tp_world.max(1) as usize, self.tp_shard_mixers())
     }
 
-    /// Effective (TP-local) head counts: each box owns `1/factor` of the heads when mixer-sharding is
-    /// on AND the head counts divide `world`. Used by the sharded attn mixer + KV-cache sizing so
-    /// weights, state, and kernel launches all agree.
-    pub(super) fn eff_num_heads(&self) -> usize { self.cfg.num_heads / self.attn_shard_factor() }
-    pub(super) fn eff_num_kv_heads(&self) -> usize { self.cfg.num_kv_heads / self.attn_shard_factor() }
+    /// Effective (TP-local) dense FFN intermediate size for this rank.
+    pub(super) fn eff_inter(&self) -> usize {
+        ffn_span_for(&self.cfg, self.tp_rank.max(0) as usize, self.tp_world.max(1) as usize).1
+    }
 
-    /// TP-local GDN geometry. The 48 GDN layers are 21 % of decode weight bytes — the single largest
-    /// block that was still replicated on both boxes — and head-parallel is the correct split for a
-    /// linear-attention layer: the delta rule is independent per value head, conv is per channel, and the
-    /// recurrent state is per head, so the state halves with the heads and never crosses the wire. Only
-    /// `out_proj` becomes a partial and needs the all-reduce.
-    ///
-    /// The value→key head map inside `delta_step_b` is `head * n_k_heads / nh`, so a CONTIGUOUS split
-    /// keeps each key head's group of value heads intact (48/16 = 3 per group → 24/8 = 3 per group).
-    ///
-    /// DANGER, and it is why these accessors exist rather than open-coded halving: if any per-head kernel
-    /// is left launched with the FULL head count, the output is still CORRECT — each rank's `out_proj`
-    /// only consumes its own heads — so the token-identical gate cannot see it. It just silently does 2×
-    /// the work. Every GDN dimension on a sharded path must come from here.
-    fn gdn_split(&self) -> usize { self.gdn_shard_factor() }
-    pub(super) fn eff_lin_v_heads(&self) -> usize { self.cfg.lin_num_v_heads / self.gdn_split() }
-    pub(super) fn eff_lin_k_heads(&self) -> usize { self.cfg.lin_num_k_heads / self.gdn_split() }
+    /// Effective (TP-local) head counts: handles whole-head split, KV-head replication (e.g. TP=8 on 27B: 3Q/1KV),
+    /// and uneven KV-group split (e.g. TP=3 on 27B: [12,6,6]Q / [2,1,1]KV).
+    pub(super) fn eff_num_heads(&self) -> usize {
+        attn_span_for(&self.cfg, self.tp_rank.max(0) as usize, self.tp_world.max(1) as usize, self.tp_shard_mixers()).0.1
+    }
+    pub(super) fn eff_num_kv_heads(&self) -> usize {
+        attn_span_for(&self.cfg, self.tp_rank.max(0) as usize, self.tp_world.max(1) as usize, self.tp_shard_mixers()).1.1
+    }
+
+    /// TP-local GDN geometry (supports both equal and uneven K-head splits, e.g. TP=3 `[6,5,5]` / TP=6 `[3,3,3,3,2,2]`).
+    pub(super) fn eff_lin_v_heads(&self) -> usize {
+        gdn_v_span_for(&self.cfg, self.tp_rank.max(0) as usize, self.tp_world.max(1) as usize, self.tp_shard_mixers()).1
+    }
+    pub(super) fn eff_lin_k_heads(&self) -> usize {
+        gdn_k_span_for(&self.cfg, self.tp_rank.max(0) as usize, self.tp_world.max(1) as usize, self.tp_shard_mixers()).1
+    }
     pub(super) fn eff_key_dim(&self) -> usize { self.cfg.lin_k_dim * self.eff_lin_k_heads() }
     pub(super) fn eff_value_dim(&self) -> usize { self.cfg.lin_v_dim * self.eff_lin_v_heads() }
     pub(super) fn eff_conv_dim(&self) -> usize { self.eff_key_dim() * 2 + self.eff_value_dim() }
-    /// M of the (possibly sharded) fused GDN in_proj. NOTE the b/a segments keep the FULL head count:
-    /// they are one row per value head and NVFP4 tiles output rows in 16s, so 48 rows will not halve at
-    /// tile granularity. They are 0.6 % of in_proj, so they stay replicated and `split_gdn_b` slices
-    /// them to the local head range instead.
+    /// M of the (possibly sharded) fused GDN in_proj.
     pub(super) fn eff_gdn_fused_m(&self) -> usize {
         self.eff_conv_dim() + self.eff_value_dim() + 2 * self.cfg.lin_num_v_heads
     }
-    /// First value head owned by this rank (contiguous split).
+    /// First value head owned by this rank (contiguous split — works for both equal and uneven TP=3/TP=6 splits).
     pub(super) fn gdn_head0(&self) -> usize {
-        if self.gdn_shard_factor() > 1 { self.tp_rank.max(0) as usize * self.eff_lin_v_heads() } else { 0 }
+        gdn_v_span_for(&self.cfg, self.tp_rank.max(0) as usize, self.tp_world.max(1) as usize, self.tp_shard_mixers()).0
+    }
+    /// Per-rank vocab-parallel LM-head span `(off, len)` for `rank`.
+    pub(super) fn vocab_span_for_rank(&self, rank: usize) -> (usize, usize) {
+        vocab_span_for(&self.cfg, rank, self.tp_world.max(1) as usize, self.tp_shard_mixers())
+    }
+    /// This rank's vocab-parallel LM-head span `(off, len)`.
+    pub(super) fn eff_vocab_span(&self) -> (usize, usize) {
+        self.vocab_span_for_rank(self.tp_rank.max(0) as usize)
     }
     /// The GDN paths that are NOT wired for sharding (MTP draft/verify, checkpoint probes). Reaching one
     /// while mixer-sharded would read full-width weights with local dims — wrong results, not slow ones.

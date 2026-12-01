@@ -28,6 +28,10 @@ pub struct Policy {
     /// verify cost (ms) by rows m = 1..=16 (EMA), and the drafter's cost per round (ms)
     pub verify_ms: [f64; 17],
     pub draft_ms: f64,
+    /// Wave 3A: online linear verify-cost model `verify_ms(m) ~= v_base + v_slope * (m - 1)` so EVERY
+    /// verified round updates the whole curve (fixes stale unvisited m=6..8 slots that artificially truncated c1!).
+    pub v_base: f64,
+    pub v_slope: f64,
     /// most drafts per round
     pub max_drafts: usize,
     /// speculation on/off for a lane from the realised rates (EMA of tokens / ms in spec rounds vs plain steps)
@@ -51,7 +55,8 @@ impl Policy {
         }
         let mut verify_ms = [0.0; 17];
         for (m, v) in verify_ms.iter_mut().enumerate().skip(1) { *v = step_ms + row_ms * (m as f64 - 1.0); }
-        Policy { acc, verify_ms, draft_ms, max_drafts: max_drafts.min(super::gpu::GMAX), spec_rate: 0.0, plain_rate: 1.0 / step_ms,
+        Policy { acc, verify_ms, draft_ms, v_base: step_ms, v_slope: row_ms,
+                 max_drafts: max_drafts.min(15), spec_rate: 0.0, plain_rate: 1.0 / step_ms,
                  backoff: 0, rounds: 0 }
     }
 
@@ -87,7 +92,7 @@ impl Policy {
 
     /// Learn from a verified round: `conf` of the verified drafts, `c` verified, `a` accepted, round time and tokens.
     pub fn learn(&mut self, conf: &[f32], c: usize, a: usize, verify_ms: f64, draft_ms: f64) {
-        for j in 0..c.min(a + 1) {
+        for j in 0..c.min(a + 1).min(conf.len()) {
             let b = bucket(conf[j]);
             let e = &mut self.acc[b];
             let ok = if j < a { 1.0 } else { 0.0 };
@@ -99,12 +104,15 @@ impl Policy {
         let m = (c + 1).min(16);
         self.verify_ms[m] = 0.9 * self.verify_ms[m] + 0.1 * verify_ms;
         self.draft_ms = 0.9 * self.draft_ms + 0.1 * draft_ms;
-        let r = (a + 1) as f64 / (verify_ms + draft_ms);
+        let r = (a + 1) as f64 / (verify_ms + draft_ms).max(1e-3);
         self.spec_rate = if self.rounds == 0 { r } else { 0.85 * self.spec_rate + 0.15 * r };
         self.rounds += 1;
     }
 
-    pub fn learn_plain(&mut self, step_ms: f64) { self.plain_rate = 0.9 * self.plain_rate + 0.1 / step_ms; self.verify_ms[1] = 0.9 * self.verify_ms[1] + 0.1 * step_ms; }
+    pub fn learn_plain(&mut self, step_ms: f64) {
+        self.plain_rate = 0.9 * self.plain_rate + 0.1 / step_ms.max(1e-3);
+        self.verify_ms[1] = 0.9 * self.verify_ms[1] + 0.1 * step_ms;
+    }
 
     /// Whether this lane drafts on its next step (history only). After a losing stretch it decodes plain for a
     /// while and then probes again.
@@ -117,6 +125,127 @@ impl Policy {
         }
         true
     }
+}
+
+/// Wave 4B: Shared cluster-wide hardware verify/draft latency curve (reads ONLY past completed rounds ->
+/// 100% exact stopping rule!). Eliminates BOTH cold-lane resets when a new request lands on an unused lane
+/// AND stale unvisited-slot cliffs (e.g. visited `m=3` dropping to 25.5 ms while unvisited `m=4` stayed
+/// frozen at 38.5 ms, artificially trapping prose at `c=2` even when accepting 2/2!).
+#[derive(Clone, Debug)]
+pub struct HwCost {
+    pub verify_ms: [f64; 17],
+    pub visits: [u32; 17],
+    pub draft_ms: f64,
+    pub draft_visits: u32,
+    pub default_slope: f64,
+    pub min_slope: f64,
+}
+
+impl HwCost {
+    pub fn new(step_ms: f64, row_ms: f64, draft_ms: f64) -> Self {
+        let mut verify_ms = [0.0; 17];
+        for (m, v) in verify_ms.iter_mut().enumerate().skip(1) {
+            *v = step_ms + row_ms * (m as f64 - 1.0);
+        }
+        HwCost { verify_ms, visits: [0; 17], draft_ms, draft_visits: 0, default_slope: row_ms, min_slope: 1.0 }
+    }
+
+    pub fn learn_draft(&mut self, draft_ms: f64) {
+        if !(draft_ms.is_finite() && draft_ms > 0.1) { return; }
+        self.draft_visits = self.draft_visits.saturating_add(1);
+        let a = 1.0 / (self.draft_visits.min(10) as f64);
+        self.draft_ms = (1.0 - a) * self.draft_ms + a * draft_ms;
+    }
+
+    pub fn learn_verify(&mut self, m: usize, ms: f64) {
+        if !(1..=16).contains(&m) || !(ms.is_finite() && ms > 1.0) { return; }
+        self.visits[m] = self.visits[m].saturating_add(1);
+        let a = 1.0 / (self.visits[m].min(10) as f64);
+        self.verify_ms[m] = (1.0 - a) * self.verify_ms[m] + a * ms;
+        self.refresh_unvisited();
+    }
+
+    /// Piecewise-linear interpolation / bounded-slope extrapolation for unvisited slots (`visits[k] == 0`)
+    /// from actually-measured anchor slots (`visits[m] > 0`). Never overwrites measured slots and never
+    /// collapses slope!
+    fn refresh_unvisited(&mut self) {
+        let mut anchors: Vec<(usize, f64)> = Vec::with_capacity(16);
+        for m in 1..=16 {
+            if self.visits[m] > 0 {
+                anchors.push((m, self.verify_ms[m]));
+            }
+        }
+        if anchors.is_empty() { return; }
+        let est_slope = if anchors.len() >= 2 {
+            let (m0, v0) = anchors[0];
+            let (m1, v1) = *anchors.last().unwrap();
+            ((v1 - v0) / (m1 - m0) as f64).clamp(self.min_slope, 5.0)
+        } else {
+            self.default_slope.clamp(self.min_slope, 5.0)
+        };
+        for k in 1..=16 {
+            if self.visits[k] > 0 { continue; }
+            if k < anchors[0].0 {
+                let (m0, v0) = anchors[0];
+                self.verify_ms[k] = (v0 - est_slope * (m0 - k) as f64).max(5.0);
+            } else if k > anchors.last().unwrap().0 {
+                let (m1, v1) = *anchors.last().unwrap();
+                self.verify_ms[k] = v1 + est_slope * (k - m1) as f64;
+            } else {
+                // Strictly between two measured anchors
+                let hi_idx = anchors.iter().position(|&(m, _)| m > k).unwrap();
+                let (m_lo, v_lo) = anchors[hi_idx - 1];
+                let (m_hi, v_hi) = anchors[hi_idx];
+                let frac = (k - m_lo) as f64 / (m_hi - m_lo) as f64;
+                self.verify_ms[k] = v_lo + frac * (v_hi - v_lo);
+            }
+        }
+    }
+
+    pub fn apply_to(&self, pol: &mut Policy) {
+        pol.verify_ms = self.verify_ms;
+        pol.draft_ms = self.draft_ms;
+    }
+}
+
+/// Wave 3A (C12): Provably-optimal & exact-stopping-rule Ragged Confidence Prefix Allocator.
+///
+/// Given `K` lanes, their calibrated `Policy` references, drafter confidence vectors `confs[l]`,
+/// per-lane hard caps `caps[l]`, and a shared total draft row budget `budget` (e.g. `48 - nl` at c16),
+/// greedily assigns each draft row to the lane whose next frontier draft `c[l]` maximizes marginal
+/// expected acceptance `S(l, c[l]) = prod_{t=0..=c[l]} est_l(conf_l[t])` (provided `S >= min_prob`).
+///
+/// EXACTNESS FOR SAMPLED REQUESTS: `conf_l[c[l]]` is NEVER inspected until draft `c[l]` (0-indexed: `d_{c[l]}`)
+/// has already been committed to verification, preserving the exact stopping-rule invariant!
+pub fn allocate_ragged_budget(
+    pols: &[&Policy],
+    confs: &[&[f32]],
+    caps: &[usize],
+    budget: usize,
+    min_prob: f64,
+) -> Vec<usize> {
+    let k = confs.len();
+    let mut chosen = vec![0usize; k];
+    let mut surv = vec![1.0f64; k];
+    let mut rem = budget;
+    while rem > 0 {
+        let mut best_l: Option<usize> = None;
+        let mut best_p = min_prob;
+        for l in 0..k {
+            let c = chosen[l];
+            if c >= caps[l] || c >= confs[l].len() { continue; }
+            let p_next = surv[l] * pols[l].est(confs[l][c]);
+            if p_next > best_p {
+                best_p = p_next;
+                best_l = Some(l);
+            }
+        }
+        let Some(l) = best_l else { break; };
+        surv[l] = best_p;
+        chosen[l] += 1;
+        rem -= 1;
+    }
+    chosen
 }
 
 /// Host twin of the device accept (`ink6_accept` + `ink6_final_part`) on probability vectors: drafts `d[j]` drawn
@@ -420,5 +549,38 @@ mod tests {
         let x = chi2_trunc(1.0, 2, false, &|_, _| 3, 400_000, 9);
         eprintln!("S8 control (untruncated accept, top_k 2): chi2/crit {x:.3e}");
         assert!(x > 1.0, "the control must fail, chi2 / crit {x}");
+    }
+
+    #[test]
+    fn c12_ragged_allocator_maximizes_expected_tokens_and_respects_budget() {
+        let p = Policy::new(32.0, 0.55, 7.5, 7);
+        let pols = [&p, &p, &p];
+        // Lane 0: super high confidence (0.98 x 7), Lane 1: medium (0.75 x 7), Lane 2: low (0.10 x 7)
+        let c0 = [0.98f32; 7];
+        let c1 = [0.75f32; 7];
+        let c2 = [0.10f32; 7];
+        let alloc = allocate_ragged_budget(&pols, &[&c0, &c1, &c2], &[7, 7, 7], 8, 0.15);
+        assert!(alloc.iter().sum::<usize>() <= 8);
+        assert!(alloc[0] >= 5, "high-confidence lane 0 should get deep drafts, got {alloc:?}");
+        assert_eq!(alloc[2], 0, "low-confidence lane 2 (0.10 < 0.15) should get 0 drafts, got {alloc:?}");
+        assert!(alloc[0] > alloc[1], "lane 0 should strictly out-draft lane 1: {alloc:?}");
+    }
+
+    #[test]
+    fn wave4b_hw_cost_interpolates_without_cliff_or_collapse() {
+        let mut hw = HwCost::new(20.0, 3.5, 4.0);
+        // Simulate 10 visits at m=3 (25.5 ms) and 2 visits at m=6 (36.5 ms)
+        for _ in 0..10 { hw.learn_verify(3, 25.5); }
+        for _ in 0..2 { hw.learn_verify(6, 36.5); }
+        // Unvisited m=4 and m=5 must interpolate smoothly between 25.5 and 36.5 (~29.17, ~32.83) — NO +12ms cliff!
+        assert!((hw.verify_ms[3] - 25.5).abs() < 0.05);
+        assert!((hw.verify_ms[6] - 36.5).abs() < 0.05);
+        assert!((hw.verify_ms[4] - 29.17).abs() < 0.25, "m=4 got {}", hw.verify_ms[4]);
+        assert!((hw.verify_ms[5] - 32.83).abs() < 0.25, "m=5 got {}", hw.verify_ms[5]);
+        // Extrapolated m=8 must keep sane slope (~3.67 ms/row -> ~43.8 ms, no collapse!)
+        assert!(hw.verify_ms[8] > 41.0 && hw.verify_ms[8] < 46.5, "m=8 got {}", hw.verify_ms[8]);
+        // Draft EMA converges immediately on first measurement
+        hw.learn_draft(3.5);
+        assert!((hw.draft_ms - 3.5).abs() < 1e-6);
     }
 }

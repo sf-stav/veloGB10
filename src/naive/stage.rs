@@ -75,7 +75,6 @@ impl LoadOpts {
 // Staged artifacts (the host side of the old load_layer)
 // -------------------------------------------------------------------------------------------------
 
-fn le_u16(raw: &[u8]) -> Vec<u16> { raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect() }
 
 /// One quad's post-slice host image: exactly the three buffers the old upload path htod'd.
 pub struct StagedQuad {
@@ -139,9 +138,9 @@ impl StagedLayer {
 // --- staging: the faithful port of the old host-side work ----------------------------------------
 
 fn stage_whole(pack: &NaivePack, q: &super::pack::Quad) -> Result<StagedQuad> {
-    let tr = le_u16(&q.trellis.read_bytes(&pack.dir)?);
-    let suh = le_u16(&q.suh.read_bytes(&pack.dir)?);
-    let svh = le_u16(&q.svh.read_bytes(&pack.dir)?);
+    let tr = pack.reader.read_u16_meta(&q.trellis)?;
+    let suh = pack.reader.read_u16_meta(&q.suh)?;
+    let svh = pack.reader.read_u16_meta(&q.svh)?;
     ensure!(tr.len() == (q.k / 16) * (q.n / 16) * q.bits.words(), "{}: trellis length", q.name);
     Ok(StagedQuad { name: q.name.clone(), k: q.k, n: q.n, bpb: q.bits.words(), col_off: 0, tr, suh, svh })
 }
@@ -154,7 +153,7 @@ fn stage_cols(pack: &NaivePack, q: &super::pack::Quad, a: usize, b: usize) -> Re
     ensure!(b128 % 128 == 0 || b128 == q.n, "{}: n {} is not a 128-multiple", q.name, q.n);
     let words = q.bits.words();
     let (kb, nb) = (q.k / 16, q.n / 16);
-    let tr = le_u16(&q.trellis.read_bytes(&pack.dir)?);
+    let tr = pack.reader.read_u16_meta(&q.trellis)?;
     ensure!(tr.len() == kb * nb * words, "{}: trellis length", q.name);
     let (ta, tb) = (a128 / 16, b128 / 16);
     let mut out = Vec::with_capacity(kb * (tb - ta) * words);
@@ -162,13 +161,18 @@ fn stage_cols(pack: &NaivePack, q: &super::pack::Quad, a: usize, b: usize) -> Re
         let row = &tr[r * nb * words..(r + 1) * nb * words];
         out.extend_from_slice(&row[ta * words..tb * words]);
     }
-    let suh = le_u16(&q.suh.read_bytes(&pack.dir)?);
-    let svh = le_u16(&q.svh.read_bytes(&pack.dir)?);
-    ensure!(suh.len() == q.k && svh.len() == q.n, "{}: suh/svh length", q.name);
+    let suh = pack.reader.read_u16_meta(&q.suh)?;
+    ensure!(suh.len() == q.k && q.svh.n_bytes == q.n * 2, "{}: suh/svh length", q.name);
+    let svh = pack.reader.read_u16_at_u64(
+        &q.svh.shard,
+        q.svh.offset as u64 + (a128 * 2) as u64,
+        (b128 - a128) * 2,
+        &q.svh.name,
+    )?;
     Ok(StagedQuad {
         name: format!("{}[:, {a128}..{b128}]", q.name),
         k: q.k, n: b128 - a128, bpb: words, col_off: a - a128,
-        tr: out, suh, svh: svh[a128..b128].to_vec(),
+        tr: out, suh, svh,
     })
 }
 
@@ -177,17 +181,26 @@ fn stage_rows(pack: &NaivePack, q: &super::pack::Quad, a: usize, b: usize) -> Re
     ensure!(a < b && b <= q.k && a % 128 == 0 && b % 128 == 0, "{}: row slice [{a}, {b}) of k {} must be 128-aligned", q.name, q.k);
     let words = q.bits.words();
     let (kb, nb) = (q.k / 16, q.n / 16);
-    let tr = le_u16(&q.trellis.read_bytes(&pack.dir)?);
-    ensure!(tr.len() == kb * nb * words, "{}: trellis length", q.name);
+    ensure!(q.trellis.n_bytes == kb * nb * words * 2, "{}: trellis length", q.name);
+    ensure!(q.suh.n_bytes == q.k * 2 && q.svh.n_bytes == q.n * 2, "{}: suh/svh length", q.name);
     let (ra, rb) = (a / 16, b / 16);
-    let suh = le_u16(&q.suh.read_bytes(&pack.dir)?);
-    let svh = le_u16(&q.svh.read_bytes(&pack.dir)?);
-    ensure!(suh.len() == q.k && svh.len() == q.n, "{}: suh/svh length", q.name);
+    let tr = pack.reader.read_u16_at_u64(
+        &q.trellis.shard,
+        q.trellis.offset as u64 + (ra * nb * words * 2) as u64,
+        (rb - ra) * nb * words * 2,
+        &q.trellis.name,
+    )?;
+    let suh = pack.reader.read_u16_at_u64(
+        &q.suh.shard,
+        q.suh.offset as u64 + (a * 2) as u64,
+        (b - a) * 2,
+        &q.suh.name,
+    )?;
+    let svh = pack.reader.read_u16_meta(&q.svh)?;
     Ok(StagedQuad {
         name: format!("{}[{a}..{b}, :]", q.name),
         k: b - a, n: q.n, bpb: words, col_off: 0,
-        tr: tr[ra * nb * words..rb * nb * words].to_vec(),
-        suh: suh[a..b].to_vec(), svh,
+        tr, suh, svh,
     })
 }
 
@@ -251,15 +264,20 @@ pub fn stage_layer(pack: &NaivePack, l: usize, shard: &Shard) -> Result<StagedLa
     let moe = if c.moe[l] {
         let (e, mi) = (c.num_experts, c.moe_intermediate_size);
         let etp = etp_of(pack, shard);
-        let mi_l = if etp { mi / shard.world } else { mi };
-        ensure!(mi_l % 128 == 0, "expert TP: the intermediate slice {mi_l} is not 128-aligned at world {}", shard.world);
-        let (ia, ib) = (shard.rank * mi_l, (shard.rank + 1) * mi_l);
+        let (ia, mi_l) = if etp { shard.moe_inter_span(mi)? } else { (0, mi) };
+        ensure!(ia % 128 == 0 && mi_l % 128 == 0, "expert TP: the intermediate slice [{ia}..{}) is not 128-aligned at world {}", ia + mi_l, shard.world);
+        let ib = ia + mi_l;
         let experts: Vec<usize> = if etp { (0..e).collect() } else { shard.local_experts(e) };
+        let n_ex = experts.len();
         let mut s = StagedMoe {
             bpb: 0,
             g_tr: Vec::new(), u_tr: Vec::new(), d_tr: Vec::new(),
-            suh_g: Vec::new(), svh_g: Vec::new(), suh_u: Vec::new(), svh_u: Vec::new(), suh_d: Vec::new(), svh_d: Vec::new(),
+            suh_g: Vec::with_capacity(n_ex * h), svh_g: Vec::with_capacity(n_ex * mi_l),
+            suh_u: Vec::with_capacity(n_ex * h), svh_u: Vec::with_capacity(n_ex * mi_l),
+            suh_d: Vec::with_capacity(n_ex * mi_l), svh_d: Vec::with_capacity(n_ex * h),
         };
+        // One reused scratch buffer per worker eliminates per-expert Vec allocations & page faults.
+        let mut scratch: Vec<u16> = Vec::new();
         for &ex in &experts {
             let q = |w: &str| pack.quad(&format!("{p}mlp.experts.{ex}.{w}"));
             let (g, u, d) = (q("gate_proj")?, q("up_proj")?, q("down_proj")?);
@@ -269,29 +287,46 @@ pub fn stage_layer(pack: &NaivePack, l: usize, shard: &Shard) -> Result<StagedLa
             ensure!(g.k == h && g.n == gn && u.k == h && u.n == gn && d.k == dk && d.n == h,
                     "expert geometry @{l} e{ex}: gate {}x{} up {}x{} down {}x{}", g.k, g.n, u.k, u.n, d.k, d.n);
             ensure!(g.bits == u.bits && g.bits == d.bits && (s.bpb == 0 || s.bpb == g.bits.words()), "expert widths @{l} e{ex}");
-            s.bpb = g.bits.words();
-            let (gt, ut, dt) = (le_u16(&g.trellis.read_bytes(&pack.dir)?), le_u16(&u.trellis.read_bytes(&pack.dir)?), le_u16(&d.trellis.read_bytes(&pack.dir)?));
-            let (gsv, usv, dsu) = (le_u16(&g.svh.read_bytes(&pack.dir)?), le_u16(&u.svh.read_bytes(&pack.dir)?), le_u16(&d.suh.read_bytes(&pack.dir)?));
+            if s.bpb == 0 {
+                let w = g.bits.words();
+                s.bpb = w;
+                let per_exp_tr = (h / 16) * (mi_l / 16) * w;
+                s.g_tr.reserve_exact(n_ex * per_exp_tr);
+                s.u_tr.reserve_exact(n_ex * per_exp_tr);
+                s.d_tr.reserve_exact(n_ex * per_exp_tr);
+            }
+            let w = s.bpb;
             if etp && !pre {
                 // slice here (the head's whole pack): gate/up keep tile columns [ia/16, ib/16) of
                 // every tile row and that svh range; down keeps tile rows [ia/16, ib/16) and that suh range
-                let (kb, nb, w) = (h / 16, mi / 16, s.bpb);
-                let cols = |t: &[u16]| -> Vec<u16> {
-                    let mut o = Vec::with_capacity(kb * (mi_l / 16) * w);
-                    for r in 0..kb { o.extend_from_slice(&t[(r * nb + ia / 16) * w..(r * nb + ib / 16) * w]); }
-                    o
-                };
-                s.g_tr.extend(cols(&gt)); s.u_tr.extend(cols(&ut));
-                s.d_tr.extend_from_slice(&dt[(ia / 16) * (h / 16) * w..(ib / 16) * (h / 16) * w]);
-                s.svh_g.extend_from_slice(&gsv[ia..ib]); s.svh_u.extend_from_slice(&usv[ia..ib]);
-                s.suh_d.extend_from_slice(&dsu[ia..ib]);
+                let (kb, nb) = (h / 16, mi / 16);
+                pack.reader.read_u16_into(&mut scratch, &g.trellis)?;
+                for r in 0..kb { s.g_tr.extend_from_slice(&scratch[(r * nb + ia / 16) * w..(r * nb + ib / 16) * w]); }
+                pack.reader.read_u16_into(&mut scratch, &u.trellis)?;
+                for r in 0..kb { s.u_tr.extend_from_slice(&scratch[(r * nb + ia / 16) * w..(r * nb + ib / 16) * w]); }
+                // down_proj rows [ia/16..ib/16) are contiguous on disk -> read only the held slice!
+                let d_off = d.trellis.offset as u64 + ((ia / 16) * (h / 16) * w * 2) as u64;
+                let d_len = ((ib - ia) / 16) * (h / 16) * w * 2;
+                pack.reader.read_u16_into_at(&mut scratch, &d.trellis.shard, d_off, d_len, &d.trellis.name)?;
+                s.d_tr.extend_from_slice(&scratch);
+
+                pack.reader.read_u16_into_at(&mut scratch, &g.svh.shard, g.svh.offset as u64 + (ia * 2) as u64, mi_l * 2, &g.svh.name)?;
+                s.svh_g.extend_from_slice(&scratch);
+                pack.reader.read_u16_into_at(&mut scratch, &u.svh.shard, u.svh.offset as u64 + (ia * 2) as u64, mi_l * 2, &u.svh.name)?;
+                s.svh_u.extend_from_slice(&scratch);
+                pack.reader.read_u16_into_at(&mut scratch, &d.suh.shard, d.suh.offset as u64 + (ia * 2) as u64, mi_l * 2, &d.suh.name)?;
+                s.suh_d.extend_from_slice(&scratch);
             } else {
-                s.g_tr.extend(gt); s.u_tr.extend(ut); s.d_tr.extend(dt);
-                s.svh_g.extend(gsv); s.svh_u.extend(usv); s.suh_d.extend(dsu);
+                pack.reader.read_u16_into(&mut scratch, &g.trellis)?; s.g_tr.extend_from_slice(&scratch);
+                pack.reader.read_u16_into(&mut scratch, &u.trellis)?; s.u_tr.extend_from_slice(&scratch);
+                pack.reader.read_u16_into(&mut scratch, &d.trellis)?; s.d_tr.extend_from_slice(&scratch);
+                pack.reader.read_u16_into(&mut scratch, &g.svh)?; s.svh_g.extend_from_slice(&scratch);
+                pack.reader.read_u16_into(&mut scratch, &u.svh)?; s.svh_u.extend_from_slice(&scratch);
+                pack.reader.read_u16_into(&mut scratch, &d.suh)?; s.suh_d.extend_from_slice(&scratch);
             }
-            s.suh_g.extend(le_u16(&g.suh.read_bytes(&pack.dir)?));
-            s.suh_u.extend(le_u16(&u.suh.read_bytes(&pack.dir)?));
-            s.svh_d.extend(le_u16(&d.svh.read_bytes(&pack.dir)?));
+            pack.reader.read_u16_into(&mut scratch, &g.suh)?; s.suh_g.extend_from_slice(&scratch);
+            pack.reader.read_u16_into(&mut scratch, &u.suh)?; s.suh_u.extend_from_slice(&scratch);
+            pack.reader.read_u16_into(&mut scratch, &d.svh)?; s.svh_d.extend_from_slice(&scratch);
         }
         plains.push((format!("{p}mlp.gate.weight"), f16_bits_of(pack, &format!("{p}mlp.gate.weight"))?));
         plains32.push((format!("{p}mlp.gate.e_score_correction_bias"), f32_of(pack, &format!("{p}mlp.gate.e_score_correction_bias"))?));
@@ -300,7 +335,7 @@ pub fn stage_layer(pack: &NaivePack, l: usize, shard: &Shard) -> Result<StagedLa
         for w in ["mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"] { quads.push(stage_whole(pack, qd(w)?)?); }
         None
     } else {
-        let (i0, il) = shard.span(c.intermediate_size)?;
+        let (i0, il) = shard.dense_inter_span(c.intermediate_size)?;
         ensure!(i0 % 128 == 0 && il % 128 == 0, "dense intermediate slice not 128-aligned");
         quads.push(stage_cols(pack, qd("mlp.gate_proj")?, i0, i0 + il)?);
         quads.push(stage_cols(pack, qd("mlp.up_proj")?, i0, i0 + il)?);
@@ -318,13 +353,13 @@ pub fn stage_layer(pack: &NaivePack, l: usize, shard: &Shard) -> Result<StagedLa
 pub fn stage_pre(pack: &NaivePack, shard: &Shard) -> Result<StagedLayer> {
     let m = pack.plain_tensor("model.embed_tokens.weight")?;
     ensure!(m.dtype == "BF16", "embed dtype {}", m.dtype);
-    let embed = le_u16(&m.read_bytes(&pack.dir)?);
+    let embed = pack.reader.read_u16_meta(m)?;
     let norm = f16_bits_of(pack, "model.norm.weight")?;
     let q = pack.quad("lm_head")?;
     let lm_head = if shard.world == 1 {
         stage_whole(pack, q)?
     } else {
-        let (a, n) = shard.span(pack.cfg.vocab_size)?;
+        let (a, n) = shard.vocab_span(pack.cfg.vocab_size)?;
         ensure!(a % 128 == 0 && n % 128 == 0, "vocabulary slice not 128-aligned");
         stage_cols(pack, q, a, a + n)?
     };
@@ -710,6 +745,7 @@ where F: FnMut(Item<'_>) -> Result<()>
                       fp["world"], fp["rank"], fp["n_layers"]);
     let dir = if opts.cache { Some(cache_root().join("naive-load").join(key)) } else { None };
     let mut manifest = Manifest { version: CACHE_VERSION, fingerprint: fp.clone(), ..Default::default() };
+    let mut cache_writes_init = true;
     if let Some(d) = dir.as_ref() {
         match std::fs::read(d.join("manifest.json")).ok().and_then(|b| serde_json::from_slice::<Manifest>(&b).ok()) {
             Some(m) if m.version == CACHE_VERSION && m.fingerprint == fp => {
@@ -719,8 +755,12 @@ where F: FnMut(Item<'_>) -> Result<()>
             _ => {
                 // stale or absent: start clean (a different fingerprint's files are dead weight)
                 let _ = std::fs::remove_dir_all(d);
-                let _ = std::fs::create_dir_all(d);
-                println!("[naive-load] cache {}: cold, building (verify {}, {} workers)", d.display(), if opts.verify { "on" } else { "off" }, opts.workers);
+                if let Err(err) = std::fs::create_dir_all(d) {
+                    cache_writes_init = false;
+                    println!("[naive-load] cache {} unusable ({err:#}); cache writes disabled for this boot", d.display());
+                } else {
+                    println!("[naive-load] cache {}: cold, building (verify {}, {} workers)", d.display(), if opts.verify { "on" } else { "off" }, opts.workers);
+                }
             }
         }
     } else {
@@ -747,13 +787,18 @@ where F: FnMut(Item<'_>) -> Result<()>
             Some(s) => s,
             None => {
                 let s = stage_pre(pack, &shard)?;
-                if let Some(d) = dir.as_ref() {
-                    match write_image(&d.join("pre.bin"), &s) {
-                        Ok(e) => {
-                            manifest.pre = Some(e);
-                            save_manifest(d, &manifest);
+                if cache_writes_init {
+                    if let Some(d) = dir.as_ref() {
+                        match write_image(&d.join("pre.bin"), &s) {
+                            Ok(e) => {
+                                manifest.pre = Some(e);
+                                save_manifest(d, &manifest);
+                            }
+                            Err(err) => {
+                                cache_writes_init = false;
+                                println!("[naive-load] cache writes disabled for this boot ({:#})", err);
+                            }
                         }
-                        Err(err) => println!("[naive-load] cache writes disabled for this boot ({:#})", err),
                     }
                 }
                 s
@@ -770,7 +815,7 @@ where F: FnMut(Item<'_>) -> Result<()>
         dir,
         warm: AtomicUsize::new(0),
         cold: AtomicUsize::new(0),
-        cache_writes: AtomicBool::new(true),
+        cache_writes: AtomicBool::new(cache_writes_init),
     };
     let mut consume_err: Option<anyhow::Error> = None;
     // BASICS (owner 2026-11-02): layers handed up, as a percentage at the normal level

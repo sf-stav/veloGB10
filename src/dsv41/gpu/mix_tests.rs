@@ -9,7 +9,7 @@ use cudarc::driver::{CudaDevice, CudaSlice, DevicePtr};
 use std::sync::Arc;
 
 const DIM: usize = 5120;
-const SLICE: &str = "/mnt/models/dsv41/slices/native-fp8-L0-1-2-14-20-21-24-40-41-42";
+const SLICE: &str = "/path/to/models/dsv41/slices/native-fp8-L0-1-2-14-20-21-24-40-41-42";
 
 fn dev() -> Arc<CudaDevice> {
     let d = CudaDevice::new(0).expect("GPU");

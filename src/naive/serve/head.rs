@@ -80,22 +80,24 @@ pub fn run_head(args: &[String], model_dir: &str, ctx: crate::tp::TpContext, mut
         stop_ids: stop_ids.clone(),
         otel: None,
     };
+    let loop_detect = crate::ling32::serve::parse_loop_detect(args)?;
     println!("[naive-serve] TP={world} serving: single stream, head-authoritative tokens over the control stream, \
               fp32 doorbell all-reduces (2 per layer), lm_head replicated (head only), graphed decode step with GPU sampling; stop_ids {stop_ids:?}");
     std::thread::spawn(move || {
+        crate::net::pin_thread(5);
         if let Err(e) = eng.model.dev.bind_to_thread() { eprintln!("\n*** FATAL: CUDA context bind: {e:?} ***\n"); std::process::exit(70); }
         // the node captures its graph after Ready; the head captures here, before the first request (its
         // graph holds the reduces, which are barriers: both ranks must capture at the same program point)
         if let Err(e) = eng.arm() { eprintln!("\n*** FATAL: decode graph capture failed: {e:#} ***\n"); std::process::exit(70); }
         if eng.lanes > 1 {
-            if let Err(e) = serve_lanes(&mut eng, &mut srx, &stop_ids, &mut streams) {
+            if let Err(e) = serve_lanes(&mut eng, &mut srx, &stop_ids, loop_detect, &mut streams) {
                 eprintln!("\n*** FATAL: the Naive TP head failed in the lanes loop: {e:#}. Exiting (70). ***\n");
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 std::process::exit(70);
             }
         }
         while let Some(req) = srx.blocking_recv() {
-            if let Err(e) = serve_one(&mut eng, req, &stop_ids, &mut streams) {
+            if let Err(e) = serve_one(&mut eng, req, &stop_ids, loop_detect, &mut streams) {
                 eprintln!("\n*** FATAL: the Naive TP head failed a request: {e:#}. Exiting (70). ***\n");
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 std::process::exit(70);
@@ -151,6 +153,7 @@ pub fn run_node(model_dir: &str, max_pos: usize, n_layers: Option<usize>, chunk:
     let tok = QwenTokenizer::from_file(&format!("{}/tokenizer.json", pack.dir)).context("tokenizer")?;
     let stop_ids = tok.stop_token_ids(pack.cfg.eos_token_id);
     crate::tp_serve::send_serving(&mut stream, &crate::tp_serve::ServingMsg::Ready)?;
+    crate::net::pin_thread(5);
     eng.arm()?;
     crate::dprintln!("[naive-serve] node rank {rank}: Ready sent, graph armed — mirroring the head");
     loop {

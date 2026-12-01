@@ -1,0 +1,102 @@
+, `xq_moe_coop_a/b` behind `GB10_MOE_COOP`, default OFF):**
+  bit-exact (same-binary COOP=0/1 AB0 ×2, QC vs pre-port binary, probe-state EXACT, binv,
+  bench-mtp ×5 LOSSLESS 75%) — but **116 → 114 GB/s: the ≥200 bar is MISSED** and the flag
+  stays off. Cycle 1 (subagent port) failed hardware; root-caused in ONE
+  `compute-sanitizer --tool memcheck` run (SMEM view-typedef stride bug → OOB + garbage) and
+  fixed (cycle 2). Parked per the brief's two-cycle rule with the mechanism hypothesis (the
+  32-col work map gives 2 of 8 warps the dequant+mma; our bit-identity trellis unpack is too
+  heavy for that, unlike their IDP.4A.U8) + the pre-registered Q-A/Q-B geometry sweep as the
+  expert-round brief. **OWNER DECISION: accept the park, or spin the expert round.**
+- **THE LEVER (measured, 32-round windows of the node-traced captures): `xq_attn_decode` =
+  130.7 ms of the ~168 ms 8K-ctx round (~78%)** — the O(p) two-pass softmax scan. This one row
+  is the entire context-scaling story (round 47 ms @512 → 240 ms @8.8K) and makes the
+  QSA-class context-flat attention the measured primary lever for the 82–83 bar and the
+  trained-context goal.
+- Item 3: the m∈[3,16] cooperative-class design notes (report §3; Q-A/B/C knobs live there).
+- R6's ranked plan gained the §8 bar-table fold-in (`PLAN/R6_ENGINE_REAIM.md` ADDENDUM).
+- **Anomaly of record:** 318 tracked `tool_probe/` deletions appeared mid-session from an
+  unknown actor (not this session's tools, not the subagent's scope) — restored via
+  `git restore`, zero loss; owner-visible.
+
+## ▶▶ (2026-09-23, R-M5 — second prediction round HELD; **§3 verdict: "100% understanding" EARNED**; campaign R-M closed)
+
+**Reports:** `PLAN/R_M5_RESULTS.md` (round-2 scoring + final verdict + evidence index) +
+`PLAN/R_MECHANISM.md` §7/§8 (capstone verdict refreshed; bar table gains the code@40K row).
+Predictions were committed BEFORE any run at `1b2cb91`; results at `9402a90`; roadmap R-M/R-M5 →
+done, validate clean (rev 236). Our engine never ran; `.13`/`.14` idle at close.
+
+**What held (details + receipts in R_M5_RESULTS):**
+1. Fresh capture #3 (code @ 40,259-token ctx, C1 posture — a third condition, no prior round
+   built on it): realized draw w = 3.150 (acceptance 66.75%, bit-identical ×4) landed BELOW the
+   naive band, the pre-declared width-conditional rule engaged, and every mechanism row scored
+   HOLD/HOLD-CONDITIONAL with additive Σ-busy closure **+0.06 ms**; attention family 1.61 ms ≤
+   3.0 — **QSA context-flatness confirmed and extended 16K → 40K**; cold prefill at 40K
+   997–1,012 t/s (no long-context prefill degradation).
+2. `-ndt 3` re-run: 78.82/79.03/78.83 t/s ∈ [76.9, 80.0], acceptance 80.75% near-exact — the
+   depth term (≈1.7 ms/played position) survives its re-test.
+3. `EXL3_GR_INT8=0` re-run: fp16 mixer pair 9.716 ms = ×1.50 ∈ [1.48, 1.65] AND the acceptance
+   draw reproduces bit-exactly (71.08%, 295/415) — the two-term pricing (×1.56-class in-situ rows
+   + acceptance-non-neutral) stands. One pre-declared correction (Σ/wall bands must be
+   same-session anchored; traced rows vary ±2–5% run-to-run) was introduced via a within-session
+   baseline (item-3b) and survived.
+4. G9 `FUSED_ROWS_WIDE=0` re-run: 692/671 t/s ∈ [638, 694] (−27% ±4%), busy 7,390 ∈ [7,150,
+   7,700] ms, fused rows ZERO, reconstruct 4,914/776.7 ms, gemm 13,363, gemv 12,732 — all in
+   band. The fused tier's ~1.37× share is measured twice; the M-class-split dispatch model holds.
+
+**Named caveats (none ledger-structural):** (a) their clean-aggregate t/s carries a
+context-sensitive host tail (estimator row; two-cell traced/clean ratio cross-check 0.976/0.962);
+(b) R-M5's cutlass band was a predictions-file class-composition error, named in the results (the
+M4 flip record itself was confirmed); (c) traced-row run-to-run variance ⇒ same-session Σ
+anchoring is now the convention. **Fact of record:** code-class acceptance degrades with context
+(75.89% short → 66.75% @40K) while the GPU round stays context-flat — width-class, not
+context-class. Engine-queue implications unchanged from R-M4 §8 (coop-MoE byte schedule = 2×
+headroom; prefill bars 920–1,100 cold / 10.1K warm; depth-5 saturated posture; mixer precision
+~2–4% net and lossy at the draw level; lm_head kernel not a lever).
+
+---
+
+## ▶▶ (2026-09-23, R-M4 — falsification leg DONE; capstone R_MECHANISM.md; "100% understanding" NOT CLAIMED with named remainder; corrected bar table)
+
+**Reports:** `PLAN/R_MECHANISM.md` (capstone: dispatch tables, four ledgers, SASS mechanisms,
+vendor boundaries, prediction results, final gap table, bar table) + `PLAN/R_M4_RESULTS.md`
+(all comparisons vs pre-written predictions, which were committed BEFORE the runs at `1239cef`).
+Commits `1239cef` → `17e27e2` → `1df0438`; roadmap R-M/R-M4 → done, validate clean (rev 231).
+Our engine never ran; `.13`/`.14` idle at close. Verdict per AGENTS §3: **not claimed** — 2 of 6
+falsification tests held in full; the 4 misses are named with mechanisms and became ledger
+corrections; a second clean round on the corrected ledger is the named remainder.
+
+**Falsification results (details + receipts in R_M4_RESULTS):**
+1. Fresh capture (prose @16,194 tok, C1 posture): **context-flatness mechanism HELD** — attention
+   family 0.88 ms/round vs 0.93 at 76 tok (QSA budget-sparse confirmed at 16K); fixed rows HOLD.
+   6 width-proportional rows + Σ + wall missed as written because the acceptance draw fell to
+   47.4% (halved verify width); decomposition is additive: 36.64 + 6.5 = 43.1 ≈ 43.02 baseline.
+2. `-ndt 3`: acceptance 80.75% (pred 80–83 ✓), tok/round 3.36 (✓), net 78.8 vs 69–77 **MISS** ⇒
+   new ledger term: draft side ≈ 1.7 ms per played position (depth 5→3 saves 5.2 ms for −0.60
+   tok/round).
+3. `-ndt 6`: HOLD (80.45 ∈ 79–84; dds/dc saturated at ≈4 played positions — deeper ≠ faster).
+4. `EXL3_GR_INT8=0`: round wall 51.5 ms (pred 51.3–52.1 HOLD); net 74.0 **MISS** — fp16 mixers
+   cost **×1.56 in situ** (10.10 vs 6.46 ms; microbench said ×1.31) AND the flip is
+   acceptance-non-neutral (75.9→71.1%: numerics change the greedy text draw). Gate note for any
+   mixer-precision work: it is lossy at the content-draw level.
+5. G9 cap-fallback: first flip was a provable no-op ⇒ **ledger correction: the binding per-expert
+   fused cap is FUSED_ROWS_WIDE = 256** (env `EXL3_MOE_FUSED_ROWS_WIDE`), not TEMP_ROWS_FUSED 128.
+   Real flip (wide=0): prefill **−27%** (668 vs 920), stage movement exactly as predicted (fused
+   rows → 0; reconstruct ×2.7; per-expert gemm/gemv loops) ⇒ the fused tier is LOAD-BEARING.
+6. G13 (instrumented readback, restore-verified): routing is **hot-expert** — 11–30 experts beyond
+   the cap carry **48–97.5% of rows per layer**; top-5 experts ≈ a full 2,048-row chunk;
+   **top_k = 5** measured (M2's ×10 byte-model assumption falsified for prefill M).
+7. G14: standalone eager lm_head GEMV = **1.72–1.78 ms M-flat ≈ 97% of the 238 GB/s roofline**
+   (248,320×2560 @ 5 bpw). The M2 44–74% band is call-structure (row-split launches; vLLM stack's
+   un-pruned draft head), not the kernel.
+8. G12 (the 29.9K cell): reproduced through the same shim with the same runner — reps
+   7,421.0 / 203.6 / 200.4 ms ⇒ `prefill_tps = 8192×mean(1/ttft)` = **27,409** (recorded cell:
+   5,586/185/186 ⇒ 29,893 exact). **VERDICT: cache-hit artifact + mean-of-ratios accounting; real
+   cold prefill = 1,466 (original) / 1,104 (fresh-boot) tok/s.** Not an engine or shim bug. Named
+   limitation: the salted-unique control misfired twice on harness bugs and was not completed; the
+   mechanism is carried by within-run cold-vs-warm, the S-R8-C probe (722→11,834→11,886 t/s), and
+   pp-invariant warm TTFT (200–274 ms from 2K to 32K tokens).
+
+**Corrected bar table for the engine campaign** (full version in R_MECHANISM.md §8): decode bar
+fork 82–83 (ndt5; ndt3 78.8 / ndt6 80.5 — deeper saturated); context-flat both stacks to ≥62K
+(QSA ≤ ~1 ms/round attention); prose-class fork ~45 t/s at 47% acceptance; prefill bars = 920–1,100
+cold (fork) / 10.1K warm 

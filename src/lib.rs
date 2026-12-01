@@ -51,9 +51,16 @@ pub mod quant;
 pub mod mxfp4;
 pub mod exl3;
 pub mod inkling2; // INKLING2: looped Inkling-2 family (PLAN/INKLING2_MINI_PORT.md) — own tree, one-line dispatches
+pub mod ling32; // LING32: inclusionAI/Ling-3.2-air (bailing_moe_v3_vl) — own tree src/ling32/, kernels/gpu_ling32*
 pub mod naive; // NAIVE: Naive-N0.5-Flash family (PLAN/NAIVE_N05_PORT.md) — own tree, copies + one-line dispatches
 pub mod dsv41; // DSV41: DeepSeek-V4.1-Flash family (PLAN/DSV41_PLAN_2026-11-18.md) — own tree src/dsv41/, kernels/gpu_dsv41*
+pub mod gemma4; // GEMMA4: Google Gemma 4 family (EXL3 2-8b + Velo-Fabric TP1/2/3/4/6/8 + DFlash + 550M ViT)
 pub mod dist;  // VELO-FABRIC v2: GSPMD-style ShardedTensor + lazy PartialSum + declarative ShardPlan + reusable FabricXport
+pub mod elastic_pool; // Wave 5 (C4): Elastic Sub-Cluster Pool (DP2xTP4 / DP2xTP3 / DP8xTP1) + prefix-aware streaming HTTP router
+pub mod kelly_sched;  // Wave 7 (C32a/C42): Unified Kelly-Stall admission/prefill scheduler + Sarathi-Serve chunked-prefill piggybacking
+pub mod bf12;
+pub mod suffix_draft;  // Wave 2 (C26/C27/C28/C40): B32-native lossless bf12 packing + Grace NEON byte-plane LZ4 codec
+pub mod l2_pin; // Frontier 7 #1: GB10 18 MiB persisting L2 cache window pinning
 pub mod shard_plan;
 pub mod exl3_bench;
 pub mod exl3_forward;

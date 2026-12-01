@@ -32,15 +32,32 @@ impl FwdModel {
         }
         let mut nodes: Vec<sys::CUgraphNode> = vec![std::ptr::null_mut(); n];
         let mut e: usize = 0;
+        // CUDA 12.8+ graphs containing PDL (`cuLaunchKernelEx` programmatic dependent launch) edges return
+        // `CUDA_ERROR_LOSSY_QUERY` from legacy `cuGraphGetEdges`; resolve `cuGraphGetEdges_v2` via dlsym
+        // (accepts NULL edgeData without lossy-query failure) with fallback to `cuGraphGetEdges`.
+        type GetEdgesV2 = unsafe extern "C" fn(
+            sys::CUgraph, *mut sys::CUgraphNode, *mut sys::CUgraphNode, *mut std::ffi::c_void, *mut usize,
+        ) -> sys::CUresult;
+        static GET_EDGES_V2: std::sync::OnceLock<Option<GetEdgesV2>> = std::sync::OnceLock::new();
+        let get_edges_v2 = *GET_EDGES_V2.get_or_init(|| {
+            let sym = b"cuGraphGetEdges_v2\0";
+            let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, sym.as_ptr() as *const libc::c_char) };
+            if p.is_null() { None } else { Some(unsafe { std::mem::transmute::<*mut libc::c_void, GetEdgesV2>(p) }) }
+        });
+        let query_edges = |from_p: *mut sys::CUgraphNode, to_p: *mut sys::CUgraphNode, ed_p: *mut u64, cnt: &mut usize| -> sys::CUresult {
+            if let Some(f) = get_edges_v2 {
+                unsafe { f(graph, from_p, to_p, ed_p as *mut std::ffi::c_void, cnt) }
+            } else {
+                unsafe { sys::cuGraphGetEdges(graph, from_p, to_p, cnt) }
+            }
+        };
         let ok_q = unsafe {
             sys::cuGraphGetNodes(graph, nodes.as_mut_ptr(), &mut n) == sys::CUresult::CUDA_SUCCESS
-                && sys::cuGraphGetEdges(graph, std::ptr::null_mut(), std::ptr::null_mut(), &mut e) == sys::CUresult::CUDA_SUCCESS
-        };
+        } && query_edges(std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut e) == sys::CUresult::CUDA_SUCCESS;
         let mut from: Vec<sys::CUgraphNode> = vec![std::ptr::null_mut(); e];
         let mut to: Vec<sys::CUgraphNode> = vec![std::ptr::null_mut(); e];
-        let ok_e = ok_q && (e == 0 || unsafe {
-            sys::cuGraphGetEdges(graph, from.as_mut_ptr(), to.as_mut_ptr(), &mut e) == sys::CUresult::CUDA_SUCCESS
-        });
+        let mut edge_data: Vec<u64> = vec![0u64; e]; // CUgraphEdgeData (8 bytes) required non-null for PDL graphs
+        let ok_e = ok_q && (e == 0 || query_edges(from.as_mut_ptr(), to.as_mut_ptr(), edge_data.as_mut_ptr(), &mut e) == sys::CUresult::CUDA_SUCCESS);
         if !ok_e {
             crate::dprintln!("TP-SPINE {what} m={m}: edge query failed — graph discarded (eager)");
             crate::metrics::graph_capture_lost(what, &format!("spine audit, width/index {m}"), "tp_spine_audit: edge query failed");
@@ -67,7 +84,7 @@ impl FwdModel {
             if a0.is_null() { continue; }
             // TP-G: any grid — the folded K1 producers and the multi-block decode K2 carry the ctx first too
             let a0v = unsafe { *(a0 as *const u64) };
-            if a0v == tp.ctx || tp.single.as_ref().map_or(false, |s| s.ctx == a0v) { bells.push(i); }   // TP-4F2: the single-stage ctx's doorbells too
+            if a0v == tp.ctx || tp.velo.is_doorbell_ctx(a0v) { bells.push(i); }   // Velo-Fabric: primary, single-stage, and dual-rail doorbells
         }
         let reach = |start: usize, adj: &Vec<Vec<usize>>| -> usize {
             let mut seen = vec![false; n];

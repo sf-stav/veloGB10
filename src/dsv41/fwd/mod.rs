@@ -51,7 +51,10 @@ pub fn rope_set(cfg: &crate::dsv41::config::Dsv41Config) -> Result<layer::RopeSe
 pub fn run(args: &[String]) -> Result<Vec<String>> {
     let pack_dir = PathBuf::from(crate::arg_value(args, "--model-dir").context("--model-dir <pack: a slice or a full pack> is required")?);
     let dumps = flag_val("dsv41-dump-ref").context("--dsv41-dump-ref <REFb fixture dir>[,<dir>...] is required")?;
-    let engram_dir = PathBuf::from(crate::arg_value(args, "--engram-dir").unwrap_or("/models/DeepSeek-V4.1-Flash-1017/engram"));
+    let engram_dir = match crate::arg_value(args, "--engram-dir") {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join("dsv41/engram/fp8-1bae0e10"),
+    };
     let g = dev::Gpu::new()?;
     let pack = weights::Pack::open(&pack_dir)?;
     let cfg = pack.c.cfg.clone();

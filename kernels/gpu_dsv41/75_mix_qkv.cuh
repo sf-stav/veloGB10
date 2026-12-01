@@ -33,3 +33,21 @@ extern "C" __global__ void __launch_bounds__(256) d41_q_kv_norm(const __grid_con
         d41fw_swa_row<true>(a.sw, blockIdx.x);
     }
 }
+
+// Native FP8 counterpart to d41_q_kv_norm: role 0 runs q_norm + FP8 act_quant into (yq, ys); role 1 writes the SWA ring.
+struct d41_q_kv_norm_fp8_args { d41_rmsnorm_fp8_args nr; d41fw_swa_rows_args sw; };
+extern "C" __global__ void __launch_bounds__(256) d41_q_kv_norm_fp8(const __grid_constant__ d41_q_kv_norm_fp8_args a) {
+    const int t = threadIdx.x;
+    if (blockIdx.y == 0) {
+        d41_l2pf(a.nr.p.w, (long long)a.nr.p.dim * d41_fmt_bytes(a.nr.p.w_fmt), t, 256);
+        D41_PDL_ENTRY();
+        if ((int)blockIdx.x >= a.nr.p.rows) return;
+        d41_norm_fp8_body<false, false>(a.nr.p.x, a.nr.p.x_ld, nullptr, 0, a.nr.p.w, a.nr.p.w_fmt, a.nr.p.y, a.nr.p.y_ld, nullptr, 0,
+                                        a.nr.yq, a.nr.yq_ld, a.nr.ys, a.nr.ys_ld, a.nr.p.dim, a.nr.p.eps, a.nr.p.inv_dim);
+    } else {
+        d41_l2pf(a.sw.norm_w, (long long)D41_KC_DIM * d41_fmt_bytes(a.sw.norm_fmt), t, 256);
+        D41_PDL_ENTRY();
+        if (t >= D41_KC_THREADS) return;
+        d41fw_swa_row<true>(a.sw, blockIdx.x);
+    }
+}

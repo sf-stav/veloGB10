@@ -386,8 +386,8 @@ impl QwenTokenizer {
 /// pair-array form (HF's newer serialization default); qwen's ships strings. Detection is by
 /// shape, not family — the fast path (no upgrade needed) costs nothing extra.
 fn load_tokenizer(path: &str) -> Result<Tokenizer> {
-    match Tokenizer::from_file(path) {
-        Ok(t) => Ok(t),
+    let mut tok = match Tokenizer::from_file(path) {
+        Ok(t) => t,
         Err(e0) => {
             let raw = std::fs::read(path)?;
             let mut v: serde_json::Value = serde_json::from_slice(&raw)
@@ -406,7 +406,13 @@ fn load_tokenizer(path: &str) -> Result<Tokenizer> {
             }
             let bytes = serde_json::to_vec(&v)?;
             Tokenizer::from_bytes(bytes)
-                .map_err(|e| anyhow::anyhow!("Failed to load tokenizer (after pair-merge upgrade): {e}"))
+                .map_err(|e| anyhow::anyhow!("Failed to load tokenizer (after pair-merge upgrade): {e}"))?
         }
-    }
+    };
+    // Quantized HF exports (e.g. RedHatAI compressed-tensors) frequently bake calibration-time
+    // `truncation` (e.g. max_length=8192) or `padding` into `tokenizer.json`; inference servers
+    // enforce context limits against `max_seq_len` instead of silently truncating prompts.
+    let _ = tok.with_truncation(None);
+    tok.with_padding(None);
+    Ok(tok)
 }

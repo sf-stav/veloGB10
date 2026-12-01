@@ -290,19 +290,22 @@ pub fn run_head_retain(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, disc
     // DSpark sessions use (`run_head_session`): the sharded drafter loads its shard on EVERY rank, and a node must
     // never depend on a hand-copied local dir. The head set `df2_draft_dir` only when the drafter is on its disk and
     // speculation is on (`naive::serve::head_draft_dir`). Every other session that comes here ships no drafter.
-    let draft: Option<(String, Vec<Artifact>)> = if cfg.exl3_mode.starts_with("naive-serve:") && !cfg.df2_draft_dir.is_empty() {
+    let ship_family_draft = cfg.exl3_mode.starts_with("naive-serve:")
+        || cfg.exl3_mode.starts_with("gemma4-serve:")
+        || cfg.exl3_mode.starts_with("inkling2-serve:");
+    let draft: Option<(String, Vec<Artifact>)> = if ship_family_draft && !cfg.df2_draft_dir.is_empty() {
         match draft_manifest(Path::new(&cfg.df2_draft_dir)) {
             Ok((id, arts)) => {
                 let dtotal: u64 = arts.iter().map(|a| a.size).sum();
-                println!("[head] Naive drafter manifest '{id}': {} artifacts, {:.2} GB — ships to every node", arts.len(), dtotal as f64 / 1e9);
+                println!("[head] drafter manifest '{id}': {} artifacts, {:.2} GB — ships to every node", arts.len(), dtotal as f64 / 1e9);
                 Some((id, arts))
             }
-            Err(e) => bail!("the Naive drafter at {} could not be listed for the nodes ({e:#}); start with --spec-source none to serve without it", cfg.df2_draft_dir),
+            Err(e) => bail!("the drafter at {} could not be listed for the nodes ({e:#}); start with --mtp off to serve without it", cfg.df2_draft_dir),
         }
     } else { None };
-    // the port resolution: a naive-serve session ships the Naive drafter decision above; every other session
+    // the port resolution: a naive-serve / gemma4-serve session ships the family drafter decision above; every other session
     // keeps master's DF2-class decision (FLASHNEXT-DF2-C) instead of the None the block above yields for it.
-    let draft = if cfg.exl3_mode.starts_with("naive-serve:") { draft } else { df2_draft };
+    let draft = if ship_family_draft { draft } else { df2_draft };
     // owner 2026-11-02: every node answers the manifest first (with its drive-space report); the head ships to none
     // of them until all have room
     let mut offers = Vec::with_capacity(nodes.len());
@@ -313,7 +316,8 @@ pub fn run_head_retain(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, disc
     }
     space_check(&nodes, &mut offers)?;
     // Velo-Fabric: ship to all world-1 nodes in parallel (1 scoped thread per node, each with its own bulk RDMA QP).
-    let streams: Vec<TcpStream> = std::thread::scope(|scope| -> Result<Vec<TcpStream>> {
+    if nodes.len() > 1 { SHIP_FANOUT_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    let ship_res: Result<Vec<TcpStream>> = std::thread::scope(|scope| -> Result<Vec<TcpStream>> {
         let handles: Vec<_> = nodes.iter().zip(offers).enumerate().map(|(i, (node, offer))| {
             let rank = (i + 1) as i32;
             let srcs = ships.as_ref().map(|sh| &sh[rank as usize].srcs);
@@ -329,7 +333,10 @@ pub fn run_head_retain(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, disc
             out.push(h.join().map_err(|_| anyhow::anyhow!("head_ship worker thread panicked"))??);
         }
         Ok(out)
-    })?;
+    });
+    if nodes.len() > 1 { SHIP_FANOUT_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed); }
+    evict_dir_page_cache(model_dir);
+    let streams = ship_res?;
     // keep build_id_tests source-text pin explicit: cfg, draft.as_ref(), srcs)
     let _ = &draft;
     crate::deprintln!("[head] all {} node(s) synced.", nodes.len());
@@ -372,6 +379,7 @@ pub(crate) fn draft_for_cfg(cfg: &crate::tp::TpConfig) -> Option<(String, Vec<Ar
     if !(cfg.mode_serve
         && (crate::batch::is_df2_src(src_parsed)
             || matches!(src_parsed, crate::batch::SpecSource::Dspark)
+            || matches!(src_parsed, crate::batch::SpecSource::Dwarp)
             || matches!(src_parsed, crate::batch::SpecSource::DFlash))
         && !cfg.df2_draft_dir.is_empty()) {
         return None;
@@ -449,7 +457,8 @@ pub fn run_head_session(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, dis
     }
     space_check(&nodes, &mut offers)?;
     // Velo-Fabric: ship to all world-1 nodes in parallel (rank-ordered return).
-    let streams: Vec<TcpStream> = std::thread::scope(|scope| -> Result<Vec<TcpStream>> {
+    if nodes.len() > 1 { SHIP_FANOUT_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    let ship_res: Result<Vec<TcpStream>> = std::thread::scope(|scope| -> Result<Vec<TcpStream>> {
         let handles: Vec<_> = nodes.iter().zip(offers).enumerate().map(|(i, (node, offer))| {
             let rank = (i + 1) as i32;
             let srcs = ships.as_ref().map(|sh| &sh[rank as usize].srcs);
@@ -465,9 +474,14 @@ pub fn run_head_session(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, dis
             out.push(h.join().map_err(|_| anyhow::anyhow!("head_ship worker thread panicked"))??);
         }
         Ok(out)
-    })?;
+    });
+    if nodes.len() > 1 { SHIP_FANOUT_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed); }
+    let streams = ship_res?;
     anyhow::ensure!(streams.len() == need,
         "expected {need} retained serving control stream(s), got {}", streams.len());
+    // Reclaim any clean safetensors page cache accumulated during hashing/shipping on GB10 128 GiB UMA
+    // before the caller initializes CUDA (`CudaDevice::new(0)` checks `MemFree`).
+    evict_dir_page_cache(model_dir);
     crate::deprintln!("[head] {} node(s) synced; all control streams RETAINED for the serving session", streams.len());
     sync_only_exit(cfg, streams.len());
     Ok((nodes, streams))
@@ -490,4 +504,32 @@ pub fn sync_one_rank(model_dir: &Path, node_addr: SocketAddr, rank: i32, ship: &
     let total: u64 = ship.artifacts.iter().map(|a| a.size).sum();
     let _s = head_ship(&node, rank, offer, model_dir, &ship.artifacts, &[], cfg, None, Some(&ship.srcs))?;
     Ok((n, bytes, total))
+}
+
+/// Wave 5 (`C4`, `--exec-mode elastic-pool`): build the whole-pack manifest ONCE (`world = 2`,
+/// taking `per_rank[1]` since `per_rank[0]` is reserved for the unshipped rank-0 head!).
+pub fn build_whole_manifest(model_dir: &Path) -> Result<(String, Vec<Artifact>)> {
+    let (model_id, mut per_rank) = build_manifest(model_dir, 2)?;
+    let arts = per_rank.swap_remove(1);
+    anyhow::ensure!(!arts.is_empty(), "build_whole_manifest({}): empty artifact list", model_dir.display());
+    Ok((model_id, arts))
+}
+
+/// Wave 5 (`C4`, `--exec-mode elastic-pool`): ship the WHOLE pack (plus optional drafter) to a remote
+/// `--node` that will launch as a sub-cluster head (`tpc.exl3_mode = "elastic-subhead:<json>"`),
+/// returning the retained control TCP stream that keeps the sub-head alive until dropped.
+pub fn ship_subhead(
+    model_dir: &Path,
+    model_id: &str,
+    arts: &[Artifact],
+    node_addr: SocketAddr,
+    cfg: &crate::tp::TpConfig,
+) -> Result<TcpStream> {
+    let draft = draft_for_cfg(cfg);
+    let node = NodeInfo { hostname: node_addr.ip().to_string(), addr: node_addr };
+    let offer = head_sync_one(&node, model_id, arts, draft.as_ref())?;
+    let mut offers = vec![offer];
+    space_check(std::slice::from_ref(&node), &mut offers)?;
+    let offer = offers.pop().context("offer")?;
+    head_ship(&node, 0, offer, model_dir, arts, &[], cfg, draft.as_ref(), None)
 }

@@ -233,9 +233,13 @@ impl GpuModel {
         if self.tp_world <= 2 || self.tp_ctx_dptr == 0 {
             return None;
         }
+        if self.tp_fabric.is_none() && !(self.tp_world as usize).is_power_of_two() {
+            return None;
+        }
         Some(crate::dflash2::round::Df2ArCtx {
             ctx_dptr: self.tp_ctx_dptr,
             f32_scratch: self.tp_f32_scratch_ptr(),
+            fabric: self.tp_fabric.clone(),
             world: self.tp_world,
             rank: self.tp_rank,
             k2_gpu_recv: self.tp_gpu_recv_on(),

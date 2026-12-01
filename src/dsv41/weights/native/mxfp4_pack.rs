@@ -102,14 +102,22 @@ fn pack_mtile(out: &mut [u8], rows: &[(&[u8], &[u8]); 16], k0: usize, nkb: usize
 }
 
 /// w1 + w3 of one expert -> `geom.w13_bytes()` bytes.
+/// Accepts either whole checkpoint matrices (`n == geom.inter`, slicing `[geom.i0, geom.i0 + geom.ns)`)
+/// or pre-sliced rank shard matrices (`n == geom.ns`, starting at row 0).
 pub fn pack_w13(out: &mut [u8], w1: &RawMat, w3: &RawMat, geom: &ExpertGeom) -> Result<()> {
     geom.validate()?;
-    ensure!(w1.n == geom.inter && w3.n == geom.inter && w1.k == geom.dim && w3.k == geom.dim, "w1 / w3 must be [{}, {}]", geom.inter, geom.dim);
+    ensure!(w1.k == geom.dim && w3.k == geom.dim && w1.n == w3.n, "w1 / w3 shape mismatch for dim {}", geom.dim);
+    let row0 = if w1.n == geom.inter {
+        geom.i0
+    } else {
+        ensure!(w1.n == geom.ns, "w1 / w3 rows {} match neither full inter {} nor slice {}", w1.n, geom.inter, geom.ns);
+        0
+    };
     ensure!(out.len() == geom.w13_bytes(), "w13 buffer {} != {}", out.len(), geom.w13_bytes());
     let mb = geom.w13_mtile();
     for j in 0..geom.ns / 8 {
         let rows: [(&[u8], &[u8]); 16] = std::array::from_fn(|x| {
-            let r = geom.i0 + 8 * j + (x & 7);
+            let r = row0 + 8 * j + (x & 7);
             if x < 8 { w1.row(r) } else { w3.row(r) }
         });
         pack_mtile(&mut out[j * mb..(j + 1) * mb], &rows, 0, geom.nkb1());
@@ -118,14 +126,22 @@ pub fn pack_w13(out: &mut [u8], w1: &RawMat, w3: &RawMat, geom: &ExpertGeom) -> 
 }
 
 /// w2 of one expert (columns of this rank's slice) -> `geom.w2_bytes()` bytes.
+/// Accepts either whole checkpoint matrices (`k == geom.inter`, slicing `[geom.i0, geom.i0 + geom.ns)`)
+/// or pre-sliced rank shard matrices (`k == geom.ns`, starting at column 0).
 pub fn pack_w2(out: &mut [u8], w2: &RawMat, geom: &ExpertGeom) -> Result<()> {
     geom.validate()?;
-    ensure!(w2.n == geom.dim && w2.k == geom.inter, "w2 must be [{}, {}]", geom.dim, geom.inter);
+    ensure!(w2.n == geom.dim, "w2 rows {} != dim {}", w2.n, geom.dim);
+    let col0 = if w2.k == geom.inter {
+        geom.i0
+    } else {
+        ensure!(w2.k == geom.ns, "w2 cols {} match neither full inter {} nor slice {}", w2.k, geom.inter, geom.ns);
+        0
+    };
     ensure!(out.len() == geom.w2_bytes(), "w2 buffer {} != {}", out.len(), geom.w2_bytes());
     let mb = geom.w2_mtile();
     for j in 0..geom.dim / 16 {
         let rows: [(&[u8], &[u8]); 16] = std::array::from_fn(|x| w2.row(16 * j + x));
-        pack_mtile(&mut out[j * mb..(j + 1) * mb], &rows, geom.i0, geom.nkb2());
+        pack_mtile(&mut out[j * mb..(j + 1) * mb], &rows, col0, geom.nkb2());
     }
     Ok(())
 }
@@ -191,14 +207,47 @@ mod tests {
 
     #[test]
     fn dsv41_mx1_sizes_match_the_checkpoint_bytes() {
-        for n in [1, 2, 4, 8] {
+        for n in [1, 2, 3, 4, 6, 8] {
             let g = ExpertGeom::slice(5120, 2304, 0, n).unwrap();
-            // codes are exact; only the w2 scales pad to whole quads at TP4 / TP8
+            // codes are exact; only the w2 scales pad to whole quads at TP4 / TP8 (TP3 & TP6 are exact!)
             let codes = 3 * g.ns * g.dim / 2;
             let scales13 = 2 * g.ns * (g.dim / 32);
             let scales2 = g.dim * (g.nkb2().div_ceil(4) * 4);
             assert_eq!(g.w13_bytes() + g.w2_bytes(), codes + scales13 + scales2);
         }
         assert!(ExpertGeom::slice(5120, 2304, 0, 16).is_err(), "144 is not a multiple of 32");
+    }
+
+    #[test]
+    fn dsv41_mx1_presliced_pack_is_bit_identical_to_whole_pack() {
+        let (dim, inter) = (128, 192);
+        let w1 = rng_bytes(inter * dim / 2, 11); let s1 = rng_bytes(inter * dim / 32, 12);
+        let w3 = rng_bytes(inter * dim / 2, 13); let s3 = rng_bytes(inter * dim / 32, 14);
+        let w2 = rng_bytes(dim * inter / 2, 15); let s2 = rng_bytes(dim * inter / 32, 16);
+        let (m1, m3, m2) = (RawMat::new(&w1, &s1, inter, dim).unwrap(), RawMat::new(&w3, &s3, inter, dim).unwrap(), RawMat::new(&w2, &s2, dim, inter).unwrap());
+        for world in [2usize, 3, 6] {
+            for r in 0..world {
+                let g = ExpertGeom::slice(dim, inter, r, world).unwrap();
+                let (mut p13_w, mut p2_w) = (vec![0u8; g.w13_bytes()], vec![0u8; g.w2_bytes()]);
+                pack_w13(&mut p13_w, &m1, &m3, &g).unwrap();
+                pack_w2(&mut p2_w, &m2, &g).unwrap();
+                // Extract the pre-sliced rank shard tensors (exact layout shipped by load::ship)
+                let w1_s = &w1[g.i0 * dim / 2..(g.i0 + g.ns) * dim / 2];
+                let s1_s = &s1[g.i0 * dim / 32..(g.i0 + g.ns) * dim / 32];
+                let w3_s = &w3[g.i0 * dim / 2..(g.i0 + g.ns) * dim / 2];
+                let s3_s = &s3[g.i0 * dim / 32..(g.i0 + g.ns) * dim / 32];
+                let mut w2_s = Vec::with_capacity(dim * g.ns / 2);
+                let mut s2_s = Vec::with_capacity(dim * g.ns / 32);
+                for row in 0..dim {
+                    w2_s.extend_from_slice(&w2[row * inter / 2 + g.i0 / 2..row * inter / 2 + (g.i0 + g.ns) / 2]);
+                    s2_s.extend_from_slice(&s2[row * inter / 32 + g.i0 / 32..row * inter / 32 + (g.i0 + g.ns) / 32]);
+                }
+                let (mut p13_s, mut p2_s) = (vec![0u8; g.w13_bytes()], vec![0u8; g.w2_bytes()]);
+                pack_w13(&mut p13_s, &RawMat::new(w1_s, s1_s, g.ns, dim).unwrap(), &RawMat::new(w3_s, s3_s, g.ns, dim).unwrap(), &g).unwrap();
+                pack_w2(&mut p2_s, &RawMat::new(&w2_s, &s2_s, dim, g.ns).unwrap(), &g).unwrap();
+                assert_eq!(p13_s, p13_w, "w13 mismatch at world={world} rank={r}");
+                assert_eq!(p2_s, p2_w, "w2 mismatch at world={world} rank={r}");
+            }
+        }
     }
 }

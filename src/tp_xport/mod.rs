@@ -775,6 +775,31 @@ pub fn reduce_scatter_rows(k: &Kernels, stream: &CudaStream, x: &Pipe, io: Io, r
     run_xchg(k, stream, x, &eps, own.0, hook)
 }
 
+/// World-2 REDUCE-SCATTER with BF16 wire compression (2 B/elem on wire, FP32 local/out; 2x fewer bytes & epochs!).
+#[allow(clippy::too_many_arguments)]
+pub fn reduce_scatter_rows_bf16(k: &Kernels, stream: &CudaStream, x: &Pipe, base: u64, row_len: usize,
+                                own: (usize, usize), peer: (usize, usize), hook: Option<SpHook<'_>>) -> Result<()> {
+    anyhow::ensure!(x.rounds == 1, "TP-SP bf16 reduce-scatter: world 2 only (rounds {})", x.rounds);
+    anyhow::ensure!(row_len % 8 == 0 && own.1 > own.0 && peer.1 > peer.0,
+                    "TP-SP bf16 reduce-scatter: row_len {row_len} own {own:?} peer {peer:?}");
+    let rpe = rows_per_epoch(row_len * 2);
+    anyhow::ensure!(rpe >= 1, "TP-SP bf16 reduce-scatter: a {row_len}-element row exceeds one ring slot");
+    let e = pieces_count(&[own, peer], rpe);
+    let (op, pp) = (row_pieces(own.0, own.1, e), row_pieces(peer.0, peer.1, e));
+    let eps: Vec<XEp> = (0..e).map(|j| {
+        let ((s0, s1), (r0, r1)) = (pp[j], op[j]);
+        XEp {
+            src: base + (s0 * row_len * 4) as u64,
+            bytes: (s1 - s0) * row_len * 2,
+            k1bits: 8,
+            rx: Rx::Add { out: base + (r0 * row_len * 4) as u64, local: base + (r0 * row_len * 4) as u64,
+                          n: (r1 - r0) * row_len, bits: 8 },
+            rows: r1 - r0,
+        }
+    }).collect();
+    run_xchg(k, stream, x, &eps, own.0, hook)
+}
+
 /// TP-SP world-2 ALL-GATHER of `row_bytes`-byte rows at `base`: this rank's own rows go to the peer
 /// (K1m, a plain byte copy) and the peer's own rows land here (copy-K2), bit for bit. Afterwards every
 /// row of [min(own, peer), max(own, peer)) is the owner's bytes on both ranks.
@@ -1177,6 +1202,53 @@ pub fn reduce_scatter_rows_w4(k: &Kernels, stream: &CudaStream, x: &Pipe, io: Io
     exec_sp4(k, stream, x, &prog, hook)
 }
 
+/// World-4 REDUCE-SCATTER with BF16 wire on BOTH A and B phases (2 B/elem wire, FP32 in-place buffer, 2x fewer bytes & epochs!).
+#[allow(clippy::too_many_arguments)]
+pub fn reduce_scatter_rows_bf16_w4(k: &Kernels, stream: &CudaStream, x: &Pipe, base: u64, row_len: usize, blocks: &Blocks4,
+                                   rank: usize, hook: Option<SpHook<'_>>) -> Result<()> {
+    anyhow::ensure!(x.rounds == 2, "TP-4S bf16 reduce-scatter: world 4 only (rounds {})", x.rounds);
+    anyhow::ensure!(rank < 4 && row_len % 8 == 0 && blocks.iter().all(|b| b.1 > b.0));
+    let payload = EPOCH_FLOATS * 4;
+    let rpe = payload / (row_len * 2).max(1);
+    anyhow::ensure!(rpe >= 1, "TP-4S bf16 reduce-scatter: row_len {row_len} exceeds ring slot");
+    let e = pieces_count(blocks, rpe);
+    let pcs: Vec<Vec<(usize, usize)>> = blocks.iter().map(|&(a, b)| row_pieces(a, b, e)).collect();
+    let (h, h2) = (rank >> 1, (rank ^ 2) >> 1);
+    let (mut a, mut b) = (Vec::with_capacity(2 * e), Vec::with_capacity(e));
+    for p in 0..e {
+        for pos in 0..2 {
+            let ((s0, s1), (r0, r1)) = (pcs[2 * h2 + pos][p], pcs[2 * h + pos][p]);
+            anyhow::ensure!(s1 > s0 && r1 > r0, "TP-4S bf16 RS: empty A piece {p}.{pos}");
+            a.push(PEp { x: XEp {
+                src: base + (s0 * row_len * 4) as u64,
+                bytes: (s1 - s0) * row_len * 2,
+                k1bits: 8,
+                rx: Rx::Add { out: base + (r0 * row_len * 4) as u64, local: base + (r0 * row_len * 4) as u64,
+                              n: (r1 - r0) * row_len, bits: 8 },
+                rows: 0,
+            }, deps: vec![] });
+        }
+    }
+    for p in 0..e {
+        let ((s0, s1), (r0, r1)) = (pcs[rank ^ 1][p], pcs[rank][p]);
+        anyhow::ensure!(s1 > s0 && r1 > r0, "TP-4S bf16 RS: empty B piece {p}");
+        b.push(PEp { x: XEp {
+            src: base + (s0 * row_len * 4) as u64,
+            bytes: (s1 - s0) * row_len * 2,
+            k1bits: 8,
+            rx: Rx::Add { out: base + (r0 * row_len * 4) as u64, local: base + (r0 * row_len * 4) as u64,
+                          n: (r1 - r0) * row_len, bits: 8 },
+            rows: r1 - r0,
+        }, deps: vec![2 * p, 2 * p + 1] });
+    }
+    let bub = *x.bubble.device_ptr() as u64;
+    let mut prog = build_sp4_program(&a, &b, x.rails.len(), x.lookahead, bub, hook.as_ref().map(|h| h.min_rows), payload)?;
+    for st in prog.iter_mut() {
+        if let Step::Hook { r0, r1, .. } = st { *r0 += blocks[rank].0; *r1 += blocks[rank].0; }
+    }
+    exec_sp4(k, stream, x, &prog, hook)
+}
+
 /// TP-4S world-4 ALL-GATHER of `row_bytes`-byte rows at `base` (every rank's own quarter goes to the other three,
 /// bit for bit).
 pub fn all_gather_rows_w4(k: &Kernels, stream: &CudaStream, x: &Pipe, base: u64, row_bytes: usize, blocks: &Blocks4,
@@ -1492,6 +1564,72 @@ pub fn reduce_scatter_rows_w8(k: &Kernels, stream: &CudaStream, x: &Pipe, io: Io
     let bub = *x.bubble.device_ptr() as u64;
     let prog = sp8_rs_program(&io, row_len, blocks, rank, x.rails.len(), x.lookahead, bub,
                               hook.as_ref().map(|h| h.min_rows), EPOCH_FLOATS * 4)?;
+    exec_sp4(k, stream, x, &prog, hook)
+}
+
+/// World-8 REDUCE-SCATTER with BF16 wire on ALL 3 phases (A/B/C: 2 B/elem wire, FP32 in-place buffer, 2x fewer bytes & epochs!).
+#[allow(clippy::too_many_arguments)]
+pub fn reduce_scatter_rows_bf16_w8(k: &Kernels, stream: &CudaStream, x: &Pipe, base: u64, row_len: usize, blocks: &Blocks8,
+                                   rank: usize, hook: Option<SpHook<'_>>) -> Result<()> {
+    anyhow::ensure!(x.rounds == 3, "TP-8S bf16 reduce-scatter: world 8 only (rounds {})", x.rounds);
+    anyhow::ensure!(rank < 8 && row_len % 8 == 0 && blocks.iter().all(|b| b.1 > b.0));
+    let payload = EPOCH_FLOATS * 4;
+    let rpe = payload / (row_len * 2).max(1);
+    anyhow::ensure!(rpe >= 1, "TP-8S bf16 reduce-scatter: row_len {row_len} exceeds ring slot");
+    let e = pieces_count(blocks, rpe);
+    let pcs: Vec<Vec<(usize, usize)>> = blocks.iter().map(|&(a, b)| row_pieces(a, b, e)).collect();
+    let (mut a, mut b, mut c) = (Vec::with_capacity(4 * e), Vec::with_capacity(2 * e), Vec::with_capacity(e));
+    for p in 0..e {
+        for kk in 0..4 {
+            let dst_blk = ((kk & 2) << 1) | (rank & 2) | (kk & 1);
+            let src_blk = dst_blk ^ 2;
+            let ((s0, s1), (r0, r1)) = (pcs[src_blk][p], pcs[dst_blk][p]);
+            anyhow::ensure!(s1 > s0 && r1 > r0, "TP-8S bf16 RS: empty A piece {p}.{kk}");
+            a.push(PEp8 { x: XEp {
+                src: base + (s0 * row_len * 4) as u64,
+                bytes: (s1 - s0) * row_len * 2,
+                k1bits: 8,
+                rx: Rx::Add { out: base + (r0 * row_len * 4) as u64, local: base + (r0 * row_len * 4) as u64,
+                              n: (r1 - r0) * row_len, bits: 8 },
+                rows: 0,
+            }, deps_a: vec![], deps_b: vec![] });
+        }
+    }
+    for p in 0..e {
+        for kk in 0..2 {
+            let dst_blk = (rank & 6) | kk;
+            let src_blk = dst_blk ^ 4;
+            let ((s0, s1), (r0, r1)) = (pcs[src_blk][p], pcs[dst_blk][p]);
+            anyhow::ensure!(s1 > s0 && r1 > r0, "TP-8S bf16 RS: empty B piece {p}.{kk}");
+            let ka_dst = ((dst_blk & 4) >> 1) | (dst_blk & 1);
+            let ka_src = ((src_blk & 4) >> 1) | (src_blk & 1);
+            b.push(PEp8 { x: XEp {
+                src: base + (s0 * row_len * 4) as u64,
+                bytes: (s1 - s0) * row_len * 2,
+                k1bits: 8,
+                rx: Rx::Add { out: base + (r0 * row_len * 4) as u64, local: base + (r0 * row_len * 4) as u64,
+                              n: (r1 - r0) * row_len, bits: 8 },
+                rows: 0,
+            }, deps_a: vec![4 * p + ka_dst, 4 * p + ka_src], deps_b: vec![] });
+        }
+    }
+    for p in 0..e {
+        let ((s0, s1), (r0, r1)) = (pcs[rank ^ 1][p], pcs[rank][p]);
+        anyhow::ensure!(s1 > s0 && r1 > r0, "TP-8S bf16 RS: empty C piece {p}");
+        c.push(PEp8 { x: XEp {
+            src: base + (s0 * row_len * 4) as u64,
+            bytes: (s1 - s0) * row_len * 2,
+            k1bits: 8,
+            rx: Rx::Add { out: base + (r0 * row_len * 4) as u64, local: base + (r0 * row_len * 4) as u64,
+                          n: (r1 - r0) * row_len, bits: 8 },
+            rows: r1 - r0,
+        }, deps_a: vec![], deps_b: vec![2 * p, 2 * p + 1] });
+    }
+    let bub = *x.bubble.device_ptr() as u64;
+    let mut prog = build_sp8_program(&a, &b, &c, x.rails.len(), x.lookahead, bub, hook.as_ref().map(|h| h.min_rows), payload)?;
+    for st in prog.iter_mut() {
+        if let Step::Hook { r0, r1, .. } = st { *r0 += blocks[rank].0; *r1 += blocks[rank].0; }
+    }
     exec_sp4(k, stream, x, &prog, hook)
 }
 

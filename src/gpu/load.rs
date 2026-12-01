@@ -889,8 +889,12 @@ impl GpuModel {
                         // (attn_shard_factor_for(cfg, world, true)); a full-width expectation fired
                         // on the CORRECT rank-0 slice (6656x2560 at world=2) and killed the first
                         // TP=2 bring-up. world==1 / no shard-at-load keeps the full-width check.
-                        let attn_shard_a = if sal.is_some() { attn_shard_factor_for(&cfg, world as usize, true) } else { 1 };
-                        let (nh_a, nkv_a, hd_a) = (cfg.num_heads / attn_shard_a, cfg.num_kv_heads / attn_shard_a, cfg.head_dim);
+                        let ((_, nh_a), (_, nkv_a)) = if let Some(rank_a) = sal {
+                            attn_span_for(&cfg, rank_a, world as usize, true)
+                        } else {
+                            ((0, cfg.num_heads), (0, cfg.num_kv_heads))
+                        };
+                        let hd_a = cfg.head_dim;
                         let qmul_a = if cfg.attn_out_gate() { 2 } else { 1 };
                         if !record_pass.get() {
                         match &fa.qkv {
@@ -1094,13 +1098,13 @@ impl GpuModel {
                 let in_q4 = g4.contains_key(&names[0]);
                 let in_q8 = g8.contains_key(&names[0]);
                 if (in_q4 || in_q8) && names.iter().all(|n| g4.contains_key(n) || g8.contains_key(n)) {
-                    let shard_op = if sal.is_some() {
+                    let shard_op = if let Some(rank_s) = sal {
                         Some(if presliced.contains(&names[0]) && names.iter().all(|n| presliced.contains(n)) {
                             LoadShardOp::None // B32: shipped already sliced to this rank's band
                         } else if cfg.family == crate::qwen::Family::HyV3 {
                             hy3_load_shard_op(names, cfg, true, world)
                         } else {
-                            qwen_load_shard_op(names, cfg, true, world)
+                            qwen_load_shard_op_rank(names, cfg, true, rank_s, world)
                         })
                     } else { None };
                     let job = if in_q4 {
@@ -1775,30 +1779,25 @@ impl GpuModel {
                     // indexing reads the wrong rows (the local index into the full weight = the
                     // global channel's row). Norms and expert_bias stay replicated.
                     if let Some(rank) = sal {
-                        let gdn_factor = gdn_shard_factor_for(&cfg, world.max(1) as usize, true);
-                        let (kdim, vdim, lin_nv) = (cfg.key_dim(), cfg.value_dim(), cfg.lin_num_v_heads);
-                        let (segs, stride): (&[(usize, usize)], usize) = if name.starts_with("mtp.") || gdn_factor <= 1 {
-                            (&[], 0)   // the MTP head (and non-divisible GDN) is REPLICATED under TP
+                        let w_u = world.max(1) as usize;
+                        let gdn_factor = gdn_shard_factor_for(&cfg, w_u, true);
+                        let (kdim, kd, vd) = (cfg.key_dim(), cfg.lin_k_dim, cfg.lin_v_dim);
+                        let (k0, kcnt) = gdn_k_span_for(&cfg, rank, w_u, true);
+                        let (v0, vcnt) = gdn_v_span_for(&cfg, rank, w_u, true);
+                        let (slices, stride): (Vec<(usize, usize)>, usize) = if name.starts_with("mtp.") || gdn_factor <= 1 {
+                            (Vec::new(), 0)
                         } else if name.ends_with("conv1d.weight") && !name.contains(".ple.") {
-                            // B15 FIX: the PLE layer's `ple.conv1d.weight` is [rw, ple_conv_kernel]
-                            // and is consumed FULL-width by ple_dconv_prefill_b (the residual is
-                            // full rw under TP). Its row count coincides with the GDN qkv row
-                            // count (kdim*2+vdim == 4*h for qwen4_exp), so the old ends_with rule
-                            // silently col-sharded it to [rw/2, ck] and the kernel read past the
-                            // buffer — rank-asymmetric, run-nondeterministic garbage from the PLE
-                            // layer on (S-B15 root cause). PLE f32 helpers stay REPLICATED.
-                            (&[(0, kdim), (kdim, kdim), (2 * kdim, vdim)], cfg.conv_kernel)
+                            (vec![(k0 * kd, kcnt * kd), (kdim + k0 * kd, kcnt * kd), (2 * kdim + v0 * vd, vcnt * vd)], cfg.conv_kernel)
                         } else if name.ends_with("A_log") || name.ends_with("dt_bias") {
-                            (&[(0, lin_nv)], 1)
+                            (vec![(v0, vcnt)], 1)
                         } else {
-                            (&[], 0)
+                            (Vec::new(), 0)
                         };
-                        if !segs.is_empty() {
-                            let mut sliced: Vec<f32> = Vec::with_capacity(fv.len() / gdn_factor);
-                            for &(off, rows) in segs {
-                                assert!(rows % gdn_factor == 0, "gdn f32 shard: segment of {rows} rows won't split across factor {gdn_factor}");
-                                let take = rows / gdn_factor;
-                                let base = (off + rank * take) * stride;
+                        if !slices.is_empty() {
+                            let tot_rows: usize = slices.iter().map(|&(_, take)| take).sum();
+                            let mut sliced: Vec<f32> = Vec::with_capacity(tot_rows * stride);
+                            for (off, take) in slices {
+                                let base = off * stride;
                                 sliced.extend_from_slice(&fv[base..base + take * stride]);
                             }
                             fv = sliced;
@@ -1991,11 +1990,11 @@ impl GpuModel {
                 t_gwn += t_g.elapsed();
                 return w;
             }
-            let shard_op = if sal.is_some() {
+            let shard_op = if let Some(rank_s) = sal {
                 Some(if cfg.family == crate::qwen::Family::HyV3 {
                     hy3_load_shard_op(names, &cfg, false, world.max(1) as usize)
                 } else {
-                    qwen_load_shard_op(names, &cfg, false, world.max(1) as usize)
+                    qwen_load_shard_op_rank(names, &cfg, false, rank_s, world.max(1) as usize)
                 })
             } else { None };
             assert!(matches!(shard_op, None | Some(LoadShardOp::None)),
@@ -2063,8 +2062,9 @@ impl GpuModel {
             }
         }
 
-        // Mirror of attach_tp's rule: a QUANTIZED untied head was vocab-sharded at load.
+        // Mirror of attach_tp's rule: a QUANTIZED untied head was vocab-sharded at load only when vocab divides 16*world.
         let mut lm_head_sharded_lc = sal.is_some()
+            && vocab_shard_factor_for(&cfg, world.max(1) as usize, true) > 1
             && matches!(lm_head, Some(W::Nvfp4 { .. }) | Some(W::Fp8 { .. }));
         // E7: vocab-parallel the BF16 head too — hy3's head is bf16 BY RECIPE (0.99 GB/rank/token
         // replicated ≈ 4.2 ms, the largest replicated read left). Rank r keeps vocab rows
@@ -2075,7 +2075,7 @@ impl GpuModel {
             if !lm_head_sharded_lc && vocab_shard_factor_for(&cfg, world.max(1) as usize, true) > 1 {
                 let (v, h) = (cfg.vocab_size, cfg.hidden_size);
                 let world = world.max(1) as usize;
-                let hv = v / world;
+                let (v_off, hv) = vocab_span_for(&cfg, rank, world, true);
                 // E29-B3: capture the FULL bf16 head for the DFlash draft path BEFORE the
                 // vocab-parallel shard slices it (rank 0 only, --tp-dflash=1). The drafter's
                 // logits need all v rows; the rank-local shard keeps only [rank*v/2, +v/2).
@@ -2110,7 +2110,7 @@ impl GpuModel {
                 unsafe {
                     let r = cudarc::driver::sys::cuMemcpyDtoDAsync_v2(
                         *shard.device_ptr() as u64,
-                        *wb.device_ptr() as u64 + (rank * hv * h * 2) as u64,
+                        *wb.device_ptr() as u64 + (v_off * h * 2) as u64,
                         hv * h * 2, stream.stream);
                     assert!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS,
                             "lm_head bf16 shard D2D failed: {r:?}");
@@ -2141,6 +2141,7 @@ impl GpuModel {
         let verify_params = dev.alloc_zeros::<i32>(4).unwrap();
         let verify_resid = dev.alloc_zeros::<half::bf16>(cfg.resid_width() * MAX_VERIFY).unwrap();
         let verify_graphs = std::sync::Mutex::new(std::collections::HashMap::new());
+        let verify_sample_graphs = std::sync::Mutex::new(std::collections::HashMap::new());
         let gdn_slot_tables = std::sync::Mutex::new(std::collections::HashMap::new());
 
         // [load] summary — every phase accounted (Phase-0 instrumentation of the load-speed
@@ -2181,6 +2182,6 @@ impl GpuModel {
         // tq_tables..Ok region; restored verbatim from dev's load_from_dir_impl.)
         let vmask_words = dev.htod_sync_copy(&vec![0u32; mask_words_for(cfg.vocab_size) * MAX_VERIFY]).unwrap();
         let vmask_flags = dev.htod_sync_copy(&vec![0i32; MAX_VERIFY]).unwrap();
-        Ok((Self { dev, blas, stream, cfg: cfg.clone(), embed, lm_head, final_norm, layers, mtp, k, bk, cos_table, sin_table, sc_pos, sc_rope, sc_slot, sc_winsrc, sc_parent, sc_path, sc_tok, sc_pstart, moe_ids, moe_wts, moe_g, moe_g_pf, sc_i1a, sc_i1b, sv_pf, sv_ki, sv_sd, sv_cand, sv_p, sv_r, mr_tok, mr_pos, verify_params, verify_resid, verify_graphs, gdn_slot_tables, sv_t20: std::sync::OnceLock::new(), sv_t20_scratch: std::sync::OnceLock::new(), vmask_words, vmask_flags, vmask_words_ptr: std::sync::atomic::AtomicU64::new(0), vmask_flags_ptr: std::sync::atomic::AtomicU64::new(0), deq_scratch, fp8e_map, fp8e_scratch, splitk_partials, tp_f32_scratch, mtp_sids, draft_head, draft_ids, lm_head_sharded: lm_head_sharded_lc, gdn_chunk_raw_fn: gdn_chunk_load_raw_fn(), gdn_chunk_tc_raw_fn: gdn_chunk_tc_load_raw_fn(), tp_sharded_at_load: sal.is_some(), kv_quant, kv_tq, kv_tq_b3, kv_k8v4, kv_k8v8, tq_tables, mxfp4, hc_mixer, tp_rank: 0, tp_world: world, tp_ctx_dptr: 0, head_visits: None, dflash_tap: dflash_tap_out, df2_capture: df2_capture_out, df2_capture_tree: None, df2_prime: None, dspark_capture: None, dspark_capture_tree: None, dspark_prime: None, dflash_lm_head: dflash_full_lm_head, df2_full_head: df2_full_head_lc, df2_q_head: std::sync::OnceLock::new(), gptq_tap: std::sync::Mutex::new(None), rotated: Default::default(), rot_small: parking_lot::Mutex::new(None), w4a4: None, igs_by_name, igs_tap: std::sync::Mutex::new(None) }, cfg))
+        Ok((Self { dev, blas, stream, cfg: cfg.clone(), embed, lm_head, final_norm, layers, mtp, k, bk, cos_table, sin_table, sc_pos, sc_rope, sc_slot, sc_winsrc, sc_parent, sc_path, sc_tok, sc_pstart, moe_ids, moe_wts, moe_g, moe_g_pf, sc_i1a, sc_i1b, sv_pf, sv_ki, sv_sd, sv_cand, sv_p, sv_r, mr_tok, mr_pos, verify_params, verify_resid, verify_graphs, verify_sample_graphs, gdn_slot_tables, sv_t20: std::sync::OnceLock::new(), sv_t20_scratch: std::sync::OnceLock::new(), vmask_words, vmask_flags, vmask_words_ptr: std::sync::atomic::AtomicU64::new(0), vmask_flags_ptr: std::sync::atomic::AtomicU64::new(0), deq_scratch, fp8e_map, fp8e_scratch, splitk_partials, tp_f32_scratch, mtp_sids, draft_head, draft_ids, lm_head_sharded: lm_head_sharded_lc, gdn_chunk_raw_fn: gdn_chunk_load_raw_fn(), gdn_chunk_tc_raw_fn: gdn_chunk_tc_load_raw_fn(), tp_sharded_at_load: sal.is_some(), kv_quant, kv_tq, kv_tq_b3, kv_k8v4, kv_k8v8, tq_tables, mxfp4, hc_mixer, tp_rank: 0, tp_world: world, tp_ctx_dptr: 0, tp_fabric: None, head_visits: None, dflash_tap: dflash_tap_out, df2_capture: df2_capture_out, df2_capture_tree: None, df2_prime: None, dspark_capture: None, dspark_capture_tree: None, dspark_prime: None, dflash_lm_head: dflash_full_lm_head, df2_full_head: df2_full_head_lc, df2_q_head: std::sync::OnceLock::new(), gptq_tap: std::sync::Mutex::new(None), rotated: Default::default(), rot_small: parking_lot::Mutex::new(None), w4a4: None, igs_by_name, igs_tap: std::sync::Mutex::new(None) }, cfg))
     }
 }

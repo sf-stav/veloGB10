@@ -8,8 +8,12 @@
 //!   * [`serve`]  the serve worker with speculative rounds over the lanes (`--mtp auto|on`).
 
 pub mod cpu;
+pub mod dflash2;
+pub mod dwarp;
+pub mod dwarp_cpu;
 pub mod gpu;
 pub mod policy;
 pub mod probe;
+pub mod probe_dwarp;
 pub mod serve;
 pub mod spec;

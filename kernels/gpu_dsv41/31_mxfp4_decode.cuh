@@ -66,12 +66,14 @@ struct D41MxQuad {
     uint32_t b[NT][4][2];
     uint32_t sfa;
     uint32_t sfb[NT];
+    int live_nt;
 };
 
 template <int NT>
 __device__ __forceinline__ void d41_mx_load_quad(D41MxQuad<NT>& Q, const uint8_t* A, const uint8_t* As, int kq, int nkb,
                                                  int lane, int g, int t, const uint8_t* (&brow_q)[NT],
-                                                 const uint8_t* (&brow_s)[NT]) {
+                                                 const uint8_t* (&brow_s)[NT], int live_nt) {
+    Q.live_nt = live_nt;
     Q.sfa = d41_mx_ldw32(As + kq * D41_MX_SCALES_UNIT + (2 * g + (t & 1)) * 4);
 #pragma unroll
     for (int v = 0; v < 4; v++) {
@@ -80,6 +82,7 @@ __device__ __forceinline__ void d41_mx_load_quad(D41MxQuad<NT>& Q, const uint8_t
     }
 #pragma unroll
     for (int nt = 0; nt < NT; nt++) {
+        if constexpr (NT > 1) { if (nt >= live_nt) break; }
         const uint8_t* bq = brow_q[nt];
         Q.sfb[nt] = bq ? d41_mx_lda(brow_s[nt] + 4 * kq) : 0u;
 #pragma unroll
@@ -101,6 +104,7 @@ __device__ __forceinline__ void d41_mx_compute_quad(const D41MxQuad<NT>& Q, int 
             const uint32_t a2 = d41_mx_lo4(Q.a[v].y), a3 = d41_mx_hi4(Q.a[v].y);
 #pragma unroll
             for (int nt = 0; nt < NT; nt++) {
+                if constexpr (NT > 1) { if (nt >= Q.live_nt) break; }
                 float d[4];
                 d41_mx_mma_v(v, d, a0, a1, a2, a3, Q.b[nt][v][0], Q.b[nt][v][1], Q.sfa, Q.sfb[nt]);
 #pragma unroll
@@ -134,6 +138,7 @@ __device__ __forceinline__ void d41_mx_fc1_g_body(const D41MxFc1Args& p) {
             bq[nt] = row >= 0 ? p.xq + (size_t)row * p.ldx : nullptr;
             bs[nt] = row >= 0 ? p.xs + (size_t)row * p.ldxs : nullptr;
         }
+        const int live_nt = (c + 7) >> 3;
         float acc[NT][4];
 #pragma unroll
         for (int nt = 0; nt < NT; nt++)
@@ -143,13 +148,13 @@ __device__ __forceinline__ void d41_mx_fc1_g_body(const D41MxFc1Args& p) {
         D41MxQuad<NT> Q[D];
 #pragma unroll
         for (int i = 0; i < D - 1; i++)
-            if (i < nkq) d41_mx_load_quad<NT>(Q[i], A, As, i, p.nkb, lane, g, t, bq, bs);
+            if (i < nkq) d41_mx_load_quad<NT>(Q[i], A, As, i, p.nkb, lane, g, t, bq, bs, live_nt);
         for (int kq0 = 0; kq0 < nkq; kq0 += D) {
 #pragma unroll
             for (int i = 0; i < D; i++) {
                 const int kq = kq0 + i;
                 if (kq < nkq) {
-                    if (kq + D - 1 < nkq) d41_mx_load_quad<NT>(Q[(i + D - 1) % D], A, As, kq + D - 1, p.nkb, lane, g, t, bq, bs);
+                    if (kq + D - 1 < nkq) d41_mx_load_quad<NT>(Q[(i + D - 1) % D], A, As, kq + D - 1, p.nkb, lane, g, t, bq, bs, live_nt);
                     d41_mx_compute_quad<NT>(Q[i], kq, p.nkb, acc);
                 }
             }
@@ -213,10 +218,11 @@ __device__ __forceinline__ void d41_mx_fc2_g_body(const D41MxFc2Args& p) {
     const int total = nd * nkq;
     const bool live = j * 16 < p.dim;
     // the flat (expert, quad) walk with one quad of prefetch
-    auto setup = [&](int it, const uint8_t*& A, const uint8_t*& As, const uint8_t* (&bq)[NT], const uint8_t* (&bs)[NT], int& kq) {
+    auto setup = [&](int it, const uint8_t*& A, const uint8_t*& As, const uint8_t* (&bq)[NT], const uint8_t* (&bs)[NT], int& kq, int& live_nt) {
         const int d = it / nkq;
         kq = it - d * nkq;
         const int e = P.dist_e[d], c = P.cnt[d], st = P.start[d];
+        live_nt = (c + 7) >> 3;
         A = p.w + (size_t)e * p.e_stride + (size_t)j * p.mt_stride;
         As = A + (size_t)p.nkb * D41_MX_CODES_UNIT;
 #pragma unroll
@@ -239,9 +245,9 @@ __device__ __forceinline__ void d41_mx_fc2_g_body(const D41MxFc2Args& p) {
             const uint8_t *A, *As;
             const uint8_t* bq[NT];
             const uint8_t* bs[NT];
-            int kq;
-            setup(it, A, As, bq, bs, kq);
-            d41_mx_load_quad<NT>(q, A, As, kq, p.nkb, lane, g, t, bq, bs);
+            int kq, live_nt;
+            setup(it, A, As, bq, bs, kq, live_nt);
+            d41_mx_load_quad<NT>(q, A, As, kq, p.nkb, lane, g, t, bq, bs, live_nt);
         };
         auto finish = [&](int it) {   // after the last quad of an expert: round, add into the token sums
             const int d = it / nkq;

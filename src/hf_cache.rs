@@ -91,7 +91,7 @@ mod tests {
     fn repo_id_shapes() {
         assert!(looks_like_repo_id("doth4580/Qwen3.8-Flash-Next-EXL3-3.05bpw"));
         assert!(looks_like_repo_id("gpt2"));
-        assert!(!looks_like_repo_id("/mnt/models/pack"));
+        assert!(!looks_like_repo_id("/path/to/models/pack"));
         assert!(!looks_like_repo_id("./local/pack"));
         assert!(!looks_like_repo_id("~/models/pack"));
         assert!(!looks_like_repo_id("a/b/c"));

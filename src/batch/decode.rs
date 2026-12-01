@@ -388,14 +388,18 @@ impl BatchScheduler {
                 let phys = lane.phys;
                 lane.last_tok = t;
                 lane.pos += 1;
+                let new_pos = lane.pos;
                 lane.generated += 1;
                 lane.hist_push(t);
                 self.slot_cache[phys].push(fed);
-                debug_assert_eq!(self.slot_cache[phys].len(), lane.pos);
+                debug_assert_eq!(self.slot_cache[phys].len(), new_pos);
                 lane.hist_trim();
                 let eos_hit = self.eos.contains(&t) && !lane.ignore_eos && lane.generated >= lane.min_new;
                 if eos_hit || lane.generated >= lane.max_new {
                     finished[i] = true;
+                }
+                if self.prefix_cache && new_pos % RING_CKPT_STRIDE == 0 {
+                    self.record_ring_ckpt(phys, phys, new_pos);
                 }
                 // W2: advance the schema FSM over the token this step actually emitted, and end the
                 // turn when the document is complete (a schema turn stops at the closing brace, it

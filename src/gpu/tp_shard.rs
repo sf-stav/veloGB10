@@ -53,23 +53,8 @@ impl GpuModel {
                     crate::tp::TP_SLOT_BYTES,
                     if fp32 { " or disable FP32 partials" } else { "" },
                     self.cfg.hidden_size, self.tp_probe_batch());
-            link.set_payload(nbytes, fp32).expect("net_set_payload");
-            if fp32 { eprintln!("[tp] FP32-PRESERVING partials ({nbytes} B/reduction, one bf16 round in K2)"); }
-            // v2 receive mode (EXPERT_GPU_ALLREDUCE §8): GPU-direct tail validation instead of the
-            // CPU bounce. Resolved once per process (env-first, then the shipped config, default OFF
-            // until the §12 battery passes); both ranks resolve identically (SPMD). Set before the
-            // proxy starts (I8).
-            if self.tp_gpu_recv_on() {
-                link.set_recv_mode(true).expect("net_set_recv_mode");
-                eprintln!("[tp] v2 GPU-direct receive ON (K2' tail gate; --tp-gpu-recv)");
-            }
-            self.tp_ctx_dptr = link.ctx_device_ptr();
-            // Hand the RDMA ctx to the persistent proxy thread. The proxy OWNS the transport from here,
-            // so we `mem::forget` the TpLink (its Drop would net_shutdown the ctx out from under the
-            // proxy); the OS reclaims at exit. Core 19 is a big X925 and pairs with the launch thread on
-            // core 9 — pinning was worth 9.0→15.1 tok/s on 27B, so a failure to pin is loud.
-            // --tp-trace=1 turns on the same per-barrier timestamping the microbench uses, so a slow
-            // model run can be decomposed against the bench's floor instead of guessed at.
+            // Attach unified Velo-Fabric RDMA transport (TP2/3/4/6/8: dual-rail, GPU-validated PDL,
+            // 2-rail Pipe on pow2 worlds, 1-RTT/2-RTT direct collectives on TP3/TP6 — serves NVFP4/Dense Qwen + HY3).
             if crate::opts::var(crate::opt!("tp-trace")).is_ok()
                 || crate::tp::tp_config().map(|c| c.trace).unwrap_or(false) {
                 crate::net::trace_enable(&mut link);
@@ -78,11 +63,12 @@ impl GpuModel {
             if self.tp_head_proof() {
                 self.head_visits = Some(self.dev.alloc_zeros::<u64>(self.cfg.lin_num_v_heads).unwrap());
             }
-            let ctx_addr = link.ctx_addr();
-            std::mem::forget(link);
-            crate::net::spawn_proxy(ctx_addr, 19);
-            crate::deprintln!("[tp] rank {rank}/{world} — RDMA proxy thread up (doorbell ring R={}, {nbytes} B/reduction)", 8);
-            self.tp_align_rounds();
+            let fabric = crate::dsv41::tp::rdma::RdmaXport::attach_checked(
+                &self.dev, rank, world, link, nbytes.max(self.cfg.hidden_size * 4), "gpu-velo-fabric", true,
+            ).unwrap_or_else(|e| panic!("FATAL: Velo-Fabric attach failed (rank {rank}/{world}): {e:#}"));
+            self.tp_ctx_dptr = fabric.primary_ctx();
+            eprintln!("[tp] rank {rank}/{world} attached on Velo-Fabric: {}", fabric.describe);
+            self.tp_fabric = Some(Arc::new(fabric));
         }
     }
 
@@ -95,6 +81,7 @@ impl GpuModel {
     /// need ONE fixed order. One pad at attach makes every process start at parity 0; the multiple-
     /// of-rounds invariant then holds for the process life (graph captures advance nothing, replays
     /// advance by the captured count). The pad is a tiny zero-effect exchange on the f32 scratch.
+    #[allow(dead_code)]
     fn tp_align_rounds(&self) {
         if self.tp_world <= 2 { return; }
         self.sync_stream();
@@ -129,51 +116,53 @@ impl GpuModel {
         let expert_factor = self.experts_shard_factor();
         let vocab_factor = self.vocab_shard_factor();
         let (nh, nkv, hd) = (self.cfg.num_heads, self.cfg.num_kv_heads, self.cfg.head_dim);
-        // Fused attention qkv output segments (per split_qkv_b): [qg | k | v]. Each is head-split.
-        // qg is nh*hd*2 for qwen3_5 (q|gate) and nh*hd for hy_v3 (no output gate).
         let qmul = if self.cfg.attn_out_gate() { 2 } else { 1 };
-        let qkv_segs = [(0, nh * hd * qmul, true), (nh * hd * qmul, nkv * hd, true), (nh * hd * qmul + nkv * hd, nkv * hd, true)];
-        // Fused GDN in_proj output segments (per split_gdn_b / GdnIn::fused_m):
-        //   [ qkv (= q key_dim | k key_dim | v value_dim) | z value_dim | b n_v | a n_v ]
-        // Six independently head-split segments. q/k split on KEY heads, v/z/b/a on VALUE heads — the
-        // 48/16 = 3 value-heads-per-key-head grouping survives because both splits are contiguous.
-        let (lin_nk, lin_nv) = (self.cfg.lin_num_k_heads, self.cfg.lin_num_v_heads);
+        let ((q0, qcnt), (kv0, kvcnt)) = attn_span_for(&self.cfg, rank, world, self.tp_shard_mixers());
+        let q_full = nh * hd * qmul;
+        let kv_full = nkv * hd;
+        let qkv_slices = [
+            (q0 * hd * qmul, qcnt * hd * qmul),
+            (q_full + kv0 * hd, kvcnt * hd),
+            (q_full + kv_full + kv0 * hd, kvcnt * hd),
+        ];
+        let (ffn_off, ffn_cnt) = ffn_span_for(&self.cfg, rank, world);
+        let (lin_nv, kd, vd) = (self.cfg.lin_num_v_heads, self.cfg.lin_k_dim, self.cfg.lin_v_dim);
         let (kdim, vdim) = (self.cfg.key_dim(), self.cfg.value_dim());
         let (cdim, ck) = (kdim * 2 + vdim, self.cfg.conv_kernel);
-        // b/a (one row per value head) are carried WHOLE (split=false): 48 rows will not split at
-        // NVFP4's 16-row tile granularity, so every rank keeps all of them and split_gdn_b slices them
-        // to the local head range. They must still be PRESENT in the weight or the fused GEMM's M and
-        // the tensor disagree — which is exactly the bug this flag was added to fix.
-        let gdn_segs = [(0, kdim, true), (kdim, kdim, true), (2 * kdim, vdim, true), (cdim, vdim, true),
-                        (cdim + vdim, lin_nv, false), (cdim + vdim + lin_nv, lin_nv, false)];
-        // conv1d is [conv_dim][conv_kernel] — slice the same q/k/v channel segments.
-        let conv_segs = [(0, kdim), (kdim, kdim), (2 * kdim, vdim)];
-        let _ = lin_nk;
+        let (gk0, gkcnt) = gdn_k_span_for(&self.cfg, rank, world, self.tp_shard_mixers());
+        let (gv0, gvcnt) = gdn_v_span_for(&self.cfg, rank, world, self.tp_shard_mixers());
+        let gdn_slices = [
+            (gk0 * kd, gkcnt * kd),
+            (kdim + gk0 * kd, gkcnt * kd),
+            (2 * kdim + gv0 * vd, gvcnt * vd),
+            (cdim + gv0 * vd, gvcnt * vd),
+            (cdim + vdim, lin_nv),
+            (cdim + vdim + lin_nv, lin_nv),
+        ];
+        let conv_slices = [
+            (gk0 * kd, gkcnt * kd),
+            (kdim + gk0 * kd, gkcnt * kd),
+            (2 * kdim + gv0 * vd, gvcnt * vd),
+        ];
         let mut layers = std::mem::take(&mut self.layers);
         for layer in &mut layers {
-            // FFN: gate/up column-parallel, down row-parallel (dense only; NOT gated on mixers).
+            // FFN: gate/up column-parallel, down row-parallel (dense only; supports uneven 128-aligned TP=3/TP=6).
             if ffn_factor > 1 {
                 if let Ffn::Dense(mlp) = &mut layer.mlp {
                     let rg = self.take_rotation_marker(&mlp.gate);
-                    let gate = self.shard_mxfp4_col(&mlp.gate, rank, world);
+                    let gate = self.shard_mxfp4_col_slices(&mlp.gate, &[(ffn_off, ffn_cnt)]);
                     self.restore_rotation_marker(rg, &gate);
                     mlp.gate = gate;
                     let ru = self.take_rotation_marker(&mlp.up);
-                    let up = self.shard_mxfp4_col(&mlp.up, rank, world);
+                    let up = self.shard_mxfp4_col_slices(&mlp.up, &[(ffn_off, ffn_cnt)]);
                     self.restore_rotation_marker(ru, &up);
                     mlp.up = up;
                     let rd = self.take_rotation_marker(&mlp.down);
-                    let down = self.shard_mxfp4_row(&mlp.down, rank, world);
+                    let down = self.shard_mxfp4_row_slice(&mlp.down, ffn_off, ffn_cnt);
                     self.restore_rotation_marker(rd, &down);
                     mlp.down = down;
                 }
             }
-            // MoE EXPERT sharding: the stacked experts are expert-major along M — expert e's 16-row
-            // NVFP4 tiles sit at e*(M/16) (gpu_batch.cu gemm_moe_mma_fp4) — and each expert's M
-            // (2·mi gate_up rows, h down rows) is a multiple of 16, so a plain COLUMN-parallel shard
-            // of the flattened [ne·M_e, K] weight IS the contiguous expert band [rank·ne/world, +ne/world).
-            // Router/shared/shared_gate stay replicated. The MTP layer's MoE is deliberately NOT sharded
-            // (tp_shard_weights touches only self.layers): the draft head must stay barrier-free.
             if expert_factor > 1 {
                 if let Ffn::Moe(moe) = &mut layer.mlp {
                     let rg = self.take_rotation_marker(&moe.gate_up);
@@ -185,13 +174,6 @@ impl GpuModel {
                     self.restore_rotation_marker(rd, &down);
                     moe.down = down;
                     moe.experts_sharded = true;
-                    // E8 (revised): shared expert — DOWN row-parallel (each rank computes 1/world of
-                    // the shared output; moe_batch folds the partial into the routed all-reduce).
-                    // The FUSED quantized shared gate+up stays REPLICATED on THIS path (qwen
-                    // attach): a PLAIN col-shard of [2·si, h] would split the gate/up pairing the
-                    // SiLU needs (gate[i]·up[i] must pair full rows). hy_v3's shard-at-load DOES
-                    // split it via a PAIRED ColSegs split — the pairings stay on one rank; the qwen
-                    // attach leaves it replicated because qwen's shared gate/up are separate tensors.
                     if self.shared_expert_shard_factor() > 1
                         && matches!(moe.shared_gate_up, Some(W::Nvfp4 { .. }) | Some(W::Fp8 { .. })) {
                         moe.shared.down = self.shard_mxfp4_row(&moe.shared.down, rank, world);
@@ -199,46 +181,41 @@ impl GpuModel {
                     }
                 }
             }
-            // Attention (mixer-sharding + divisibility): fused qkv column-parallel (per-head, 3 segments),
-            // o_proj row-parallel. q_norm/k_norm are shared [head_dim] (rmsnorm_perhead reads w[tid]) → NOT sharded.
+            // Attention: supports equal head split, KV-head replication (TP=8 on 27B: 3Q/1KV), and uneven KV-groups (TP=3).
             if attn_factor > 1 {
                 if let Some(fa) = &mut layer.fa {
                     if let AttnIn::Fused(w) = &fa.qkv {
                         let rotated = self.take_rotation_marker(w);
-                        let sharded = self.shard_mxfp4_col_segs(w, &qkv_segs, rank, world);
+                        let sharded = self.shard_mxfp4_col_slices(w, &qkv_slices);
                         self.restore_rotation_marker(rotated, &sharded);
                         fa.qkv = AttnIn::Fused(sharded);
                     }
                     let rotated = self.take_rotation_marker(&fa.o_proj);
-                    let sharded = self.shard_mxfp4_row(&fa.o_proj, rank, world);
+                    let sharded = self.shard_mxfp4_row_slice(&fa.o_proj, q0 * hd, qcnt * hd);
                     self.restore_rotation_marker(rotated, &sharded);
                     fa.o_proj = sharded;
                 }
             }
-            // GDN (head-parallel + divisibility): in_proj column-parallel per segment, conv/a_log/
-            // dt_bias sliced to the local heads, out_proj row-parallel → partial → all-reduce.
-            // `norm` is [v_head_dim], shared across heads (rmsnorm_gated_b indexes it by lane) → NOT sharded.
+            // GDN: supports both equal and uneven K-head splits (TP=3 `[6,5,5]`, TP=6 `[3,3,3,3,2,2]`).
             if gdn_factor > 1 {
                 if let Some(la) = &mut layer.la {
                     if let GdnIn::Fused(w) = &la.in_proj {
                         let rotated = self.take_rotation_marker(w);
-                        let sharded = self.shard_mxfp4_col_segs(w, &gdn_segs, rank, world);
+                        let sharded = self.shard_mxfp4_col_slices(w, &gdn_slices);
                         self.restore_rotation_marker(rotated, &sharded);
                         la.in_proj = GdnIn::Fused(sharded);
                     } else {
                         panic!("tp GDN shard: expected a fused (quantized) in_proj; the Split path is unsharded");
                     }
-                    la.conv1d  = self.shard_f32_segs(&la.conv1d, &conv_segs, ck, rank, world);
-                    la.a_log   = self.shard_f32_segs(&la.a_log, &[(0, lin_nv)], 1, rank, world);
-                    la.dt_bias = self.shard_f32_segs(&la.dt_bias, &[(0, lin_nv)], 1, rank, world);
+                    la.conv1d  = self.shard_f32_slices(&la.conv1d, &conv_slices, ck);
+                    la.a_log   = self.shard_f32_slices(&la.a_log, &[(gv0, gvcnt)], 1);
+                    la.dt_bias = self.shard_f32_slices(&la.dt_bias, &[(gv0, gvcnt)], 1);
                     if self.tp_head_proof() {
-                        // Proof A: our convention is slice+local, so a GLOBAL index (head + h0) would
-                        // read past the local range. Pad to full width with NaN so that read is loud.
                         la.a_log   = self.pad_nan_redzone(&la.a_log, lin_nv);
                         la.dt_bias = self.pad_nan_redzone(&la.dt_bias, lin_nv);
                     }
                     let rotated = self.take_rotation_marker(&la.out_proj);
-                    let sharded = self.shard_mxfp4_row(&la.out_proj, rank, world);
+                    let sharded = self.shard_mxfp4_row_slice(&la.out_proj, gv0 * vd, gvcnt * vd);
                     self.restore_rotation_marker(rotated, &sharded);
                     la.out_proj = sharded;
                 }
@@ -246,23 +223,12 @@ impl GpuModel {
         }
         self.layers = layers;
 
-        // LM-head vocab-parallel (quantized heads only): the head is the largest REPLICATED tensor
-        // left on the flagships. Shard it exactly like the FFN gate/up col-shard — rank r keeps vocab
-        // rows [r*v/world, +v/world), a contiguous 16-row tile band, byte-exact — and `logits_batch`
-        // gathers the slices with one all-reduce. Guards: tied embeddings keep lm_head = None, and a
-        // head that is neither NVFP4 nor FP8 stays replicated (bf16 is not the serving path).
         if vocab_factor > 1 {
             let m = match &self.lm_head {
                 Some(W::Nvfp4 { m, .. }) | Some(W::Fp8 { m, .. }) => *m,
                 _ => 0,
             };
             if m > 0 {
-                // S9F (TP-DF2 leg): keep the FULL head for the DFlash2 round BEFORE the
-                // vocab-parallel shard slices it. [df2-tp]=1 is set by the head when its
-                // spec-source is a DF2 variant and installed by the node from the shipped
-                // config — the capture is a kept handle (CudaSlice clone shares the device
-                // allocation; the shard allocates its own sliced tensor), so it costs no
-                // extra bytes, and the round's draft head GEMM needs all v rows.
                 if crate::opts::var(crate::opt!("df2-tp")).is_ok() && self.df2_full_head.is_none() {
                     let full = match self.lm_head.as_ref().unwrap() {
                         W::Nvfp4 { qweight, scales, gs, m, k } => W::Nvfp4 {
@@ -285,11 +251,12 @@ impl GpuModel {
                 if rotated {
                     if let Some(ptr) = full_head_ptr { self.rotated.insert(ptr); }
                 }
-                let sharded = self.shard_mxfp4_col_segs(&lh, &[(0, m, true)], rank, world);
+                let (v0, vcnt) = vocab_span_for(&self.cfg, rank, world, self.tp_shard_mixers());
+                let sharded = self.shard_mxfp4_col_slices(&lh, &[(v0, vcnt)]);
                 self.restore_rotation_marker(rotated, &sharded);
                 self.lm_head = Some(sharded);
                 self.lm_head_sharded = true;
-                eprintln!("[tp] rank {rank} — lm_head vocab-sharded ({m} -> {} rows/rank)", m / world);
+                eprintln!("[tp] rank {rank} — lm_head vocab-sharded ({m} -> {vcnt} rows @ {v0})");
             }
         }
     }
@@ -340,34 +307,35 @@ impl GpuModel {
         if want("attn") && attn_f > 1 {
             let (nh, nkv, hd) = (self.cfg.num_heads, self.cfg.num_kv_heads, self.cfg.head_dim);
             let qmul = if self.cfg.attn_out_gate() { 2 } else { 1 };
-            let qkv_segs = [(0, nh * hd * qmul, true), (nh * hd * qmul, nkv * hd, true),
-                            (nh * hd * qmul + nkv * hd, nkv * hd, true)];
-            // sub-knobs (diagnostics): "attn_qkv" shards only the fused qkv (full-width KV heads,
-            // o_proj replicated); "attn_oproj" only o_proj + head-parallel attention path.
+            let ((q0, qcnt), (kv0, kvcnt)) = attn_span_for(&self.cfg, rank, world, self.tp_shard_mixers());
+            let q_full = nh * hd * qmul;
+            let kv_full = nkv * hd;
+            let qkv_slices = [
+                (q0 * hd * qmul, qcnt * hd * qmul),
+                (q_full + kv0 * hd, kvcnt * hd),
+                (q_full + kv_full + kv0 * hd, kvcnt * hd),
+            ];
             let sub = crate::opts::var(crate::opt!("dbg-mtp-only")).ok();
             let do_qkv = sub.as_deref() != Some("attn_oproj");
             let do_oproj = sub.as_deref() != Some("attn_qkv");
             if let AttnIn::Fused(w) = &mtp.fa.qkv {
                 if quant(w) {
                     if do_qkv {
-                        mtp.fa.qkv = AttnIn::Fused(self.shard_mxfp4_col_segs(w, &qkv_segs, rank, world));
+                        mtp.fa.qkv = AttnIn::Fused(self.shard_mxfp4_col_slices(w, &qkv_slices));
                     }
                     if do_oproj {
-                        mtp.fa.o_proj = self.shard_mxfp4_row(&mtp.fa.o_proj, rank, world);
+                        mtp.fa.o_proj = self.shard_mxfp4_row_slice(&mtp.fa.o_proj, q0 * hd, qcnt * hd);
                     }
                     mtp.attn_sharded = true;
                 }
             }
         }
-        // FFN: dense = the main layers' col/col/row split (ffn_batch(sharded=true) reduces the
-        // down partial); MoE = the expert band + experts_sharded (moe_batch rebases the router's
-        // global ids and all-reduces). The MoE router/shared stay replicated (§4.3/§4.4 of the
-        // campaign — measured too small / separately targeted).
         match &mut mtp.mlp {
             Ffn::Dense(mlp) if want("mlp") && ffn_f > 1 && quant(&mlp.gate) && quant(&mlp.up) && quant(&mlp.down) => {
-                mlp.gate = self.shard_mxfp4_col(&mlp.gate, rank, world);
-                mlp.up   = self.shard_mxfp4_col(&mlp.up, rank, world);
-                mlp.down = self.shard_mxfp4_row(&mlp.down, rank, world);
+                let (f0, fcnt) = ffn_span_for(&self.cfg, rank, world);
+                mlp.gate = self.shard_mxfp4_col_slices(&mlp.gate, &[(f0, fcnt)]);
+                mlp.up   = self.shard_mxfp4_col_slices(&mlp.up, &[(f0, fcnt)]);
+                mlp.down = self.shard_mxfp4_row_slice(&mlp.down, f0, fcnt);
                 mtp.mlp_sharded = true;
             }
             Ffn::Moe(moe) if want("mlp") && expert_f > 1 && quant(&moe.gate_up) && quant(&moe.down) => {
@@ -638,6 +606,240 @@ impl GpuModel {
     /// the same tile structure. Allowlisted tensors have no repack entry → no-op.
     /// Non-NVFP4 (the -mixed recipes keep mixer/FFN tensors in FP8) delegate to the format
     /// dispatchers — there is no OMMA repack to re-key there.
+    fn shard_mxfp4_col_slices(&mut self, w: &W, slices: &[(usize, usize)]) -> W {
+        let (old_ptr, m, k) = match w {
+            W::Nvfp4 { qweight, m, k, .. } => (*qweight.device_ptr() as u64, *m, *k),
+            _ => return self.shard_col_slices(w, slices),
+        };
+        let nw = self.shard_nvfp4_col_slices(w, slices);
+        let entry = self.mxfp4.as_mut().and_then(|st| st.w.remove(&old_ptr));
+        if let Some(st) = self.mxfp4.as_mut() {
+            if st.allow_bf16.write().unwrap().remove(&old_ptr) {
+                let new_ptr = match &nw { W::Nvfp4 { qweight, .. } => *qweight.device_ptr() as u64,
+                                          _ => unreachable!() };
+                st.allow_bf16.write().unwrap().insert(new_ptr);
+            }
+        }
+        if let Some(crate::mxfp4::OmmaEntry::Owned(a, s)) = entry {
+            let (a_new, s_new) = self.shard_omma_host_slices(&a, &s, m, k, Some(slices), None);
+            let new_ptr = match &nw { W::Nvfp4 { qweight, .. } => *qweight.device_ptr() as u64,
+                                      _ => unreachable!() };
+            self.mxfp4.as_mut().unwrap().w.insert(new_ptr, crate::mxfp4::OmmaEntry::Owned(a_new, s_new));
+        }
+        nw
+    }
+    fn shard_mxfp4_row_slice(&mut self, w: &W, k_off: usize, k_take: usize) -> W {
+        let (old_ptr, m, k) = match w {
+            W::Nvfp4 { qweight, m, k, .. } => (*qweight.device_ptr() as u64, *m, *k),
+            _ => return self.shard_row_slice(w, k_off, k_take),
+        };
+        let nw = self.shard_nvfp4_row_slice(w, k_off, k_take);
+        let entry = self.mxfp4.as_mut().and_then(|st| st.w.remove(&old_ptr));
+        if let Some(st) = self.mxfp4.as_mut() {
+            if st.allow_bf16.write().unwrap().remove(&old_ptr) {
+                let new_ptr = match &nw { W::Nvfp4 { qweight, .. } => *qweight.device_ptr() as u64,
+                                          _ => unreachable!() };
+                st.allow_bf16.write().unwrap().insert(new_ptr);
+            }
+        }
+        if let Some(crate::mxfp4::OmmaEntry::Owned(a, s)) = entry {
+            let (a_new, s_new) = self.shard_omma_host_slices(&a, &s, m, k, None, Some((k_off, k_take)));
+            let new_ptr = match &nw { W::Nvfp4 { qweight, .. } => *qweight.device_ptr() as u64,
+                                      _ => unreachable!() };
+            self.mxfp4.as_mut().unwrap().w.insert(new_ptr, crate::mxfp4::OmmaEntry::Owned(a_new, s_new));
+        }
+        nw
+    }
+    fn shard_omma_host_slices(&self, a: &cudarc::driver::CudaSlice<u8>, s: &cudarc::driver::CudaSlice<u8>,
+                              m: usize, k: usize, col_slices: Option<&[(usize, usize)]>,
+                              row_slice: Option<(usize, usize)>)
+                              -> (cudarc::driver::CudaSlice<u8>, cudarc::driver::CudaSlice<u8>) {
+        let ah = self.dev.dtoh_sync_copy(a).unwrap();
+        let sh = self.dev.dtoh_sync_copy(s).unwrap();
+        let nks = k / 64;
+        let mut a_new = Vec::new();
+        let mut s_new = Vec::new();
+        if let Some(slices) = col_slices {
+            for &(r0, take) in slices {
+                let tile_lo = r0 / 16;
+                let ntl = take / 16;
+                a_new.extend_from_slice(&ah[tile_lo * nks * 512..(tile_lo + ntl) * nks * 512]);
+                s_new.extend_from_slice(&sh[tile_lo * nks * 64..(tile_lo + ntl) * nks * 64]);
+            }
+        } else if let Some((k_off, k_take)) = row_slice {
+            assert!(k_off % 64 == 0 && k_take % 64 == 0, "OMMA row slice ({k_off}, {k_take}) not 64-aligned");
+            let tiles = m / 16;
+            let ks_lo = k_off / 64;
+            let nks_local = k_take / 64;
+            for mt in 0..tiles {
+                let a_src = (mt * nks + ks_lo) * 512;
+                a_new.extend_from_slice(&ah[a_src..a_src + nks_local * 512]);
+                let s_src = (mt * nks + ks_lo) * 64;
+                s_new.extend_from_slice(&sh[s_src..s_src + nks_local * 64]);
+            }
+        }
+        (self.dev.htod_sync_copy(&a_new).unwrap(), self.dev.htod_sync_copy(&s_new).unwrap())
+    }
+    fn shard_nvfp4_col_slices(&self, w: &W, slices: &[(usize, usize)]) -> W {
+        let (qw, sc, gs, _m, k) = match w {
+            W::Nvfp4 { qweight, scales, gs, m, k } => (qweight, scales, gs, *m, *k),
+            _ => panic!("tp col-shard: expected NVFP4, got another format"),
+        };
+        let nblk = k / 16;
+        let qpt = nblk * 128;
+        let spt = nblk * 16;
+        let qh = self.dev.dtoh_sync_copy(qw).unwrap();
+        let sh = self.dev.dtoh_sync_copy(sc).unwrap();
+        let gh = self.dev.dtoh_sync_copy(gs).unwrap();
+        let (mut q_new, mut s_new, mut g_new) = (Vec::new(), Vec::new(), Vec::new());
+        let mut m_local = 0usize;
+        for &(r0, take) in slices {
+            assert!(r0 % 16 == 0 && take % 16 == 0, "tp nvfp4 col-slice ({r0}, {take}) not 16-row aligned");
+            let tile_lo = r0 / 16;
+            let ntl = take / 16;
+            q_new.extend_from_slice(&qh[tile_lo * qpt..(tile_lo + ntl) * qpt]);
+            s_new.extend_from_slice(&sh[tile_lo * spt..(tile_lo + ntl) * spt]);
+            g_new.extend_from_slice(&gh[tile_lo..tile_lo + ntl]);
+            m_local += take;
+        }
+        W::Nvfp4 {
+            qweight: self.dev.htod_sync_copy(&q_new).unwrap(),
+            scales: self.dev.htod_sync_copy(&s_new).unwrap(),
+            gs: self.dev.htod_sync_copy(&g_new).unwrap(),
+            m: m_local, k,
+        }
+    }
+    fn shard_nvfp4_row_slice(&self, w: &W, k_off: usize, k_take: usize) -> W {
+        let (qw, sc, gs, m, k) = match w {
+            W::Nvfp4 { qweight, scales, gs, m, k } => (qweight, scales, gs, *m, *k),
+            _ => panic!("tp row-shard: expected NVFP4, got another format"),
+        };
+        assert!(k_off % 32 == 0 && k_take % 32 == 0 && k_off + k_take <= k,
+                "tp nvfp4 row-slice ({k_off}, {k_take}) not 32-aligned or outside k={k}");
+        let nblk_full = k / 16;
+        let nblk_local = k_take / 16;
+        let tiles = m / 16;
+        let kb_lo = k_off / 16;
+        let qh = self.dev.dtoh_sync_copy(qw).unwrap();
+        let sh = self.dev.dtoh_sync_copy(sc).unwrap();
+        let gh = self.dev.dtoh_sync_copy(gs).unwrap();
+        let mut q_new = Vec::with_capacity(tiles * nblk_local * 128);
+        let mut s_new = Vec::with_capacity(tiles * nblk_local * 16);
+        for mt in 0..tiles {
+            let q_src = (mt * nblk_full + kb_lo) * 128;
+            q_new.extend_from_slice(&qh[q_src..q_src + nblk_local * 128]);
+            let s_src = (mt * nblk_full + kb_lo) * 16;
+            s_new.extend_from_slice(&sh[s_src..s_src + nblk_local * 16]);
+        }
+        W::Nvfp4 {
+            qweight: self.dev.htod_sync_copy(&q_new).unwrap(),
+            scales: self.dev.htod_sync_copy(&s_new).unwrap(),
+            gs: self.dev.htod_sync_copy(&gh).unwrap(),
+            m, k: k_take,
+        }
+    }
+    fn shard_f32_slices(&self, s: &S, slices: &[(usize, usize)], row_stride: usize) -> S {
+        let host = self.dev.dtoh_sync_copy(s).expect("dtoh gdn f32");
+        let mut out: Vec<f32> = Vec::new();
+        for &(off, take) in slices {
+            let base = off * row_stride;
+            out.extend_from_slice(&host[base..base + take * row_stride]);
+        }
+        self.dev.htod_sync_copy(&out).expect("htod gdn f32")
+    }
+    fn shard_col_slices(&self, w: &W, slices: &[(usize, usize)]) -> W {
+        match w {
+            W::Nvfp4 { .. } => self.shard_nvfp4_col_slices(w, slices),
+            W::Fp8 { .. } => self.shard_fp8_col_slices(w, slices),
+            W::Fp8Blk { .. } => self.shard_fp8blk_col_slices(w, slices),
+            _ => panic!("tp col-slice: expected NVFP4 or FP8, got another format"),
+        }
+    }
+    fn shard_row_slice(&self, w: &W, k_off: usize, k_take: usize) -> W {
+        match w {
+            W::Nvfp4 { .. } => self.shard_nvfp4_row_slice(w, k_off, k_take),
+            W::Fp8 { .. } => self.shard_fp8_row_slice(w, k_off, k_take),
+            W::Fp8Blk { .. } => self.shard_fp8blk_row_slice(w, k_off, k_take),
+            _ => panic!("tp row-slice: expected NVFP4 or FP8, got another format"),
+        }
+    }
+    fn shard_fp8_col_slices(&self, w: &W, slices: &[(usize, usize)]) -> W {
+        let (qw, rs, _m, k) = match w {
+            W::Fp8 { data, row_scale, m, k } => (data, row_scale, *m, *k),
+            _ => panic!("tp fp8 col-slice: expected FP8"),
+        };
+        let nblk = k / 16;
+        let qpt = nblk * 256;
+        let qh = self.dev.dtoh_sync_copy(qw).unwrap();
+        let rh = self.dev.dtoh_sync_copy(rs).unwrap();
+        let (mut q_new, mut r_new) = (Vec::new(), Vec::new());
+        let mut m_local = 0usize;
+        for &(row_lo, take) in slices {
+            assert!(row_lo % 16 == 0 && take % 16 == 0, "tp fp8 col-slice ({row_lo}, {take}) not 16-row aligned");
+            let tile_lo = row_lo / 16;
+            let ntl = take / 16;
+            q_new.extend_from_slice(&qh[tile_lo * qpt..(tile_lo + ntl) * qpt]);
+            r_new.extend_from_slice(&rh[row_lo..row_lo + take]);
+            m_local += take;
+        }
+        W::Fp8 {
+            data: self.dev.htod_sync_copy(&q_new).unwrap(),
+            row_scale: self.dev.htod_sync_copy(&r_new).unwrap(),
+            m: m_local, k,
+        }
+    }
+    fn shard_fp8_row_slice(&self, w: &W, k_off: usize, k_take: usize) -> W {
+        let (qw, rs, m, k) = match w {
+            W::Fp8 { data, row_scale, m, k } => (data, row_scale, *m, *k),
+            _ => panic!("tp fp8 row-slice: expected FP8"),
+        };
+        assert!(k_off % 16 == 0 && k_take % 16 == 0 && k_off + k_take <= k, "tp fp8 row-slice ({k_off}, {k_take}) invalid for k={k}");
+        let nblk_full = k / 16;
+        let nblk_local = k_take / 16;
+        let tiles = m / 16;
+        let kb_lo = k_off / 16;
+        let qh = self.dev.dtoh_sync_copy(qw).unwrap();
+        let rh = self.dev.dtoh_sync_copy(rs).unwrap();
+        let mut q_new = Vec::with_capacity(tiles * nblk_local * 256);
+        for mt in 0..tiles {
+            let q_src = (mt * nblk_full + kb_lo) * 256;
+            q_new.extend_from_slice(&qh[q_src..q_src + nblk_local * 256]);
+        }
+        W::Fp8 {
+            data: self.dev.htod_sync_copy(&q_new).unwrap(),
+            row_scale: self.dev.htod_sync_copy(&rh).unwrap(),
+            m, k: k_take,
+        }
+    }
+    fn shard_fp8blk_col_slices(&self, w: &W, slices: &[(usize, usize)]) -> W {
+        let (data, sc, m, k, nb_k) = match w {
+            W::Fp8Blk { data, blk_scale, nb_k, m, k } => (data, blk_scale, *m, *k, *nb_k),
+            _ => panic!("tp fp8blk col-slice: expected Fp8Blk"),
+        };
+        let qh = self.dev.dtoh_sync_copy(data).unwrap();
+        let sh = self.dev.dtoh_sync_copy(sc).unwrap();
+        let (q, s, mo, ko, nb) = shard_raw_fp8_blk(&qh, &sh, m, k, nb_k, &LoadShardOp::ColSlices(slices.to_vec()), 0, 1);
+        W::Fp8Blk {
+            data: self.dev.htod_sync_copy(&q).unwrap(),
+            blk_scale: self.dev.htod_sync_copy(&s).unwrap(),
+            nb_k: nb, m: mo, k: ko,
+        }
+    }
+    fn shard_fp8blk_row_slice(&self, w: &W, k_off: usize, k_take: usize) -> W {
+        let (data, sc, m, k, nb_k) = match w {
+            W::Fp8Blk { data, blk_scale, nb_k, m, k } => (data, blk_scale, *m, *k, *nb_k),
+            _ => panic!("tp fp8blk row-slice: expected Fp8Blk"),
+        };
+        let qh = self.dev.dtoh_sync_copy(data).unwrap();
+        let sh = self.dev.dtoh_sync_copy(sc).unwrap();
+        let (q, s, mo, ko, nb) = shard_raw_fp8_blk(&qh, &sh, m, k, nb_k, &LoadShardOp::RowSlice(k_off, k_take), 0, 1);
+        W::Fp8Blk {
+            data: self.dev.htod_sync_copy(&q).unwrap(),
+            blk_scale: self.dev.htod_sync_copy(&s).unwrap(),
+            nb_k: nb, m: mo, k: ko,
+        }
+    }
+
     fn shard_mxfp4_col_segs(&mut self, w: &W, segs: &[(usize, usize, bool)], rank: usize, world: usize) -> W {
         let (old_ptr, m, k) = match w {
             W::Nvfp4 { qweight, m, k, .. } => (*qweight.device_ptr() as u64, *m, *k),

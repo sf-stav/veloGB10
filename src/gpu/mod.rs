@@ -437,6 +437,8 @@ pub struct GpuModel {
     /// against: the captured kernel args embed that state's device pointers, so replaying across a
     /// dropped state is a use-after-free (B8 blocker B).
     verify_graphs: std::sync::Mutex<std::collections::HashMap<(usize, usize, bool, u64), CudaGraph>>,
+    /// Captured sampled chain-verify graphs, keyed by (width n, ckpt_slot, has_penalty, is_rq, state graph_epoch).
+    verify_sample_graphs: std::sync::Mutex<std::collections::HashMap<(usize, usize, bool, bool, u64), CudaGraph>>,
     /// E0: per-state GDN slot-pointer tables feeding the fused `gdn_rollback_b` rollback kernel —
     /// [n_gdn] conv_state base pointers then [n_gdn] s_state base pointers, rank-local. Keyed by
     /// `graph_epoch` (the same lifetime discipline as `verify_graphs`: the table embeds the state's
@@ -492,6 +494,9 @@ pub struct GpuModel {
     tp_rank: i32,
     tp_world: i32,
     tp_ctx_dptr: u64,
+    /// Unified Velo-Fabric RDMA transport (TP2/3/4/6/8: dual-rail, zero-CPU-bounce GPU-validated PDL,
+    /// 2-rail Pipe on pow2 worlds, 1-RTT/2-RTT direct collectives on TP3/TP6 — serves NVFP4/Dense Qwen + HY3).
+    pub(super) tp_fabric: Option<Arc<crate::dsv41::tp::rdma::RdmaXport>>,
     /// Proof D per-head visit counters (--tp-head-proof only; None otherwise).
     head_visits: Option<cudarc::driver::CudaSlice<u64>>,
     /// E29-B3 DFlash tap staging (rank 0 only, --tp-dflash=1): `forward_batch_dev` and

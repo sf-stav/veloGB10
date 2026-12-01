@@ -142,7 +142,11 @@ pub fn scratch_need(layers: &[Option<TpLayer>], head: Option<&(DenseWeight, Back
         let mut rows: Vec<usize> = dec.to_vec();
         if l < n_trunk && max_rows > 32 { rows.push(33); rows.push(max_rows); }
         for &r in &rows {
-            if let Some((mw, BackendKind::Exl3)) = tl.w.moe.as_ref() { need = need.max(scratch_for(mw, Some(&tl.shared), r, MoePath::Auto)?); }
+            match tl.w.moe.as_ref() {
+                Some((mw, BackendKind::Exl3)) => need = need.max(scratch_for(mw, Some(&tl.shared), r, MoePath::Auto)?),
+                Some((mw, BackendKind::Native)) => need = need.max(crate::dsv41::weights::native::moe::scratch_bytes(mw, r)),
+                _ => {}
+            }
             for w in tl.w.lin.values() { need = need.max(lin_need(w, r)); }
             need = need.max(lin_need(&tl.wq_b, r)).max(lin_need(&tl.wo_b, r));
             for e in &tl.engram { need = need.max(lin_need(&e.w, r)); }

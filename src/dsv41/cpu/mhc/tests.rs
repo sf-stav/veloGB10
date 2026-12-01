@@ -298,8 +298,8 @@ fn dsv41_om_router_ties_take_the_lower_id_and_report_the_margin() {
 /// 39 (the head side): every bound of `check::BOUNDS` must hold. Skips without the fixture.
 #[test]
 fn dsv41_om_matches_refb_short_chat() {
-    let model = std::path::Path::new("/models/DeepSeek-V4.1-Flash-1017");
-    let dump = std::path::Path::new("/mnt/models/dsv41/ref/short_chat/prefill_exact");
+    let model = std::path::Path::new("/path/to/models/deepseek-ai/DeepSeek-V4.1-Flash-1017");
+    let dump = std::path::Path::new("/path/to/models/dsv41/ref/short_chat/prefill_exact");
     if !dump.join("meta.json").exists() {
         return; // skipped: no REFb short_chat dump on this machine (no print: logq direct-print baseline)
     };

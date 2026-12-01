@@ -135,17 +135,19 @@ extern "C" __global__ void w4a4_quant_pack_b(
         for (int i = 0; i < 2; i++) sh[n][lane * 2 + i] = 0.0f;
     }
     __syncthreads();
-    __shared__ float sc[8][4];
+    __shared__ uint8_t sc[8][4];
     if (lane < 4) {
         float amax = 0.f;
 #pragma unroll
         for (int i = 0; i < 16; i++) amax = fmaxf(amax, fabsf(sh[n][lane * 16 + i]));
-        sc[n][lane] = e4m3_ceil(amax / 6.0f);
+        sc[n][lane] = e4m3_ceil(amax * (1.0f / 6.0f));
     }
     __syncthreads();
     uint32_t b0 = 0, b1 = 0;
-    const float inv0 = sc[g][t >> 1] == 0.f ? 0.f : 1.0f / ue4m3_f((unsigned char)sc[g][t >> 1]);
-    const float inv1 = sc[g][2 + (t >> 1)] == 0.f ? 0.f : 1.0f / ue4m3_f((unsigned char)sc[g][2 + (t >> 1)]);
+    const uint8_t s0 = sc[g][t >> 1];
+    const uint8_t s1 = sc[g][2 + (t >> 1)];
+    const float inv0 = (s0 == 0) ? 0.f : (1.0f / ue4m3_f(s0));
+    const float inv1 = (s1 == 0) ? 0.f : (1.0f / ue4m3_f(s1));
 #pragma unroll
     for (int j = 0; j < 4; j++) {
         unsigned cb = (unsigned)cvt_e2m1x2(sh[g][8 * t + 2 * j] * inv0, sh[g][8 * t + 2 * j + 1] * inv0);
@@ -158,13 +160,14 @@ extern "C" __global__ void w4a4_quant_pack_b(
     }
     Bp[((size_t)q * nks + ks) * 64 + lane * 2 + 0] = b0;
     Bp[((size_t)q * nks + ks) * 64 + lane * 2 + 1] = b1;
-    uint32_t sfb = 0;
+    // Compact SFB: only t==0 lanes carry scales -> 8 u32 (32 B) per (q, ks) instead of 32 u32 (128 B)!
     if (t == 0) {
-        unsigned char b0c = (unsigned char)sc[g][0], b1c = (unsigned char)sc[g][1];
-        unsigned char b2c = (unsigned char)sc[g][2], b3c = (unsigned char)sc[g][3];
-        sfb = (uint32_t)b0c | ((uint32_t)b1c << 8) | ((uint32_t)b2c << 16) | ((uint32_t)b3c << 24);
+        const uint32_t sfb = (uint32_t)sc[g][0]
+            | ((uint32_t)sc[g][1] << 8)
+            | ((uint32_t)sc[g][2] << 16)
+            | ((uint32_t)sc[g][3] << 24);
+        SFB[((size_t)q * nks + ks) * 8 + g] = sfb;
     }
-    SFB[((size_t)q * nks + ks) * 32 + lane] = sfb;
 }
 
 // ---------------------------------------------------------------------------
@@ -172,8 +175,8 @@ extern "C" __global__ void w4a4_quant_pack_b(
 // smem-transposed token-major epilogue) with A fragments gathered from the standard tiled layout.
 //   wt/sct/gs : ONE matrix [Mf rows] in standard tiled form (tile (mt, kb) at (mt*nblk+kb)*128 B,
 //               scale tile at (mt*nblk+kb)*16 B, gs[mt]); nblk = K/16, nks = K/64.
-//   Bp/SFB    : packed rows (global 8-row groups); rows [bn, bn+128) of this block; n_end bounds
-//               the B loads and the stores (rows >= n_end are never read nor written).
+//   Bp/SFB    : packed rows (global 8-row groups; compact 32-B SFB); rows [bn, bn+128) of this block;
+//               n_end bounds the B loads and the stores (rows >= n_end are never read nor written).
 //   Out       : token-major [rows][Mf]; features [bm, bm+128).
 // ---------------------------------------------------------------------------
 #define W4_BM 128
@@ -181,10 +184,10 @@ extern "C" __global__ void w4a4_quant_pack_b(
 #define W4_STAGE_A 4096
 #define W4_STAGE_B 4096
 #define W4_STAGE_SFA 512
-#define W4_STAGE_SFB 2048
-#define W4_STAGE_BYTES (W4_STAGE_A + W4_STAGE_B + W4_STAGE_SFA + W4_STAGE_SFB)  // 10752
+#define W4_STAGE_SFB 512
+#define W4_STAGE_BYTES (W4_STAGE_A + W4_STAGE_B + W4_STAGE_SFA + W4_STAGE_SFB)  // 9216
 #define W4_NSTAGES 4
-#define W4_SMEM (W4_NSTAGES * W4_STAGE_BYTES)                                   // 43008
+#define W4_SMEM (W4_NSTAGES * W4_STAGE_BYTES)                                   // 36864
 
 // Narrow decode/verify specialization: one 8-token group instead of the wide core's 128-token
 // tile. The hardware MMA is m16n8k64, so this removes the 15 unused n8 fragments (and the second
@@ -192,9 +195,9 @@ extern "C" __global__ void w4a4_quant_pack_b(
 #define W4_N8_STAGE_A 4096
 #define W4_N8_STAGE_B 256
 #define W4_N8_STAGE_SFA 512
-#define W4_N8_STAGE_SFB 128
-#define W4_N8_STAGE_BYTES (W4_N8_STAGE_A + W4_N8_STAGE_B + W4_N8_STAGE_SFA + W4_N8_STAGE_SFB)
-#define W4_N8_SMEM (W4_NSTAGES * W4_N8_STAGE_BYTES)                              // 19968
+#define W4_N8_STAGE_SFB 32
+#define W4_N8_STAGE_BYTES (W4_N8_STAGE_A + W4_N8_STAGE_B + W4_N8_STAGE_SFA + W4_N8_STAGE_SFB) // 4896
+#define W4_N8_SMEM (W4_NSTAGES * W4_N8_STAGE_BYTES)                                           // 19584
 
 // Swizzled position of source 16-B chunk `ch` (= tile kb = ch>>3, lane-group g = ch&7) inside the
 // 512-B A slice: the two chunks a lane reads (tiles kb and kb+2... no: kb = t>>1 and 2 + (t>>1))
@@ -223,11 +226,11 @@ __device__ __forceinline__ void w4a4_gemm_core(
 
     auto load_stage = [&](int s, int ks) {
         uint8_t* base = smem + s * W4_STAGE_BYTES;
-        // flat chunk map: [0,256) A | [256,512) B | [512,544) SFA | [544,672) SFB
+        // flat chunk map: [0,256) A | [256,512) B | [512,544) SFA | [544,576) compact SFB
 #pragma unroll
         for (int i = 0; i < 3; i++) {
             int idx = tid + i * 256;
-            if (idx >= 672) break;
+            if (idx >= 576) break;
             if (idx < 256) {                                    // A: 8 slices x 4 tiles x 128 B
                 int sl = idx >> 5, ch = idx & 31;
                 int mt = (bm >> 4) + sl;
@@ -251,12 +254,12 @@ __device__ __forceinline__ void w4a4_gemm_core(
                     cp16(dst, sct + ((size_t)mt * nks + ks) * 64 + ch * 16);
                 else
                     *(uint4*)dst = make_uint4(0u, 0u, 0u, 0u);
-            } else {                                            // SFB: 16 groups x 128 B
-                int j = idx - 544, q = j >> 3, ch = j & 7;
+            } else {                                            // compact SFB: 16 groups x 32 B
+                int j = idx - 544, q = j >> 1, ch = j & 1;
                 int qg = (bn >> 3) + q;
-                uint8_t* dst = base + W4_STAGE_A + W4_STAGE_B + W4_STAGE_SFA + q * 128 + ch * 16;
+                uint8_t* dst = base + W4_STAGE_A + W4_STAGE_B + W4_STAGE_SFA + q * 32 + ch * 16;
                 if (qg * 8 < n_end)
-                    cp16(dst, SFB + ((size_t)qg * nks + ks) * 32 + ch * 4);
+                    cp16(dst, SFB + ((size_t)qg * nks + ks) * 8 + ch * 4);
                 else
                     *(uint4*)dst = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -315,7 +318,7 @@ __device__ __forceinline__ void w4a4_gemm_core(
         for (int na = 0; na < 8; na++) {
             const uint2* p = (const uint2*)(st + W4_STAGE_A + ((wn * 8 + na) * 32 + lane) * 8);
             b[na][0] = p->x; b[na][1] = p->y;
-            sfb[na] = sfb_s[(wn * 8 + na) * 32 + lane];
+            sfb[na] = (t == 0) ? sfb_s[(wn * 8 + na) * 8 + g] : 0u;
         }
 #pragma unroll
         for (int ma = 0; ma < 2; ma++)
@@ -381,7 +384,7 @@ __device__ __forceinline__ void w4a4_gemm_n8_core(
 #pragma unroll
         for (int i = 0; i < 3; i++) {
             int idx = tid + i * 128;
-            if (idx >= 312) break;
+            if (idx >= 306) break;
             if (idx < 256) {                                    // A: 8 slices x 4 tiles x 128 B
                 int sl = idx >> 5, ch = idx & 31;
                 int mt = (bm >> 4) + sl;
@@ -402,10 +405,10 @@ __device__ __forceinline__ void w4a4_gemm_n8_core(
                     cp16(dst, sct + ((size_t)mt * nks + ks) * 64 + ch * 16);
                 else
                     *(uint4*)dst = make_uint4(0u, 0u, 0u, 0u);
-            } else {                                            // SFB: one group, 128 B
+            } else {                                            // compact SFB: one group, 32 B
                 int ch = idx - 304;
                 cp16(base + W4_N8_STAGE_A + W4_N8_STAGE_B + W4_N8_STAGE_SFA + ch * 16,
-                     SFB + ((size_t)qg * nks + ks) * 32 + ch * 4);
+                     SFB + ((size_t)qg * nks + ks) * 8 + ch * 4);
             }
         }
         cp_commit();
@@ -439,7 +442,7 @@ __device__ __forceinline__ void w4a4_gemm_n8_core(
         const uint8_t* sfa_s8 = st + W4_N8_STAGE_A + W4_N8_STAGE_B;
         const uint32_t* sfb_s = (const uint32_t*)(sfa_s8 + W4_N8_STAGE_SFA);
         const uint2* bp = (const uint2*)(st + W4_N8_STAGE_A + lane * 8);
-        const uint32_t b0 = bp->x, b1 = bp->y, sfb = sfb_s[lane];
+        const uint32_t b0 = bp->x, b1 = bp->y, sfb = (t == 0) ? sfb_s[g] : 0u;
 
 #pragma unroll
         for (int ma = 0; ma < 2; ma++) {

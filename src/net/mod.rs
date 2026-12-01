@@ -725,8 +725,8 @@ fn push_net_opts() {
     // 110.3 / 110.3 (no cost); ~10,400 parks per run instead of ~180. 0 = the debt-free idle tier is off (the pre-CPUIDLE behaviour; --proxy-owed-wait is separate).
     let idle_us: u64 = opts::var(opt!("proxy-idle-us")).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(PROXY_IDLE_US_DEFAULT);
     unsafe { net_set_proxy_idle(idle_us) }
-    // --proxy-owed-wait (opt-in): park the proxy while a posted epoch is unmatched (see native/net_shim, TP_OWED_SPIN_NS).
-    let owed_wfet = opts::var(opt!("proxy-owed-wait")).map_or(false, |v| v.trim() == "wfet") as c_int;
+    // --proxy-owed-wait: default wfet on FEAT_WFxT (GB10); explicit "spin" disables owed WFET parking.
+    let owed_wfet = opts::var(opt!("proxy-owed-wait")).map_or(true, |v| v.trim() != "spin") as c_int;
     unsafe { net_set_proxy_owed(owed_wfet) }
     unsafe { net_set_opts(spin, tail, oneshot, diag); net_set_probe(probe);
               net_set_abort_fd(HEAD_LIVENESS_FD.load(std::sync::atomic::Ordering::Relaxed)) }

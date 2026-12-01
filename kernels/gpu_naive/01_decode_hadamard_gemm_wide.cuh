@@ -375,17 +375,24 @@ __device__ __forceinline__ void nv_gemm_body_a1(const uint16_t* __restrict__ tre
         for (int d = 0; d < PF_D; ++d)
             if (kb0 + d < kb1) asm volatile("prefetch.global.L2 [%0];" :: "l"(p0 + (size_t)d * pf_step));
     }
-    // S6 F7: software pipeline — the ring words of the NEXT group of NV_PIPE k-steps are loaded (one
-    // coalesced u32 per lane per step) while the current group decodes and multiplies; the decode and
-    // the mma sequence per step are unchanged (same words, same order => same bits).
+    // S6 F7 + C30: software pipeline with L1 bypass + L2 evict_first streaming weight loads (trellis weights
+    // are read once per launch; evicting from L2 preserves KV/activations without altering decode/MMA order).
+    unsigned long long l2_ef_pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(l2_ef_pol));
+    auto ldw1 = [&](const uint32_t* p) __attribute__((always_inline)) -> unsigned {
+        unsigned v;
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                     : "=r"(v) : "l"(p), "l"(l2_ef_pol));
+        return v;
+    };
     constexpr int NV_PIPE = 4;
     unsigned wc0[NV_PIPE], wc1[NV_PIPE], wn0[NV_PIPE], wn1[NV_PIPE];
     #pragma unroll
     for (int i = 0; i < NV_PIPE; ++i) {
         const bool live = kb0 + i < kb1;
         const uint32_t* rp = ring + (size_t)i * ring_kstride;
-        wc0[i] = (live && lane < WW) ? __ldg(rp + lane) : 0u;
-        wc1[i] = (live && WW > 32 && lane + 32 < WW) ? __ldg(rp + lane + 32) : 0u;
+        wc0[i] = (live && lane < WW) ? ldw1(rp + lane) : 0u;
+        wc1[i] = (live && WW > 32 && lane + 32 < WW) ? ldw1(rp + lane + 32) : 0u;
     }
     for (int kbg = kb0; kbg < kb1; kbg += NV_PIPE) {
         #pragma unroll
@@ -393,8 +400,8 @@ __device__ __forceinline__ void nv_gemm_body_a1(const uint16_t* __restrict__ tre
             const int kbn = kbg + NV_PIPE + i;
             const bool live = kbn < kb1;
             const uint32_t* rp = ring + (size_t)(NV_PIPE + i) * ring_kstride;
-            wn0[i] = (live && lane < WW) ? __ldg(rp + lane) : 0u;
-            wn1[i] = (live && WW > 32 && lane + 32 < WW) ? __ldg(rp + lane + 32) : 0u;
+            wn0[i] = (live && lane < WW) ? ldw1(rp + lane) : 0u;
+            wn1[i] = (live && WW > 32 && lane + 32 < WW) ? ldw1(rp + lane + 32) : 0u;
         }
         if (pf_lane) {
             #pragma unroll
@@ -454,6 +461,37 @@ __device__ __forceinline__ void nv_gemm_body_a1(const uint16_t* __restrict__ tre
         for (int i = 0; i < NV_PIPE; ++i) { wc0[i] = wn0[i]; wc1[i] = wn1[i]; }
     }
     const int row0 = gid, row1 = gid + 8;
+    if constexpr (PARTIAL) {
+        if (gridDim.y == 1 && fz.svh != nullptr) {
+            // Fast ks == 1 fused epilogue: reuse dead a1_sa (guaranteed >= M * 136 halves > M * 128 halves)
+            // for in-SMEM Hadamard + svh — zero ws DRAM traffic, zero threadfence, zero atomics, bitwise identical.
+            __syncthreads();
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int lcol = 16 * warp + 8 * h + 2 * tig;
+                if (row0 < M) *(__half2*)&a1_sa[(size_t)row0 * 128 + lcol] = __floats2half2_rn(acc[h][0], acc[h][1]);
+                if (row1 < M) *(__half2*)&a1_sa[(size_t)row1 * 128 + lcol] = __floats2half2_rn(acc[h][2], acc[h][3]);
+            }
+            __syncthreads();
+            const __half* sr = fz.svh + (size_t)cta_tile * 128 + lane * 4;
+            for (int r = warp; r < M; r += 8) {
+                const __half* rowp = a1_sa + (size_t)r * 128 + lane * 4;
+                float v[4];
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) v[q] = nv_h2f(rowp[q]);
+                nv_had128(v, lane);
+                const size_t base = (size_t)r * N + (size_t)cta_tile * 128 + lane * 4;
+                if (fz.out32 != nullptr) {
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) fz.out32[base + q] = nv_h2f(nv_f2h(v[q] * nv_h2f(sr[q])));
+                } else {
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) fz.y[base + q] = nv_f2h(v[q] * nv_h2f(sr[q]));
+                }
+            }
+            return;
+        }
+    }
     #pragma unroll
     for (int h = 0; h < 2; ++h) {
         const int col = cta_n + 16 * warp + 8 * h + 2 * tig;
@@ -590,7 +628,7 @@ extern "C" __global__ void nv_gemm_grouped_a1ks(const uint16_t* __restrict__ bas
     const __half* x2e = (in_mode == 2) ? x2 + (long long)expert * M * K : nullptr;
     const __half* suh = suh_all ? suh_all + (long long)idxmap[expert] * K : nullptr;   // null = xh already transformed
     float* we = ws + (long long)expert * ks * M * N;
-    if (fz.cnt != nullptr) {   // F13: this expert's svh row and y slab (the grouped combine's addressing)
+    if (fz.svh != nullptr) {   // F13 / ks==1 in-SMEM: this expert's svh row and y slab (the grouped combine's addressing)
         fz.svh = fz.svh + (long long)idxmap[expert] * N;
         fz.y = fz.y + (long long)expert * M * N;
     }
@@ -693,12 +731,19 @@ __device__ __forceinline__ void nv_gemm_body_wide(const uint16_t* __restrict__ t
             }
         }
         __syncthreads();
+        unsigned long long l2_ef_pol;
+        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(l2_ef_pol));
         for (int s = 0; s < NV_WIDE_KS; ++s) {
             const int kb = kb0 + s;
             if (kb >= KB) break;
             const uint32_t* rp = ring + (size_t)kb * ring_kstride;
-            const unsigned w0 = (lane < WW) ? __ldg(rp + lane) : 0u;
-            const unsigned w1 = (WW > 32 && lane + 32 < WW) ? __ldg(rp + lane + 32) : 0u;
+            unsigned w0 = 0u, w1 = 0u;
+            if (lane < WW)
+                asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                             : "=r"(w0) : "l"(rp + lane), "l"(l2_ef_pol));
+            if (WW > 32 && lane + 32 < WW)
+                asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                             : "=r"(w1) : "l"(rp + lane + 32), "l"(l2_ef_pol));
             uint32_t bfrag[2][2];
             #pragma unroll
             for (int h = 0; h < 2; ++h) {
@@ -971,5 +1016,699 @@ extern "C" __global__ void nv_ks_combine_grouped(const float* __restrict__ ws, _
     float acc = 0.f;
     for (int s2 = 0; s2 < KS; s2++) acc += w[(long long)s2 * per];
     y[idx] = __float2half_rn(acc);
+}
+
+// =============================================================================
+// Wave 3: Chunked-K SMEM + Live-Row Bitmask + BPB-Specialized Low-Register GEMMs
+// - Packs (i0m, i1m, sf) into 8 uint32_t words instead of 24 ints (-16 regs/thread).
+// - Specializes BPB=56 (WW=28 <= 32, eliminating wc1/wn1 and BPB=80/96 switch bloat -> 3-4 CTAs/SM).
+// - Chunks K in NV_A1C_STAGE_KB=32 (512-col = 4x128-block) stages (<= 7.3 KB SMEM at m=7, <= 16.6 KB at m=16),
+//   unlocking ks=1 zero-partial in-SMEM Hadamard epilogue for ANY M <= 16 and ANY K.
+// - Early-prefetches first NV_PIPE=4 weight tiles + PF_D=8 L2 hints BEFORE staging a1_sa (hides cold DRAM latency).
+// - Skips dead token rows per expert via 16-bit row_mask (4.7x less prologue/epilogue/DRAM traffic at m=7).
+// =============================================================================
+#define NV_A1C_STAGE_KB 32
+
+template <int BPB>
+__device__ __forceinline__ void nv_slot_windows_packed(int lane, uint32_t* pk) {
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int r = 2 * (lane & 3) + (s & 1) + 8 * (s >> 1);
+            const int c = 8 * h + (lane >> 2);
+            int i0m, i1m, sf;
+            nv_win<BPB>(nv_tmap(r, c), i0m, i1m, sf);
+            pk[h * 4 + s] = (uint32_t)i0m | ((uint32_t)i1m << 6) | ((uint32_t)sf << 12);
+        }
+    }
+}
+
+template <int BPB, bool COMPACT_IN, bool SCATTER_OUT>
+__device__ __forceinline__ void nv_gemm_body_a1c(const uint16_t* __restrict__ trellis,
+                                                 const __half* __restrict__ xh,
+                                                 float* __restrict__ ws,
+                                                 int M, int K, int N, int cta_tile,
+                                                 int kb0, int kb1, int ks_id,
+                                                 const __half* __restrict__ suh,
+                                                 const __half* __restrict__ x2,
+                                                 uint32_t row_mask,
+                                                 NvFuse fz) {
+    extern __shared__ __half a1_sa[];
+    __shared__ uint8_t s_live_r[16];
+    __shared__ int s_me;
+    constexpr int WW = BPB / 2;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (tid == 0) {
+        int c = 0;
+        uint32_t msk = row_mask;
+        while (msk) {
+            const int r = __ffs((int)msk) - 1;
+            s_live_r[c++] = (uint8_t)r;
+            msk &= msk - 1u;
+        }
+        s_me = c;
+    }
+    __syncthreads();
+    const int me = s_me;
+    if (me == 0) return;
+
+    const int cta_n = cta_tile * 128;
+    const int nb_col = cta_n / 16 + warp;
+    const int nb = N >> 4;
+    const int stage_kb = ((kb1 - kb0) < NV_A1C_STAGE_KB) ? (kb1 - kb0) : NV_A1C_STAGE_KB;
+    const int SK = (stage_kb << 4) + 8;
+
+    const uint32_t* __restrict__ ring = (const uint32_t*)(trellis + ((size_t)kb0 * nb + nb_col) * BPB);
+    const size_t ring_kstride = (size_t)nb * WW;
+
+    // Issue initial L2 prefetches + NV_PIPE=4 weight loads BEFORE first a1_sa staging so DRAM latency
+    // overlaps with input suh + Hadamard128!
+    constexpr int PF_D = 8;
+    const bool pf_lane = lane * 32 < WW * 4;
+    const char* pf_ptr = (const char*)(ring + (size_t)PF_D * ring_kstride) + lane * 32;
+    const size_t pf_step = ring_kstride * 4;
+    if (pf_lane) {
+        const char* p0 = (const char*)ring + lane * 32;
+        #pragma unroll
+        for (int d = 0; d < PF_D; ++d)
+            if (kb0 + d < kb1) asm volatile("prefetch.global.L2 [%0];" :: "l"(p0 + (size_t)d * pf_step));
+    }
+    unsigned long long l2_ef_pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(l2_ef_pol));
+    auto ldw1 = [&](const uint32_t* p) __attribute__((always_inline)) -> unsigned {
+        unsigned v;
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                     : "=r"(v) : "l"(p), "l"(l2_ef_pol));
+        return v;
+    };
+    constexpr int NV_PIPE = (WW > 32) ? 2 : 4;
+    unsigned wc0[NV_PIPE], wn0[NV_PIPE];
+    unsigned wc1[WW > 32 ? NV_PIPE : 1], wn1[WW > 32 ? NV_PIPE : 1];
+    #pragma unroll
+    for (int i = 0; i < NV_PIPE; ++i) {
+        const bool live = kb0 + i < kb1;
+        const uint32_t* rp = ring + (size_t)i * ring_kstride;
+        wc0[i] = (live && lane < WW) ? ldw1(rp + lane) : 0u;
+        if constexpr (WW > 32) {
+            wc1[i] = (live && lane + 32 < WW) ? ldw1(rp + lane + 32) : 0u;
+        }
+    }
+
+    uint32_t s_pk[8];
+    nv_slot_windows_packed<BPB>(lane, s_pk);
+
+    float acc[2][4];
+    #pragma unroll
+    for (int h = 0; h < 2; ++h)
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) acc[h][r] = 0.0f;
+
+    const int gid = lane >> 2, tig = lane & 3;
+    const bool hi_rows = me > 8;
+    const bool l0 = gid < me, l1 = (gid + 8) < me;
+    const __half* ar0 = a1_sa + (size_t)gid * SK + 2 * tig;
+    const __half* ar1 = a1_sa + (size_t)(gid + 8) * SK + 2 * tig;
+
+    for (int s_kb0 = kb0; s_kb0 < kb1; s_kb0 += NV_A1C_STAGE_KB) {
+        const int s_kb1 = (s_kb0 + NV_A1C_STAGE_KB < kb1) ? (s_kb0 + NV_A1C_STAGE_KB) : kb1;
+        if (s_kb0 > kb0) __syncthreads();
+        const int nblk = (s_kb1 - s_kb0) >> 3;
+        const int g0 = s_kb0 >> 3;
+        for (int b = warp; b < me * nblk; b += 8) {
+            const int c = b / nblk, blk = b - c * nblk;
+            const int src_row = COMPACT_IN ? c : (int)s_live_r[c];
+            const size_t src = (size_t)src_row * K + (size_t)(blk + g0) * 128 + lane * 4;
+            const __half* sr = suh + (size_t)(blk + g0) * 128 + lane * 4;
+            float v[4];
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                float xv = nv_h2f(xh[src + q]);
+                if (x2 != nullptr) { xv = xv / (1.f + __expf(-xv)) * nv_h2f(x2[src + q]); xv = nv_h2f(nv_f2h(xv)); }
+                v[q] = xv * nv_h2f(sr[q]);
+            }
+            nv_had128(v, lane);
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) a1_sa[(size_t)c * SK + (size_t)blk * 128 + lane * 4 + q] = nv_f2h(v[q]);
+        }
+        __syncthreads();
+
+        for (int kbg = s_kb0; kbg < s_kb1; kbg += NV_PIPE) {
+            #pragma unroll
+            for (int i = 0; i < NV_PIPE; ++i) {
+                const int kbn = kbg + NV_PIPE + i;
+                const bool live = kbn < kb1;
+                const uint32_t* rp = ring + (size_t)(NV_PIPE + i) * ring_kstride;
+                wn0[i] = (live && lane < WW) ? ldw1(rp + lane) : 0u;
+                if constexpr (WW > 32) {
+                    wn1[i] = (live && lane + 32 < WW) ? ldw1(rp + lane + 32) : 0u;
+                }
+            }
+            if (pf_lane) {
+                #pragma unroll
+                for (int i = 0; i < NV_PIPE; ++i) {
+                    if (kbg + i + PF_D < kb1) asm volatile("prefetch.global.L2 [%0];" :: "l"(pf_ptr));
+                    pf_ptr += pf_step;
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < NV_PIPE; ++i) {
+                const int kb = kbg + i;
+                if (kb >= s_kb1) break;
+                const unsigned w0 = wc0[i];
+                const unsigned w1 = (WW > 32) ? wc1[i] : 0u;
+                uint32_t bfrag[2][2];
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    uint16_t rv[4];
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const uint32_t pk = s_pk[h * 4 + q];
+                        const int i0m = (int)(pk & 63u);
+                        const int i1m = (int)((pk >> 6) & 63u);
+                        const unsigned sf = (pk >> 12) & 63u;
+                        unsigned lo = __shfl_sync(0xFFFFFFFFu, w0, i1m & 31);
+                        unsigned hi = __shfl_sync(0xFFFFFFFFu, w0, i0m & 31);
+                        if constexpr (WW > 32) {
+                            const unsigned lo2 = __shfl_sync(0xFFFFFFFFu, w1, i1m & 31);
+                            const unsigned hi2 = __shfl_sync(0xFFFFFFFFu, w1, i0m & 31);
+                            lo = i1m >= 32 ? lo2 : lo;
+                            hi = i0m >= 32 ? hi2 : hi;
+                        }
+                        const unsigned idx = __funnelshift_r(lo, hi, sf) & 0xFFFFu;
+                        const unsigned sum = __dp4a(idx * NV_MUL1, 0x01010101u, 0x00006400u);
+                        rv[q] = (uint16_t)__half_as_ushort(__hfma(__ushort_as_half((unsigned short)sum),
+                                    __ushort_as_half((unsigned short)0x1EEE), __ushort_as_half((unsigned short)0xC931)));
+                    }
+                    bfrag[h][0] = (uint32_t)rv[0] | ((uint32_t)rv[1] << 16);
+                    bfrag[h][1] = (uint32_t)rv[2] | ((uint32_t)rv[3] << 16);
+                }
+                const int col = (kb - s_kb0) << 4;
+                const uint32_t a0 = l0 ? *(const uint32_t*)(ar0 + col) : 0u;
+                const uint32_t a2 = l0 ? *(const uint32_t*)(ar0 + col + 8) : 0u;
+                uint32_t a1 = 0u, a3 = 0u;
+                if (hi_rows) {
+                    a1 = l1 ? *(const uint32_t*)(ar1 + col) : 0u;
+                    a3 = l1 ? *(const uint32_t*)(ar1 + col + 8) : 0u;
+                }
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(acc[h][0]), "+f"(acc[h][1]), "+f"(acc[h][2]), "+f"(acc[h][3])
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(bfrag[h][0]), "r"(bfrag[h][1]));
+                }
+            }
+            ring += (size_t)NV_PIPE * ring_kstride;
+            #pragma unroll
+            for (int i = 0; i < NV_PIPE; ++i) {
+                wc0[i] = wn0[i];
+                if constexpr (WW > 32) wc1[i] = wn1[i];
+            }
+        }
+    }
+
+    const int row0 = gid, row1 = gid + 8;
+    if (gridDim.y == 1) {
+        // Fast ks == 1 fused epilogue: reuse dead a1_sa (SK >= 136 > 128) — ZERO ws DRAM traffic, ZERO atomics!
+        __syncthreads();
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int lcol = 16 * warp + 8 * h + 2 * tig;
+            if (row0 < me) *(__half2*)&a1_sa[(size_t)row0 * 128 + lcol] = __floats2half2_rn(acc[h][0], acc[h][1]);
+            if (row1 < me) *(__half2*)&a1_sa[(size_t)row1 * 128 + lcol] = __floats2half2_rn(acc[h][2], acc[h][3]);
+        }
+        __syncthreads();
+        const __half* sr = fz.svh + (size_t)cta_tile * 128 + lane * 4;
+        for (int c = warp; c < me; c += 8) {
+            const __half* rowp = a1_sa + (size_t)c * 128 + lane * 4;
+            float v[4];
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) v[q] = nv_h2f(rowp[q]);
+            nv_had128(v, lane);
+            const int dst_row = SCATTER_OUT ? (int)s_live_r[c] : c;
+            const size_t base = (size_t)dst_row * N + (size_t)cta_tile * 128 + lane * 4;
+            if (fz.out32 != nullptr) {
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) fz.out32[base + q] = nv_h2f(nv_f2h(v[q] * nv_h2f(sr[q])));
+            } else {
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) fz.y[base + q] = nv_f2h(v[q] * nv_h2f(sr[q]));
+            }
+        }
+        return;
+    }
+
+    // ks > 1: write ONLY live rows 0..me-1 to ws, then F13 last-CTA combine + Hadamard128 + svh
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int col = cta_n + 16 * warp + 8 * h + 2 * tig;
+        float* base = ws + (size_t)ks_id * M * N;
+        if (row0 < me) { base[(size_t)row0 * N + col] = acc[h][0]; base[(size_t)row0 * N + col + 1] = acc[h][1]; }
+        if (row1 < me) { base[(size_t)row1 * N + col] = acc[h][2]; base[(size_t)row1 * N + col + 1] = acc[h][3]; }
+    }
+    __shared__ int s_last;
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) s_last = (atomicAdd(fz.cnt + blockIdx.x, 1) == (int)gridDim.y - 1);
+    __syncthreads();
+    if (s_last) {
+        __threadfence();
+        const int KS = (int)gridDim.y;
+        const __half* sr = fz.svh + (size_t)cta_tile * 128 + lane * 4;
+        for (int c = warp; c < me; c += 8) {
+            const size_t wbase = (size_t)c * N + (size_t)cta_tile * 128 + lane * 4;
+            float v[4];
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                float ssum = 0.f;
+                for (int s2 = 0; s2 < KS; ++s2) ssum += __ldcg(ws + (size_t)s2 * M * N + wbase + q);
+                v[q] = nv_h2f(nv_f2h(ssum));
+            }
+            nv_had128(v, lane);
+            const int dst_row = SCATTER_OUT ? (int)s_live_r[c] : c;
+            const size_t obase = (size_t)dst_row * N + (size_t)cta_tile * 128 + lane * 4;
+            if (fz.out32 != nullptr) {
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) fz.out32[obase + q] = nv_h2f(nv_f2h(v[q] * nv_h2f(sr[q])));
+            } else {
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) fz.y[obase + q] = nv_f2h(v[q] * nv_h2f(sr[q]));
+            }
+        }
+        if (tid == 0) fz.cnt[blockIdx.x] = 0;
+    }
+}
+
+struct NvGuPack {
+    const uint16_t* g_tr;
+    const uint16_t* u_tr;
+    const uint64_t* offs_g;
+    const uint64_t* offs_u;
+    const __half* suh_g;
+    const __half* suh_u;
+    const __half* svh_g;
+    const __half* svh_u;
+    __half* yg;
+    __half* yu;
+    int* cnt;
+};
+
+struct NvTriPack {
+    const uint16_t* tr[3];
+    const __half* suh[3];
+    const __half* svh[3];
+    __half* y[3];
+    float* ws[3];
+    int n_tiles[3];
+    int _pad;
+    int* cnt;
+};
+
+// Wave 3A: Fused MoE gate + up (BPB=56) with live-row bitmask + chunked-K SMEM -> compact yg/yu [e][0..me-1][mi].
+// grid = (ecap * 2 * (mi/128), ks_gu, 1), block = 256.
+extern "C" __global__ void __launch_bounds__(256, 4)
+nv_gemm_grouped_gu_a1c_56(NvGuPack pk, const __half* __restrict__ xh, float* __restrict__ ws,
+                          const int* __restrict__ esel, const int* __restrict__ idxmap,
+                          const int* __restrict__ row_mask, int M, int kn) {
+    NV_PDL_ENTRY();
+    const int K = kn & 0xFFFF, N = (int)((unsigned)kn >> 16);
+    const int tiles = N / 128;
+    const int slot_p = (int)blockIdx.x / tiles;
+    const int expert = slot_p >> 1;
+    const int is_up = slot_p & 1;
+    const int tile = (int)blockIdx.x - slot_p * tiles;
+    if (expert >= *esel) return;
+    const uint32_t msk = (uint32_t)row_mask[expert];
+    if (msk == 0u) return;
+    const int ks = (int)gridDim.y, ks_id = (int)blockIdx.y;
+    const int chunk = (K >> 4) / ks;
+    const int kb0 = ks_id * chunk, kb1 = kb0 + chunk;
+    const int le = idxmap[expert];
+    const uint16_t* tr = is_up ? (pk.u_tr + (size_t)pk.offs_u[expert]) : (pk.g_tr + (size_t)pk.offs_g[expert]);
+    const __half* suh = (is_up ? pk.suh_u : pk.suh_g) + (long long)le * K;
+    NvFuse fz;
+    fz.svh = (is_up ? pk.svh_u : pk.svh_g) + (long long)le * N;
+    fz.y = (is_up ? pk.yu : pk.yg) + (long long)expert * M * N;
+    fz.out32 = nullptr;
+    fz.cnt = (ks > 1) ? pk.cnt : nullptr;
+    float* we = (ks > 1) ? (ws + (long long)slot_p * ks * M * N) : nullptr;
+    nv_gemm_body_a1c<56, false, false>(tr, xh, we, M, K, N, tile, kb0, kb1, ks_id, suh, nullptr, msk, fz);
+}
+
+// Wave 3A: MoE down_proj (BPB=56) reading compact yg/yu [e][0..me-1][mi], scattering yd [e][live_r[c]][H].
+// grid = (ecap * (H/128), ks_d, 1), block = 256.
+extern "C" __global__ void __launch_bounds__(256, 3)
+nv_gemm_grouped_dn_a1c_56(const uint16_t* __restrict__ base, const uint64_t* __restrict__ offs,
+                          const __half* __restrict__ yg, const __half* __restrict__ yu,
+                          float* __restrict__ ws, const int* __restrict__ esel,
+                          const int* __restrict__ idxmap, const int* __restrict__ row_mask,
+                          const __half* __restrict__ suh_all, int M, int kn, NvFuse fz) {
+    NV_PDL_ENTRY();
+    const int K = kn & 0xFFFF, N = (int)((unsigned)kn >> 16);
+    const int tiles = N / 128;
+    const int expert = (int)blockIdx.x / tiles;
+    const int tile = (int)blockIdx.x - expert * tiles;
+    if (expert >= *esel) return;
+    const uint32_t msk = (uint32_t)row_mask[expert];
+    if (msk == 0u) return;
+    const int ks = (int)gridDim.y, ks_id = (int)blockIdx.y;
+    const int chunk = (K >> 4) / ks;
+    const int kb0 = ks_id * chunk, kb1 = kb0 + chunk;
+    const int le = idxmap[expert];
+    const uint16_t* tr = base + (size_t)offs[expert];
+    const __half* xe = yg + (long long)expert * M * K;
+    const __half* x2e = yu + (long long)expert * M * K;
+    const __half* suh = suh_all + (long long)le * K;
+    float* we = (ks > 1) ? (ws + (long long)expert * ks * M * N) : nullptr;
+    fz.svh = fz.svh + (long long)le * N;
+    fz.y = fz.y + (long long)expert * M * N;
+    nv_gemm_body_a1c<56, true, true>(tr, xe, we, M, K, N, tile, kb0, kb1, ks_id, suh, x2e, msk, fz);
+}
+
+// Wave 3B: Fused 3-way dense projection (Q+K+V or DSA indexer wq+wk+wp, BPB=56) sharing input xh.
+// grid = (t0 + t1 + t2, ks, 1), block = 256.
+extern "C" __global__ void __launch_bounds__(256, 4)
+nv_gemm_tri_a1c_56(NvTriPack pk, const __half* __restrict__ xh, int M, int K) {
+    NV_PDL_ENTRY();
+    const int bx = (int)blockIdx.x;
+    const int t0 = pk.n_tiles[0], t1 = pk.n_tiles[1];
+    int seg, tile;
+    if (bx < t0) { seg = 0; tile = bx; }
+    else if (bx < t0 + t1) { seg = 1; tile = bx - t0; }
+    else { seg = 2; tile = bx - t0 - t1; }
+    const int N = pk.n_tiles[seg] * 128;
+    const int ks = (int)gridDim.y, ks_id = (int)blockIdx.y;
+    const int chunk = (K >> 4) / ks;
+    const int kb0 = ks_id * chunk, kb1 = kb0 + chunk;
+    const uint32_t msk = (M >= 16) ? 0xFFFFu : ((1u << M) - 1u);
+    NvFuse fz;
+    fz.svh = pk.svh[seg];
+    fz.y = pk.y[seg];
+    fz.out32 = nullptr;
+    fz.cnt = (ks > 1) ? pk.cnt : nullptr;
+    nv_gemm_body_a1c<56, false, false>(pk.tr[seg], xh, pk.ws[seg], M, K, N, tile, kb0, kb1, ks_id, pk.suh[seg], nullptr, msk, fz);
+}
+
+// Wave 6: Fused 3-way dense projection (Q+K+V, 6 bpw BPB=96) sharing input xh (eliminates 96 launches/step + K/V wave starvation).
+extern "C" __global__ void __launch_bounds__(256, 3)
+nv_gemm_tri_a1c_96(NvTriPack pk, const __half* __restrict__ xh, int M, int K) {
+    NV_PDL_ENTRY();
+    const int bx = (int)blockIdx.x;
+    const int t0 = pk.n_tiles[0], t1 = pk.n_tiles[1];
+    int seg, tile;
+    if (bx < t0) { seg = 0; tile = bx; }
+    else if (bx < t0 + t1) { seg = 1; tile = bx - t0; }
+    else { seg = 2; tile = bx - t0 - t1; }
+    const int N = pk.n_tiles[seg] * 128;
+    const int ks = (int)gridDim.y, ks_id = (int)blockIdx.y;
+    const int chunk = (K >> 4) / ks;
+    const int kb0 = ks_id * chunk, kb1 = kb0 + chunk;
+    const uint32_t msk = (M >= 16) ? 0xFFFFu : ((1u << M) - 1u);
+    NvFuse fz;
+    fz.svh = pk.svh[seg];
+    fz.y = pk.y[seg];
+    fz.out32 = nullptr;
+    fz.cnt = (ks > 1) ? pk.cnt : nullptr;
+    nv_gemm_body_a1c<96, false, false>(pk.tr[seg], xh, pk.ws[seg], M, K, N, tile, kb0, kb1, ks_id, pk.suh[seg], nullptr, msk, fz);
+}
+
+// Wave 3B: Specialized BPB=56 single dense projection (O, Layer 0 MLP) with chunked-K SMEM + 3+ CTAs/SM.
+extern "C" __global__ void __launch_bounds__(256, 3)
+nv_gemm_a1c_56(const uint16_t* __restrict__ trellis, const __half* __restrict__ xh, float* __restrict__ ws,
+               int M, int K, int N, const __half* __restrict__ suh, const __half* __restrict__ x2, NvFuse fz) {
+    NV_PDL_ENTRY();
+    const int ks = (int)gridDim.y, ks_id = (int)blockIdx.y;
+    const int chunk = (K >> 4) / ks;
+    const int kb0 = ks_id * chunk, kb1 = kb0 + chunk;
+    const uint32_t msk = (M >= 16) ? 0xFFFFu : ((1u << M) - 1u);
+    nv_gemm_body_a1c<56, false, false>(trellis, xh, ws, M, K, N, (int)blockIdx.x, kb0, kb1, ks_id, suh, x2, msk, fz);
+}
+
+// Wave 3B/6: Specialized BPB=96 single dense projection (O, L0 MLP, 6 bpw lm_head at ks=1), 0 B spills.
+extern "C" __global__ void __launch_bounds__(256, 2)
+nv_gemm_a1c_96(const uint16_t* __restrict__ trellis, const __half* __restrict__ xh, float* __restrict__ ws,
+               int M, int K, int N, const __half* __restrict__ suh, const __half* __restrict__ x2, NvFuse fz) {
+    NV_PDL_ENTRY();
+    const int ks = (int)gridDim.y, ks_id = (int)blockIdx.y;
+    const int chunk = (K >> 4) / ks;
+    const int kb0 = ks_id * chunk, kb1 = kb0 + chunk;
+    const uint32_t msk = (M >= 16) ? 0xFFFFu : ((1u << M) - 1u);
+    nv_gemm_body_a1c<96, false, false>(trellis, xh, ws, M, K, N, (int)blockIdx.x, kb0, kb1, ks_id, suh, x2, msk, fz);
+}
+
+// =============================================================================
+// Wave 5A / Wave 6: High-Occupancy Prefill Overhaul (BPB=56 & BPB=96 specialized, MT=2/4, 2-deep weight pipeline
+// + L2 prefetch, fused in-SMEM nv_had128 + svh epilogue, zero-sync dynamic MoE tile worklist).
+// Replaces 138-reg 1-CTA/SM unpipelined nv_gemm_wide/nv_gemm_wide_grouped + nv_had_svh* + 47x host sync!
+// 0-ULP bit-identical to nv_gemm_wide + nv_had_svh.
+// =============================================================================
+template <int BPB, int MT>
+__device__ __forceinline__ void nv_gemm_body_wide_bpb_svh(
+        const uint16_t* __restrict__ trellis, const __half* __restrict__ xh,
+        const __half* __restrict__ svh, __half* __restrict__ y,
+        int M, int K, int N, int cta_tile, int m_sup, __half* __restrict__ sa_raw) {
+    typedef __half SaRow[NV_WIDE_KS * 16 + 8];
+    SaRow* sa = (SaRow*)sa_raw;
+    constexpr int WW = BPB / 2;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int cta_n = cta_tile * 128;
+    const int nb_col = cta_n / 16 + warp;
+    const int KB = K >> 4;
+    const int nb = N >> 4;
+    const int row_base = m_sup * (MT * 16);
+
+    uint32_t s_pk[8];
+    nv_slot_windows_packed<BPB>(lane, s_pk);
+
+    float acc[MT][2][4];
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+        #pragma unroll
+        for (int h = 0; h < 2; ++h)
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) acc[mt][h][r] = 0.0f;
+
+    const uint32_t* __restrict__ ring = (const uint32_t*)(trellis + ((size_t)nb_col) * BPB);
+    const size_t ring_kstride = (size_t)nb * WW;
+    const int gid = lane >> 2, tig = lane & 3;
+
+    unsigned long long l2_ef_pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(l2_ef_pol));
+    auto ldw1 = [&](const uint32_t* p) __attribute__((always_inline)) -> unsigned {
+        unsigned v;
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                     : "=r"(v) : "l"(p), "l"(l2_ef_pol));
+        return v;
+    };
+    const bool pf_lane = lane * 32 < WW * 4;
+    const size_t pf_step = ring_kstride * 4;
+
+    // Pre-issue initial L2 prefetches for kb = 0..3
+    if (pf_lane) {
+        const char* p0 = (const char*)ring + lane * 32;
+        #pragma unroll
+        for (int d = 0; d < 4; ++d)
+            if (d < KB) asm volatile("prefetch.global.L2 [%0];" :: "l"(p0 + (size_t)d * pf_step));
+    }
+
+    for (int kb0 = 0; kb0 < KB; kb0 += NV_WIDE_KS) {
+        // Issue first weight tile of this stage BEFORE staging sa so DRAM load overlaps staging + sync!
+        unsigned wcur0 = (kb0 < KB && lane < WW) ? ldw1(ring + (size_t)kb0 * ring_kstride + lane) : 0u;
+        unsigned wcur1 = 0u;
+        if constexpr (WW > 32) {
+            wcur1 = (kb0 < KB && lane + 32 < WW) ? ldw1(ring + (size_t)kb0 * ring_kstride + lane + 32) : 0u;
+        }
+        {
+            constexpr int C8 = NV_WIDE_KS * 2;
+            for (int i = tid; i < MT * 16 * C8; i += blockDim.x) {
+                const int row = i / C8, c8 = i - row * C8;
+                const int gr = row_base + row;
+                const int col = kb0 * 16 + c8 * 8;
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (gr < M && col < K) v = *(const uint4*)&xh[(size_t)gr * K + col];
+                *(uint4*)&sa[row][c8 * 8] = v;
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int s = 0; s < NV_WIDE_KS; ++s) {
+            const int kb = kb0 + s;
+            if (kb >= KB) break;
+            const int kbn = kb + 1;
+            const unsigned wnxt0 = (s + 1 < NV_WIDE_KS && kbn < KB && lane < WW)
+                ? ldw1(ring + (size_t)kbn * ring_kstride + lane) : 0u;
+            unsigned wnxt1 = 0u;
+            if constexpr (WW > 32) {
+                wnxt1 = (s + 1 < NV_WIDE_KS && kbn < KB && lane + 32 < WW)
+                    ? ldw1(ring + (size_t)kbn * ring_kstride + lane + 32) : 0u;
+            }
+            if (pf_lane && kb + 4 < KB) {
+                asm volatile("prefetch.global.L2 [%0];" :: "l"((const char*)(ring + (size_t)(kb + 4) * ring_kstride) + lane * 32));
+            }
+            uint32_t bfrag[2][2];
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                uint16_t rv[4];
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint32_t pk = s_pk[h * 4 + q];
+                    const int i0m = (int)(pk & 63u);
+                    const int i1m = (int)((pk >> 6) & 63u);
+                    const unsigned sf = (pk >> 12) & 63u;
+                    unsigned lo = __shfl_sync(0xFFFFFFFFu, wcur0, i1m & 31);
+                    unsigned hi = __shfl_sync(0xFFFFFFFFu, wcur0, i0m & 31);
+                    if constexpr (WW > 32) {
+                        const unsigned lo2 = __shfl_sync(0xFFFFFFFFu, wcur1, i1m & 31);
+                        const unsigned hi2 = __shfl_sync(0xFFFFFFFFu, wcur1, i0m & 31);
+                        lo = i1m >= 32 ? lo2 : lo;
+                        hi = i0m >= 32 ? hi2 : hi;
+                    }
+                    const unsigned idx = __funnelshift_r(lo, hi, sf) & 0xFFFFu;
+                    const unsigned sum = __dp4a(idx * NV_MUL1, 0x01010101u, 0x00006400u);
+                    rv[q] = (uint16_t)__half_as_ushort(__hfma(__ushort_as_half((unsigned short)sum),
+                                __ushort_as_half((unsigned short)0x1EEE), __ushort_as_half((unsigned short)0xC931)));
+                }
+                bfrag[h][0] = (uint32_t)rv[0] | ((uint32_t)rv[1] << 16);
+                bfrag[h][1] = (uint32_t)rv[2] | ((uint32_t)rv[3] << 16);
+            }
+            const int cs = s * 16;
+            #pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                const SaRow* sm = sa + mt * 16;
+                const uint32_t a0 = *(const uint32_t*)&sm[gid][cs + 2 * tig];
+                const uint32_t a1 = *(const uint32_t*)&sm[gid + 8][cs + 2 * tig];
+                const uint32_t a2 = *(const uint32_t*)&sm[gid][cs + 2 * tig + 8];
+                const uint32_t a3 = *(const uint32_t*)&sm[gid + 8][cs + 2 * tig + 8];
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(acc[mt][h][0]), "+f"(acc[mt][h][1]), "+f"(acc[mt][h][2]), "+f"(acc[mt][h][3])
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(bfrag[h][0]), "r"(bfrag[h][1]));
+                }
+            }
+            wcur0 = wnxt0;
+            if constexpr (WW > 32) wcur1 = wnxt1;
+        }
+        __syncthreads();
+    }
+
+    // Fused in-SMEM Hadamard128 + svh epilogue: sa_raw has MT*16*136 halves >= MT*16*128 halves!
+    const int m_live = min(MT * 16, M - row_base);
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+        const int lr0 = mt * 16 + gid, lr1 = lr0 + 8;
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int lcol = 16 * warp + 8 * h + 2 * tig;
+            if (lr0 < m_live) *(__half2*)&sa_raw[(size_t)lr0 * 128 + lcol] = __floats2half2_rn(acc[mt][h][0], acc[mt][h][1]);
+            if (lr1 < m_live) *(__half2*)&sa_raw[(size_t)lr1 * 128 + lcol] = __floats2half2_rn(acc[mt][h][2], acc[mt][h][3]);
+        }
+    }
+    __syncthreads();
+    const __half* sr = svh + (size_t)cta_tile * 128 + lane * 4;
+    for (int lr = warp; lr < m_live; lr += 8) {
+        const __half* rowp = sa_raw + (size_t)lr * 128 + lane * 4;
+        float v[4];
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) v[q] = nv_h2f(rowp[q]);
+        nv_had128(v, lane);
+        const size_t base = (size_t)(row_base + lr) * N + (size_t)cta_tile * 128 + lane * 4;
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) y[base + q] = nv_f2h(v[q] * nv_h2f(sr[q]));
+    }
+}
+
+// Build compact (expert, m_sup) tile worklist on device -> eliminates 47x host sync + dtoh(cnt) per prefill chunk!
+extern "C" __global__ void __launch_bounds__(256)
+nv_moe_tile_list(const int* __restrict__ cnt, int* __restrict__ tile_e, int* __restrict__ tile_m0,
+                 int* __restrict__ ntiles, int EL, int mt_rows) {
+    NV_PDL_ENTRY();
+    if (threadIdx.x != 0) return;
+    int t = 0;
+    for (int z = 0; z < EL; ++z) {
+        const int ce = cnt[z];
+        for (int m0 = 0; m0 * mt_rows < ce; ++m0) {
+            tile_e[t] = z;
+            tile_m0[t] = m0;
+            ++t;
+        }
+    }
+    ntiles[0] = t;
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3)
+nv_gemm_wide_56_mt2(const uint16_t* __restrict__ trellis, const __half* __restrict__ xh,
+                    const __half* __restrict__ svh, __half* __restrict__ y, int M, int K, int N) {
+    NV_PDL_ENTRY();
+    extern __shared__ __half wide_sa[];
+    nv_gemm_body_wide_bpb_svh<56, 2>(trellis, xh, svh, y, M, K, N, (int)blockIdx.y, (int)blockIdx.x, wide_sa);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+nv_gemm_wide_56_mt4(const uint16_t* __restrict__ trellis, const __half* __restrict__ xh,
+                    const __half* __restrict__ svh, __half* __restrict__ y, int M, int K, int N) {
+    NV_PDL_ENTRY();
+    extern __shared__ __half wide_sa[];
+    nv_gemm_body_wide_bpb_svh<56, 4>(trellis, xh, svh, y, M, K, N, (int)blockIdx.y, (int)blockIdx.x, wide_sa);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+nv_gemm_wide_96_mt2(const uint16_t* __restrict__ trellis, const __half* __restrict__ xh,
+                    const __half* __restrict__ svh, __half* __restrict__ y, int M, int K, int N) {
+    NV_PDL_ENTRY();
+    extern __shared__ __half wide_sa[];
+    nv_gemm_body_wide_bpb_svh<96, 2>(trellis, xh, svh, y, M, K, N, (int)blockIdx.y, (int)blockIdx.x, wide_sa);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+nv_gemm_wide_96_mt4(const uint16_t* __restrict__ trellis, const __half* __restrict__ xh,
+                    const __half* __restrict__ svh, __half* __restrict__ y, int M, int K, int N) {
+    NV_PDL_ENTRY();
+    extern __shared__ __half wide_sa[];
+    nv_gemm_body_wide_bpb_svh<96, 4>(trellis, xh, svh, y, M, K, N, (int)blockIdx.y, (int)blockIdx.x, wide_sa);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3)
+nv_gemm_wide_grouped_56_mt2(const uint16_t* __restrict__ base, const uint64_t* __restrict__ offs,
+                            const __half* __restrict__ xh, const __half* __restrict__ svh_all, __half* __restrict__ y,
+                            const int* __restrict__ offs_row, const int* __restrict__ cnt,
+                            const int* __restrict__ tile_e, const int* __restrict__ tile_m0,
+                            const int* __restrict__ ntiles, int K, int N) {
+    NV_PDL_ENTRY();
+    extern __shared__ __half wide_sa[];
+    const int tid_blk = (int)blockIdx.x;
+    if (tid_blk >= *ntiles) return;
+    const int z = tile_e[tid_blk];
+    const int m_sup = tile_m0[tid_blk];
+    const int ce = cnt[z];
+    const int row0 = offs_row[z];
+    nv_gemm_body_wide_bpb_svh<56, 2>(base + (size_t)offs[z], xh + (size_t)row0 * K, svh_all + (size_t)z * N,
+                                     y + (size_t)row0 * N, ce, K, N, (int)blockIdx.y, m_sup, wide_sa);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+nv_gemm_wide_grouped_56_mt4(const uint16_t* __restrict__ base, const uint64_t* __restrict__ offs,
+                            const __half* __restrict__ xh, const __half* __restrict__ svh_all, __half* __restrict__ y,
+                            const int* __restrict__ offs_row, const int* __restrict__ cnt,
+                            const int* __restrict__ tile_e, const int* __restrict__ tile_m0,
+                            const int* __restrict__ ntiles, int K, int N) {
+    NV_PDL_ENTRY();
+    extern __shared__ __half wide_sa[];
+    const int tid_blk = (int)blockIdx.x;
+    if (tid_blk >= *ntiles) return;
+    const int z = tile_e[tid_blk];
+    const int m_sup = tile_m0[tid_blk];
+    const int ce = cnt[z];
+    const int row0 = offs_row[z];
+    nv_gemm_body_wide_bpb_svh<56, 4>(base + (size_t)offs[z], xh + (size_t)row0 * K, svh_all + (size_t)z * N,
+                                     y + (size_t)row0 * N, ce, K, N, (int)blockIdx.y, m_sup, wide_sa);
 }
 

@@ -84,7 +84,7 @@ impl GpuModel {
         // stride — so over-estimating it is always correct and the surplus split blocks exit immediately.
         // Pinning it is what makes one captured graph valid at every position, and it keeps the eager
         // warm-up allocating exactly the pool buffers the capture will close over.
-        let want_graph = self.tp_world == 2 && (crate::opts::var(crate::opt!("tp-graph")).is_ok()
+        let want_graph = self.tp_world > 1 && (crate::opts::var(crate::opt!("tp-graph")).is_ok()
             || crate::tp::tp_config().map(|c| c.graph).unwrap_or(false));
         let max_pc_pinned = max_seq_len;
         let mut graph: Option<CudaGraph> = None;

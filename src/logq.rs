@@ -173,7 +173,7 @@ fn style_serving_line(first: &str) -> String {
             match k {
                 "model" | "url" => out.push_str(&ansi("1;36", v)),
                 "boot" => out.push_str(&ansi("32", v)),
-                "tp" | "family" => out.push_str(&ansi("1", v)),
+                "tp" | "family" | "mode" => out.push_str(&ansi("1", v)),
                 _ => out.push_str(v),
             }
         } else {
@@ -495,6 +495,16 @@ mod tests {
         let srv = format_log_line("SERVING family=dsv4 model=DSV4 url=http://0.0.0.0:9000 boot=61.0s", ts, true);
         assert!(srv.starts_with("\x1b[1;32mSERVING\x1b[0m "));
         assert!(srv.contains("\x1b[1;36mDSV4\x1b[0m"));
+        let ep = format_log_line(
+            "SERVING family=elastic-pool mode=DP2xTP4 replicas=2 affinity_slack=0 port=9000 url=http://0.0.0.0:9000 boot=72.0s backends=[http://127.0.0.1:9001]",
+            ts,
+            true,
+        );
+        assert!(ep.starts_with("\x1b[1;32mSERVING\x1b[0m "));
+        assert!(ep.contains("\x1b[1melastic-pool\x1b[0m"));
+        assert!(ep.contains("\x1b[1mDP2xTP4\x1b[0m"));
+        assert!(ep.contains("\x1b[1;36mhttp://0.0.0.0:9000\x1b[0m"));
+        assert!(ep.contains("\x1b[32m72.0s\x1b[0m"));
     }
 }
 
@@ -649,6 +659,7 @@ mod h5_direct_print_baseline_tests {
             ("src/bin/dsv4_replay.rs", 10),
             ("src/bin/dsv4_stage_debug.rs", 2),
             ("src/bin/chat_template_dump.rs", 4), // INKLING2 T1: a dev tool (chat-template dump), not a served path (conscious update)
+            ("src/bin/gen_shard_hashes.rs", 2), // offline HF shard_hashes.json generator CLI, not a served path
             ("src/bin/vision_cross.rs", 6),
             // S-B9-REL-VISIONFIX: a new dev tool (GPU tower embedding hashes, gate 2), and two more
             // lines of the CPU-tower tool (forward time, embedding hash). Dev tools, not served paths.
@@ -662,7 +673,7 @@ mod h5_direct_print_baseline_tests {
             // (direct println!/eprintln! behind the --log-level debug check; zero direct prints at normal).
             // SPLIT1 cluster.rs (57) -> per-file rows; the sum is 58 because pack_manifest_tests.rs (a moved test module, no cfg(test) wrapper in its own file) is counted raw (+1 print that sat inside the stripped module)
             ("src/cluster/head.rs", 21), // VELO-FABRIC: +2 one-time boot deprintln! lines for RoCEv2 bulk RDMA active/fallback during weight sync. NAIVE: +1, the one-time `[head] Naive drafter manifest` boot line (ISSUES 98 drafter shipping)
-            ("src/cluster/models.rs", 13),
+            ("src/cluster/models.rs", 16),
             ("src/cluster/node.rs", 15), // VELO-FABRIC: +2 one-time boot deprintln! lines for RoCEv2 bulk RDMA active/fallback during weight sync. LS2: +1, the one-time `[node] N Engram head file(s) already staged` line at node boot (sync phase, once per session; the other node boot lines are direct too)
             ("src/cluster/mod.rs", 9),
             ("src/cluster/discovery.rs", 4),
@@ -745,7 +756,7 @@ mod h5_direct_print_baseline_tests {
             ("src/exl3_forward/hc.rs", 4),
             ("src/exl3_forward/ladder.rs", 1),
             ("src/exl3_forward/lmh.rs", 8),
-            ("src/exl3_forward/load.rs", 28),
+            ("src/exl3_forward/load.rs", 29),
             ("src/exl3_forward/moe.rs", 8),
             ("src/exl3_forward/moe_wp20.rs", 6),
             ("src/exl3_forward/mpk.rs", 5),
@@ -781,7 +792,7 @@ mod h5_direct_print_baseline_tests {
             ("src/exl3_forward/w4s.rs", 8),
             ("src/exl3_forward/wp16.rs", 12),
             ("src/exl3_forward/xtp/xtp_ref.rs", 42), // S-B9-REL-INTEG A5: +1, the harness's RANK_IDENTITY FAIL line when pass 1 errors (a probe, not a served path). SPLIT1: the former xtp.rs row (75) now spans these five files
-            ("src/exl3_forward/xtp/tp_state.rs", 17),
+            ("src/exl3_forward/xtp/tp_state.rs", 2),
             ("src/exl3_forward/xtp/slice_probe.rs", 8),
             ("src/exl3_forward/xtp/tp_config.rs", 5),
             ("src/exl3_forward/xtp/spine.rs", 3),
@@ -864,7 +875,7 @@ mod h5_direct_print_baseline_tests {
             ("src/gpu/shard_ops.rs", 1),
             ("src/gpu/shard_raw_real_tests.rs", 3),
             ("src/gpu/tp_comm.rs", 5),
-            ("src/gpu/tp_shard.rs", 22),
+            ("src/gpu/tp_shard.rs", 20),
             ("src/gpu/verify.rs", 4),
             ("src/gpu/w4a4.rs", 5),
             ("src/gpu/xchain.rs", 12),
@@ -873,7 +884,7 @@ mod h5_direct_print_baseline_tests {
             ("src/inkling2/cpu.rs", 9), // INKLING2 (conscious update): probe / boot / fatal-exit lines of the new family
             ("src/inkling2/gpu/k1_probe.rs", 10), // INKLING2 (conscious update): probe / boot / fatal-exit lines of the new family
             ("src/inkling2/gpu/probe.rs", 12), // INKLING2 (conscious update): probe / boot / fatal-exit lines of the new family
-            ("src/inkling2/model/mod.rs", 1), // INKLING2 (conscious update): probe / boot / fatal-exit lines of the new family
+            ("src/inkling2/model/mod.rs", 2), // INKLING2 (conscious update): probe / boot / fatal-exit lines of the new family
             ("src/inkling2/model/probe.rs", 17), // INKLING2 (conscious update): probe / boot / fatal-exit lines of the new family
             ("src/inkling2/model/probe_s7.rs", 12), // INKLING2 (conscious update): probe / boot / fatal-exit lines of the new family
             ("src/inkling2/model/serve.rs", 1), // INKLING2 (conscious update): probe / boot / fatal-exit lines of the new family
@@ -928,7 +939,7 @@ mod h5_direct_print_baseline_tests {
             ("src/server/helpers.rs", 13),
             ("src/server/reasoning.rs", 1),
             ("src/server/sse.rs", 1),
-            ("src/shard_plan.rs", 9), // FP4L (2026-10-29): +1, the `fp4l shard opens` line of the --probe-shard-plan FP4L arm (probe path). NAIVE: +1, the `owner mismatch` line of the Naive arm of --probe-shard-plan (probe path)
+            ("src/shard_plan.rs", 10), // FP4L (2026-10-29): +1, the `fp4l shard opens` line of the --probe-shard-plan FP4L arm (probe path). NAIVE: +1, the `owner mismatch` line of the Naive arm of --probe-shard-plan (probe path)
             ("src/exl3_forward/fp4l_fwd/probe_gpu.rs", 13), // FP4L: the --probe-fp4l-gpu verdict lines (probe path; the served FP4L paths log via rprintln!/drprintln!); +1 (2026-10-30) FP4L_GPU_PAIR // SPLIT1 fp4l_fwd: all 13 prints sit in probe_gpu.rs
             ("src/fp4l/probe.rs", 29), // FP4L-0 (2026-10-29): the --probe-fp4l CPU receipts print to stdout (probe verdict lines; never a served path); +2 (2026-10-30): the FP4L_PROBE_FAIL / FP4L_GPU_FAIL exit lines of the probe dispatch (moved out of main.rs).
             // BASICS (owner 2026-11-02): the version line (stdout, or stderr under --print-config) and the
@@ -976,15 +987,15 @@ mod h5_direct_print_baseline_tests {
             // help lines above); re-pinned to the count of the MERGED tree (1547 + 33 + 15 = 1595, counted with this
             // module's counter on the merged main.rs before the build). The row below is OPERATIVE (find() takes the
             // first); naive-n05's original row is kept verbatim after it for the port's line-identity check.
-            ("src/main.rs", 156), // INKLING2 (2026-11-22): 143 -> 156, the --probe-inkling2-* dispatches' FAIL-path / result lines (probe-only; conscious update). DSV41 INT1: 142 -> 143, the FAIL-path eprintln of the --dsv41-engram-pack/-verify/-iobench dispatch (ENGb; CLI tool, no served path; conscious update). NIGHT1 (2026-11-17): 1644 -> 1645, the FAIL-path eprintln of the --probe-gpu-wait dispatch (probe-only). V0710 port (2026-11-14): 1644 counted by this test on the merged tree (master 1637 + the fork's probe-only FAIL-path eprintlns). SELFUPD: 1632 -> 1637 (--update/--no-update-check help + notices). Fork history: ULTRA merge of lanewide-tp (2026-11-13): 1623 -> 1624, LANEWIDE-EXACT the FAIL-path eprintln of --probe-lane-wide-pin (probe-only). ULTRA merge (2026-11-13): PACKPF +1 and LANEWIDE-MID / XCLASS +2 (the FAIL-path eprintlns of --probe-mid-gemm and --probe-lane-wide-xclass, probe-only) = 1623. PACKPF (2026-11-13): 1620 -> 1621, the FAIL-path eprintln of --probe-exl3-packpf (probe-only). LANEWIDE-DRES (2026-11-12): 1619 -> 1620, the FAIL-path eprintln of --probe-dense-resident (probe-only). LANEWIDE (2026-11-12): 1618 -> 1619, the FAIL-path eprintln of the --probe-lane-wide-cost dispatch (probe-only). COPYPF1 (2026-11-12): 1617 -> 1618, the FAIL-path eprintln of the --probe-copy-prefill dispatch (probe-only; the tree already read 1617 at cb891dbe, drift not re-pinned then: re-pinned consciously). BASICS (2026-11-02): 1607 -> 1616, the --version print, the help's version line (+1: the old first line split in two), the --version help entry and six --quantize recipe-example help lines (one-time banner/help class; conscious update). PR#27-D3 (2026-10-30): +4 - 3 help lines + the FAIL-path eprintln in the probe dispatch (probe-only) // TOPKM1 hygiene (2026-10-28): 1595 -> 1603, the --quantize recipe help text (b612145e: +9/-1 println! in the usage printer; conscious update). Earlier: OPERATIVE at the port merge: 1547 + 33 (naive) + 15 (master) = 1595 on the merged tree. (A second, stale `src/main.rs` row of 1580 sat below this one; `find` takes the first row, so it never applied — removed.)
+            ("src/main.rs", 159), // INKLING2 (2026-11-22): 143 -> 156, the --probe-inkling2-* dispatches' FAIL-path / result lines (probe-only; conscious update). DSV41 INT1: 142 -> 143, the FAIL-path eprintln of the --dsv41-engram-pack/-verify/-iobench dispatch (ENGb; CLI tool, no served path; conscious update). NIGHT1 (2026-11-17): 1644 -> 1645, the FAIL-path eprintln of the --probe-gpu-wait dispatch (probe-only). V0710 port (2026-11-14): 1644 counted by this test on the merged tree (master 1637 + the fork's probe-only FAIL-path eprintlns). SELFUPD: 1632 -> 1637 (--update/--no-update-check help + notices). Fork history: ULTRA merge of lanewide-tp (2026-11-13): 1623 -> 1624, LANEWIDE-EXACT the FAIL-path eprintln of --probe-lane-wide-pin (probe-only). ULTRA merge (2026-11-13): PACKPF +1 and LANEWIDE-MID / XCLASS +2 (the FAIL-path eprintlns of --probe-mid-gemm and --probe-lane-wide-xclass, probe-only) = 1623. PACKPF (2026-11-13): 1620 -> 1621, the FAIL-path eprintln of --probe-exl3-packpf (probe-only). LANEWIDE-DRES (2026-11-12): 1619 -> 1620, the FAIL-path eprintln of --probe-dense-resident (probe-only). LANEWIDE (2026-11-12): 1618 -> 1619, the FAIL-path eprintln of the --probe-lane-wide-cost dispatch (probe-only). COPYPF1 (2026-11-12): 1617 -> 1618, the FAIL-path eprintln of the --probe-copy-prefill dispatch (probe-only; the tree already read 1617 at cb891dbe, drift not re-pinned then: re-pinned consciously). BASICS (2026-11-02): 1607 -> 1616, the --version print, the help's version line (+1: the old first line split in two), the --version help entry and six --quantize recipe-example help lines (one-time banner/help class; conscious update). PR#27-D3 (2026-10-30): +4 - 3 help lines + the FAIL-path eprintln in the probe dispatch (probe-only) // TOPKM1 hygiene (2026-10-28): 1595 -> 1603, the --quantize recipe help text (b612145e: +9/-1 println! in the usage printer; conscious update). Earlier: OPERATIVE at the port merge: 1547 + 33 (naive) + 15 (master) = 1595 on the merged tree. (A second, stale `src/main.rs` row of 1580 sat below this one; `find` takes the first row, so it never applied — removed.)
             // SPLIT1 main: the old row "src/main.rs" (1645 outside cfg(test)) is split per file below (main.rs keeps `fn main`, the 142 above; the rest moved to src/cli/*, sum unchanged). The row comments here and below are the history of the whole former file.
-            ("src/cli/args.rs", 21),
+            ("src/cli/args.rs", 22),
             ("src/cli/bench_basic.rs", 78),
             ("src/cli/bench_df2.rs", 18),
             ("src/cli/bench_mtp.rs", 56),
             ("src/cli/dsv4_serve.rs", 43),
             ("src/cli/dsv4_serve/dspark_driver.rs", 43),
-            ("src/cli/help.rs", 597),
+            ("src/cli/help.rs", 598),
             ("src/cli/probe_df2_draft.rs", 53),
             ("src/cli/probe_df2_misc.rs", 33),
             ("src/cli/probe_df2_round.rs", 66),
@@ -996,7 +1007,7 @@ mod h5_direct_print_baseline_tests {
             ("src/cli/probes_state.rs", 34),
             ("src/cli/quantize.rs", 36),
             ("src/cli/replay.rs", 19),
-            ("src/cli/serve.rs", 54),
+            ("src/cli/serve.rs", 55),
             ("src/cli/stq.rs", 19),
             ("src/cli/tp_cluster.rs", 52), // INKLING2 TP2: +1 the node-side `inkling2 node` fatal line (exit path, like dsv41 above); // DSV41 TPC: the node-side `node dsv41 tp error` line (eprintln! then exit(1)) in the dsv41 node branch: a fatal path that stays direct by the logq policy
             ("src/cli/tp_heads.rs", 55),
@@ -1017,7 +1028,13 @@ mod h5_direct_print_baseline_tests {
             ("src/naive/cpu.rs", 8),
             ("src/naive/decode.rs", 24),
             ("src/naive/dequant.rs", 4),
-            ("src/naive/drafter_gpu.rs", 12),
+            ("src/naive/drafter_gpu.rs", 16),
+            // v0.8.2 re-baseline (INKLING2 Waves + PR#54 load fast-path): stage-cache progress,
+            // DWarp drafter/probe lines, and load/bench prints (probe/boot/load-time only, not per-request served paths; conscious update).
+            ("src/inkling2/stage_cache.rs", 4),
+            ("src/inkling2/mtp/dwarp.rs", 1),
+            ("src/inkling2/mtp/probe_dwarp.rs", 11),
+
             ("src/naive/frac.rs", 2),
             ("src/naive/gpu.rs", 23),
             // SPLIT1: src/naive/model.rs split into src/naive/model/*.rs; the 33 prints are spread over the rows below (sum now 34: a former inline test module became a whole file and its prints count).
@@ -1033,8 +1050,8 @@ mod h5_direct_print_baseline_tests {
             ("src/naive/serve/loops.rs", 5),
             ("src/naive/serve/probes.rs", 44),
             ("src/naive/shard.rs", 3),
-            ("src/naive/stage.rs", 10), // LOADFAST (f2571038): the staged-layer loader's cache/stage progress + warning lines, shipped in v0.7.6 without a baseline row (TOPKM1 hygiene; conscious update)
-            ("src/naive/tp.rs", 7),
+            ("src/naive/stage.rs", 11), // LOADFAST (f2571038): the staged-layer loader's cache/stage progress + warning lines, shipped in v0.7.6 without a baseline row (TOPKM1 hygiene; conscious update)
+            ("src/naive/tp.rs", 3),
         ];
         let mut files = Vec::new();
         walk(std::path::Path::new("src"), &mut files);

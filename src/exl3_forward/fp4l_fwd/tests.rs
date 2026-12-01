@@ -80,13 +80,25 @@
     #[test]
     fn ks_is_a_function_of_shape_and_divides_k() {
         for &(k, n) in &[(2560usize, 10240usize), (2560, 6144), (6144, 2560), (2560, 12288), (2560, 512), (6144, 2560),
-                         (2560, 640), (640, 2560), (1536, 2560), (2560, 3072), (2560, 248320), (2560, 65536), (384, 2560), (128, 2560)] {
+                         (2560, 640), (640, 2560), (1536, 2560), (2560, 3072), (2560, 248320), (2560, 65536), (384, 2560), (128, 2560),
+                         (2560, 9), (2560, 15)] {
             let ks = fx_ks(k, n) as usize;
             assert!(ks >= 1 && (k / 128) % ks == 0, "k {k} n {n} ks {ks}");
             assert_eq!(fx_ks(k, n), fx_ks(k, n));
         }
         assert_eq!(fx_ks(2560, 248320), 1);
         assert_eq!(fx_ks(2560, 10240), 4);
+    }
+
+    #[test]
+    fn dense_shape_accepts_odd_n_for_tp6_gdn_ab() {
+        // TP=6 on 16K/48V Flash-Next gives [3,3,3,3,2,2] K-heads -> [9,9,9,9,6,6] V-heads for in_proj_a|b.
+        check_dense_shape(2560, 9, "in_proj_a_tp6").unwrap();
+        check_dense_shape(2560, 15, "in_proj_a_tp3").unwrap();
+        assert!(check_dense_shape(2560, 0, "zero_n").is_err());
+        assert!(check_dense_shape(192, 9, "bad_k").is_err());
+        let (w, sc) = mx8_frag(&vec![0x38u8; 9 * 2560], &vec![127u8; 9 * 80], 9, 2560);
+        assert_eq!((w.len(), sc.len()), (16 * 2560, 16 * 80));
     }
 
     /// The trunk combine's gate tree, on the host: per-lane partials over c = t, t + bs, ... (`part += sg * x`, an

@@ -185,8 +185,6 @@ pub(crate) fn fx_quad(dev: &Arc<CudaDevice>, fp: &Fp4lPack, stem: &str, rows: Op
         LinKind::Bf16 => {
             // the lm_head follows --fp4l-lm-head; every other bf16 linear (the MTP layer) --fp4l-plain
             let mode = if stem == "lm_head" { head_prec() } else if plain_exact() { HeadPrec::Bf16 } else { HeadPrec::F16 };
-            let raw = fp.raw(&format!("{stem}.weight"))?;
-            let bits: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             let gather = |full: &[u16]| -> Vec<u16> {
                 let mut w = Vec::with_capacity(n * k);
                 for &(a, b) in &nr {
@@ -198,13 +196,18 @@ pub(crate) fn fx_quad(dev: &Arc<CudaDevice>, fp: &Fp4lPack, stem: &str, rows: Op
                 w
             };
             match mode {
-                HeadPrec::Bf16 => FxW::Bf16 { w: dev.htod_sync_copy(&bf16_frag(&gather(&bits), n, k))? },
+                HeadPrec::Bf16 => {
+                    let bits = fp.read_u16(&format!("{stem}.weight"))?;
+                    FxW::Bf16 { w: dev.htod_sync_copy(&bf16_frag(&gather(&bits), n, k))? }
+                }
                 HeadPrec::F16 => {
+                    let raw = fp.raw(&format!("{stem}.weight"))?;
                     let (full, osc) = bf16_bytes_to_f16(&raw, stem);
                     FxW::F16 { w: dev.htod_sync_copy(&gather(&full))?, osc }
                 }
                 HeadPrec::Mx8 => {
                     // opt-in speed lever: an MXFP8 RTN copy of the stored bf16 rows (changes the logits)
+                    let bits = fp.read_u16(&format!("{stem}.weight"))?;
                     let vals: Vec<f32> = gather(&bits).iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
                     let (codes, scales) = mx8_rtn(&vals, n, k);
                     crate::rprintln!("[fp4l] {stem}: served as an MXFP8 RTN copy (--fp4l-lm-head mxfp8: {:.0} MB instead of {:.0} MB; \
@@ -354,20 +357,42 @@ pub(crate) fn fx_experts(dev: &Arc<CudaDevice>, fp: &Fp4lPack, prefix: &str, loc
             .zip(dn_w.chunks_mut(chunk * dn_w_e)).zip(dn_s.chunks_mut(chunk * dn_s_e)).zip(gs.chunks_mut(chunk * 3)).enumerate() {
             let local = &local[ci * chunk..(ci * chunk + gw.len() / gu_w_e)];
             hs.push(s.spawn(move || -> Result<()> {
+                let (g_w_e, g_s_e) = (mi * h / 2, mi * h / 16);
+                let mut gu_rm = vec![0u8; gu_w_e];
+                let mut gus_rm = vec![0u8; gu_s_e];
+                let mut dn_rm = vec![0u8; dn_w_e];
+                let mut dns_rm = vec![0u8; dn_s_e];
+                let mut csf_fixed: Vec<u8> = Vec::new();
+                let mut csf_exc: Vec<u8> = Vec::new();
                 for (j, &e) in local.iter().enumerate() {
-                    let g = fp.nvfp4(&format!("{prefix}.experts.{e}.gate_proj"))?;
-                    let u = fp.nvfp4(&format!("{prefix}.experts.{e}.up_proj"))?;
-                    let d = fp.nvfp4(&format!("{prefix}.experts.{e}.down_proj"))?;
-                    anyhow::ensure!(g.n == mi && g.k == h && u.n == mi && u.k == h && d.n == h && d.k == mi,
-                                    "FP4L {prefix} expert {e}: shapes gate {}x{} up {}x{} down {}x{} vs h {h} mi {mi}",
-                                    g.n, g.k, u.n, u.k, d.n, d.k);
-                    let gu_rm: Vec<u8> = g.packed.iter().chain(&u.packed).copied().collect();
-                    let gus_rm: Vec<u8> = g.scales.iter().chain(&u.scales).copied().collect();
+                    let (gn, gk, g_gs) = fp.nvfp4_into_slices(
+                        &format!("{prefix}.experts.{e}.gate_proj"),
+                        &mut gu_rm[..g_w_e],
+                        &mut gus_rm[..g_s_e],
+                        &mut csf_fixed,
+                        &mut csf_exc,
+                    )?;
+                    let (un, uk, u_gs) = fp.nvfp4_into_slices(
+                        &format!("{prefix}.experts.{e}.up_proj"),
+                        &mut gu_rm[g_w_e..],
+                        &mut gus_rm[g_s_e..],
+                        &mut csf_fixed,
+                        &mut csf_exc,
+                    )?;
+                    let (dn, dk, d_gs) = fp.nvfp4_into_slices(
+                        &format!("{prefix}.experts.{e}.down_proj"),
+                        &mut dn_rm,
+                        &mut dns_rm,
+                        &mut csf_fixed,
+                        &mut csf_exc,
+                    )?;
+                    anyhow::ensure!(gn == mi && gk == h && un == mi && uk == h && dn == h && dk == mi,
+                                    "FP4L {prefix} expert {e}: shapes gate {gn}x{gk} up {un}x{uk} down {dn}x{dk} vs h {h} mi {mi}");
                     nv4_frag_into(&gu_rm, &gus_rm, 2 * mi, h, &mut gw[j * gu_w_e..(j + 1) * gu_w_e],
                                   &mut gsc[j * gu_s_e..(j + 1) * gu_s_e]);
-                    nv4_frag_into(&d.packed, &d.scales, h, mi, &mut dw[j * dn_w_e..(j + 1) * dn_w_e],
+                    nv4_frag_into(&dn_rm, &dns_rm, h, mi, &mut dw[j * dn_w_e..(j + 1) * dn_w_e],
                                   &mut dsc[j * dn_s_e..(j + 1) * dn_s_e]);
-                    gsv[3 * j] = g.gs; gsv[3 * j + 1] = u.gs; gsv[3 * j + 2] = d.gs;
+                    gsv[3 * j] = g_gs; gsv[3 * j + 1] = u_gs; gsv[3 * j + 2] = d_gs;
                 }
                 Ok(())
             }));

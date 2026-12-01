@@ -137,6 +137,9 @@ pub(crate) const MODULE_FNS: &[&str] = &[
     "xq_ks_combine_f32_k1l",
     "xq_moe_combine_ep_k1l",
     "xq_cvt_f16_f32_k1l",
+    "xq_ks_combine_f32_k1d",
+    "xq_moe_combine_ep_k1d",
+    "xq_cvt_f16_f32_k1d",
     "xq_tp_wait_add_dec",
     // TP-4F2: single-stage 4-way decode reduce K2 (`--tp-reduce single`; sums the three peers + own, one f16 rounding)
     "xq_tp_wait_add_dec_single",

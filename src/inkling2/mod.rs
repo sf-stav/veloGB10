@@ -33,4 +33,7 @@ pub mod chat;
 pub mod serve;
 pub mod vision;
 pub mod actq;
+pub mod stage_cache;
 pub mod tp;
+#[cfg(test)]
+mod small_tests;

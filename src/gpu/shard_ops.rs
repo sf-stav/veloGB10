@@ -16,61 +16,159 @@ use super::*;
 #[derive(Debug)]
 pub(crate) enum LoadShardOp {
     None,
-    /// Column-parallel, whole-M single segment (dense FFN gate/up, quantized LM head).
+    /// Column-parallel, whole-M single segment (dense FFN gate/up, quantized LM head, MoE experts).
     Col,
-    /// Column-parallel over output-row segments (the fused attention qkv).
+    /// Column-parallel over output-row segments (equal per-rank split).
     ColSegs(Vec<(usize, usize, bool)>),
-    /// Row-parallel (attention o_proj, dense FFN down).
+    /// Column-parallel over explicit per-rank `(row_off, row_take)` slices (uneven TP=3/TP=6 splits & KV-head replication).
+    ColSlices(Vec<(usize, usize)>),
+    /// Row-parallel (equal per-rank K split).
     Row,
+    /// Row-parallel over an explicit per-rank `(k_off, k_take)` slice (uneven TP=3/TP=6 K splits).
+    RowSlice(usize, usize),
 }
 
-// -----------------------------------------------------------------------------------------------
-// Per-tensor-class shard-factor predicates. These are the SINGLE source of truth shared by the
-// post-load `tp_shard_weights`, the load-time shard ops, and the `eff_*` head/dim accessors, so
-// the weight sharder, the runtime kernel geometry, and the at-load slicer can never drift.
-//
-// "sharding is a property of the tensor, not the process" (TP_M4_NOTES): a tensor class shards by
-// `/world` IFF its natural split dim is divisible by `world` at the required granularity; otherwise
-// it stays REPLICATED (factor 1). `mixers` gates only the attn/GDN mixer classes — dense FFN shards
-// on `world > 1` alone.
-// -----------------------------------------------------------------------------------------------
+/// Evenly partition `total` elements (a multiple of `align`) across `world` ranks into `align`-aligned
+/// contiguous spans, returning `(off, cnt)` for `rank`. Matches `(rank * total/world, total/world)`
+/// bit-for-bit whenever `total % (align * world) == 0`.
+pub(super) fn tile_span(total: usize, align: usize, rank: usize, world: usize) -> (usize, usize) {
+    debug_assert!(align > 0 && world > 0 && rank < world && total % align == 0);
+    let nb = total / align;
+    let base = nb / world;
+    let rem = nb % world;
+    let off = (rank * base + rank.min(rem)) * align;
+    let cnt = (base + usize::from(rank < rem)) * align;
+    (off, cnt)
+}
 
-/// Dense-FFN factor (col gate/up `intermediate_size`, row down K = `intermediate_size`). The
-/// gate/up col split needs `intermediate_size % (16*world) == 0`; the down ROW split is the stronger
-/// constraint — `shard_nvfp4_row` asserts the LOCAL K is 32-aligned (`(k/world) % 32 == 0`, the fp4
-/// adjacent-pair loop reads 32 contiguous k-blocks per tile) — so the combined predicate is
-/// `intermediate_size % (32*world) == 0`. Using only 16*world here would let a future family pass the
-/// factor check and then PANIC in the row sharder instead of replicating. All current Qwen
-/// `intermediate_size` values are 512-aligned, so this is byte-identical for them (and reproduces the
-/// original world=2 `k % 64 == 0` assert exactly).
+/// Per-rank dense-FFN intermediate span `(off, cnt)`. Uses 128-aligned partitions whenever
+/// `intermediate_size % 128 == 0 && intermediate_size / 128 >= world` (unlocking TP=3 `[5888,5760,5760]`
+/// and TP=6 `[2944x4,2816x2]` on 27B while staying compatible with NVFP4, OMMA-64, FP8, and FP8Blk-128),
+/// falling back to exact 32-aligned equal splits or replicated `(0, intermediate_size)`.
+pub(super) fn ffn_span_for(cfg: &Config, rank: usize, world: usize) -> (usize, usize) {
+    let inter = cfg.intermediate_size;
+    if world > 1 && inter % 128 == 0 && inter / 128 >= world {
+        tile_span(inter, 128, rank, world)
+    } else if world > 1 && inter % (32 * world) == 0 {
+        let take = inter / world;
+        (rank * take, take)
+    } else {
+        (0, inter)
+    }
+}
+
 pub(super) fn ffn_shard_factor_for(cfg: &Config, world: usize, _mixers: bool) -> usize {
-    if world > 1 && cfg.intermediate_size % (32 * world) == 0 { world } else { 1 }
+    let inter = cfg.intermediate_size;
+    if world > 1 && ((inter % 128 == 0 && inter / 128 >= world) || inter % (32 * world) == 0) {
+        world
+    } else {
+        1
+    }
 }
 
-/// Attention factor (fused qkv per-head col + o_proj row). Bound by BOTH head counts; the binding
-/// constraint on the flagships is `num_kv_heads` (2 or 4).
+/// Per-rank full-attention `(q_span, kv_span)` as `((q0, q_cnt), (kv0, kv_cnt))`.
+/// Supports:
+/// 1. Equal whole-head split (`nh % w == 0 && nkv % w == 0`, e.g. TP=2/4 on 27B/9B);
+/// 2. KV-head replication (`nh % w == 0 && w > nkv && w % nkv == 0`, unlocking TP=8 `3Q/1KV` on 27B and TP=4/8 on 35B);
+/// 3. Uneven KV-group split (`nkv >= w && nh % nkv == 0`, unlocking TP=3 `[12,6,6]Q / [2,1,1]KV` on 27B/9B).
+pub(super) fn attn_span_for(cfg: &Config, rank: usize, world: usize, mixers: bool) -> ((usize, usize), (usize, usize)) {
+    let (nh, nkv) = (cfg.num_heads, cfg.num_kv_heads);
+    if world > 1 && mixers && nkv > 0 && nh > 0 {
+        if nh % world == 0 && nkv % world == 0 {
+            let (qh, kvh) = (nh / world, nkv / world);
+            return ((rank * qh, qh), (rank * kvh, kvh));
+        }
+        if nh % world == 0 && world > nkv && world % nkv == 0 {
+            let qh = nh / world;
+            let kv0 = rank / (world / nkv);
+            return ((rank * qh, qh), (kv0, 1));
+        }
+        if nkv >= world && nh % nkv == 0 {
+            let (kv0, kvc) = tile_span(nkv, 1, rank, world);
+            let gqa = nh / nkv;
+            return ((kv0 * gqa, kvc * gqa), (kv0, kvc));
+        }
+    }
+    ((0, nh), (0, nkv))
+}
+
+/// Attention factor (> 1 whenever `attn_span_for` shards Q/O across ranks).
 pub(super) fn attn_shard_factor_for(cfg: &Config, world: usize, mixers: bool) -> usize {
-    if world > 1 && mixers && cfg.num_heads % world == 0 && cfg.num_kv_heads % world == 0 {
+    let (nh, nkv) = (cfg.num_heads, cfg.num_kv_heads);
+    if world > 1 && mixers && nkv > 0 && nh > 0
+        && ((nh % world == 0 && nkv % world == 0)
+            || (nh % world == 0 && world > nkv && world % nkv == 0)
+            || (nkv >= world && nh % nkv == 0))
+    {
         world
     } else {
         1
     }
 }
 
-/// GDN factor (fused in_proj per-head col + conv/state + out_proj row). Bound by both GDN head counts.
+/// Per-rank GDN key-head span `(k0, k_cnt)` (unlocks uneven K-head grouping `[6,5,5]` at TP=3 and `[3,3,3,3,2,2]` at TP=6).
+pub(super) fn gdn_k_span_for(cfg: &Config, rank: usize, world: usize, mixers: bool) -> (usize, usize) {
+    let (nk, nv) = (cfg.lin_num_k_heads, cfg.lin_num_v_heads);
+    if world > 1 && mixers && nk >= world && nk > 0 && nv % nk == 0 {
+        tile_span(nk, 1, rank, world)
+    } else {
+        (0, nk)
+    }
+}
+
+/// Per-rank GDN value-head span `(v0, v_cnt)` preserving the exact `nv / nk` grouping per key head.
+pub(super) fn gdn_v_span_for(cfg: &Config, rank: usize, world: usize, mixers: bool) -> (usize, usize) {
+    let (nk, nv) = (cfg.lin_num_k_heads, cfg.lin_num_v_heads);
+    if world > 1 && mixers && nk >= world && nk > 0 && nv % nk == 0 {
+        let (k0, kcnt) = tile_span(nk, 1, rank, world);
+        let vpk = nv / nk;
+        (k0 * vpk, kcnt * vpk)
+    } else {
+        (0, nv)
+    }
+}
+
+/// GDN factor (fused in_proj per-head col + conv/state + out_proj row).
 pub(super) fn gdn_shard_factor_for(cfg: &Config, world: usize, mixers: bool) -> usize {
-    if world > 1 && mixers && cfg.lin_num_k_heads % world == 0 && cfg.lin_num_v_heads % world == 0 {
+    let (nk, nv) = (cfg.lin_num_k_heads, cfg.lin_num_v_heads);
+    if world > 1 && mixers && nk >= world && nk > 0 && nv % nk == 0 {
         world
     } else {
         1
     }
 }
 
-/// LM-head vocab-parallel factor (quantized heads only on the post-load path; the at-load hy_v3 E7
-/// bf16 head shard uses the same vocab divisibility). Gated on `mixers` like attention/GDN — the
-/// post-load path keeps the shipped `[tp-shard-mixers]` flag as the outer gate for LM-head.
+/// Per-rank vocab-parallel LM-head span `(v0, v_cnt)`: equal 16-aligned split when `vocab % (16*world) == 0`
+/// (TP=2/4/8 byte-identical), otherwise 128-aligned (or 16-aligned) `tile_span` (unlocks TP=3 and TP=6!).
+pub(super) fn vocab_span_for(cfg: &Config, rank: usize, world: usize, mixers: bool) -> (usize, usize) {
+    let v = cfg.vocab_size;
+    if world > 1 && mixers {
+        if v % (16 * world) == 0 {
+            let take = v / world;
+            return (rank * take, take);
+        }
+        if v % 128 == 0 && v / 128 >= world {
+            return tile_span(v, 128, rank, world);
+        }
+        if v % 16 == 0 && v / 16 >= world {
+            return tile_span(v, 16, rank, world);
+        }
+    }
+    (0, v)
+}
+
+/// LM-head vocab-parallel factor.
 pub(super) fn vocab_shard_factor_for(cfg: &Config, world: usize, mixers: bool) -> usize {
-    if world > 1 && mixers && cfg.vocab_size % (16 * world) == 0 { world } else { 1 }
+    let v = cfg.vocab_size;
+    if world > 1 && mixers
+        && (v % (16 * world) == 0
+            || (v % 128 == 0 && v / 128 >= world)
+            || (v % 16 == 0 && v / 16 >= world))
+    {
+        world
+    } else {
+        1
+    }
 }
 
 /// MoE expert-band factor (the stacked [ne·M_e, K] column band). Gated on `mixers` — the post-load
@@ -184,79 +282,109 @@ pub(super) fn hy3_load_shard_op(names: &[String], cfg: &Config, quantized: bool,
 /// fused GDN in_proj per-head col-segs + out_proj row; the LM head vocab-parallel (quantized);
 /// everything else (router, shared expert, norms, embed, the MTP head) replicated.
 pub(crate) fn qwen_load_shard_op(names: &[String], cfg: &Config, quantized: bool, world: usize) -> LoadShardOp {
-    let op = qwen_load_shard_op_inner(names, cfg, quantized, world);
+    qwen_load_shard_op_rank(names, cfg, quantized, 0, world)
+}
+
+pub(crate) fn qwen_load_shard_op_rank(names: &[String], cfg: &Config, quantized: bool, rank: usize, world: usize) -> LoadShardOp {
+    let op = qwen_load_shard_op_inner(names, cfg, quantized, rank, world);
     if crate::opts::var(crate::opt!("load-shard-trace")).is_ok() {
-        eprintln!("[shard-op] names0={} n_names={} quant={} world={} -> {:?}",
+        eprintln!("[shard-op] names0={} n_names={} quant={} rank={rank} world={} -> {:?}",
                   names[0], names.len(), quantized, world, op);
     }
     op
 }
 
-fn qwen_load_shard_op_inner(names: &[String], cfg: &Config, quantized: bool, world: usize) -> LoadShardOp {
+fn qwen_load_shard_op_inner(names: &[String], cfg: &Config, quantized: bool, rank: usize, world: usize) -> LoadShardOp {
     let (nh, nkv, hd) = (cfg.num_heads, cfg.num_kv_heads, cfg.head_dim);
     let n = &names[0];
     // The MTP head is REPLICATED under TP (barrier-free drafting needs full-width weights).
     if n.starts_with("mtp.") { return LoadShardOp::None; }
-    // Fused attention qkv: [q (nh·hd·qmul) | k (nkv·hd) | v (nkv·hd)] — head-split per segment.
-    // Replicate (None) when the head counts do not divide `world`.
+    // Fused attention qkv: [q (nh·hd·qmul) | k (nkv·hd) | v (nkv·hd)] — head-split / KV-replicated per `attn_span_for`.
     if names.len() == 3 && n.ends_with("self_attn.q_proj.weight") {
         if attn_shard_factor_for(cfg, world, true) <= 1 { return LoadShardOp::None; }
         let qmul = if cfg.attn_out_gate() { 2 } else { 1 };
-        return LoadShardOp::ColSegs(vec![
-            (0, nh * hd * qmul, true),
-            (nh * hd * qmul, nkv * hd, true),
-            (nh * hd * qmul + nkv * hd, nkv * hd, true)]);
+        let ((q0, qcnt), (kv0, kvcnt)) = attn_span_for(cfg, rank, world, true);
+        let q_full = nh * hd * qmul;
+        let kv_full = nkv * hd;
+        return LoadShardOp::ColSlices(vec![
+            (q0 * hd * qmul, qcnt * hd * qmul),
+            (q_full + kv0 * hd, kvcnt * hd),
+            (q_full + kv_full + kv0 * hd, kvcnt * hd),
+        ]);
     }
-    // Fused GDN in_proj: [qkv | z | b | a] — per-head col-segs; b/a carried WHOLE (their rows
-    // won't split at the 16-row tile granularity — split_gdn_b slices them to the local range).
-    // Replicate the whole GDN (in_proj + conv/state + out_proj) when the head counts don't divide.
+    // Fused GDN in_proj: [qkv | z | b | a] — per-head col-slices via `gdn_k_span_for`/`gdn_v_span_for`; b/a whole.
     if names.len() == 4 && n.ends_with("linear_attn.in_proj_qkv.weight") {
         if gdn_shard_factor_for(cfg, world, true) <= 1 { return LoadShardOp::None; }
-        let (lin_nk, lin_nv) = (cfg.lin_num_k_heads, cfg.lin_num_v_heads);
+        let (lin_nv, kd, vd) = (cfg.lin_num_v_heads, cfg.lin_k_dim, cfg.lin_v_dim);
         let (kdim, vdim) = (cfg.key_dim(), cfg.value_dim());
         let cdim = kdim * 2 + vdim;
-        let _ = lin_nk;
-        return LoadShardOp::ColSegs(vec![
-            (0, kdim, true), (kdim, kdim, true), (2 * kdim, vdim, true),
-            (cdim, vdim, true), (cdim + vdim, lin_nv, false), (cdim + vdim + lin_nv, lin_nv, false)]);
+        let (k0, kcnt) = gdn_k_span_for(cfg, rank, world, true);
+        let (v0, vcnt) = gdn_v_span_for(cfg, rank, world, true);
+        return LoadShardOp::ColSlices(vec![
+            (k0 * kd, kcnt * kd),
+            (kdim + k0 * kd, kcnt * kd),
+            (2 * kdim + v0 * vd, vcnt * vd),
+            (cdim + v0 * vd, vcnt * vd),
+            (cdim + vdim, lin_nv),
+            (cdim + vdim + lin_nv, lin_nv),
+        ]);
     }
-    // Mixed-dtype GDN site (foreign checkpoints: in_proj_qkv/z FP8, in_proj_b/a bf16 — the
-    // [lin_nv, k] b/a rows don't tile into 128-blocks): the 4-name FUSED rule above can never
-    // assemble it, so the site runs the legacy SPLIT arm and each part arrives here as a 1-name
-    // group. Under TP the split arm computes LOCAL dims, so the quantized parts must shard by
-    // head band exactly like the fused site — a replicated full weight would make EVERY rank
-    // read the FIRST head band and the out_proj all-reduce would sum the same half twice.
-    // b/a stay replicated-full: the arm GEMMs them at the full head count and the kernel reads
-    // the rank's band via a bf16 pointer offset (no bf16 shard pipeline needed).
     if n.ends_with("linear_attn.in_proj_qkv.weight") && quantized {
         if gdn_shard_factor_for(cfg, world, true) <= 1 { return LoadShardOp::None; }
-        let (kdim, vdim) = (cfg.key_dim(), cfg.value_dim());
-        return LoadShardOp::ColSegs(vec![
-            (0, kdim, true), (kdim, kdim, true), (2 * kdim, vdim, true)]);
+        let (kd, vd) = (cfg.lin_k_dim, cfg.lin_v_dim);
+        let kdim = cfg.key_dim();
+        let (k0, kcnt) = gdn_k_span_for(cfg, rank, world, true);
+        let (v0, vcnt) = gdn_v_span_for(cfg, rank, world, true);
+        return LoadShardOp::ColSlices(vec![
+            (k0 * kd, kcnt * kd),
+            (kdim + k0 * kd, kcnt * kd),
+            (2 * kdim + v0 * vd, vcnt * vd),
+        ]);
     }
     if n.ends_with("linear_attn.in_proj_z.weight") && quantized {
         if gdn_shard_factor_for(cfg, world, true) <= 1 { return LoadShardOp::None; }
-        return LoadShardOp::Col;
+        let (v0, vcnt) = gdn_v_span_for(cfg, rank, world, true);
+        return LoadShardOp::ColSlices(vec![(v0 * cfg.lin_v_dim, vcnt * cfg.lin_v_dim)]);
     }
     if names.len() != 1 { return LoadShardOp::None; }
     if n == "lm_head.weight" {
-        return if quantized && vocab_shard_factor_for(cfg, world, true) > 1 { LoadShardOp::Col } else { LoadShardOp::None };
+        if quantized && vocab_shard_factor_for(cfg, world, true) > 1 {
+            let (v0, vcnt) = vocab_span_for(cfg, rank, world, true);
+            return LoadShardOp::ColSlices(vec![(v0, vcnt)]);
+        }
+        return LoadShardOp::None;
     }
     if n.ends_with("embed_tokens.weight") { return LoadShardOp::None; }
     if n.ends_with("self_attn.o_proj.weight") {
-        return if attn_shard_factor_for(cfg, world, true) > 1 { LoadShardOp::Row } else { LoadShardOp::None };
+        if attn_shard_factor_for(cfg, world, true) > 1 {
+            let ((q0, qcnt), _) = attn_span_for(cfg, rank, world, true);
+            return LoadShardOp::RowSlice(q0 * hd, qcnt * hd);
+        }
+        return LoadShardOp::None;
     }
     if n.ends_with("linear_attn.out_proj.weight") {
-        return if gdn_shard_factor_for(cfg, world, true) > 1 { LoadShardOp::Row } else { LoadShardOp::None };
+        if gdn_shard_factor_for(cfg, world, true) > 1 {
+            let (v0, vcnt) = gdn_v_span_for(cfg, rank, world, true);
+            return LoadShardOp::RowSlice(v0 * cfg.lin_v_dim, vcnt * cfg.lin_v_dim);
+        }
+        return LoadShardOp::None;
     }
     if n.contains(".mlp.experts.gate_up_proj.weight") || n.contains(".mlp.experts.down_proj.weight") {
         return if experts_shard_factor_for(cfg, world, true) > 1 { LoadShardOp::Col } else { LoadShardOp::None };
     }
     if n.ends_with(".mlp.gate_proj.weight") || n.ends_with(".mlp.up_proj.weight") {
-        return if ffn_shard_factor_for(cfg, world, false) > 1 { LoadShardOp::Col } else { LoadShardOp::None };
+        if ffn_shard_factor_for(cfg, world, false) > 1 {
+            let (f0, fcnt) = ffn_span_for(cfg, rank, world);
+            return LoadShardOp::ColSlices(vec![(f0, fcnt)]);
+        }
+        return LoadShardOp::None;
     }
     if n.ends_with(".mlp.down_proj.weight") {
-        return if ffn_shard_factor_for(cfg, world, false) > 1 { LoadShardOp::Row } else { LoadShardOp::None };
+        if ffn_shard_factor_for(cfg, world, false) > 1 {
+            let (f0, fcnt) = ffn_span_for(cfg, rank, world);
+            return LoadShardOp::RowSlice(f0, fcnt);
+        }
+        return LoadShardOp::None;
     }
     // router, shared expert, norms, conv1d, a_log, dt_bias, expert_bias: replicated.
     LoadShardOp::None
@@ -291,6 +419,18 @@ pub(super) fn shard_raw_nvfp4(qw: &[u8], sc: &[u8], gsv: &[f32], m: usize, k: us
             }
             (q, s, g, mo, k)
         }
+        LoadShardOp::ColSlices(slices) => {
+            let mut q = Vec::new(); let mut s = Vec::new(); let mut g = Vec::new();
+            let mut mo = 0usize;
+            for &(r0, take) in slices {
+                assert!(r0 % 16 == 0 && take % 16 == 0, "nvfp4 ColSlices ({r0}, {take}) not 16-row aligned");
+                q.extend_from_slice(&qw[r0*pw..(r0+take)*pw]);
+                s.extend_from_slice(&sc[r0*nblk..(r0+take)*nblk]);
+                g.extend_from_slice(&gsv[r0/16..(r0+take)/16]);
+                mo += take;
+            }
+            (q, s, g, mo, k)
+        }
         LoadShardOp::Row => {
             let kblk = nblk / world;
             let (kb0, kb1) = (rank * kblk, (rank + 1) * kblk);
@@ -301,6 +441,18 @@ pub(super) fn shard_raw_nvfp4(qw: &[u8], sc: &[u8], gsv: &[f32], m: usize, k: us
                 s.extend_from_slice(&sc[r*nblk + kb0..r*nblk + kb1]);
             }
             (q, s, gsv.to_vec(), m, k / world)   // ROW: K splits by world
+        }
+        &LoadShardOp::RowSlice(k0, k_take) => {
+            assert!(k0 % 32 == 0 && k_take % 32 == 0, "nvfp4 RowSlice ({k0}, {k_take}) not 32-aligned");
+            let (kb0, kb1) = (k0 / 16, (k0 + k_take) / 16);
+            let kblk = kb1 - kb0;
+            let mut q = Vec::with_capacity(m * (k_take / 2));
+            let mut s = Vec::with_capacity(m * kblk);
+            for r in 0..m {
+                q.extend_from_slice(&qw[r*pw + kb0*8..r*pw + kb1*8]);
+                s.extend_from_slice(&sc[r*nblk + kb0..r*nblk + kb1]);
+            }
+            (q, s, gsv.to_vec(), m, k_take)
         }
     }
 }
@@ -336,9 +488,24 @@ pub(super) fn shard_raw_fp8(qw: &[u8], rs: &[f32], m: usize, k: usize,
             }
             (q, r2, mo, k)
         }
+        LoadShardOp::ColSlices(slices) => {
+            let mut q = Vec::new(); let mut r2 = Vec::new();
+            let mut mo = 0usize;
+            for &(r0, take) in slices {
+                q.extend_from_slice(&qw[r0*k..(r0+take)*k]);
+                r2.extend_from_slice(&rs[r0..r0+take]);
+                mo += take;
+            }
+            (q, r2, mo, k)
+        }
         LoadShardOp::Row => {
             let k0 = rank * (k / world);
             let k_local = k / world;
+            let mut q = Vec::with_capacity(m * k_local);
+            for r in 0..m { q.extend_from_slice(&qw[r*k + k0..r*k + k0 + k_local]); }
+            (q, rs.to_vec(), m, k_local)
+        }
+        &LoadShardOp::RowSlice(k0, k_local) => {
             let mut q = Vec::with_capacity(m * k_local);
             for r in 0..m { q.extend_from_slice(&qw[r*k + k0..r*k + k0 + k_local]); }
             (q, rs.to_vec(), m, k_local)
@@ -384,12 +551,26 @@ pub(super) fn shard_raw_fp8_blk(qw: &[u8], sc: &[f32], m: usize, k: usize, nb_k:
             let (q, s, mo) = seg_pick(&rows);
             (q, s, mo, k, nb_k)
         }
+        LoadShardOp::ColSlices(slices) => {
+            let (q, s, mo) = seg_pick(slices);
+            (q, s, mo, k, nb_k)
+        }
         LoadShardOp::Row => {
             assert!(nb_k % world == 0, "fp8-blk row shard: nb_k={nb_k} won't split across world {world}");
             let k0 = rank * (k / world);
             let k_local = k / world;
             let nb_local = nb_k / world;
             let kb0 = rank * nb_local;
+            let mut q = Vec::with_capacity(m * k_local);
+            for r in 0..m { q.extend_from_slice(&qw[r * k + k0..r * k + k0 + k_local]); }
+            let mut s = Vec::with_capacity(bands * nb_local);
+            for b in 0..bands { s.extend_from_slice(&sc[b * nb_k + kb0..b * nb_k + kb0 + nb_local]); }
+            (q, s, m, k_local, nb_local)
+        }
+        &LoadShardOp::RowSlice(k0, k_local) => {
+            assert!(k0 % 128 == 0 && k_local % 128 == 0, "fp8-blk RowSlice ({k0}, {k_local}) not 128-aligned");
+            let kb0 = k0 / 128;
+            let nb_local = k_local / 128;
             let mut q = Vec::with_capacity(m * k_local);
             for r in 0..m { q.extend_from_slice(&qw[r * k + k0..r * k + k0 + k_local]); }
             let mut s = Vec::with_capacity(bands * nb_local);

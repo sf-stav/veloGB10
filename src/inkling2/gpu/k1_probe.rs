@@ -412,12 +412,14 @@ fn attn_case(c: &mut Ctx, m: &CpuModel, rng: &mut Rng, l: usize, h: usize, cap_s
         cw_k: dp(&cwk), cw_v: dp(&cwv), conv_div: if full { 1.0 / 3.0 } else { 1.0 / 5f32.sqrt() },
         ring_k: dp(&rk), ring_v: dp(&rv), ring_mask: (RING - 1) as i32, ring_write: rw as i32,
         kc: dp(&kc), vc: dp(&vc), cap_mask: (cap - 1) as u32, eps: cfg.eps, qf: dp(&qf), rf: dp(&rf), p0: p0 as i32, m: mm as i32,
+        ks: 0, vs: 0,
     };
     let att = |p0: usize, mm: usize| AttnArgs {
         qf: dp(&qf), rf: dp(&rf), kc: dp(&kc), vc: dp(&vc), cap_mask: (cap - 1) as u32, proj: dp(&proj), ext: ext as i32,
         window: if full { 0 } else { cfg.sliding_window as i32 }, p0: p0 as i32, m: mm as i32, chunk: 0, c0: 0,
         y: dp(&y) + (p0 * ldy * 4) as u64, ldy: ldy as i32, os: os as i32, og: og as i32, out: dp(&out),
         pm: dp(&pm), pl: dp(&pl), pacc: dp(&pacc),
+        ks: 0, vs: 0,
     };
     // GPU history: prefill chunks of <= 2048 rows
     let compare_hist = h <= 2048;

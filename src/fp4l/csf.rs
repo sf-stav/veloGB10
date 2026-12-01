@@ -40,14 +40,13 @@ pub fn geometry(fixed_shape: &[usize]) -> Result<(usize, usize)> {
     Ok((rows, cols))
 }
 
-/// Decode one scale plane. `fixed` is the raw U8 stream, `exceptions` the raw LE bytes of the U32
-/// stream. Returns `rows*cols` scale bytes (row-major) — the uncompressed checkpoint's E4M3 bytes.
-pub fn decode(fixed: &[u8], fixed_shape: &[usize], exceptions: &[u8]) -> Result<Vec<u8>> {
+/// Decode one scale plane into caller-provided `out` (`rows*cols` bytes, row-major).
+pub fn decode_into(fixed: &[u8], fixed_shape: &[usize], exceptions: &[u8], out: &mut [u8]) -> Result<()> {
     let (rows, cols) = geometry(fixed_shape)?;
     let stride = 16 + 8 * cols;
     ensure!(fixed.len() == (rows / 16) * stride, "csf fixed stream has {} bytes, want {}", fixed.len(), (rows / 16) * stride);
     ensure!(exceptions.len() % 4 == 0, "csf exception stream length {} is not a multiple of 4", exceptions.len());
-    let mut out = vec![0u8; rows * cols];
+    ensure!(out.len() == rows * cols, "csf output buffer has {} bytes, want {}", out.len(), rows * cols);
     let half = cols / 2;
     for slab in 0..rows / 16 {
         let s = &fixed[slab * stride..(slab + 1) * stride];
@@ -73,6 +72,15 @@ pub fn decode(fixed: &[u8], fixed_shape: &[usize], exceptions: &[u8]) -> Result<
         out[pos] = (word >> 24) as u8;
         last = pos as i64;
     }
+    Ok(())
+}
+
+/// Decode one scale plane. `fixed` is the raw U8 stream, `exceptions` the raw LE bytes of the U32
+/// stream. Returns `rows*cols` scale bytes (row-major) — the uncompressed checkpoint's E4M3 bytes.
+pub fn decode(fixed: &[u8], fixed_shape: &[usize], exceptions: &[u8]) -> Result<Vec<u8>> {
+    let (rows, cols) = geometry(fixed_shape)?;
+    let mut out = vec![0u8; rows * cols];
+    decode_into(fixed, fixed_shape, exceptions, &mut out)?;
     Ok(out)
 }
 

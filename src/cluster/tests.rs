@@ -45,6 +45,84 @@
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[test]
+    fn glob_match_supports_star_and_question() {
+        use super::models::glob_match;
+        assert!(glob_match("gemma-4-31b-it*", "gemma-4-31b-it-exl3-SC_4.00bpw_H5_V6@gemma4-w2-r1-tp"));
+        assert!(glob_match("gemma-4-31b-it*", "gemma-4-31b-it-exl3-SC_4.00bpw_H5_V6@gemma4-w8-r1-tp"));
+        assert!(!glob_match("gemma-4-31b-it*", "gemma-4-31B-it-NVFP4-RedHatAI@gemma4-w2-r1-tp"));
+        assert!(glob_match("gemma-4-31?-it*", "gemma-4-31B-it-NVFP4-RedHatAI@gemma4-w2-r1-tp"));
+        assert!(glob_match("gemma-4-31?-it*", "gemma-4-31b-it-exl3-SC_4.00bpw_H5_V6@gemma4-w2-r1-tp"));
+        assert!(glob_match("*@gemma4-w?-r1-tp", "gemma-4-31b-it-exl3-SC_4.00bpw_H5_V6@gemma4-w4-r1-tp"));
+        assert!(!glob_match("*@gemma4-w?-r1-tp", "gemma-4-31b-it-exl3-SC_4.00bpw_H5_V6@gemma4-w16-r1-tp"));
+        assert!(glob_match("a**b", "ab"));
+        assert!(glob_match("a**b", "axxxb"));
+        assert!(!glob_match("a?b", "ab"));
+    }
+
+    #[test]
+    fn cached_models_remove_wildcard_reclaims_group_shared_blobs_and_preserves_others() {
+        let tmp = std::env::temp_dir().join(format!("glob_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _g = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::opts::set(crate::opt!("tp-cache"), &tmp.to_string_lossy());
+        let mk = |name: &str, bytes: &[u8]| -> Artifact {
+            let mut h = Sha256::new(); h.update(bytes);
+            let hash = hex(&h.finalize());
+            let p = blob_path(&hash);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, bytes).unwrap();
+            Artifact { logical: name.into(), hash, size: bytes.len() as u64 }
+        };
+        let global_shared = mk("tokenizer.json", &[10u8; 512]);
+        let group_shared  = mk("config.json", &[11u8; 512]);
+        let w2_only = mk("shard_w2.st", &[12u8; 1024]);
+        let w4_only = mk("shard_w4.st", &[13u8; 1024]);
+        let w8_only = mk("shard_w8.st", &[14u8; 1024]);
+        let other_only = mk("other.st", &[15u8; 1024]);
+        let orphan = mk("orphan.st", &[16u8; 64]);
+        std::fs::write(cache_root().join("blobs").join("tmp.999.part"), b"partial").unwrap();
+
+        assemble_model_dir("gemma-4-31b-it-exl3@w2", &[global_shared.clone(), group_shared.clone(), w2_only.clone()]).unwrap();
+        assemble_model_dir("gemma-4-31b-it-exl3@w4", &[global_shared.clone(), group_shared.clone(), w4_only.clone()]).unwrap();
+        assemble_model_dir("gemma-4-31b-it-exl3@w8", &[global_shared.clone(), group_shared.clone(), w8_only.clone()]).unwrap();
+        assemble_model_dir("gemma-4-31B-it-NVFP4@w2", &[global_shared.clone(), other_only.clone()]).unwrap();
+        assemble_model_dir("Qwen3.8-Base", &[global_shared.clone()]).unwrap();
+        assemble_model_dir("Qwen3.8-Base@w4", &[global_shared.clone()]).unwrap();
+
+        // Wildcard-only patterns are refused safely
+        assert!(remove_cached_model("*").is_err());
+        assert!(remove_cached_model("***").is_err());
+        assert!(remove_cached_model("?").is_err());
+
+        // Case-sensitive miss gives a helpful hint when case-insensitive matches exist
+        let err = remove_cached_model("GEMMA-4-31B-IT*").unwrap_err().to_string();
+        assert!(err.contains("case-sensitive"), "{err}");
+
+        // Exact match wins over prefix ambiguity (Qwen3.8-Base vs Qwen3.8-Base@w4)
+        remove_cached_model("Qwen3.8-Base").unwrap();
+        assert!(!cache_root().join("models/Qwen3.8-Base").exists());
+        assert!(cache_root().join("models/Qwen3.8-Base@w4").exists());
+
+        // Wildcard removes all 3 gemma-4-31b-it* models, reclaims their unique blobs AND group_shared,
+        // while keeping global_shared (still referenced by gemma-4-31B-it-NVFP4@w2), other_only, orphan, tmp.*
+        remove_cached_model("gemma-4-31b-it*").unwrap();
+        assert!(!cache_root().join("models/gemma-4-31b-it-exl3@w2").exists());
+        assert!(!cache_root().join("models/gemma-4-31b-it-exl3@w4").exists());
+        assert!(!cache_root().join("models/gemma-4-31b-it-exl3@w8").exists());
+        assert!(cache_root().join("models/gemma-4-31B-it-NVFP4@w2").exists());
+        assert!(!blob_path(&w2_only.hash).exists());
+        assert!(!blob_path(&w4_only.hash).exists());
+        assert!(!blob_path(&w8_only.hash).exists());
+        assert!(!blob_path(&group_shared.hash).exists(), "blob shared only among removed models must be reclaimed");
+        assert!(blob_path(&global_shared.hash).exists(), "blob shared with remaining model must stay");
+        assert!(blob_path(&other_only.hash).exists());
+        assert!(blob_path(&orphan.hash).exists());
+        assert!(cache_root().join("blobs/tmp.999.part").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
 
     fn node(hostname: &str, ip: &str, port: u16) -> NodeInfo {
         NodeInfo {
@@ -278,7 +356,7 @@
     #[test]
     #[ignore]
     fn emit_dsv41_exl3_segment_hashes() {
-        let model_dir = Path::new("/models/DeepSeek-V4.1-Flash-EXL3");
+        let model_dir = Path::new("/path/to/models/Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw");
         let c = crate::dsv41::load::ship::census_of(model_dir).unwrap();
         let deal = "inner";
         let mut cache = hash_cache_load();

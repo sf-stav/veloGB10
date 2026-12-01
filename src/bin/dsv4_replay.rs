@@ -5,7 +5,7 @@
 //! arrays (`.npy`) under the oracle's key names for `scripts/dsv4_diff.py diff`.
 //!
 //! CLI (contract with Lane C):
-//!   dsv4_replay --bundle /mnt/models/DeepSeek-V4-Flash-DSpark \
+//!   dsv4_replay --bundle /path/to/models/DeepSeek-V4-Flash-DSpark \
 //!       --piece {swa|csa|hca|dspark|head} --in <dir-with-{ids,pre.x,dec*.x}.npy> \
 //!       --out <dir-to-write-{pre.y,dec*.y,attn_out,...}.npy> [--max-seq-len 8192]
 //!

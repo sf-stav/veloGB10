@@ -319,6 +319,103 @@ extern "C" __global__ void __launch_bounds__(256) d41_hc_pre_norm_pw(d41_hc_pre_
     d41_norm_body<true, true>(a.x, a.x_ld, a.pre, a.pre_stride, a.w, a.w_fmt, a.y_norm, a.yn_ld, a.y_raw, a.yr_ld, a.dim, a.eps, a.inv_dim);
 }
 
+// Native FP8 producer-side act_quant fused into RMSNorm / hc_pre_norm: exact same bf16 outputs as d41_norm_body
+// (also written to y_norm when non-null) quantized per 32-element group to E4M3 + E8M0 in the same launch.
+template <bool HC, bool PW>
+__device__ __forceinline__ void d41_norm_fp8_body(const d41_bf16* x, long long x_ld, const float* pre, long long pre_stride, const void* w, unsigned w_fmt,
+                                                  d41_bf16* y_norm, long long yn_ld, d41_bf16* y_raw, long long yr_ld,
+                                                  unsigned char* yq, long long yq_ld, unsigned char* ys, long long ys_ld,
+                                                  int dim, float eps, float inv_dim) {
+    __shared__ float sm[8];
+    __shared__ __nv_bfloat16 sh_y[6144];
+    const int row = blockIdx.x, tid = threadIdx.x;
+    const d41_bf16* xr = x + (long long)row * x_ld;
+    float y[6][4];
+    float ss = 0.f;
+    float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
+    if (HC) { const float* pp = pre + (long long)row * pre_stride; p0 = pp[0]; p1 = pp[1]; p2 = pp[2]; p3 = pp[3]; }
+    if constexpr (PW) D41_PDL_ENTRY();
+#pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        const int d = (tid + 256 * i) * 4;
+        if (d < dim) {
+            float t[4];
+            if (HC) {
+                float c[4][4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    uint2 raw = __ldg(reinterpret_cast<const uint2*>(xr + (long long)j * dim + d));
+                    c[j][0] = d41_bf2f_u16((unsigned short)(raw.x & 0xFFFFu)); c[j][1] = d41_bf2f_u16((unsigned short)(raw.x >> 16));
+                    c[j][2] = d41_bf2f_u16((unsigned short)(raw.y & 0xFFFFu)); c[j][3] = d41_bf2f_u16((unsigned short)(raw.y >> 16));
+                }
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    float s = __fmul_rn(p0, c[0][e]);
+                    s = __fadd_rn(s, __fmul_rn(p1, c[1][e]));
+                    s = __fadd_rn(s, __fmul_rn(p2, c[2][e]));
+                    s = __fadd_rn(s, __fmul_rn(p3, c[3][e]));
+                    t[e] = s;
+                }
+            } else {
+                uint2 raw = __ldg(reinterpret_cast<const uint2*>(xr + d));
+                t[0] = d41_bf2f_u16((unsigned short)(raw.x & 0xFFFFu)); t[1] = d41_bf2f_u16((unsigned short)(raw.x >> 16));
+                t[2] = d41_bf2f_u16((unsigned short)(raw.y & 0xFFFFu)); t[3] = d41_bf2f_u16((unsigned short)(raw.y >> 16));
+            }
+#pragma unroll
+            for (int e = 0; e < 4; ++e) { d41_bf16 b = __float2bfloat16_rn(t[e]); y[i][e] = d41_bf2f(b); ss = fmaf(y[i][e], y[i][e], ss); }
+        } else {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) y[i][e] = 0.f;
+        }
+    }
+    float v[1] = {ss};
+    d41_block_sum256<1>(v, sm);
+    const float rstd = rsqrtf(v[0] * inv_dim + eps);
+#pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        const int d = (tid + 256 * i) * 4;
+        if (d < dim) {
+            if (y_raw) {
+                d41_bf16* o = y_raw + (long long)row * yr_ld + d;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) o[e] = __float2bfloat16_rn(y[i][e]);
+            }
+            d41_bf16* o = y_norm ? (y_norm + (long long)row * yn_ld + d) : nullptr;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float we = w ? d41_ldw(w, w_fmt, d + e) : 1.0f;
+                const __nv_bfloat16 b = __float2bfloat16_rn(we * (y[i][e] * rstd));
+                if (o) o[e] = b;
+                sh_y[d + e] = b;
+            }
+        }
+    }
+    __syncthreads();
+    const int warp = tid >> 5, lane = tid & 31, KB = dim >> 5;
+    for (int kb = warp; kb < KB; kb += 8) {
+        const float val = __bfloat162float(sh_y[kb * 32 + lane]);
+        float s; unsigned e; unsigned char qq;
+        d41_act_quant_group(val, s, e, qq, lane);
+        yq[(long long)row * yq_ld + kb * 32 + lane] = qq;
+        if (lane == 0) ys[(long long)row * ys_ld + kb] = (unsigned char)e;
+    }
+}
+
+struct d41_hc_pre_norm_fp8_args {
+    d41_hc_pre_norm_args p;
+    unsigned char* yq; long long yq_ld;
+    unsigned char* ys; long long ys_ld;
+};
+extern "C" __global__ void __launch_bounds__(256) d41_hc_pre_norm_fp8(d41_hc_pre_norm_fp8_args a) {
+    D41_PDL_ENTRY();
+    d41_norm_fp8_body<true, false>(a.p.x, a.p.x_ld, a.p.pre, a.p.pre_stride, a.p.w, a.p.w_fmt, a.p.y_norm, a.p.yn_ld, a.p.y_raw, a.p.yr_ld,
+                                   a.yq, a.yq_ld, a.ys, a.ys_ld, a.p.dim, a.p.eps, a.p.inv_dim);
+}
+extern "C" __global__ void __launch_bounds__(256) d41_hc_pre_norm_pw_fp8(d41_hc_pre_norm_fp8_args a) {
+    d41_norm_fp8_body<true, true>(a.p.x, a.p.x_ld, a.p.pre, a.p.pre_stride, a.p.w, a.p.w_fmt, a.p.y_norm, a.p.yn_ld, a.p.y_raw, a.p.yr_ld,
+                                  a.yq, a.yq_ld, a.ys, a.ys_ld, a.p.dim, a.p.eps, a.p.inv_dim);
+}
+
 // ---- d41_hc_post: out_k = bf16(post[k] * x + sum_j comb[j][k] * resid_j)  (fp32, products rounded separately, j ascending).
 // xs: the sublayer output (bf16, dim); resid / out: the hc stream (4 copies of dim at stride dim). out MAY alias resid (each
 // thread reads its 4 copies of its element before writing them). post / comb: from the sublayer's own mix record.

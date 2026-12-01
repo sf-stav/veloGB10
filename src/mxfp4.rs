@@ -183,13 +183,9 @@ impl Mxfp4State {
         // P4 B2 prefill scratch: Bq/SB for PREFILL_CHUNK rows at max K.
         let pf_rows = crate::batch::PREFILL_CHUNK;
         let pf_bq = dev.htod_sync_copy(&vec![0xFFu8; pf_rows * (MXFP4_MAX_K / 2)]).unwrap();
-        // SFB layout (mxfp4_quant_pack_prefill_b): [(q*nks + ks)*32 + lane] u32 = 32 u32 per
-        // (8-row group, 64-col chunk) = nks*128 B per group = nks*16 B PER ROW. The old
-        // rows*(MAX_K/16) sizing (2048 B/row) only covered nks <= 128 (K <= 8192): the 27B
-        // down_proj (K=17408, nks=272, 4352 B/row) scribbled ~19MB past the buffer on every
-        // prefill quant — the 2026-08-26 flake (allocation-dependent corruption of neighbors,
-        // memcheck: 264 invalid global writes at mxfp4_quant_pack_prefill_b+0x1560).
-        let pf_sb = dev.htod_sync_copy(&vec![0xFFu8; pf_rows * (MXFP4_MAX_K / 64) * 16]).unwrap();
+        // Compact SFB layout (mxfp4_quant_pack_prefill_b): 8 u32 (32 B) per (8-row group, 64-K kstep)
+        // = 4 B/row per kstep = pf_rows * (MXFP4_MAX_K / 16) (4x smaller than legacy 128-B SFB).
+        let pf_sb = dev.htod_sync_copy(&vec![0xFFu8; pf_rows * (MXFP4_MAX_K / 16)]).unwrap();
         // Poison the fast-path scratch (expert R3 decisive test): alloc_zeros does NOT zero
         // (AGENTS §2.2); fill with 0xFF so any GEMM read of never-quantized rows changes
         // the output deterministically instead of silently reading stale bytes.

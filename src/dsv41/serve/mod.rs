@@ -140,11 +140,13 @@ pub fn setup(args: &[String], model_dir: &str, tok: &QwenTokenizer, cfg: &Dsv41C
         near_end: opt_str("dsv41-prefix-near-end").as_deref() == Some("on"),
         tail_merge: opt_ranged("dsv41-prefill-tail-merge", 512) as usize,
     };
+    let loop_detect = crate::ling32::serve::parse_loop_detect(args)?;
     let http = http::HttpOpts {
         max_waiting: opt_ranged("max-waiting", 256) as usize,
         backlog: opt_ranged("stream-backlog-events", 65_536) as usize,
         keepalive_secs: opt_ranged("sse-keepalive", 10) as u64,
         keepalive_data: opt_str("sse-keepalive-frame").as_deref() == Some("data"),
+        loop_detect,
     };
     let port = arg("--port").and_then(|s| s.parse().ok()).unwrap_or(9000);
     Ok(Setup { settings, engine, http, lanes_requested, lanes, port })

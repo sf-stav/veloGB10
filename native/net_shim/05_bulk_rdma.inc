@@ -139,10 +139,12 @@ BulkCtx* bulk_open(const char* dev_name, int gid_idx, uint32_t chunk_bytes, uint
     if (!b->pd || !b->cq_send || !b->cq_recv) { bulk_close(b); return NULL; }
 
     b->buf_bytes = (size_t)slots * (size_t)chunk_bytes;
-    if (posix_memalign((void**)&b->buf, 4096, b->buf_bytes) != 0 || !b->buf) {
+    size_t align = (b->buf_bytes >= (2u << 20)) ? (2u << 20) : 4096u;
+    if (posix_memalign((void**)&b->buf, align, b->buf_bytes) != 0 || !b->buf) {
         LOGE("bulk_open: posix_memalign(%zu) failed", b->buf_bytes);
         bulk_close(b); return NULL;
     }
+    if (b->buf_bytes >= (2u << 20)) { (void)madvise(b->buf, b->buf_bytes, MADV_HUGEPAGE); }
     memset(b->buf, 0, b->buf_bytes);
 
     b->mr = ibv_reg_mr(b->pd, b->buf, b->buf_bytes,

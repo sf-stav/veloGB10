@@ -163,17 +163,18 @@ pub fn probe_full(dir: &Path, ref_dir: Option<&str>, steps: usize, decode_tc: bo
             let xs = (mrows * super::D * 2) as u64;
             let lw = &g.layers[l];
             let (t1, t2) = if lw.sliding { (1usize << 30, 1usize << 30) } else { (lw.t1, lw.t2) };
-            let ldy = lw.proj.n_pad;
+            let super::super::gpu::k1::ProjWeight::Bf16(pw) = &lw.proj else { continue };
+            let ldy = pw.n_pad;
             let ya = g.dev.alloc_zeros::<f32>(mrows * ldy)?;
             let yb = g.dev.alloc_zeros::<f32>(mrows * ldy)?;
-            g.k.proj(&lw.proj, x, x + xs, x + 2 * xs, t1, t2, super::super::gpu::dp(&ya), ldy, mrows, 0)?;
-            g.k.proj_wide_ref(&lw.proj, x, x + xs, x + 2 * xs, t1, t2, super::super::gpu::dp(&yb), ldy, mrows)?;
+            g.k.proj(pw, x, x + xs, x + 2 * xs, t1, t2, super::super::gpu::dp(&ya), ldy, mrows, 0)?;
+            g.k.proj_wide_ref(pw, x, x + xs, x + 2 * xs, t1, t2, super::super::gpu::dp(&yb), ldy, mrows)?;
             let (ha, hb) = (g.dev.dtoh_sync_copy(&ya)?, g.dev.dtoh_sync_copy(&yb)?);
             let diff = ha.iter().zip(&hb).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
             let mut tst = String::new();
             for st in [2usize, 3, 4] {
                 super::super::gpu::k1::PROJ_TILE_ST.with(|c| c.set(st));
-                let t = super::super::gpu::time_ms(&g.dev, 2, 9, &mut || g.k.proj(&lw.proj, x, x + xs, x + 2 * xs, t1, t2, super::super::gpu::dp(&ya), ldy, mrows, 0))?;
+                let t = super::super::gpu::time_ms(&g.dev, 2, 9, &mut || g.k.proj(pw, x, x + xs, x + 2 * xs, t1, t2, super::super::gpu::dp(&ya), ldy, mrows, 0))?;
                 let hc = g.dev.dtoh_sync_copy(&ya)?;
                 let d2 = hc.iter().zip(&hb).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
                 if d2 != 0 { fails += 1; }
@@ -181,8 +182,8 @@ pub fn probe_full(dir: &Path, ref_dir: Option<&str>, steps: usize, decode_tc: bo
             }
             super::super::gpu::k1::PROJ_TILE_ST.with(|c| c.set(2));
             println!("INK2_FULL proj_tile stages:{tst}");
-            let t_tile = super::super::gpu::time_ms(&g.dev, 2, 9, &mut || g.k.proj(&lw.proj, x, x + xs, x + 2 * xs, t1, t2, super::super::gpu::dp(&ya), ldy, mrows, 0))?;
-            let t_wide = super::super::gpu::time_ms(&g.dev, 2, 9, &mut || g.k.proj_wide_ref(&lw.proj, x, x + xs, x + 2 * xs, t1, t2, super::super::gpu::dp(&yb), ldy, mrows))?;
+            let t_tile = super::super::gpu::time_ms(&g.dev, 2, 9, &mut || g.k.proj(pw, x, x + xs, x + 2 * xs, t1, t2, super::super::gpu::dp(&ya), ldy, mrows, 0))?;
+            let t_wide = super::super::gpu::time_ms(&g.dev, 2, 9, &mut || g.k.proj_wide_ref(pw, x, x + xs, x + 2 * xs, t1, t2, super::super::gpu::dp(&yb), ldy, mrows))?;
             let fl = 2.0 * mrows as f64 * ldy as f64 * super::D as f64;
             println!("INK2_FULL proj_tile vs proj_wide L{l} M={mrows} N={ldy}: {diff} of {} outputs differ (bitwise); tile {:.3} ms ({:.1} TFLOP/s), wide {:.3} ms ({:.1} TFLOP/s)",
                      ha.len(), t_tile, fl / t_tile / 1e9, t_wide, fl / t_wide / 1e9);

@@ -15,7 +15,6 @@ use crate::dsv41::weights::native::moe as nmoe;
 use crate::dsv41::weights::{BackendKind, DenseWeight, DevPtr, DevTensor, MoeWeight, PlannedLinear, Shard, WeightPlan};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::HashMap;
-use std::os::unix::fs::FileExt;
 
 pub type LinKey = (TensorClass, Option<u16>);
 
@@ -52,14 +51,23 @@ impl LayerW {
 }
 
 /// The census and plan of a pack, built once.
-pub struct Pack { pub c: Census, pub plan: WeightPlan, by_key: HashMap<String, usize> }
+pub struct Pack {
+    pub c: Census,
+    pub plan: WeightPlan,
+    pub reader: crate::exl3::ShardReader,
+    by_key: HashMap<String, usize>,
+}
 
 impl Pack {
     pub fn open(dir: &std::path::Path) -> Result<Pack> {
         let c = Census::build(dir).with_context(|| format!("census of {}", dir.display()))?;
         let plan = WeightPlan::from_census(&c)?;
         let by_key = plan.linears.iter().enumerate().map(|(i, p)| (p.key.clone(), i)).collect();
-        Ok(Pack { c, plan, by_key })
+        let reader = crate::exl3::ShardReader::with_window(
+            c.dir.to_str().unwrap_or(""),
+            crate::exl3::PREFETCH_WINDOW_UMA,
+        );
+        Ok(Pack { c, plan, reader, by_key })
     }
     pub fn planned(&self, key: &str) -> Option<&PlannedLinear> { self.by_key.get(key).map(|&i| &self.plan.linears[i]) }
     pub fn is_exl3(&self) -> bool { self.c.modules.iter().any(|m| matches!(m.format, LinearFormat::Exl3 { .. })) }
@@ -68,16 +76,14 @@ impl Pack {
 
 fn align(x: u64) -> u64 { (x + 255) / 256 * 256 }
 
-/// Read one tensor's bytes from its file.
-fn read_entry(c: &Census, files: &mut HashMap<u32, std::fs::File>, e: &Entry) -> Result<Vec<u8>> {
-    if !files.contains_key(&e.file) {
-        let p = c.dir.join(&c.files[e.file as usize]);
-        files.insert(e.file, std::fs::File::open(&p).with_context(|| format!("open {}", p.display()))?);
+/// Read one tensor's bytes into a reusable buffer via the pack's persistent `ShardReader`.
+fn read_entry_into(p: &Pack, e: &Entry, dst: &mut Vec<u8>) -> Result<()> {
+    let shard = &p.c.files[e.file as usize];
+    p.reader.read_bytes_into(dst, shard, e.offset, e.bytes as usize, &e.name)?;
+    if e.bytes >= (4 << 20) {
+        p.reader.evict_range(shard, e.offset as i64, e.bytes as i64);
     }
-    let f = &files[&e.file];
-    let mut v = vec![0u8; e.bytes as usize];
-    f.read_exact_at(&mut v, e.offset).with_context(|| format!("read {}", e.name))?;
-    Ok(v)
+    Ok(())
 }
 
 /// Load layer `l` (a trunk layer or a DSpark stage slot) onto the device.
@@ -92,13 +98,13 @@ pub fn load_layer(g: &Gpu, p: &Pack, l: usize) -> Result<LayerW> {
     // one arena for every tensor except native experts (those are packed on the host first)
     let arena_bytes: u64 = ents.iter().map(|&i| &c.entries[i]).filter(|e| !(native_moe && expert(e))).map(|e| align(e.bytes)).sum();
     let arena = g.buf(arena_bytes as usize)?;
-    let mut files = HashMap::new();
+    let mut v: Vec<u8> = Vec::new();
     let mut off = 0u64;
     let mut dev_t: HashMap<usize, DevTensor> = HashMap::new();
     for &i in &ents {
         let e = &c.entries[i];
         if native_moe && expert(e) { continue; }
-        let v = read_entry(c, &mut files, e)?;
+        read_entry_into(p, e, &mut v)?;
         g.h2d(arena.ptr() + off, &v)?;
         dev_t.insert(i, DevTensor { role: e.role, ptr: DevPtr(arena.ptr() + off), dtype: e.dtype.clone(), shape: e.shape.clone(), bytes: e.bytes });
         off += align(e.bytes);
@@ -151,7 +157,7 @@ pub fn load_layer(g: &Gpu, p: &Pack, l: usize) -> Result<LayerW> {
     }
     let (n_routed, top_k) = c.cfg.moe_of(l);
     if native_moe {
-        let (mw, buf) = load_native_moe(g, c, &ents, l, n_routed, top_k, &mut files)?;
+        let (mw, buf) = load_native_moe(g, p, &ents, l, n_routed, top_k)?;
         lw.bytes += buf.iter().map(|b| b.bytes as u64).sum::<u64>();
         lw._arena.extend(buf);
         lw.moe = Some((mw, moe_backend.context("native experts without a backend")?));
@@ -176,12 +182,12 @@ pub fn load_globals(g: &Gpu, p: &Pack, classes: &[TensorClass]) -> Result<LayerW
     ensure!(!ents.is_empty(), "the pack at {} holds none of {:?}", c.dir.display(), classes.iter().map(|x| x.name()).collect::<Vec<_>>());
     let arena_bytes: u64 = ents.iter().map(|&i| align(c.entries[i].bytes)).sum();
     let arena = g.buf(arena_bytes as usize)?;
-    let mut files = HashMap::new();
+    let mut v: Vec<u8> = Vec::new();
     let mut off = 0u64;
     let mut dev_t: HashMap<usize, DevTensor> = HashMap::new();
     for &i in &ents {
         let e = &c.entries[i];
-        let v = read_entry(c, &mut files, e)?;
+        read_entry_into(p, e, &mut v)?;
         g.h2d(arena.ptr() + off, &v)?;
         dev_t.insert(i, DevTensor { role: e.role, ptr: DevPtr(arena.ptr() + off), dtype: e.dtype.clone(), shape: e.shape.clone(), bytes: e.bytes });
         off += align(e.bytes);
@@ -206,8 +212,9 @@ pub fn load_globals(g: &Gpu, p: &Pack, classes: &[TensorClass]) -> Result<LayerW
 }
 
 /// Native MXFP4 experts -> KN2's mx1 layout (two device buffers, uniform stride), as `native::moe`'s contract says.
-fn load_native_moe(g: &Gpu, c: &Census, ents: &[usize], l: usize, n: usize, top_k: usize, files: &mut HashMap<u32, std::fs::File>)
+fn load_native_moe(g: &Gpu, p: &Pack, ents: &[usize], l: usize, n: usize, top_k: usize)
                    -> Result<(MoeWeight, Vec<Buf>)> {
+    let c = &p.c;
     // raw (w, s) of (expert, matrix)
     let mut raw: HashMap<(u16, usize, bool), Vec<u8>> = HashMap::new();
     for &i in ents {
@@ -215,7 +222,9 @@ fn load_native_moe(g: &Gpu, c: &Census, ents: &[usize], l: usize, n: usize, top_
         if !e.class.is_routed_expert() { continue; }
         let mat = match e.class { TensorClass::ExpertW1 => 0, TensorClass::ExpertW2 => 1, _ => 2 };
         let is_scale = match e.role { Role::Weight => false, Role::Scale => true, r => bail!("{}: unexpected expert tensor role {r:?}", e.name) };
-        raw.insert((e.sub.context("expert id")?, mat, is_scale), read_entry(c, files, e)?);
+        let shard = &c.files[e.file as usize];
+        let bytes = p.reader.read_bytes_at(shard, e.offset, e.bytes as usize, &e.name)?;
+        raw.insert((e.sub.context("expert id")?, mat, is_scale), bytes);
     }
     let get = |e: u16, m: usize, s: bool| raw.get(&(e, m, s)).map(|v| v.as_slice()).with_context(|| format!("layer {l}: expert {e} matrix {m} {}", if s { "scale" } else { "weight" }));
     let mut rx = Vec::with_capacity(n);

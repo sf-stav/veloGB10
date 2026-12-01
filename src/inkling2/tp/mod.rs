@@ -40,8 +40,8 @@ pub enum Op {
     /// `img`: image feature rows of this chunk (chunk row, [rows][D] f32): the vision tower runs on the head only
     Forward { segs: Vec<(usize, usize, usize)>, ids: Vec<u32>, out: Vec<usize>, img: Vec<(usize, Vec<f32>)> },
     /// `GpuModel::verify_lanes` (and `decode_lanes`, one token a lane): segments (lane id, tokens, the lane's
-    /// position), graph replay or eager
-    Verify { segs: Vec<(usize, Vec<u32>, usize)>, graph: bool },
+    /// position), graph replay or eager, and whether all rows are greedy (enables Certified Lazy LM Head in lockstep).
+    Verify { segs: Vec<(usize, Vec<u32>, usize)>, graph: bool, #[serde(default)] greedy: bool },
     /// `GpuModel::logits_full`: the full-vocabulary rows 0..n gathered on the device (CPU-sampled truncated accept)
     GatherLogits { n: usize },
     /// `GpuModel::sample`; `check` = the tokens the head drew at the previous `Sample` (the lagging lockstep check)
@@ -54,8 +54,22 @@ pub enum Op {
     MtpAccept { lane: usize, r0: usize, c: usize, t: f32, seed: u64, p0: usize },
     /// Drop 1: commit `rows` tap rows starting at `tap_off` into drafter `lane` at position `p0`
     MtpCommit { lane: usize, tap_off: usize, rows: usize, p0: usize },
+    /// Wave 3A: batched commit of multiple lanes' accepted tap rows in ONE TCP message & ONE set of kvctx GEMMs!
+    MtpCommitBatch { items: Vec<(usize, usize, usize, usize)> },
     /// Drop 1: gather `c` rows of drafter `step` logits for a CPU-sampled (`top_p`/`top_k`) lane
     MtpGatherStep { lane: usize, c: usize },
+    /// Exact GPU vocab-parallel top-128 + local (max, sumexp) across ranks for `n` rows of `ws.logits`
+    VpTopK128 { n: usize, inv_t: Vec<f32> },
+    /// Sparse gather of `ids[rows * k_stride]` from drafter `w[lane].step` across ranks (exact truncated accept)
+    MtpGatherIds { lane: usize, rows: usize, k_stride: usize, ids: Vec<u32> },
+    /// DWarp-v1 optional drafter (`--spec-source dwarp --draft-dir`): single-lane draft in lockstep (with optional Carry-Over Edit tail)
+    DwarpDraft { lane: usize, anchor: u32, p: usize, temp: f32, top_p: f32, seed: u64, max_steps: usize, carry: Vec<u32> },
+    /// DWarp-v1 batched multi-lane draft (`c > 1`) in ONE 4-layer backbone + batched Markov loop
+    DwarpDraftMulti { reqs: Vec<(usize, u32, usize, f32, f32, u64, usize, Vec<u32>)> },
+    /// DWarp-v1 vocab-parallel exact accept (shortlist or full-vocab) + drafter tap commit
+    DwarpAccept { lane: usize, r0: usize, c: usize, t: f32, seed: u64, p0: usize },
+    /// Wave 7 (C6): Inkling-2-Mini Pass-1 Weight-Free Looping Self-Drafting step (`pass_limit = 1`, CUDA-graphed)
+    WfdStep { lane: usize, tok: u32, pos: usize, graph: bool },
     SnapSave { lane: usize, pos: usize },
     SnapRestore { lane: usize, p: usize },
     Shutdown,
@@ -74,6 +88,8 @@ pub struct TpRank {
     pub halo: CudaSlice<f32>,
     full: RefCell<Option<CudaSlice<f32>>>,
     gather: RefCell<Option<CudaSlice<f32>>>,
+    /// Scratch `[world * MAX_OUT * 260]` f32 for vocab-parallel top-128 all-gather (1040 B/row, 16-B aligned)
+    pub tk_gather: CudaSlice<f32>,
 }
 
 static OPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -84,10 +100,12 @@ impl TpRank {
         let w = x.world;
         let mut rec = dev.alloc_zeros::<f32>(48 * w * 4)?;
         dev.memset_zeros(&mut rec)?;
-        let mut halo = dev.alloc_zeros::<f32>(w * 3 * crate::inkling2::model::D)?;
+        let mut halo = dev.alloc_zeros::<f32>(w * 3 * x.hidden)?;
         dev.memset_zeros(&mut halo)?;
+        let mut tk_gather = dev.alloc_zeros::<f32>(w * 48 * 260)?;
+        dev.memset_zeros(&mut tk_gather)?;
         if let Some(v) = &ctl { for s in v { let _ = s.set_nodelay(true); } }
-        Ok(TpRank { x, ctl: ctl.map(RefCell::new), last: RefCell::new(Vec::new()), rec, halo, full: RefCell::new(None), gather: RefCell::new(None) })
+        Ok(TpRank { x, ctl: ctl.map(RefCell::new), last: RefCell::new(Vec::new()), rec, halo, full: RefCell::new(None), gather: RefCell::new(None), tk_gather })
     }
 
     /// The head: send `op` to every node (before launching it locally).

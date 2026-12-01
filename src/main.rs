@@ -363,6 +363,21 @@ fn main() {
         }
         return;
     }
+    if args.iter().any(|a| a == "--probe-gemma4-pack") {
+        let dir = parse_arg(&args, "--model-dir").expect("--probe-gemma4-pack requires --model-dir <DIR>");
+        let draft = parse_arg(&args, "--draft-dir").map(std::path::Path::new);
+        if let Err(e) = gb10_inference::gemma4::probe::probe_pack(std::path::Path::new(dir), draft) {
+            gb10_inference::reprintln!("--probe-gemma4-pack: {e:#}"); std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--probe-gemma4-binv") {
+        let dir = parse_arg(&args, "--model-dir").expect("--probe-gemma4-binv requires --model-dir <DIR>");
+        if let Err(e) = gb10_inference::gemma4::probe::probe_binv(std::path::Path::new(dir)) {
+            gb10_inference::reprintln!("--probe-gemma4-binv: {e:#}"); std::process::exit(1);
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--probe-gpu-wait") {
         if let Err(e) = gb10_inference::host_wait::probe(&args) { eprintln!("--probe-gpu-wait: {e:#}"); std::process::exit(1); }
         return;
@@ -826,6 +841,26 @@ fn main() {
         });
         return;
     }
+    // INKLING2 DWarp-v1: Gate 1 golden parity, Gate 2 greedy bit-identity + sampled smoke, Gate 3 acceptance & latency.
+    //   ./gb10_inference --probe-inkling2-dwarp --model-dir <pack> --draft-dir <dwarp_dir>
+    //                    [--golden <golden.safetensors>] [--inkling2-dwarp-dtype auto|bf16|fp8|nvfp4]
+    //                    [--inkling2-dwarp-shortlist 64|128|0] [--inkling2-dwarp-max-drafts 15]
+    //                    [--inkling2-dwarp-edit on|off] [--inkling2-mtp-tokens 256]
+    if args.iter().any(|a| a == "--probe-inkling2-dwarp") {
+        let dir = parse_arg(&args, "--model-dir").expect("--probe-inkling2-dwarp requires --model-dir <DIR>");
+        let n = parse_arg(&args, "--inkling2-mtp-tokens").map(|v| v.parse::<usize>().expect("integer")).unwrap_or(256);
+        let golden = parse_arg(&args, "--golden");
+        let opts = gb10_inference::inkling2::serve::parse_dwarp_opts(&args, "dwarp", std::path::Path::new(&dir))
+            .unwrap_or_else(|e| { eprintln!("INK2_DWARP_FAIL: {e:#}"); std::process::exit(1); })
+            .expect("--probe-inkling2-dwarp requires --draft-dir <DIR> or <model-dir>/dwarp_v1");
+        gb10_inference::inkling2::mtp::probe_dwarp::probe(
+            std::path::Path::new(&dir), &opts, golden.as_deref().map(std::path::Path::new), n,
+        ).unwrap_or_else(|e| {
+            eprintln!("INK2_DWARP_FAIL: {e:#}");
+            std::process::exit(1);
+        });
+        return;
+    }
     // INKLING2 S6: the bundled drafter vs its CPU oracle, greedy speculative == plain, acceptance and speed (GPU, one box).
     //   ./gb10_inference --probe-inkling2-mtp --model-dir <stock pack> [--inkling2-mtp-tokens N] [--inkling2-mtp-oracle]
     //                    [--inkling2-mtp-dump DIR]
@@ -919,6 +954,14 @@ fn main() {
             return;
         }
     }
+    // LING32 probes (--probe-ling32-pack, --probe-ling32-shard-plan)
+    if let Some(res) = gb10_inference::ling32::cli::try_dispatch(&args) {
+        if let Err(e) = res {
+            gb10_inference::boot_report::error(&format!("ling32 probe failed: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
     // NAIVE S0 gate: our decode vs pinned ext.reconstruct dumps, bitwise (CPU; dumps from a GPU burst).
     //   ./gb10_inference --probe-naive-oracle --model-dir <pack> --oracle-dir <ref>
     if args.iter().any(|a| a == "--probe-naive-oracle") {
@@ -975,7 +1018,7 @@ fn main() {
     //   ./gb10_inference --probe-naive-drafter --model-dir <pack> [--draft-dir <dir>]
     if args.iter().any(|a| a == "--probe-naive-drafter") {
         let dir = parse_arg(&args, "--model-dir").expect("--probe-naive-drafter requires --model-dir <DIR>");
-        let draft = parse_arg(&args, "--draft-dir").unwrap_or("/mnt/models/NaiveAI/Naive-N0.5-Flash-FP8-Draft");
+        let draft = parse_arg(&args, "--draft-dir").expect("--probe-naive-drafter requires --draft-dir <DIR>");
         gb10_inference::naive::drafter_gpu::probe_drafter(&dir, draft).unwrap_or_else(|e| { eprintln!("NAIVE_DRAFTER_FAIL: {e:#}"); std::process::exit(1); });
         return;
     }
@@ -1040,7 +1083,7 @@ fn main() {
     // NAIVE S8: the speculative engine path vs plain greedy on one GPU.
     if args.iter().any(|a| a == "--probe-naive-spec") {
         let dir = parse_arg(&args, "--model-dir").expect("--probe-naive-spec requires --model-dir <DIR>");
-        let dd = parse_arg(&args, "--draft-dir").unwrap_or("/mnt/models/NaiveAI/Naive-N0.5-Flash-FP8-Draft");
+        let dd = parse_arg(&args, "--draft-dir").expect("--draft-dir <DIR> is required");
         let layers: usize = parse_arg(&args, "--layers").and_then(|s| s.parse().ok()).unwrap_or(2);
         let block: usize = parse_arg(&args, "--spec-block").and_then(|s| s.parse().ok()).unwrap_or(4);
         let tokens: usize = parse_arg(&args, "--tokens").and_then(|s| s.parse().ok()).unwrap_or(24);
@@ -2149,12 +2192,20 @@ fn main() {
         return;
     }
     if let Some(pos) = args.iter().position(|a| a == "--cached-models-remove" || a == "--remove-model-blob") {
-        let id = args.get(pos + 1).unwrap_or_else(|| {
-            eprintln!("{} requires <model-name|unique-prefix>", args[pos]); std::process::exit(2);
-        });
+        let pats: Vec<&str> = args[pos + 1..].iter()
+            .take_while(|a| !a.starts_with('-'))
+            .map(|s| s.as_str())
+            .collect();
+        if pats.is_empty() {
+            eprintln!("{} requires <model-name|unique-prefix|glob>", args[pos]); std::process::exit(2);
+        }
         let old = args.iter().any(|a| a == "--remove-model-blob");
-        let r = if old { gb10_inference::cluster::remove_model_blob(id) }
-                else { gb10_inference::cluster::remove_cached_model(id) };
+        let r = if old {
+            eprintln!("warning: --remove-model-blob is deprecated — use --cached-models-remove <model|glob> (removes MODEL(s), not a blob)");
+            gb10_inference::cluster::remove_cached_models(&pats)
+        } else {
+            gb10_inference::cluster::remove_cached_models(&pats)
+        };
         if let Err(e) = r { eprintln!("error: {e:#}"); std::process::exit(1); }
         return;
     }

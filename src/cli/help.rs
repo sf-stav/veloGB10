@@ -31,7 +31,7 @@ pub(crate) fn print_help() {
     println!("  --probe-binv        Batch-invariance probe (column 0 bit-identical for every N)");
     println!("  --bench-batch       Batched-decode throughput");
     println!("  --cached-models-list  List cached TP models (name, total size, blob count)");
-    println!("  --cached-models-remove <ID>  Remove ONE cached model (name/unique prefix)");
+    println!("  --cached-models-remove <ID|GLOB>  Remove cached model(s) (exact, unique prefix, or wildcard e.g. 'gemma-4-31b-it*')");
     println!("  --cached-models-remove-all  Clear the whole TP model cache");
     println!("  (default)           Interactive CLI: load model, generate from a prompt");
     println!("  --version           Print the app name and version, then exit");
@@ -286,9 +286,10 @@ pub(crate) fn print_help() {
     println!("    --df2-capture <on|off>    S4F: arm the trunk tap capture (DEFAULT OFF - with it off");
     println!("                             the capture branch is dead: free. Rides TpConfig under TP.");
     println!("    --spec-source <src>       THE speculation selector, one knob for every drafting");
-    println!("                             path: {{mtp,dspark,dflash2,dflash2-rq,dflash2-auto,");
+    println!("                             path: {{mtp,dspark,dwarp,dflash2,dflash2-rq,dflash2-auto,");
     println!("                             dflash2-tree,dflash,none}} (default mtp — routing");
-    println!("                             UNCHANGED; dflash2* serves via the S4F integrated round at");
+    println!("                             UNCHANGED; `dwarp` = Inkling-2 DWarp-v1 block drafter;");
+    println!("                             dflash2* serves via the S4F integrated round at");
     println!("                             b==1, falling back to MTP when no artifact is supplied;");
     println!("                             none = plain decode. S6F owns per-domain routing.");
     println!("                             `dflash` = the P14 z-lab DFlash v1 BLOCK drafter: greedy");
@@ -297,7 +298,7 @@ pub(crate) fn print_help() {
     println!("                             off in every default posture; works at TP=1 and --tp N");
     println!("                             (the lane is installed on EVERY rank — SPMD mirror).");
     println!("    --draft-dir <dir>         THE drafter artifact dir for EVERY source above");
-    println!("                             (dflash2*, dspark, dflash). MANDATORY when --spec-source");
+    println!("                             (dflash2*, dspark, dwarp, dflash). MANDATORY when --spec-source");
     println!("                             explicitly names a drafter that cannot run without one;");
     println!("                             optional for dflash2-auto/mtp/none (no dir = MTP");
     println!("                             fallback). A dir that does not exist always stops the app,");
@@ -353,7 +354,7 @@ pub(crate) fn print_help() {
     println!("                             --spec-source x --temp {{0,0.7}} over the S3T3 domain prompt");
     println!("                             sets, >=--reps reps/cell, >=--max-new-tokens 40 tok/gen,");
     println!("                             pinned --mtp-depth. [--domains math,code,chat --out <f>]");
-    println!("                             (orchestrator fans out 6 cell-groups across .11/.12).");
+    println!("                             (orchestrator fans out 6 cell-groups across nodes).");
     println!("                             [--df2-step-dump <dir>] (S5F3) dump-only per-verify-step");
     println!("                             records (drafts, p, top-20, taps checksums/raw, accept) —");
     println!("                             the draft-parity instrument.");
@@ -567,12 +568,12 @@ println!("  --probe-exl3-ltrows      Sequence-parallel precondition (synthetic):
     println!("                           falls back loudly). --tune-draft on adds section D (draft-only);");
     println!("                           --tune-profile <MHz> picks the clock profile (stock 2400)");
     println!("  --autotune --selftest    EXL3: the tuner's measurement self-test (A/A null, 0.2 ms known");
-    println!("                           positive, trajectory invariance) — idle .13/.14 only");
+    println!("                           positive, trajectory invariance) — idle node only");
     println!("  --autotune               EXL3: offline tune of the bitwise schedule knobs (S class) at the");
     println!("                           served posture (--max-batch/--max-seq-len/--kv-cache/--prefill-chunk/");
     println!("                           --draft-confidence as served); writes tune/<model8>.<posture8>.tp1.<MHz>.json");
     println!("                           after the final LI A/B + hash gate. --autotune-budget <min> (20),");
-    println!("                           --autotune-skip-sparse / -skip-prefill, --autotune-families a,b — idle .13/.14 only");
+    println!("                           --autotune-skip-sparse / -skip-prefill, --autotune-families a,b — idle node only");
     println!("                           measurement protocol (both modes): --autotune-warmup <0..4> untimed base");
     println!("                           replays per round (2), --autotune-stratify on|off position model (on);");
     println!("                           self-test A/A: --autotune-selftest-tau <ms> (0.02) and -tau-pct <pct> (0.05):");

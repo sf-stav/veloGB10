@@ -33,8 +33,7 @@
                         match &op {
                             LoadShardOp::Col => host_shard_nvfp4_col_segs(&wt, &st, &gsv, k, &[(0, m, true)], rank, world),
                             LoadShardOp::ColSegs(segs) => host_shard_nvfp4_col_segs(&wt, &st, &gsv, k, segs, rank, world),
-                            LoadShardOp::Row => unreachable!(),
-                            LoadShardOp::None => unreachable!(),
+                            _ => unreachable!(),
                         }
                     };
                     assert_eq!(sm, rm, "op {op:?} world {world} rank {rank}: m mismatch");

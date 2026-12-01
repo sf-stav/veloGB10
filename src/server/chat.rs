@@ -112,6 +112,29 @@ and the NVFP4 server do)", m.summary()));
             "message": e.to_string(), "type": "invalid_request_error", "code": "invalid_chat_template_kwargs",
         }}))).into_response();
     }
+    // Support top-level `thinking` (bool | "on"|"off"|"enabled"|"disabled" | {"type":"enabled"|"disabled"})
+    // and top-level `enable_thinking` (bool) when `chat_template_kwargs.enable_thinking` is not already set.
+    let top_think: Option<bool> = match req.thinking.as_ref().filter(|v| !v.is_null()) {
+        None => req.enable_thinking,
+        Some(serde_json::Value::Bool(b)) => Some(*b),
+        Some(serde_json::Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "enabled" | "1" => Some(true),
+            "off" | "false" | "disabled" | "0" | "none" => Some(false),
+            _ => return bad_param("'thinking' must be a boolean or {\"type\": \"enabled\" | \"disabled\"}".into()),
+        },
+        Some(serde_json::Value::Object(o)) => match o.get("type").and_then(|t| t.as_str()) {
+            Some("enabled") => Some(true),
+            Some("disabled") => Some(false),
+            _ => return bad_param("'thinking.type' must be \"enabled\" or \"disabled\"".into()),
+        },
+        Some(_) => return bad_param("'thinking' must be a boolean or {\"type\": \"enabled\" | \"disabled\"}".into()),
+    };
+    if let Some(et) = top_think {
+        let ctk = req.chat_template_kwargs.get_or_insert_with(|| serde_json::json!({}));
+        if let Some(obj) = ctk.as_object_mut() {
+            obj.entry("enable_thinking".to_string()).or_insert(serde_json::Value::Bool(et));
+        }
+    }
     // An unknown effort is the CLIENT's error: a 400 naming the accepted values, never the
     // template's raise surfacing as a plain-text 500.
     if let Some(e) = req.reasoning_effort.as_deref() {

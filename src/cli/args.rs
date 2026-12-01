@@ -57,14 +57,30 @@ pub(crate) fn cli_opts_bridge(args: &[String]) {
             "k8v4" => { opts::set(k8v4, "1"); opts::unset(q4); opts::unset(tq); opts::unset(k8v8); }
             "k8v8" => { opts::set(k8v8, "1"); opts::unset(q4); opts::unset(tq); opts::unset(k8v4); }
             "bf16" => { opts::unset(q4); opts::unset(tq); opts::unset(k8v4); }
+            "bf12" => {
+                let md = parse_arg(args, "--model-dir");
+                let ok_bf12 = md.map_or(false, |d| gb10_inference::ling32::serve::is_ling32_pack(d)
+                    || gb10_inference::gemma4::serve::is_gemma4_pack(d));
+                if !ok_bf12 {
+                    eprintln!("--kv-cache bf12 is supported for Ling-3.2 (MLA BF16) and Gemma 4 (HD=256/512 BF16) models");
+                    std::process::exit(1);
+                }
+                opts::set(opt!("kv-cache"), "bf12");
+            }
             // EXL3 engine formats (exl3_forward::kv_fmt_from_opts; WP25 q8 = the reference implementation's scheme).
             // This bridge runs for every mode, so without these arms `--kv-cache fp8` on an EXL3
             // server/probe exited here before exl3_serve ever parsed it. An NVFP4 model never reads
             // [kv-cache], so these values are refused there rather than silently serving bf16.
             // q4x = the WP25 kvnll probe's deliberately broken positive control (never served:
             // exl3_serve refuses it)
+            "auto" => { opts::set(opt!("kv-cache"), "auto"); }
             "f32" | "f16" | "fp8" | "q8" | "q4x" | "q4k" => {
-                if !parse_arg(args, "--model-dir").map_or(false, gb10_inference::exl3_serve::is_exl3_pack) {
+                let md = parse_arg(args, "--model-dir");
+                let ok_exl3 = md.map_or(false, gb10_inference::exl3_serve::is_exl3_pack);
+                let ok_fp8_family = matches!(v, "fp8" | "f16")
+                    && md.map_or(false, |d| gb10_inference::inkling2::serve::is_inkling2_pack(d)
+                        || gb10_inference::ling32::serve::is_ling32_pack(d));
+                if !ok_exl3 && !ok_fp8_family {
                     eprintln!("--kv-cache {v} is an EXL3-pack format (needs an EXL3 --model-dir); NVFP4 formats are bf16|q4|tq|tq3|k8v4|k8v8");
                     std::process::exit(1);
                 }
@@ -207,7 +223,7 @@ fn warn_deprecated_alias(old: &str, new: &str) {
 fn draft_source_requires_artifact(src: Option<gb10_inference::batch::SpecSource>) -> bool {
     use gb10_inference::batch::SpecSource as S;
     matches!(src, Some(S::DFlash) | Some(S::DFlash2) | Some(S::DFlash2Rq)
-                  | Some(S::DFlash2Tree) | Some(S::Dspark))
+                  | Some(S::DFlash2Tree) | Some(S::Dspark) | Some(S::Dwarp))
 }
 
 /// THE drafter-artifact resolver — ONE flag, `--draft-dir <dir>`, for every speculative source
@@ -288,7 +304,7 @@ pub(super) fn resolve_spec_source(args: &[String]) -> gb10_inference::batch::Spe
         None => SpecSource::DFlash2Auto,
         Some(s) => match SpecSource::from_cli(&s) {
             Some(src) => src,
-            None => { eprintln!("--spec-source must be mtp|dspark|dflash2|dflash2-rq|dflash2-auto|dflash2-tree|none (got {s:?})"); std::process::exit(1); }
+            None => { eprintln!("--spec-source must be mtp|dspark|dwarp|dflash2|dflash2-rq|dflash2-auto|dflash2-tree|dflash|none (got {s:?})"); std::process::exit(1); }
         },
     }
 }

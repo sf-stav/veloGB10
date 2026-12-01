@@ -56,9 +56,9 @@ pub(crate) struct CopyArm {
     pub max_w: usize,
 }
 
-/// The TP worlds the copy arm serves (wired and gated: TP=2 and TP=4, WIDEVERIFY1 TP leg). Any other
+/// The TP worlds the copy arm serves (Velo-Fabric: TP=2/3/4/6/8). Any other
 /// world > 1 runs the flag off with one counted boot line (`velogb10_copy_span_state 2`).
-pub(crate) const COPY_SPAN_TP_WORLDS: [usize; 2] = [2, 4];
+pub(crate) const COPY_SPAN_TP_WORLDS: [usize; 5] = [2, 3, 4, 6, 8];
 
 /// `--copy-span` resolution, a pure function of the boot (unit-tested): `asked` = the flag,
 /// `exl3` = an EXL3 pack, `world` = the TP world (1 = single box), `spec_live` = speculation can
@@ -260,9 +260,9 @@ pub(super) fn cs_start_w_str(w: usize) -> String {
 // round (DFlash2 chain or the MTP head) may be replaced by a copy round whose drafts are the copied tokens;
 // the trunk's verify (batch-invariant GEMM, N padded to 16) checks them exactly like the drafter's.
 
-/// The TP worlds the trunk copy arm serves besides one box (none until gated; another world runs it off,
+/// The TP worlds the trunk copy arm serves besides one box (Velo-Fabric: TP=2/3/4/6/8; another world runs it off,
 /// counted, never refused).
-pub(crate) const COPY_SPAN_TRUNK_TP_WORLDS: [usize; 2] = [2, 4];
+pub(crate) const COPY_SPAN_TRUNK_TP_WORLDS: [usize; 5] = [2, 3, 4, 6, 8];
 
 /// The most copied tokens one trunk copy round verifies: the verify ceiling MAX_VERIFY = 16 rows.
 pub(crate) fn copy_span_trunk_width(max_w: usize) -> usize {

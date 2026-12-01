@@ -463,8 +463,8 @@ mod tests {
     #[test]
     #[ignore]
     fn dsv41_od_drafts_match_refb() {
-        let md = Path::new("/models/DeepSeek-V4.1-Flash-1017");
-        let fxs = ["/mnt/models/dsv41/ref/short_chat", "/mnt/models/dsv41/ref/agent_4k", "/mnt/models/dsv41/ref/doc_32k"];
+        let md = Path::new("/path/to/models/deepseek-ai/DeepSeek-V4.1-Flash-1017");
+        let fxs = ["/path/to/models/dsv41/ref/short_chat", "/path/to/models/dsv41/ref/agent_4k", "/path/to/models/dsv41/ref/doc_32k"];
         if !md.join("model.safetensors.index.json").exists() { eprintln!("SKIP: no native checkpoint at {}", md.display()); return; }
         let have: Vec<&str> = fxs.iter().copied().filter(|f| Path::new(f).join("outputs.safetensors").exists()).collect();
         if have.is_empty() { eprintln!("SKIP: no REFb fixture"); return; }

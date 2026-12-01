@@ -538,16 +538,15 @@ dsv4_comp_index_score_fp4_b(const __nv_bfloat16* __restrict__ q,
         const uint8_t* __restrict__ cods = codes + (size_t)t * (DSV4C_IDX_HD / 2);
         const uint8_t* __restrict__ scls = scales + (size_t)t * (DSV4C_IDX_HD / 32);
         float acc = 0.0f;
-// 4-head groups (a8[4][8] = 32 accumulator registers; partial unrolls — the arrays are
-        // (hh,l)-indexed only, so hg/cc unroll factors don't create stack frames)
-#pragma unroll 2
+// 4-head groups (a8[4][8] = 32 accumulator registers; unroll 1 keeps live set <= 80 regs, 0 B spills)
+#pragma unroll 1
         for (int hg = 0; hg < DSV4C_IDX_NH / 4; ++hg) {
             float a8[4][8];
 #pragma unroll
             for (int hh = 0; hh < 4; ++hh)
 #pragma unroll
                 for (int l = 0; l < 8; ++l) a8[hh][l] = 0.0f;
-#pragma unroll 4
+#pragma unroll 1
             for (int cc = 0; cc < DSV4C_IDX_HD / 8; ++cc) {
                 const int gbase = cc >> 2;            // one 32-wide FP4 group = 4 cc steps
                 const int nb0 = (cc & 3) * 4;         // first packed byte of this cc step

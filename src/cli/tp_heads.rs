@@ -197,14 +197,14 @@ pub(super) fn node_serve_tp(dir: &std::path::Path, head_ip: std::net::IpAddr, mu
     // exactly when the head skips it (same model head-presence, same --mtp force in the config).
     if gpu.mtp_present() && tpc.mtp_force != Some(false) {
         println!("NODE — SPMD MTP calibration (tables discarded; head's are shipped)...");
-        // TP boot barrier: every rank arrives before the calibration's first all-reduce (boot deadline, not the 10 s watchdog)
-        gb10_inference::net::boot_barrier(0xCA1B).expect("TP boot barrier before the MTP calibration");
         let mut cpool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
         // Same sizing as the head's calibration state (main.rs run_server): ONE live KV slot at the
         // top context bucket's stride; GDN checkpoint slots (2..=N) are separately sized.
         let calib_points = gb10_inference::gpu::mtp_calib_ctx_points(tpc.max_seq_len);
         let calib_seq = *calib_points.last().unwrap();
         let mut cstate = gpu.new_batch_state(1, 2 + gb10_inference::gpu::PROFILE_MAX_N, calib_seq);
+        // TP boot barrier: every rank allocates cstate first and arrives before calibration's first all-reduce
+        gb10_inference::net::boot_barrier(0xCA1B).expect("TP boot barrier before the MTP calibration");
         let _ = gpu.calibrate_mtp_r(&mut cpool, &mut cstate, &tpc.calib_prompt, calib_seq);
     }
     let (head_r, df2_round): (Vec<(usize, Vec<(usize, f32)>)>, bool) = match recv_serving(&mut stream)? {
@@ -506,7 +506,7 @@ pub(super) fn node_child_args(args: &[String], port: u16, udp: u16) -> Vec<Strin
 pub(super) fn run_exl3_tp_head(args: &[String], model_dir: &str) {
     gb10_inference::dprintln!("{}", gb10_inference::exl3_forward::xtp::identity_line("head rank=0"));
     let world = parse_tp_world(args).unwrap_or(2);
-    if world != 2 && world != 4 { eprintln!("EXL3 TP: --tp 2 or --tp 4 only (got {world})"); std::process::exit(2); }
+    if !matches!(world, 2 | 3 | 4 | 6 | 8) { eprintln!("EXL3 TP: --tp 2, 3, 4, 6, or 8 only (got {world})"); std::process::exit(2); }
     if let Err(e) = gb10_inference::exl3_forward::xtp::world_gt2_flag_refusals(world as i32) { eprintln!("{e}"); std::process::exit(2); }
     // TP-4D: --probe-exl3-tpspec runs at world 4 too (the lockstep is the head-hub protocol of tp_lockstep)
     let spec = args.iter().any(|a| a == "--probe-exl3-tpspec");
@@ -577,7 +577,7 @@ pub(super) fn run_exl3_tp_head(args: &[String], model_dir: &str) {
 /// path, the argv, the program) to the nodes through the cluster sync, bring up the RDMA link, run.
 pub(crate) fn run_naive_tp_head(args: &[String], model_dir: &str, mode: &str) {
     let world = parse_tp_world(args).unwrap_or(2);
-    if world != 2 && world != 4 { eprintln!("Naive-N0.5 TP: --tp 2 or --tp 4 (got {world})"); std::process::exit(2); }
+    if !matches!(world, 2 | 3 | 4 | 6 | 8) { eprintln!("Naive-N0.5 TP: --tp 2, 3, 4, 6, or 8 (got {world})"); std::process::exit(2); }
     let dir_abs = std::fs::canonicalize(model_dir).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| model_dir.to_string());
     let explicit = parse_arg(args, "--nodes").map(|s| {
         s.split(',').map(|p| {
@@ -683,8 +683,8 @@ pub(super) fn run_exl3_tp_serve_head(args: &[String], model_dir: &str) {
     // --ep-deal freq outside world 4: world_gt2_flag_refusals, the same list the probe head applies). The serve head
     // accepts `--tp-prefill-xport dual` at W=4 (TP-4E); the launcher's own default stays serial (PREFILL_XPORT=0)
     // until the TP-4E hardware gates pass. World 2 passes untouched.
-    if world != 2 && world != 4 {
-        eprintln!("EXL3 TP serve: --tp 2 or --tp 4 only (got {world})");
+    if !matches!(world, 2 | 3 | 4 | 6 | 8) {
+        eprintln!("EXL3 TP serve: --tp 2, 3, 4, 6, or 8 only (got {world})");
         std::process::exit(2);
     }
     // S-B9-CF-AGREE16B (W4): + the TP=2 `--max-batch` bound of the pairwise lockstep token, here, before discovery
@@ -830,7 +830,7 @@ fn exl3_tp_node_prelink(tpc: &gb10_inference::tp::TpConfig) -> anyhow::Result<Ex
     // (CLI-1: the head's option registry was installed at the sync — run_cluster_node_once)
     // TP-4B: a world the EXL3 engine cannot run, or a world > 2 flag it refuses, is reported to the head
     // here, before the link, exactly as the head's own pre-load refusal would (world 2 passes untouched)
-    anyhow::ensure!(tpc.world == 2 || tpc.world == 4, "EXL3 TP node: --tp 2 or --tp 4 only (the head shipped world {})", tpc.world);
+    anyhow::ensure!(matches!(tpc.world, 2 | 3 | 4 | 6 | 8), "EXL3 TP node: --tp 2, 3, 4, 6, or 8 only (the head shipped world {})", tpc.world);
     gb10_inference::exl3_forward::xtp::world_gt2_flag_refusals(tpc.world as i32)?;
     // TP-I2: the head's CLI-flag knobs (TpConfig v19) — the node never parses its own
     gb10_inference::exl3_forward::xtp::set_pf_overlap(tpc.exl3_pf_overlap.unwrap_or(0));

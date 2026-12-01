@@ -89,6 +89,8 @@ pub struct NaivePack {
     pub shards: Vec<String>,
     pub total_bytes: usize,
     pub total_tensors: usize,
+    /// Shared io_uring + persistent-fd shard streamer (PR #54 generalized to Naive EXL3).
+    pub reader: crate::exl3::ShardReader,
 }
 
 fn classify(name: &str) -> Option<(Role, Option<usize>, Option<usize>)> {
@@ -198,7 +200,8 @@ impl NaivePack {
             }
             None => (None, false),
         };
-        let pack = NaivePack { dir, cfg, quant, shard, etp, quads, plain, shards, total_bytes, total_tensors };
+        let reader = crate::exl3::ShardReader::with_window(&dir, crate::exl3::PREFETCH_WINDOW_UMA);
+        let pack = NaivePack { dir, cfg, quant, shard, etp, quads, plain, shards, total_bytes, total_tensors, reader };
         pack.verify_inventory()?;
         Ok(pack)
     }
@@ -209,6 +212,10 @@ impl NaivePack {
         let h = c.hidden_size;
         // a shipped shard: this rank's experts (e % world == rank) and the row quads pre-sliced to k / world
         let (world, rank) = self.shard.unwrap_or((1, 0));
+        let shard = super::shard::Shard { rank, world };
+        let (_, nh_l) = shard.q_heads(c.num_heads)?;
+        let (_, di_l) = if world == 1 { (0, c.intermediate_size) } else { shard.dense_inter_span(c.intermediate_size)? };
+        let (_, mi_l) = if self.etp { shard.moe_inter_span(c.moe_intermediate_size)? } else { (0, c.moe_intermediate_size) };
         let mut counts: BTreeMap<Role, usize> = BTreeMap::new();
         for q in self.quads.values() {
             *counts.entry(q.role).or_default() += 1;
@@ -218,14 +225,14 @@ impl NaivePack {
                 Role::AttnK => (h, c.kv_heads(l) * c.head_dim),
                 // v_proj: each kv head's v_head_dim rows padded to head_dim (exllamav3 naive_vproj)
                 Role::AttnV => (h, c.kv_heads(l) * c.head_dim),
-                Role::AttnO => (c.num_heads * c.v_head_dim / world, h),
+                Role::AttnO => (nh_l * c.v_head_dim, h),
                 Role::IdxWq => (h, c.index_n_heads * c.index_head_dim),
                 Role::IdxWk => (h, c.index_head_dim.max(128)),
                 Role::IdxWeights => (h, c.index_n_heads.max(128)), // 16 -> padded to 128
                 Role::DenseGate | Role::DenseUp => (h, c.intermediate_size),
-                Role::DenseDown => (c.intermediate_size / world, h),
-                Role::ExpertGate | Role::ExpertUp => (h, c.moe_intermediate_size / if self.etp { world } else { 1 }),
-                Role::ExpertDown => (c.moe_intermediate_size / if self.etp { world } else { 1 }, h),
+                Role::DenseDown => (di_l, h),
+                Role::ExpertGate | Role::ExpertUp => (h, mi_l),
+                Role::ExpertDown => (mi_l, h),
                 Role::LmHead => (h, c.vocab_size),
             };
             ensure!((q.k, q.n) == (want_k, want_n), "{}: geometry k {} n {} (wanted k {want_k} n {want_n})", q.name, q.k, q.n);
@@ -250,12 +257,12 @@ impl NaivePack {
                 }
             }
         }
-        let ew = if self.etp { 1 } else { world };   // expert TP: every expert on every rank
+        let local_ex = if self.etp { c.num_experts } else { shard.expert_count(c.num_experts) };
         let want: [(Role, usize); 14] = [
             (Role::AttnQ, c.num_layers), (Role::AttnK, c.num_layers), (Role::AttnV, c.num_layers), (Role::AttnO, c.num_layers),
             (Role::IdxWq, c.n_dsa()), (Role::IdxWk, c.n_dsa()), (Role::IdxWeights, c.n_dsa()),
             (Role::DenseGate, c.n_dense()), (Role::DenseUp, c.n_dense()), (Role::DenseDown, c.n_dense()),
-            (Role::ExpertGate, c.n_moe() * c.num_experts / ew), (Role::ExpertUp, c.n_moe() * c.num_experts / ew), (Role::ExpertDown, c.n_moe() * c.num_experts / ew),
+            (Role::ExpertGate, c.n_moe() * local_ex), (Role::ExpertUp, c.n_moe() * local_ex), (Role::ExpertDown, c.n_moe() * local_ex),
             (Role::LmHead, if c.tie_word_embeddings { 0 } else { 1 }),
         ];
         for (role, n) in want {
@@ -353,7 +360,7 @@ mod tests {
 
     #[test]
     fn the_shipped_pack_passes_the_inventory_check() {
-        let dir = "/mnt/models/NaiveAI/Naive-N0.5-Flash-exl3-3.5bpw-vllm";
+        let dir = "/path/to/models/NaiveAI/Naive-N0.5-Flash-exl3-3.5bpw-vllm";
         if !std::path::Path::new(dir).join("model.safetensors.index.json").is_file() { eprintln!("skip: pack not present"); return; }
         let p = NaivePack::open(dir).unwrap();
         assert_eq!(p.total_tensors, 145_525);

@@ -44,7 +44,7 @@ pub(super) const XF_FNS: &[&str] = &[
     "xf_ple_norm_hh_f", "xf_ple_conv_f", "xf_ple_conv_chunk_f", "xf_ple_conv_chunk_seg_f",
     "xf_mx8_dequant_bf16", "xf_copy_u16", "xf_b32_to_rm", "xf_hc_fuse_b32", "xf_mx8_tc", "xf_bf16_tc", "xf_nv4_tc", "xf_nv4_tc_i",
     "xf_dhs_screen", "xf_dhs_select", "xf_dhs_rescore", "xf_tr_gemm", "xf_tr_combine", "xf_router_topk",
-    "xf_mx8_gemm_x2",
+    "xf_mx8_gemm_x2", "xf_bf16_small",
 ];
 
 /// Launch an entry of the gpu_fp4l module on the trunk's stream (the xqlaunch! contract minus PDL:
@@ -227,12 +227,17 @@ pub(crate) fn bf_ks(k: usize, n: usize) -> u32 {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn bf_gemm(l: &Launcher, w: &CudaSlice<u16>, x: u64, y: u64, yf: u64, m: usize, k: usize, n: usize,
                       ws: &CudaSlice<f32>, cnt: &CudaSlice<u32>) -> Result<()> {
-    anyhow::ensure!(k % 32 == 0 && n % 2 == 0 && m >= 1 && w.len() >= n * k,
-                    "FP4L bf16 GEMM: K {k} must be a multiple of 32, N {n} even, m {m} >= 1, weight {} >= N*K", w.len());
+    anyhow::ensure!(k % 32 == 0 && n > 0 && m >= 1 && w.len() >= n * k,
+                    "FP4L bf16 GEMM: K {k} must be a multiple of 32, N {n} > 0, m {m} >= 1, weight {} >= N*K", w.len());
     anyhow::ensure!((y == 0) != (yf == 0), "FP4L bf16 GEMM: exactly one output (f16 y or fp32 yf)");
     crate::metrics::fp4l_gemm("bf16", m);
     if m > 16 {
-        return xflaunch!(l, "xf_bf16_tc", ((n.div_ceil(128) * m.div_ceil(128)) as u32, 1, 1), (256, 1, 1), 0,
+        let tc_ctas = n.div_ceil(128) * m.div_ceil(128);
+        if tc_ctas < 24 && m <= 128 {
+            return xflaunch!(l, "xf_bf16_small", (n.div_ceil(16) as u32, m.div_ceil(16) as u32, 1), (32, 1, 1), 0,
+                             (w, x, y, yf, m as i32, k as i32, n as i32));
+        }
+        return xflaunch!(l, "xf_bf16_tc", (tc_ctas as u32, 1, 1), (256, 1, 1), 0,
                          (w, x, y, yf, m as i32, k as i32, n as i32));
     }
     let ks = bf_ks(k, n) as usize;
@@ -251,11 +256,16 @@ pub(super) fn bf_gemm(l: &Launcher, w: &CudaSlice<u16>, x: u64, y: u64, yf: u64,
 /// row, so a row block computed alone (TP sequence-parallel) carries the full chunk's bits.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn bf_wide(l: &Launcher, w: &CudaSlice<u16>, x: u64, y: u64, yf: u64, m: usize, k: usize, n: usize) -> Result<()> {
-    anyhow::ensure!(k % 32 == 0 && n % 2 == 0 && m >= 1 && w.len() >= n * k,
-                    "FP4L bf16 wide GEMM: K {k} must be a multiple of 32, N {n} even, m {m} >= 1, weight {} >= N*K", w.len());
+    anyhow::ensure!(k % 32 == 0 && n > 0 && m >= 1 && w.len() >= n * k,
+                    "FP4L bf16 wide GEMM: K {k} must be a multiple of 32, N {n} > 0, m {m} >= 1, weight {} >= N*K", w.len());
     anyhow::ensure!((y == 0) != (yf == 0), "FP4L bf16 wide GEMM: exactly one output (f16 y or fp32 yf)");
     crate::metrics::fp4l_gemm("bf16", m.max(17));
-    xflaunch!(l, "xf_bf16_tc", ((n.div_ceil(128) * m.div_ceil(128)) as u32, 1, 1), (256, 1, 1), 0,
+    let tc_ctas = n.div_ceil(128) * m.div_ceil(128);
+    if tc_ctas < 24 && m <= 128 {
+        return xflaunch!(l, "xf_bf16_small", (n.div_ceil(16) as u32, m.div_ceil(16) as u32, 1), (32, 1, 1), 0,
+                         (w, x, y, yf, m as i32, k as i32, n as i32));
+    }
+    xflaunch!(l, "xf_bf16_tc", (tc_ctas as u32, 1, 1), (256, 1, 1), 0,
               (w, x, y, yf, m as i32, k as i32, n as i32))
 }
 

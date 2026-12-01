@@ -12,7 +12,7 @@
 use super::cpu;
 use super::{ActqScratch, ExpertAct};
 use crate::inkling2::cpu::matmul;
-use crate::inkling2::gpu::moe::{self, MoeLayerDev, MoeScratch, H, INTER, TOPK};
+use crate::inkling2::gpu::moe::{self, MoeLayerDev, MoeScratch, TOPK};
 use crate::inkling2::gpu::{dptr, load_module, time_ms};
 use crate::inkling2::pack::{ExpFmt, Inkling2Pack, P};
 use crate::ink2_launch;
@@ -40,13 +40,14 @@ fn token_ids(vocab: usize) -> Vec<usize> {
     (0..NT).map(|_| { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((s >> 33) as usize) % vocab }).collect()
 }
 fn normed_rows(pack: &Inkling2Pack, ids: &[usize], w: &[f32]) -> Result<Vec<f32>> {
+    let h = pack.cfg.hidden;
     let name = format!("{P}embed.weight");
-    let mut x = vec![0f32; ids.len() * H];
+    let mut x = vec![0f32; ids.len() * h];
     for (t, &id) in ids.iter().enumerate() {
-        let r = pack.st.plain_f32_range(&name, id * H, (id + 1) * H)?;
-        let ms: f64 = r.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / H as f64;
+        let r = pack.st.plain_f32_range(&name, id * h, (id + 1) * h)?;
+        let ms: f64 = r.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / h as f64;
         let inv = 1.0 / ((ms as f32) + pack.cfg.eps).sqrt();
-        for j in 0..H { x[t * H + j] = r[j] * inv * w[j]; }
+        for j in 0..h { x[t * h + j] = r[j] * inv * w[j]; }
     }
     Ok(x)
 }
@@ -84,6 +85,7 @@ fn probe_fixture(dev: &Arc<CudaDevice>, path: &Path, gcap: f32, ucap: f32) -> Re
                         + gs[..r * k / 32].iter().zip(&re).filter(|(x, y)| x != y).count();
                     (d, "mxfp8 codes + exponents")
                 }
+                ExpFmt::Exl3 { .. } => unreachable!(),
             };
             println!("INK2_ACTQ_FIX width {k} {what} (input {}): {nd} byte mismatches vs the external reference -> {}",
                      if f32in { "fp32 of bf16 values" } else { "bf16" }, verdict(nd == 0));
@@ -126,8 +128,9 @@ fn probe_fixture(dev: &Arc<CudaDevice>, path: &Path, gcap: f32, ucap: f32) -> Re
 /// Raw dequantised expert weight [n][k] WITHOUT the NVFP4 tensor scale (e2m1 * e4m3; MXFP8: e4m3 * 2^(e-127)),
 /// checkpoint row order (w13 rows interleaved gate / up).
 fn expert_raw(pack: &Inkling2Pack, l: usize, e: usize, proj: &str) -> Result<(Vec<f32>, f32, f32)> {
+    let (h, inter) = (pack.cfg.hidden, pack.cfg.inter);
     let b = format!("{P}layers.{l}.mlp.experts.{proj}_weight");
-    let (n, k) = if proj == "w13" { (2 * INTER, H) } else { (H, INTER) };
+    let (n, k) = if proj == "w13" { (2 * inter, h) } else { (h, inter) };
     match pack.exp_fmt[l] {
         ExpFmt::Nvfp4 => {
             let codes = pack.st.raw_range(&b, (e * n * k / 2) as u64, ((e + 1) * n * k / 2) as u64)?;
@@ -141,6 +144,7 @@ fn expert_raw(pack: &Inkling2Pack, l: usize, e: usize, proj: &str) -> Result<(Ve
             let sc = pack.st.raw_range(&format!("{b}_scale"), (e * n * k / 32) as u64, ((e + 1) * n * k / 32) as u64)?;
             Ok(((0..n * k).map(|i| cpu::mx8_deq(&codes[(i / k) * k..], &sc[(i / k) * k / 32..], i % k)).collect(), 1.0, 1.0))
         }
+        ExpFmt::Exl3 { .. } => bail!("actq probe is for NVFP4/MXFP8 packs, not EXL3"),
     }
 }
 fn dot64(a: &[f32], b: &[f32]) -> f64 { a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum() }
@@ -149,36 +153,40 @@ fn row_scale(xa: f32, wa: f32, den: f32) -> f32 { (xa * wa) * (1.0f32 / (1536.0f
 /// The native pipeline on the CPU (f64 GEMM sums, the reference's bf16 roundings, precise transcendentals).
 fn ref_native(pack: &Inkling2Pack, l: usize, x: &[f32], sel: &[(usize, f32)]) -> Result<Vec<f32>> {
     let c = &pack.cfg;
+    let (h, inter) = (c.hidden, c.inter);
     let fmt = pack.exp_fmt[l];
     let xb: Vec<f32> = x.iter().map(|&v| cpu::bf16_rn(v)).collect();
     let (xd, xamax): (Vec<f32>, f32) = match fmt {
-        ExpFmt::Nvfp4 => { let (cc, s, a) = cpu::nv4_row(&xb); ((0..H).map(|j| cpu::nv4_deq(&cc, &s, j)).collect(), a) }
-        ExpFmt::Mxfp8 => { let (cc, s) = cpu::mx8_row(&xb); ((0..H).map(|j| cpu::mx8_deq(&cc, &s, j)).collect(), 1.0) }
+        ExpFmt::Nvfp4 => { let (cc, s, a) = cpu::nv4_row(&xb); ((0..h).map(|j| cpu::nv4_deq(&cc, &s, j)).collect(), a) }
+        ExpFmt::Mxfp8 => { let (cc, s) = cpu::mx8_row(&xb); ((0..h).map(|j| cpu::mx8_deq(&cc, &s, j)).collect(), 1.0) }
+        ExpFmt::Exl3 { .. } => bail!("actq probe is for NVFP4/MXFP8 packs, not EXL3"),
     };
-    let mut out = vec![0f32; H];
+    let mut out = vec![0f32; h];
     let mut sorted = sel.to_vec();
     sorted.sort_by_key(|p| p.0);
     for &(e, gamma) in &sorted {
         let (w13, a13, d13) = expert_raw(pack, l, e, "w13")?;
         let (w2, a2, d2) = expert_raw(pack, l, e, "w2")?;
         let sc = row_scale(xamax, a13, d13);
-        let act: Vec<f32> = (0..INTER).map(|i| {
-            let rg = dot64(&xd, &w13[(2 * i) * H..(2 * i + 1) * H]) as f32;
-            let ru = dot64(&xd, &w13[(2 * i + 1) * H..(2 * i + 2) * H]) as f32;
+        let act: Vec<f32> = (0..inter).map(|i| {
+            let rg = dot64(&xd, &w13[(2 * i) * h..(2 * i + 1) * h]) as f32;
+            let ru = dot64(&xd, &w13[(2 * i + 1) * h..(2 * i + 2) * h]) as f32;
             let (g, u) = match fmt {
                 ExpFmt::Nvfp4 => (cpu::bf16_rn(cpu::bf16_rn(rg) * sc), cpu::bf16_rn(cpu::bf16_rn(ru) * sc)),
                 ExpFmt::Mxfp8 => (cpu::bf16_rn(rg), cpu::bf16_rn(ru)),
+                ExpFmt::Exl3 { .. } => unreachable!(),
             };
             cpu::bf16_rn(softcap(g, c.gate_softcap) * sigmoid(g) * softcap(u, c.up_softcap) * gamma)
         }).collect();
         let (ad, aamax): (Vec<f32>, f32) = match fmt {
-            ExpFmt::Nvfp4 => { let (cc, s, a) = cpu::nv4_row(&act); ((0..INTER).map(|j| cpu::nv4_deq(&cc, &s, j)).collect(), a) }
-            ExpFmt::Mxfp8 => { let (cc, s) = cpu::mx8_row(&act); ((0..INTER).map(|j| cpu::mx8_deq(&cc, &s, j)).collect(), 1.0) }
+            ExpFmt::Nvfp4 => { let (cc, s, a) = cpu::nv4_row(&act); ((0..inter).map(|j| cpu::nv4_deq(&cc, &s, j)).collect(), a) }
+            ExpFmt::Mxfp8 => { let (cc, s) = cpu::mx8_row(&act); ((0..inter).map(|j| cpu::mx8_deq(&cc, &s, j)).collect(), 1.0) }
+            ExpFmt::Exl3 { .. } => unreachable!(),
         };
         let rs = row_scale(aamax, a2, d2);
-        for j in 0..H {
-            let raw = dot64(&ad, &w2[j * INTER..(j + 1) * INTER]) as f32;
-            let y = match fmt { ExpFmt::Nvfp4 => cpu::bf16_rn(cpu::bf16_rn(raw) * rs), ExpFmt::Mxfp8 => cpu::bf16_rn(raw) };
+        for j in 0..h {
+            let raw = dot64(&ad, &w2[j * inter..(j + 1) * inter]) as f32;
+            let y = match fmt { ExpFmt::Nvfp4 => cpu::bf16_rn(cpu::bf16_rn(raw) * rs), ExpFmt::Mxfp8 => cpu::bf16_rn(raw), ExpFmt::Exl3 { .. } => unreachable!() };
             out[j] += y;
         }
     }
@@ -187,78 +195,83 @@ fn ref_native(pack: &Inkling2Pack, l: usize, x: &[f32], sel: &[(usize, f32)]) ->
 /// The f32 reference (cpu.rs math: exact weights, f32 activations) for the same selection.
 fn ref_f32(pack: &Inkling2Pack, l: usize, x: &[f32], sel: &[(usize, f32)]) -> Result<Vec<f32>> {
     let c = &pack.cfg;
-    let mut acc = vec![0f64; H];
+    let (h, inter) = (c.hidden, c.inter);
+    let mut acc = vec![0f64; h];
     for &(e, wgt) in sel {
         let (_, _, w13) = pack.expert_f32(l, e, "w13")?;
         let (_, _, w2) = pack.expert_f32(l, e, "w2")?;
-        let gu = matmul(x, 1, &w13, 2 * INTER, H);
+        let gu = matmul(x, 1, &w13, 2 * inter, h);
         // expert_f32 de-interleaves w13 into [gate rows; up rows] (transformers' Interleave)
-        let a: Vec<f32> = (0..INTER).map(|i| softcap(gu[i], c.gate_softcap) * sigmoid(gu[i]) * softcap(gu[INTER + i], c.up_softcap)).collect();
-        let y = matmul(&a, 1, &w2, H, INTER);
-        for j in 0..H { acc[j] += (y[j] * wgt) as f64; }
+        let a: Vec<f32> = (0..inter).map(|i| softcap(gu[i], c.gate_softcap) * sigmoid(gu[i]) * softcap(gu[inter + i], c.up_softcap)).collect();
+        let y = matmul(&a, 1, &w2, h, inter);
+        for j in 0..h { acc[j] += (y[j] * wgt) as f64; }
     }
     Ok(acc.into_iter().map(|v| v as f32).collect())
 }
 
 fn probe_layer(dev: &Arc<CudaDevice>, pack: &Inkling2Pack, l: usize, ids: &[usize]) -> Result<bool> {
     let c = &pack.cfg;
+    let (h, inter) = (c.hidden, c.inter);
+    let rk = crate::inkling2::tp::shard::Rank::solo_for_cfg(c);
     let mut ok = true;
     let t0 = std::time::Instant::now();
     let nat = super::load_layer(dev, pack, l)?;
     let a16 = MoeLayerDev::load(dev, pack, l)?;
     let fmt = nat.ex.fmt;
-    println!("INK2_ACTQ L{l} ({fmt:?}): native + a16 device weights loaded in {:.1} s", t0.elapsed().as_secs_f64());
+    println!("INK2_ACTQ L{l} ({fmt:?}, H={h} I={inter} E={}): native + a16 device weights loaded in {:.1} s",
+             c.n_experts, t0.elapsed().as_secs_f64());
     let w = pack.plain(&format!("{P}layers.{l}.mlp_norm.weight"))?;
     let x = normed_rows(pack, ids, &w)?;
     let xd = dev.htod_copy(x.clone())?;
     // (a) x quantisation, all NT rows, vs the CPU model
-    let aq = ActqScratch::new(dev, NT, c.gate_softcap, c.up_softcap)?;
-    super::quant(dev, fmt, H, true, dptr(&xd, 0), dptr(&aq.xc, 0), dptr(&aq.xs, 0), dptr(&aq.xa, 0), NT, 0, 0)?;
+    let aq = ActqScratch::new_for_cfg(dev, c, &rk, NT)?;
+    super::quant(dev, fmt, h, true, dptr(&xd, 0), dptr(&aq.xc, 0), dptr(&aq.xs, 0), dptr(&aq.xa, 0), NT, 0, 0)?;
     dev.synchronize()?;
     let (gc, gs, ga) = (dev.dtoh_sync_copy(&aq.xc)?, dev.dtoh_sync_copy(&aq.xs)?, dev.dtoh_sync_copy(&aq.xa)?);
     let mut nd = 0usize;
     let mut n4 = 0usize;
     for t in 0..NT {
-        let xb: Vec<f32> = x[t * H..(t + 1) * H].iter().map(|&v| cpu::bf16_rn(v)).collect();
+        let xb: Vec<f32> = x[t * h..(t + 1) * h].iter().map(|&v| cpu::bf16_rn(v)).collect();
         match fmt {
             ExpFmt::Nvfp4 => {
                 let (cc, s, a) = cpu::nv4_row(&xb);
-                nd += cc.iter().zip(&gc[t * H / 2..(t + 1) * H / 2]).filter(|(p, q)| p != q).count()
-                    + s.iter().zip(&gs[t * H / 16..(t + 1) * H / 16]).filter(|(p, q)| p != q).count() + (a.to_bits() != ga[t].to_bits()) as usize;
+                nd += cc.iter().zip(&gc[t * h / 2..(t + 1) * h / 2]).filter(|(p, q)| p != q).count()
+                    + s.iter().zip(&gs[t * h / 16..(t + 1) * h / 16]).filter(|(p, q)| p != q).count() + (a.to_bits() != ga[t].to_bits()) as usize;
                 // blocks that chose the 4-scale
                 let enc = (1536.0f32 / a).min(f32::MAX);
-                for b in 0..H / 16 {
+                for b in 0..h / 16 {
                     let bm = xb[16 * b..16 * b + 16].iter().fold(0f32, |m, v| m.max(v.abs()));
                     n4 += (cpu::e4m3_rn((bm * (enc * 0.25)).min(448.0)).0 == s[b] && cpu::e4m3_rn((bm * (enc * ((1.0f64 / 6.0) as f32))).min(448.0)).0 != s[b]) as usize;
                 }
             }
             ExpFmt::Mxfp8 => {
                 let (cc, s) = cpu::mx8_row(&xb);
-                nd += cc.iter().zip(&gc[t * H..(t + 1) * H]).filter(|(p, q)| p != q).count()
-                    + s.iter().zip(&gs[t * H / 32..(t + 1) * H / 32]).filter(|(p, q)| p != q).count();
+                nd += cc.iter().zip(&gc[t * h..(t + 1) * h]).filter(|(p, q)| p != q).count()
+                    + s.iter().zip(&gs[t * h / 32..(t + 1) * h / 32]).filter(|(p, q)| p != q).count();
             }
+            ExpFmt::Exl3 { .. } => unreachable!(),
         }
     }
-    let extra = if fmt == ExpFmt::Nvfp4 { format!(" (blocks on the max-4 scale: {:.1}%)", 100.0 * n4 as f64 / (NT * H / 16) as f64) } else { String::new() };
+    let extra = if fmt == ExpFmt::Nvfp4 { format!(" (blocks on the max-4 scale: {:.1}%)", 100.0 * n4 as f64 / (NT * h / 16) as f64) } else { String::new() };
     println!("INK2_ACTQ_X L{l}: GPU x quantisation of {NT} real rows vs the CPU model: {nd} byte mismatches{extra} -> {}", verdict(nd == 0));
     ok &= nd == 0;
     // (b) native decode M = 1 vs the CPU native model; native vs a16 vs f32 reference
-    let scd = MoeScratch::new(dev, 16)?;
-    let aqd = ActqScratch::new(dev, 16, c.gate_softcap, c.up_softcap)?;
-    let outd = dev.alloc_zeros::<f32>(16 * H)?;
+    let scd = MoeScratch::new_for_cfg(dev, c, &rk, 48, false)?;
+    let aqd = ActqScratch::new_for_cfg(dev, c, &rk, 48)?;
+    let outd = dev.alloc_zeros::<f32>(48 * h)?;
     let (mut out1, mut o16, mut sels) = (Vec::new(), Vec::new(), Vec::new());
     for t in 0..NREF {
-        super::forward(dev, &nat, &scd, &aqd, dptr(&xd, t * H), dptr(&outd, 0), 1)?;
-        out1.push(dev.dtoh_sync_copy(&outd)?[..H].to_vec());
+        super::forward(dev, &nat, &scd, &aqd, dptr(&xd, t * h), dptr(&outd, 0), 1)?;
+        out1.push(dev.dtoh_sync_copy(&outd)?[..h].to_vec());
         let (gid, gw) = (dev.dtoh_sync_copy(&scd.ids)?, dev.dtoh_sync_copy(&scd.wts)?);
         sels.push((0..TOPK).map(|k| (gid[k] as usize, gw[k])).collect::<Vec<_>>());
-        moe::forward(dev, &a16, &scd, dptr(&xd, t * H), dptr(&outd, 0), 1)?;
-        o16.push(dev.dtoh_sync_copy(&outd)?[..H].to_vec());
+        moe::forward(dev, &a16, &scd, dptr(&xd, t * h), dptr(&outd, 0), 1)?;
+        o16.push(dev.dtoh_sync_copy(&outd)?[..h].to_vec());
     }
     let (mut wn, mut mn, mut m_na16, mut m_nf, mut m_af) = (0f64, 0f64, 0f64, 0f64, 0f64);
     let refs: Vec<Result<(Vec<f32>, Vec<f32>)>> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..NREF).map(|t| {
-            let (xr, sel) = (&x[t * H..(t + 1) * H], &sels[t]);
+            let (xr, sel) = (&x[t * h..(t + 1) * h], &sels[t]);
             s.spawn(move || -> Result<(Vec<f32>, Vec<f32>)> { Ok((ref_native(pack, l, xr, sel)?, ref_f32(pack, l, xr, sel)?)) })
         }).collect();
         hs.into_iter().map(|h| h.join().unwrap()).collect()
@@ -278,19 +291,25 @@ fn probe_layer(dev: &Arc<CudaDevice>, pack: &Inkling2Pack, l: usize, ids: &[usiz
     ok &= wn < tol;
     println!("INK2_ACTQ_COST L{l} ({fmt:?}) MoE output rel-L2 vs the f32 reference (cpu.rs math, same routing): native {m_nf:.3e}, \
 a16 {m_af:.3e}; native vs a16 {m_na16:.3e}");
-    for m in [4usize, 8, 16] {
+    for m in [4usize, 8, 16, 48] {
         let mut bad = 0;
-        for g in 0..NREF / m {
-            super::forward(dev, &nat, &scd, &aqd, dptr(&xd, g * m * H), dptr(&outd, 0), m)?;
+        if m <= NREF {
+            for g in 0..NREF / m {
+                super::forward(dev, &nat, &scd, &aqd, dptr(&xd, g * m * h), dptr(&outd, 0), m)?;
+                let o = dev.dtoh_sync_copy(&outd)?;
+                for r in 0..m { if !bits_eq(&o[r * h..(r + 1) * h], &out1[g * m + r]) { bad += 1; } }
+            }
+        } else {
+            super::forward(dev, &nat, &scd, &aqd, dptr(&xd, 0), dptr(&outd, 0), m)?;
             let o = dev.dtoh_sync_copy(&outd)?;
-            for r in 0..m { if !bits_eq(&o[r * H..(r + 1) * H], &out1[g * m + r]) { bad += 1; } }
+            for r in 0..NREF { if !bits_eq(&o[r * h..(r + 1) * h], &out1[r]) { bad += 1; } }
         }
         println!("INK2_ACTQ_BINV L{l} M={m}: {}/{NREF} rows bit-identical to their M=1 run -> {}", NREF - bad, verdict(bad == 0));
         ok &= bad == 0;
     }
     // (c) prefill rows == decode rows
-    let scp = MoeScratch::new(dev, NT)?;
-    let outp = dev.alloc_zeros::<f32>(NT * H)?;
+    let scp = MoeScratch::new_for_cfg(dev, c, &rk, NT, false)?;
+    let outp = dev.alloc_zeros::<f32>(NT * h)?;
     super::PF_TILE128.store(1, std::sync::atomic::Ordering::Relaxed);
     super::forward(dev, &nat, &scp, &aq, dptr(&xd, 0), dptr(&outp, 0), NT)?;
     let op = dev.dtoh_sync_copy(&outp)?;
@@ -301,20 +320,20 @@ a16 {m_af:.3e}; native vs a16 {m_na16:.3e}");
     println!("INK2_ACTQ_PF L{l} prefill 128-row tiles vs 64-row tiles: all {NT} rows bit-identical -> {}", verdict(same));
     ok &= same;
     let mut bad = 0;
-    for t in 0..NREF { if !bits_eq(&op[t * H..(t + 1) * H], &out1[t]) { bad += 1; } }
+    for t in 0..NREF { if !bits_eq(&op[t * h..(t + 1) * h], &out1[t]) { bad += 1; } }
     let tail0 = NT - 16;
-    super::forward(dev, &nat, &scd, &aqd, dptr(&xd, tail0 * H), dptr(&outd, 0), 16)?;
+    super::forward(dev, &nat, &scd, &aqd, dptr(&xd, tail0 * h), dptr(&outd, 0), 16)?;
     let ot = dev.dtoh_sync_copy(&outd)?;
-    for r in 0..16 { if !bits_eq(&op[(tail0 + r) * H..(tail0 + r + 1) * H], &ot[r * H..(r + 1) * H]) { bad += 1; } }
+    for r in 0..16 { if !bits_eq(&op[(tail0 + r) * h..(tail0 + r + 1) * h], &ot[r * h..(r + 1) * h]) { bad += 1; } }
     println!("INK2_ACTQ_PF L{l} prefill M={NT}: {}/32 checked rows bit-identical to decode -> {}", 32 - bad, verdict(bad == 0));
     ok &= bad == 0;
     // (d) timings: whole MoE block, both modes
     let sets = 16usize;
-    for m in [1usize, 4, 8, 16] {
-        let scs: Vec<MoeScratch> = (0..sets).map(|_| MoeScratch::new(dev, 16)).collect::<Result<_>>()?;
-        let aqs: Vec<ActqScratch> = (0..sets).map(|_| ActqScratch::new(dev, 16, c.gate_softcap, c.up_softcap)).collect::<Result<_>>()?;
-        let t_a = time_ms(dev, 2, 15, &mut || { for (s, sc) in scs.iter().enumerate() { moe::forward(dev, &a16, sc, dptr(&xd, 64 * s * H), dptr(&outd, 0), m)?; } Ok(()) })? / sets as f64;
-        let t_n = time_ms(dev, 2, 15, &mut || { for (s, sc) in scs.iter().enumerate() { super::forward(dev, &nat, sc, &aqs[s], dptr(&xd, 64 * s * H), dptr(&outd, 0), m)?; } Ok(()) })? / sets as f64;
+    for m in [1usize, 4, 8, 16, 48] {
+        let scs: Vec<MoeScratch> = (0..sets).map(|_| MoeScratch::new_for_cfg(dev, c, &rk, 48, false)).collect::<Result<_>>()?;
+        let aqs: Vec<ActqScratch> = (0..sets).map(|_| ActqScratch::new_for_cfg(dev, c, &rk, 48)).collect::<Result<_>>()?;
+        let t_a = time_ms(dev, 2, 15, &mut || { for (s, sc) in scs.iter().enumerate() { moe::forward(dev, &a16, sc, dptr(&xd, 64 * s * h), dptr(&outd, 0), m)?; } Ok(()) })? / sets as f64;
+        let t_n = time_ms(dev, 2, 15, &mut || { for (s, sc) in scs.iter().enumerate() { super::forward(dev, &nat, sc, &aqs[s], dptr(&xd, 64 * s * h), dptr(&outd, 0), m)?; } Ok(()) })? / sets as f64;
         println!("INK2_ACTQ_TIME L{l} {fmt:?} decode M={m:>2}: whole MoE a16 {:.1} us | native {:.1} us ({:+.1}%)", t_a * 1e3, t_n * 1e3, 100.0 * (t_n / t_a - 1.0));
     }
     let t_a = time_ms(dev, 2, 10, &mut || moe::forward(dev, &a16, &scp, dptr(&xd, 0), dptr(&outp, 0), NT))?;

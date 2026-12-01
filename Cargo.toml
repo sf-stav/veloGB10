@@ -1,6 +1,6 @@
 [package]
 name = "gb10_inference"
-version = "0.8.1"
+version = "0.8.2"
 edition = "2021"
 
 [dependencies]
@@ -62,3 +62,10 @@ cc = "1.0"
 
 [features]
 default = []
+
+# Fast incremental dev/test profile (opt-level=2 + incremental + 64 CGUs); keep `--release` for final deploy/bench.
+[profile.fast]
+inherits = "release"
+opt-level = 2
+incremental = true
+codegen-units = 64
