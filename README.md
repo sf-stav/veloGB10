@@ -36,21 +36,21 @@ All numbers are **directly measured** on GB10 clusters (DGX Spark, 128 GB unifie
 
 | Model | Recommended pack | Best topology | Decode (T=0 / sampled) | Long-ctx prefill / decode | Multi-user (sust / e2e) | Topologies |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| **DeepSeek-V4.1-Flash** | EXL3 2.9 bpw + Engram | TP=8 | `141.5` / `149.3` tok/s | `6,864` / `51.4` (24K) · `5,485` / `81.6` (128K) | c=8: `313.4 / 253.9` | TP=2,3,4,6,8 |
-| **DeepSeek-V4.1-Flash** | Stock native FP8/MXFP4 | TP=8 | `98.9` / `125.1` tok/s | `4,677` (TP=4) / `52.1` (24K) | c=4: `187.6 / 146.6` | TP=3,4,6,8 |
-| **Naive-N0.5-Flash** (309B) | EXL3 3.5 bpw + FP8 draft | TP=8 | `114.6` / `134.1` tok/s | `1,982` / `80.4` (11K) | c=4: `184.0 / 175.9` | TP=2,3,4,6,8 |
+| **DeepSeek-V4.1-Flash** | EXL3 2.9 bpw + Engram | TP=8 | `141.5` / `149.3` tok/s | `6,864` / `51.4` (24K) · `5,485` / `81.6` (128K) | c=8: `313.4 / 253.9` | TP=1–8 |
+| **DeepSeek-V4.1-Flash** | Stock native FP8/MXFP4 | TP=8 | `98.9` / `125.1` tok/s | `4,677` (TP=4) / `52.1` (24K) | c=4: `187.6 / 146.6` | TP=1–8 |
+| **Naive-N0.5-Flash** (309B) | EXL3 3.5 bpw + FP8 draft | TP=8 | `114.6` / `134.1` tok/s | `1,982` / `80.4` (11K) | c=4: `184.0 / 175.9` | TP=1–8 |
 | **Gemma 4 26B-A4B MoE** | RedHatAI NVFP4 + DFlash | TP=8 | `240.1` / `178.2` tok/s* | `12,308` / `193.7` (8K) | c=8: `1,106.5 / 1,007.1` | TP=1–8 |
 | **Gemma 4 31B Dense** | RedHatAI NVFP4 + DFlash | TP=8 | `120.9` / `99.6` tok/s* | `2,803` / `58.9` (128K) | c=8: `579.7 / 517.9` | TP=1–8 |
 | **Ling-3.2-Air** | ModelOpt NVFP4 + NextN v2 | TP=4 / TP=8 | `167.0` (`175.7` TP=8*) tok/s | `3,921` / `162.5` (13.3K) | c=32: `1,015.1 / 919.8` (DP2×TP4) | TP=1–8 |
 | **Inkling-2-Mini** | NVFP4 + `DotH-DWarp-v1` | TP=1 / TP=4 | `168` med / `137.2–160.5` tok/s | `5,753` / `151.7` (13K) | c=4: `274.0` | TP=1–8 + Pool |
 | **Inkling-2-Mini** | NVFP4 + stock DSpark | TP=8 | `208.9` / `162.7` tok/s | `7,869` / `157.2` (8K) | c=8: `647.2 / 534.7` | TP=1–8 + Pool |
-| **Inkling-2-Small** (393 GB) | Stock native NVFP4/MXFP8 | TP=8 | `112.2` / `95.4` tok/s | `1,512` / `89.9` (495K) | c=16: `342.4 / 273.4` | TP=4,6,8 + EXL3 |
-| **Qwen3.8-Flash-Next EXL3** | 3.05 bpw DotH-MTP | TP=4 / TP=8 | `127.7` / `113.5` tok/s | `4,209` PF (24K, TP=8) | c=8: `282.3 / 270.0` | TP=1,2,4,6,8 |
-| **Qwen3.8-Flash-Next FP4-Local** | FP4-Local-DotH-MTP | TP=4 / TP=6 | `95.3` / `79.2` tok/s | `4,300` PF (24K, TP=8) | c=4: `136.3 / 105.6` | TP=1,2,4,6,8 |
-| **Qwen3.8-27B** | NVFP4-FULL + DFlash2/MTP | TP=4 / TP=8 | `69.4–72.2` / `52.3–66.6` tok/s | `2,053` / `40.0` (8K) | c=8: `228.0 / 214.0` | TP=1,2,3,4,6,8 |
-| **Qwen3.6-35B-A3B** | EXL3 3.5 bpw / NVFP4 + DFlash | TP=8 / TP=4 | `138.2` / `145.0` (EXL3) tok/s | `1,248` (2K NVFP4) | — | TP=1,2,4,8 |
-| **Qwen3.5 family** (0.8B–122B) | NVFP4-MIXED | TP=1–8 | `270.7` (0.8B) – `46.1` (122B) tok/s | `504` (122B, 2K) | c=4: `706.4 / 582.8` (0.8B) | TP=1,2,3,4,6,8 |
-| **Tencent Hy3** (295B-A21B) | NVFP4 (kv=q4) | TP=2 | `~25` tok/s | fits 256K ctx | — | TP=2 |
+| **Inkling-2-Small** (393 GB) | Stock native NVFP4/MXFP8 | TP=8 | `112.2` / `95.4` tok/s | `1,512` / `89.9` (495K) | c=16: `342.4 / 273.4` | TP=1–8 (+ EXL3) |
+| **Qwen3.8-Flash-Next EXL3** | 3.05 bpw DotH-MTP | TP=4 / TP=8 | `127.7` / `113.5` tok/s | `4,209` PF (24K, TP=8) | c=8: `282.3 / 270.0` | TP=1–8 |
+| **Qwen3.8-Flash-Next FP4-Local** | FP4-Local-DotH-MTP | TP=4 / TP=6 | `95.3` / `79.2` tok/s | `4,300` PF (24K, TP=8) | c=4: `136.3 / 105.6` | TP=1–8 |
+| **Qwen3.8-27B** | NVFP4-FULL + DFlash2/MTP | TP=4 / TP=8 | `69.4–72.2` / `52.3–66.6` tok/s | `2,053` / `40.0` (8K) | c=8: `228.0 / 214.0` | TP=1–8 |
+| **Qwen3.6-35B-A3B** | EXL3 3.5 bpw / NVFP4 + DFlash | TP=8 / TP=4 | `138.2` / `145.0` (EXL3) tok/s | `1,248` (2K NVFP4) | — | TP=1–8 |
+| **Qwen3.5 family** (0.8B–122B) | NVFP4-MIXED | TP=1–8 | `270.7` (0.8B) – `46.1` (122B) tok/s | `504` (122B, 2K) | c=4: `706.4 / 582.8` (0.8B) | TP=1–8 |
+| **Tencent Hy3** (295B-A21B) | NVFP4 (kv=q4) | TP=8 | `~25` tok/s | fits 256K ctx | — | TP=1–8 |
 
 \* Gemma 4 and Ling-3.2-Air TP=8 rows were measured Nov 28–29, before the Dec 1 NVFP4-drafter optimizations; current builds are expected to equal or exceed these numbers.
 
