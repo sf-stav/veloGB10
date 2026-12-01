@@ -98,7 +98,7 @@ veloGB10 is a **one-man project by [Stav Katsoulis](https://github.com/sf-stav)*
 
 ## Acknowledgements
 
-Community contributions are credited per-release in [CREDITS.md](CREDITS.md) and [CHANGELOG.md](CHANGELOG.md) (recently: PR #54 io_uring fast loads by [@jeffpeng3](https://github.com/jeffpeng3)).
+Community contributions are credited per-release in [CREDITS.md](CREDITS.md) and [CHANGELOG.md](CHANGELOG.md).
 
 - [`cudarc`](https://github.com/coreylowman/cudarc) — Rust CUDA driver-API bindings.
 - Hugging Face `tokenizers` / `safetensors`; `minijinja`; `axum` + `tokio`.
