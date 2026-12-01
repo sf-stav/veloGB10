@@ -249,4 +249,4 @@ Measured live on NVIDIA GB10 nodes over dual-port 200GbE ConnectX-7 RoCEv2 (`ctx
 
 - **Model & Engram Tables:** DeepSeek-AI ([`deepseek-ai/DeepSeek-V4.1-Flash-1017`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)).
 - **EXL3 2.9 bpw Quantization:** **Mia-AiLab** ([`Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw)); self-contained bundle at [`doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram`](https://huggingface.co/doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram).
-- **See also:** [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [VELO_FABRIC.md](VELO_FABRIC.md).
+- **See also:** [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [VELO_FABRIC.md](../../VELO_FABRIC.md).

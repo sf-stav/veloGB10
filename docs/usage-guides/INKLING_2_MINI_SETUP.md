@@ -275,4 +275,4 @@ Measured live on NVIDIA DGX Spark / GB10 (`sm_121a`, 4-turn mixed session: Ansi 
 - **Base Model:** Thinking Machines Lab ([`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini)).
 - **`DotH-DWarp-v1` Drafter & Model Card:** [`doth4580/Inkling-2-Mini-DotH-DWarp-v1`](https://huggingface.co/doth4580/Inkling-2-Mini-DotH-DWarp-v1).
 - **DeepSpeed-Ulysses Sequence-Parallel Attention:** Sam Ade Jacobs et al. (2023), [arXiv:2309.14509](https://arxiv.org/abs/2309.14509).
-- **Companion Guides:** [INKLING_2_SMALL_SETUP.md](INKLING_2_SMALL_SETUP.md), [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [VELO_FABRIC.md](VELO_FABRIC.md).
+- **Companion Guides:** [INKLING_2_SMALL_SETUP.md](INKLING_2_SMALL_SETUP.md), [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [VELO_FABRIC.md](../../VELO_FABRIC.md).

@@ -223,4 +223,4 @@ Measured live on 8× NVIDIA GB10 (`TP=8`, dual-rail 200GbE ConnectX-7 RoCEv2, `t
 
 - **Model:** Thinking Machines Lab ([`thinkingmachines/Inkling-2-Small`](https://huggingface.co/thinkingmachines/Inkling-2-Small)).
 - **EXL3 `mul1` Quantization:** `0xSero` ([`0xSero/Inkling-2-Small-EXL3-3.48bpw`](https://huggingface.co/0xSero/Inkling-2-Small-EXL3-3.48bpw)).
-- **Companion Guide:** [INKLING_2_MINI_SETUP.md](INKLING_2_MINI_SETUP.md) (26.4B looped MoE + `DotH-DWarp-v1`), [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [VELO_FABRIC.md](VELO_FABRIC.md).
+- **Companion Guide:** [INKLING_2_MINI_SETUP.md](INKLING_2_MINI_SETUP.md) (26.4B looped MoE + `DotH-DWarp-v1`), [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [VELO_FABRIC.md](../../VELO_FABRIC.md).
