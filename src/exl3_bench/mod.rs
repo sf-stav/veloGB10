@@ -243,6 +243,8 @@ pub(crate) const MODULE_FNS: &[&str] = &[
     "xq_had_suh_rows_live_u4",
     "xq_moe_combine_rows_ep2_k10",
     "xq_moe_combine_rows_ep2_k16",
+    "xq_moe_combine_rows_v2_k10",
+    "xq_moe_combine_rows_v2_k16",
     "xq_had_svh_rows",
     "xq_gemm_grouped_rows",
     "xq_moe_combine_rows",

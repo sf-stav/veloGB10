@@ -407,11 +407,56 @@ pub fn probe_moeglue() -> Result<()> {
             }
         }
     }
+    // ------------------------------------------------------------------ (3) TP=1 combine v2
+    {
+        let f_tp1 = g("xq_moe_combine_rows")?;
+        let (f_v10, f_v16) = (g("xq_moe_combine_rows_v2_k10")?, g("xq_moe_combine_rows_v2_k16")?);
+        for &(c, k2) in &[(2043usize, 10usize), (8680, 10), (777, 10), (300, 16), (33, 10), (1, 10)] {
+            let r = c * k2;
+            let mut cand: Vec<i32> = (0..r as i32).collect();
+            for i in (1..r).rev() { let j = (rnd() as usize) % (i + 1); cand.swap(i, j); }
+            let wts: Vec<f32> = (0..r).map(|_| ((rnd() % 1000) + 1) as f32 / 1000.0 * 0.3).collect();
+            let d_yd = dev.htod_sync_copy(&synth_x(r, h, 0x41 ^ c as u32))?;
+            let d_ysh = dev.htod_sync_copy(&synth_x(c, h, 0x42 ^ c as u32))?;
+            let d_x = dev.htod_sync_copy(&synth_x(c, h, 0x43 ^ c as u32))?;
+            let sg: Vec<u16> = synth_x(1, h, 0x44).iter().map(|b| f16::from_f32(f16::from_bits(*b).to_f32() / 64.0).to_bits()).collect();
+            let d_sg = dev.htod_sync_copy(&sg)?;
+            let d_cand = dev.htod_sync_copy(&cand)?;
+            let d_wts = dev.htod_sync_copy(&wts)?;
+            let mut o_old = dev.htod_sync_copy(&vec![0xFFFFu16; c * h])?;
+            let mut o_new = dev.htod_sync_copy(&vec![0xFFFFu16; c * h])?;
+            let f_new = if k2 <= 10 { &f_v10 } else { &f_v16 };
+            let cfg_old = LaunchConfig { grid_dim: (c as u32, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 4096 };
+            let cfg_new = LaunchConfig { grid_dim: (c as u32, 1, 1), block_dim: (320, 1, 1), shared_mem_bytes: 0 };
+            unsafe {
+                f_tp1.clone().launch(cfg_old, (&mut o_old, &d_yd, &d_ysh, &d_cand, &d_wts, &d_sg, &d_x, k2 as i32, h as i32, c as i32))?;
+                f_new.clone().launch(cfg_new, (&mut o_new, &d_yd, &d_ysh, &d_cand, &d_wts, &d_sg, &d_x, k2 as i32, h as i32, c as i32))?;
+            }
+            dev.synchronize()?;
+            let a = dev.dtoh_sync_copy(&o_old)?;
+            let b = dev.dtoh_sync_copy(&o_new)?;
+            if a.iter().filter(|v| **v != 0 && **v != 0x8000).count() < c * h * 80 / 100 || a.iter().any(|v| *v == 0xFFFF) {
+                bail!("EXL3-MOEGLUE FAIL: implausible TP=1 combine reference (c={c} k={k2})");
+            }
+            let mism = a.iter().zip(b.iter()).filter(|(p, q)| p != q).count();
+            if mism > 0 { bail!("EXL3-MOEGLUE FAIL: combine_v2 c={c} k={k2}: {mism}/{} f16 outputs differ", c * h); }
+            compared += c * h;
+            crate::rprintln!("EXL3-MOEGLUE: TP=1 combine c={c:>4} k={k2:>2}: xq_moe_combine_rows_v2 bitwise == xq_moe_combine_rows");
+            if c == 2043 || c == 8680 {
+                let (ow, oc) = time_it(&mut || { unsafe { f_tp1.clone().launch(cfg_old, (&mut o_old, &d_yd, &d_ysh, &d_cand, &d_wts, &d_sg, &d_x, k2 as i32, h as i32, c as i32))?; } Ok(()) })?;
+                let (nw, nc) = time_it(&mut || { unsafe { f_new.clone().launch(cfg_new, (&mut o_new, &d_yd, &d_ysh, &d_cand, &d_wts, &d_sg, &d_x, k2 as i32, h as i32, c as i32))?; } Ok(()) })?;
+                let bytes = (c * h * 2 + r * h * 2 + 2 * c * h * 2) as f64;
+                table.push(format!("  TP=1 combine (c={c}, k={k2}): OLD warm {ow:>7.1} us cold {oc:>7.1} us | V2 warm {nw:>7.1} us cold {nc:>7.1} us | \
+                                    x{:.2} cold / x{:.2} warm | floor {:.1} us ({:.0} GB/s v2 cold, {:.0} GB/s old cold)",
+                                   oc / nc, ow / nw, floor_us(bytes), bytes / (nc * 1e-6) / 1e9, bytes / (oc * 1e-6) / 1e9));
+            }
+        }
+    }
     for ev in e { unsafe { sys::cuEventDestroy_v2(ev); } }
     if compared == 0 { bail!("EXL3-MOEGLUE FAIL: nothing was compared"); }
     println!("EXL3-MOEGLUE timing (served chunk c=2043, k=10, ne_l=128, h=K=2560; warm = median of 25 x 10 back-to-back, cold = 192 MB flush then one launch, median of 25; standalone ranking):");
     for l in &table { println!("{l}"); }
-    println!("EXL3-MOEGLUE: PASS (had_suh_live u1/u2/u4 and combine_ep2 k10/k16 bitwise == the old kernels; {compared} elements compared)");
+    println!("EXL3-MOEGLUE: PASS (had_suh_live u1/u2/u4, combine_ep2 k10/k16, and combine_v2 k10/k16 bitwise == the old kernels; {compared} elements compared)");
     Ok(())
 }
 
