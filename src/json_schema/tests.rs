@@ -814,6 +814,16 @@
         m1.max_ws = 1;
         assert!(ok(&m1, r#"{ "a": 1 }"#), "single structural space allowed at max_ws=1");
         assert!(walk(&m1, r#"{  "a":1}"#).is_none(), "two consecutive spaces refused at max_ws=1");
+
+        // Signed parsing & clamping of `--json-schema-max-ws` (Ty::Int passes signed i64).
+        assert_eq!(parse_max_ws_run(None), MAX_WS_RUN);
+        assert_eq!(parse_max_ws_run(Some("-1")), 0);
+        assert_eq!(parse_max_ws_run(Some("-1000")), 0);
+        assert_eq!(parse_max_ws_run(Some("0")), 0);
+        assert_eq!(parse_max_ws_run(Some(" 4 ")), 4);
+        assert_eq!(parse_max_ws_run(Some("24")), MAX_WS_RUN);
+        assert_eq!(parse_max_ws_run(Some("300")), MAX_WS_RUN);
+        assert_eq!(parse_max_ws_run(Some("not-an-int")), MAX_WS_RUN);
     }
 
     #[test]

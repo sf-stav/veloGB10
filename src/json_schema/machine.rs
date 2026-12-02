@@ -63,15 +63,20 @@ pub(super) struct Machine {
 /// a deeply nested document: a newline plus indentation).
 pub(super) const MAX_WS_RUN: u8 = 24;
 
+/// Parse and clamp a `--json-schema-max-ws` string (`i64` clamped to `0..=MAX_WS_RUN`,
+/// defaulting to `MAX_WS_RUN` when absent or unparseable).
+pub(super) fn parse_max_ws_run(v: Option<&str>) -> u8 {
+    v.and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|n| n.clamp(0, MAX_WS_RUN as i64) as u8)
+        .unwrap_or(MAX_WS_RUN)
+}
+
 /// Effective cap on a structural whitespace run from `--json-schema-max-ws` (clamped to
 /// `0..=MAX_WS_RUN`, default `MAX_WS_RUN`). `0` forces compact JSON (no inter-token structural
 /// whitespace at all).
 pub(super) fn max_ws_run() -> u8 {
-    crate::opts::var(crate::opt!("json-schema-max-ws"))
-        .ok()
-        .and_then(|v| v.trim().parse::<u8>().ok())
-        .map(|v| v.min(MAX_WS_RUN))
-        .unwrap_or(MAX_WS_RUN)
+    let raw = crate::opts::var(crate::opt!("json-schema-max-ws")).ok();
+    parse_max_ws_run(raw.as_deref())
 }
 
 impl Machine {
