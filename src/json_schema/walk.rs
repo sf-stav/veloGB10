@@ -399,7 +399,7 @@ impl SchemaMask {
         if structural_ws && m.stack.len() == 2 && matches!(m.stack[1], Frame::Value { .. }) {
             return false;
         }
-        if structural_ws && m.ws >= MAX_WS_RUN {
+        if structural_ws && m.ws >= self.max_ws {
             // Refused without touching the stack: both callers discard the machine (step) or
             // roll it back (trie_walk) on `false`.
             return false;

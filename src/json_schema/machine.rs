@@ -59,9 +59,20 @@ pub(super) struct Machine {
     pub(super) ws: u8,
 }
 
-/// Longest run of structural whitespace the machine accepts (enough for pretty-printing a deeply
-/// nested document: a newline plus indentation).
+/// Longest run of structural whitespace the machine accepts by default (enough for pretty-printing
+/// a deeply nested document: a newline plus indentation).
 pub(super) const MAX_WS_RUN: u8 = 24;
+
+/// Effective cap on a structural whitespace run from `--json-schema-max-ws` (clamped to
+/// `0..=MAX_WS_RUN`, default `MAX_WS_RUN`). `0` forces compact JSON (no inter-token structural
+/// whitespace at all).
+pub(super) fn max_ws_run() -> u8 {
+    crate::opts::var(crate::opt!("json-schema-max-ws"))
+        .ok()
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .map(|v| v.min(MAX_WS_RUN))
+        .unwrap_or(MAX_WS_RUN)
+}
 
 impl Machine {
     pub(super) fn is_dead(&self) -> bool {

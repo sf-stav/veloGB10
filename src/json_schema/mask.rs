@@ -33,6 +33,8 @@ pub struct SchemaMask {
     /// think-close token): a request whose prompt opens a reasoning block reasons freely, and
     /// only the answer after the block is constrained. `None` = constrained from the first token.
     pub(super) defer_until: Option<u32>,
+    /// Cap on consecutive structural whitespace bytes (`--json-schema-max-ws`, `0..=MAX_WS_RUN`).
+    pub(super) max_ws: u8,
 }
 
 /// A model vocabulary prepared for constrained decoding: token id -> raw output bytes plus the
