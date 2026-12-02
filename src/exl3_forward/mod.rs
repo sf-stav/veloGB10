@@ -1396,3 +1396,6 @@ mod rope_tests;
 mod spill_region_tests;
 #[cfg(test)]
 mod dsplitk_tests;
+/// SCHEMA-SPEC host-only tests for `schema_verify_masks` row/state alignment and `vmask_key` bit 47.
+#[cfg(test)]
+mod schema_verify_tests;
