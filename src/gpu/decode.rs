@@ -107,8 +107,14 @@ impl GpuModel {
     pub fn upload_decode_masks(&self, bufs: &mut DecodeBuffers,
                                words: &[u32], flags: &[i32], active: bool) {
         if !active { bufs.mask_any = false; return; }
-        self.dev.htod_sync_copy_into(words, &mut bufs.mask_words_dev).unwrap();
-        self.dev.htod_sync_copy_into(flags, &mut bufs.mask_flags_dev).unwrap();
+        // `words`/`flags` cover the ACTIVE lanes only (`batch_idx` order, b <= max_batch),
+        // whereas the device buffers are sized for `max_batch`. `htod_sync_copy_into` requires
+        // equal slice lengths and panics on any schema batch smaller than `max_batch`, killing
+        // the scheduler task. Copy only the active prefix the kernel reads.
+        assert!(words.len() <= bufs.mask_words_dev.len() && flags.len() <= bufs.mask_flags_dev.len(),
+                "decode masks for {} lanes exceed the {}-lane buffer", flags.len(), bufs.mask_flags_dev.len());
+        self.dev.htod_sync_copy_into(words, &mut bufs.mask_words_dev.slice_mut(0..words.len())).unwrap();
+        self.dev.htod_sync_copy_into(flags, &mut bufs.mask_flags_dev.slice_mut(0..flags.len())).unwrap();
         bufs.mask_any = true;
         // W2 diagnostic (one-shot): how restrictive is the first armed decode mask?
         if !MASK_DIAG_ON.load(std::sync::atomic::Ordering::Relaxed) {
