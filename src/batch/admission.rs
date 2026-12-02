@@ -56,6 +56,47 @@ pub(super) fn pick_miss_slot(
     }
 }
 
+/// Pure window-end step for `pf_advance`: enforces `PREFILL_CHUNK`, message-boundary split
+/// (only when token-exact reuse or `plen < st`, where no ring checkpoint can fire), and
+/// ring-checkpoint alignment at multiples of `st`.
+pub(super) fn next_pf_window_end(
+    w0: usize,
+    plen: usize,
+    ckpt_at: Option<usize>,
+    grid_reuse: bool,
+    prefix_cache: bool,
+    st: usize,
+) -> usize {
+    let mut w1 = (w0 + PREFILL_CHUNK).min(plen);
+    if !grid_reuse || plen < st {
+        // Token-exact reuse or short prompt (< stride tokens, where no ring checkpoint can fire):
+        // honour the message boundary by splitting a window at `c` so Turn 2 (including
+        // thinking-stripped turns) hits `From_::Ckpt` instead of missing.
+        if let Some(ck) = ckpt_at { if w0 < ck && ck < w1 { w1 = ck; } }
+    }
+    // A6: stop at the next ring-checkpoint boundary so the GDN state passes exactly
+    // through it and can be snapshotted below (prefix-cache re-chunking is the
+    // documented caveat; the ring slack is bounded by ring_ckpt_stride()).
+    if prefix_cache {
+        let rb = ((w0 / st) + 1) * st;
+        if w0 < rb && rb < w1 { w1 = rb; }
+    }
+    w1
+}
+
+/// Whether `pf_finish` should save the prompt-end checkpoint into `prompt_ckpt_slot`.
+/// Matches `next_pf_window_end`: whenever `grid_reuse` skipped splitting at `ckpt_at`
+/// (`plen >= st`), `pf_finish` saves the unsplit prompt-end checkpoint instead.
+pub(super) fn should_save_prompt_end_ckpt(
+    prefix_cache: bool,
+    ckpt_at: Option<usize>,
+    grid_reuse: bool,
+    plen: usize,
+    st: usize,
+) -> bool {
+    prefix_cache && (ckpt_at.is_none() || (grid_reuse && plen >= st))
+}
+
 impl BatchScheduler {
     /// Snapshot a stride-aligned GDN state (`src_slot`) into `phys`'s two-tier checkpoint ring at
     /// absolute token length `len`. No-op unless `self.prefix_cache` is enabled.
@@ -676,20 +717,7 @@ without them (this line prints once per boot)"));
             return;
         }
         let st = ring_ckpt_stride();
-        let mut w1 = (w0 + PREFILL_CHUNK).min(plen);
-        if !c.grid_reuse || plen <= st {
-            // Token-exact reuse or short prompt (<= stride tokens, where no ring checkpoint can fire):
-            // honour the message boundary by splitting a window at `c` so Turn 2 (including
-            // thinking-stripped turns) hits `From_::Ckpt` instead of missing.
-            if let Some(ck) = c.ckpt_at { if w0 < ck && ck < w1 { w1 = ck; } }   // stop at the boundary
-        }
-        // A6: stop at the next ring-checkpoint boundary so the GDN state passes exactly
-        // through it and can be snapshotted below (prefix-cache re-chunking is the
-        // documented caveat; the ring slack is bounded by ring_ckpt_stride()).
-        if self.prefix_cache {
-            let rb = ((w0 / st) + 1) * st;
-            if w0 < rb && rb < w1 { w1 = rb; }
-        }
+        let w1 = next_pf_window_end(w0, plen, c.ckpt_at, c.grid_reuse, self.prefix_cache, st);
         // PLAN/TRIPWIRE_SPEC.md §3.2 + SCHEDULER_2LANE §5 gate 4: the WINDOW CENSUS. `--pool-census`
         // only, and NEVER on for a timing run. This is the artifact the scheduler's P4 gate diffs:
         // the multiset of `n = w1 - w0` values `prefill_batch` is presented for a fixed prompt mix,
@@ -855,10 +883,10 @@ without them (this line prints once per boot)"));
                       c.plen, c.reuse, phys, c.first_tok, c.pf_hash_str);
         }
 
-        if self.prefix_cache && (c.ckpt_at.is_none() || (c.grid_reuse && c.plen > ring_ckpt_stride())) {
+        if should_save_prompt_end_ckpt(self.prefix_cache, c.ckpt_at, c.grid_reuse, c.plen, ring_ckpt_stride()) {
             // No boundary snapshot fired inside the suffix (a raw/non-chat request, one whose whole
-            // prompt was already cached, or — grid reuse on a >512 prompt — a boundary that is not
-            // a window end). Snapshot where we ended; it is still the prompt boundary for THIS prompt.
+            // prompt was already cached, or — grid reuse on a >= stride prompt — a boundary that is
+            // not a window end). Snapshot where we ended; it is still the prompt boundary for THIS prompt.
             self.gpu.copy_gdn_slot(&self.state, phys, self.prompt_ckpt_slot + phys);
             self.slot_ckpt_seq[phys] = c.prompt.clone();
             self.slot_ckpt_images[phys] = c.req_imgs.clone();

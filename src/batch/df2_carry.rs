@@ -168,3 +168,27 @@
         let mut free_off: Vec<usize> = (0..4).rev().collect();
         assert_eq!(pick_miss_slot(&mut free_off, &cache, false), Some(0));
     }
+
+    /// Grid-reuse load invariance at exact stride boundary (`plen == st`):
+    /// A `plen == 4096` chat prompt with `ckpt_at == 3000` must NOT split at 3000 when
+    /// `grid_reuse` is enabled, because the ring checkpoint saved at 4096 must match the
+    /// single `[0, 4096)` window of a cold 8000-token prompt. `pf_finish` still saves the
+    /// prompt-end checkpoint (`plen >= st`). Prompts strictly below `st` still split at `ckpt_at`.
+    #[test]
+    fn grid_reuse_does_not_split_at_exact_stride_boundary() {
+        use super::admission::{next_pf_window_end, should_save_prompt_end_ckpt};
+        let st = 4096;
+        // Exact stride boundary (plen == st): single unsplit [0, 4096) window, matching cold 8000.
+        assert_eq!(next_pf_window_end(0, 4096, Some(3000), true, true, st), 4096);
+        assert_eq!(next_pf_window_end(0, 8000, Some(3000), true, true, st), 4096);
+        assert!(should_save_prompt_end_ckpt(true, Some(3000), true, 4096, st));
+
+        // Strictly shorter than stride (plen < st): no ring checkpoint can fire, so split at ckpt_at
+        // and do not overwrite the ckpt_at snapshot in pf_finish.
+        assert_eq!(next_pf_window_end(0, 4095, Some(3000), true, true, st), 3000);
+        assert!(!should_save_prompt_end_ckpt(true, Some(3000), true, 4095, st));
+
+        // Token-exact reuse (grid_reuse = false): still splits at ckpt_at even when plen == st.
+        assert_eq!(next_pf_window_end(0, 4096, Some(3000), false, true, st), 3000);
+        assert!(!should_save_prompt_end_ckpt(true, Some(3000), false, 4096, st));
+    }
