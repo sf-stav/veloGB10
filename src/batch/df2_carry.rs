@@ -94,6 +94,36 @@
         assert_eq!(best_2k, Some(2048));
     }
 
+    #[test]
+    fn ring_ckpt_stride_validation_and_wider_stride_anchors() {
+        use super::admission::pick_ring_slot_idx;
+        use super::{validate_ring_ckpt_stride, PREFILL_CHUNK, RING_CKPT_K, RING_CKPT_STRIDE};
+
+        for ok_v in [512, 1024, 2048, 4096, 8192] {
+            assert_eq!(validate_ring_ckpt_stride(ok_v), Ok(ok_v));
+        }
+        for bad_v in [0, 1, 256, 513, 1000, 4095, PREFILL_CHUNK + RING_CKPT_STRIDE] {
+            assert!(validate_ring_ckpt_stride(bad_v).is_err(), "expected err for {bad_v}");
+        }
+
+        // At stride 4096, every recorded position is still 512-aligned; multi-scale anchors
+        // >= 4096 (4096, 8192, 16384, 32768) stay pinned in anchor slots while non-anchor
+        // multiples (12288, 20480, ...) roll cleanly through tail slots 8..RING_CKPT_K.
+        let st = 4096usize;
+        let mut lens = vec![0usize; RING_CKPT_K];
+        let mut cursor = 0usize;
+        for w in (st..=61440).step_by(st) {
+            let j = pick_ring_slot_idx(w, &lens, &mut cursor);
+            lens[j] = w;
+        }
+        for anchor in [4096, 8192, 16384, 32768] {
+            assert!(lens.contains(&anchor), "missing anchor {anchor} in {lens:?}");
+        }
+        for tail in [40960, 45056, 49152, 53248, 57344, 61440] {
+            assert!(lens.contains(&tail), "missing tail {tail} in {lens:?}");
+        }
+    }
+
     /// Multi-slot miss allocation must use empty slots first (in ascending id order) and then
     /// evict LRU (index 0), rather than `free_slots.pop()` which evicted MRU slot 0 on every
     /// unrelated request (e.g. title-gen / summary / 2nd chat) while slots 1..N sat empty.

@@ -124,8 +124,8 @@ impl BatchScheduler {
         let audit_slot = n_state_slots; // one extra state slot appended after the normal band
         let n_state_slots = n_state_slots + if audit_on { 1 } else { 0 };
         if prefix_cache {
-            eprintln!("[cache] prefix cache ON — prompt ckpt + ring {RING_CKPT_K}x{RING_CKPT_STRIDE} \
-                       GDN checkpoints per slot ({n_state_slots} state slots)");
+            eprintln!("[cache] prefix cache ON — prompt ckpt + ring {RING_CKPT_K}x{} \
+                       GDN checkpoints per slot ({n_state_slots} state slots)", ring_ckpt_stride());
         }
         crate::memwatch::phase(&format!("sched:pre-state slots={n_state_slots} kv_stride={kv_stride} max_batch={max_batch}"));
         // S-B16: the auditor's shadow slot lives at index audit_slot in the STATE band, and KV

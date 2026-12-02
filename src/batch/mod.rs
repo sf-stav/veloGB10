@@ -666,6 +666,48 @@ pub const PREFILL_CHUNK: usize = 8192;
 pub const RING_CKPT_STRIDE: usize = 512;
 pub const RING_CKPT_K: usize = 16;
 
+/// Validate a `--prefix-ring-stride` value: must be a non-zero multiple of `RING_CKPT_STRIDE`
+/// (512) and at most `PREFILL_CHUNK` (8192).
+pub(crate) fn validate_ring_ckpt_stride(v: usize) -> Result<usize, String> {
+    if v == 0 || v % RING_CKPT_STRIDE != 0 || v > PREFILL_CHUNK {
+        Err(format!(
+            "--prefix-ring-stride must be a multiple of {RING_CKPT_STRIDE} up to {PREFILL_CHUNK} (got {v})"
+        ))
+    } else {
+        Ok(v)
+    }
+}
+
+/// Active ring-checkpoint stride from `--prefix-ring-stride` (default `RING_CKPT_STRIDE` = 512).
+/// With the prefix cache on, prefill windows end at every stride boundary so GDN state can be
+/// snapshotted there; on NVFP4 every window re-dequantizes all weights, so widening the stride
+/// speeds up long-prompt prefill substantially at the cost of coarser cache-hit granularity
+/// (a hit re-prefills up to `stride - 1` tokens). Window decomposition remains a pure function of
+/// prompt length (Part-B load invariance) for any valid stride.
+pub fn ring_ckpt_stride() -> usize {
+    static S: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let raw = crate::opts::var(crate::opt!("prefix-ring-stride")).ok();
+        let v = match raw {
+            None => RING_CKPT_STRIDE,
+            Some(ref s) => match s.trim().parse::<usize>() {
+                Ok(n) => n,
+                Err(_) => {
+                    crate::reprintln!("--prefix-ring-stride must be a multiple of {RING_CKPT_STRIDE} up to {PREFILL_CHUNK} (got {s:?})");
+                    std::process::exit(1);
+                }
+            },
+        };
+        match validate_ring_ckpt_stride(v) {
+            Ok(n) => n,
+            Err(msg) => {
+                crate::reprintln!("{msg}");
+                std::process::exit(1);
+            }
+        }
+    })
+}
+
 /// PREHARD1 [ISSUES 104]: the serve-path lane cap the trunk (NVFP4, non-EXL3) scheduler shares
 /// with the EXL3 server (MAXBATCH1's `EXL3_MAX_LANES`). One authority: `EXL3_MAX_LANES` is this
 /// constant. At most this many lanes serve at once; a larger `--max-batch` BOOTS ANYWAY at the cap

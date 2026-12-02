@@ -57,40 +57,43 @@ pub(super) fn pick_miss_slot(
 }
 
 impl BatchScheduler {
-    /// Snapshot a 512-aligned GDN state (`src_slot`) into `phys`'s two-tier checkpoint ring at
+    /// Snapshot a stride-aligned GDN state (`src_slot`) into `phys`'s two-tier checkpoint ring at
     /// absolute token length `len`. No-op unless `self.prefix_cache` is enabled.
     pub(super) fn record_ring_ckpt(&mut self, phys: usize, src_slot: usize, len: usize) {
-        if !self.prefix_cache || len == 0 || len % RING_CKPT_STRIDE != 0 { return; }
+        let st = ring_ckpt_stride();
+        if !self.prefix_cache || len == 0 || len % st != 0 { return; }
         let j = pick_ring_slot_idx(len, &self.slot_ring_len[phys], &mut self.ring_cursor[phys]);
         self.gpu.copy_gdn_slot(&self.state, src_slot, self.ring_ckpt_slot + phys * RING_CKPT_K + j);
         self.slot_ring_len[phys][j] = len;
     }
 
-    /// Record any 512-aligned ring checkpoints crossed by a chain verify step (`[main_pos .. main_pos + nacc + 1]`).
+    /// Record any stride-aligned ring checkpoints crossed by a chain verify step (`[main_pos .. main_pos + nacc + 1]`).
     /// Must be called AFTER rollback (`phys` holds column `nacc`; `snapshot + k` holds column `k < nacc`).
     pub(super) fn record_decode_ring_ckpts(&mut self, phys: usize, main_pos: usize, nacc: usize, snapshot: usize) {
         if !self.prefix_cache { return; }
+        let st = ring_ckpt_stride();
         let new_len = main_pos + nacc + 1;
-        let mut len = ((main_pos / RING_CKPT_STRIDE) + 1) * RING_CKPT_STRIDE;
+        let mut len = ((main_pos / st) + 1) * st;
         while len <= new_len {
             let k = len - main_pos - 1;
             let src = if k == nacc { phys } else { snapshot + k };
             self.record_ring_ckpt(phys, src, len);
-            len += RING_CKPT_STRIDE;
+            len += st;
         }
     }
 
     /// Tree-verify twin of `record_decode_ring_ckpts` (`path` has length `nacc + 1`).
     pub(super) fn record_decode_ring_ckpts_path(&mut self, phys: usize, main_pos: usize, path: &[usize], ckpt: usize) {
         if !self.prefix_cache || path.is_empty() { return; }
+        let st = ring_ckpt_stride();
         let nacc = path.len() - 1;
         let new_len = main_pos + nacc + 1;
-        let mut len = ((main_pos / RING_CKPT_STRIDE) + 1) * RING_CKPT_STRIDE;
+        let mut len = ((main_pos / st) + 1) * st;
         while len <= new_len {
             let k = len - main_pos - 1;
             let src = if k == nacc { phys } else { ckpt + path[k] };
             self.record_ring_ckpt(phys, src, len);
-            len += RING_CKPT_STRIDE;
+            len += st;
         }
     }
 
@@ -672,18 +675,19 @@ without them (this line prints once per boot)"));
             self.pf_finish(*c);
             return;
         }
+        let st = ring_ckpt_stride();
         let mut w1 = (w0 + PREFILL_CHUNK).min(plen);
-        if !c.grid_reuse || plen <= RING_CKPT_STRIDE {
-            // Token-exact reuse or short prompt (<= 512 tokens, where no ring checkpoint can fire):
+        if !c.grid_reuse || plen <= st {
+            // Token-exact reuse or short prompt (<= stride tokens, where no ring checkpoint can fire):
             // honour the message boundary by splitting a window at `c` so Turn 2 (including
             // thinking-stripped turns) hits `From_::Ckpt` instead of missing.
             if let Some(ck) = c.ckpt_at { if w0 < ck && ck < w1 { w1 = ck; } }   // stop at the boundary
         }
         // A6: stop at the next ring-checkpoint boundary so the GDN state passes exactly
         // through it and can be snapshotted below (prefix-cache re-chunking is the
-        // documented caveat; the ring slack is bounded by RING_CKPT_STRIDE).
+        // documented caveat; the ring slack is bounded by ring_ckpt_stride()).
         if self.prefix_cache {
-            let rb = ((w0 / RING_CKPT_STRIDE) + 1) * RING_CKPT_STRIDE;
+            let rb = ((w0 / st) + 1) * st;
             if w0 < rb && rb < w1 { w1 = rb; }
         }
         // PLAN/TRIPWIRE_SPEC.md §3.2 + SCHEDULER_2LANE §5 gate 4: the WINDOW CENSUS. `--pool-census`
@@ -809,15 +813,15 @@ without them (this line prints once per boot)"));
             self.slot_ckpt_images[phys] = c.req_imgs.iter()
                 .filter(|x| x.start < w1).copied().collect();
         }
-        // A6: two-tier ring checkpoint at every 512-aligned boundary (including w1 == plen when
-        // plen is an exact multiple of 512 so Turn 2 hits plen on the grid instead of plen - 512)
+        // A6: two-tier ring checkpoint at every stride-aligned boundary (including w1 == plen when
+        // plen is an exact multiple of stride so Turn 2 hits plen on the grid instead of plen - stride)
         // — fixed multi-scale anchors in slots 0..8 + rolling tail in slots 8..16.
-        if self.prefix_cache && w1 > 0 && w1 % RING_CKPT_STRIDE == 0 {
+        if self.prefix_cache && w1 > 0 && w1 % st == 0 {
             let j = pick_ring_slot_idx(w1, &self.slot_ring_len[phys], &mut self.ring_cursor[phys]);
             self.gpu.copy_gdn_slot(&self.state, phys,
                 self.ring_ckpt_slot + phys * RING_CKPT_K + j);
             self.slot_ring_len[phys][j] = w1;
-            if crate::opts::var(crate::opt!("dump-pfhash")).is_ok() && (w1 % 1024 == 0 || w1 >= plen - 512) {
+            if crate::opts::var(crate::opt!("dump-pfhash")).is_ok() && (w1 % 1024 == 0 || w1 + st >= plen) {
                 // Phase-8 [pfhash]: what the ring entry ACTUALLY holds at snapshot time, plus
                 // the live slot state it was copied from — both hashed after the copy lands.
                 crate::reprintln!("[ring-hash] w1={} j={} src{} ring{}",
@@ -851,7 +855,7 @@ without them (this line prints once per boot)"));
                       c.plen, c.reuse, phys, c.first_tok, c.pf_hash_str);
         }
 
-        if self.prefix_cache && (c.ckpt_at.is_none() || (c.grid_reuse && c.plen > RING_CKPT_STRIDE)) {
+        if self.prefix_cache && (c.ckpt_at.is_none() || (c.grid_reuse && c.plen > ring_ckpt_stride())) {
             // No boundary snapshot fired inside the suffix (a raw/non-chat request, one whose whole
             // prompt was already cached, or — grid reuse on a >512 prompt — a boundary that is not
             // a window end). Snapshot where we ended; it is still the prompt boundary for THIS prompt.
