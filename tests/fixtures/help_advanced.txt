@@ -358,6 +358,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --naive-moe-ks <auto|1|2|4>        Naive MoE fused gate+up split-K factor (Wave 3): auto (default) = ks=1 when 2*k*(mi/128) >= 48 (TP<=6) else ks=4 (TP=8); explicit 1|2|4 overrides for benchmarking  [auto]
     --pf-gdn-scan <on|off>             chunkwise GDN prefill scan re-scheduled tc2 (tunable override)  [on]
     --pf-hc-fuse <on|off>              prefill hc inject+norm / mix fused (tunable override)  [on]
+    --pf-moe-combine2 <on|off>         TP=1 prefill MoE combine through vectorised xq_moe_combine_rows_v2 (bitwise == xq_moe_combine_rows; off = old 1024-thread kernel)  [on]
     --pf-moe-fold <on|off>             prefill MoE glue folded into the expert epilogues (tunable override)  [on]
     --pf-moe-kernel <on|off>           pipelined prefill MoE expert kernel (tunable override)  [on]
     --pf-moe-mt-pe <on|off>            WP19 per-expert MT (tunable override)  [on]

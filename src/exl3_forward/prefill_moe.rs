@@ -602,9 +602,16 @@ lists (the device-routed path serves 3-, 4- and 5-bit)", moe.bits);
             return self.ep_combine_reduce_rows(l, psc, moe, ep, c);
         }
         let gx = self.gate_x_rows(psc, moe);
-        xqlaunch!(l, "xq_moe_combine_rows", (c as u32, 1, 1), (1024, 1, 1), 4096,
-                 (&mut psc.moe_out, &psc.yd, &psc.ysh, &psc.cand, &psc.wts, &moe.sg, gx,
-                  topk as i32, h as i32, c as i32))?;
+        if moe_combine2() && h == 2560 && topk <= 16 {
+            xqlaunch!(l, if topk <= 10 { "xq_moe_combine_rows_v2_k10" } else { "xq_moe_combine_rows_v2_k16" },
+                     (c as u32, 1, 1), (320, 1, 1), 0,
+                     (&mut psc.moe_out, &psc.yd, &psc.ysh, &psc.cand, &psc.wts, &moe.sg, gx,
+                      topk as i32, h as i32, c as i32))?;
+        } else {
+            xqlaunch!(l, "xq_moe_combine_rows", (c as u32, 1, 1), (1024, 1, 1), 4096,
+                     (&mut psc.moe_out, &psc.yd, &psc.ysh, &psc.cand, &psc.wts, &moe.sg, gx,
+                      topk as i32, h as i32, c as i32))?;
+        }
         // TP-B xtp diagnostic (eager TP=1 reference only): the reduction-site ulp floor, prefill rows.
         if xtp::moe_ulp_armed() && self.tp.is_none() && !stream_capturing(l) {
             self.moe_ulp_perturb_buf(&mut psc.moe_out, c)?;

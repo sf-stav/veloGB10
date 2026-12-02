@@ -484,6 +484,8 @@ pub const REG: &[Opt] = &[
           help: "WP19 per-expert MT (tunable override)" },
     Opt { flag: "pf-moe-pf2", env: "GB10_PF_MOE_PF2", ty: Ty::Int, def: "3", cat: Cat::Exl3, scope: Scope::Spmd, vis: Vis::Adv,
           help: "prefill MoE smem trellis ring mask 0..15 (tunable override)" },
+    Opt { flag: "pf-moe-combine2", env: "", ty: Ty::Bool, def: "on", cat: Cat::Exl3, scope: Scope::Spmd, vis: Vis::Adv,
+          help: "TP=1 prefill MoE combine through vectorised xq_moe_combine_rows_v2 (bitwise == xq_moe_combine_rows; off = old 1024-thread kernel)" },
     Opt { flag: "no-pf-qkv-fast", env: "GB10_PF_QKV_FAST", ty: Ty::Flag, def: "off", cat: Cat::Nvfp4, scope: Scope::Spmd, vis: Vis::Adv,
           help: "NVFP4: disable the fast prefill qkv path" },
     Opt { flag: "pf-rm-nocache", env: "GB10_PF_RM_NOCACHE", ty: Ty::Flag, def: "off", cat: Cat::Nvfp4, scope: Scope::Spmd, vis: Vis::Adv,
