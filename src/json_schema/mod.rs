@@ -240,6 +240,7 @@ fn build_mask(schema: &Value, depth: usize, via: &str) -> Result<SchemaMask, Str
         vocab_size: 0,
         words: 0,
         defer_until: None,
+        max_ws: max_ws_run(),
     };
     let start = m.intern(Machine { stack: vec![Frame::DocEnd, Frame::Value { si: root }], ws: 0 });
     m.start = start;
