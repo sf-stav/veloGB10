@@ -532,6 +532,8 @@ pub const REG: &[Opt] = &[
           help: "EXL3 prefill bench warmup" },
     Opt { flag: "prefix-grid-reuse", env: "GB10_PREFIX_GRID_REUSE", ty: Ty::Bool, def: "on", cat: Cat::Kv, scope: Scope::Spmd, vis: Vis::Adv,
           help: "prefix-cache grid reuse" },
+    Opt { flag: "prefix-ring-stride", env: "", ty: Ty::Int, def: "512", cat: Cat::Kv, scope: Scope::Spmd, vis: Vis::Adv,
+          help: "prefix-cache ring checkpoint stride in tokens (multiple of 512, <= 8192, default 512). With the prefix cache on, prefill windows end at every stride boundary; on NVFP4 each window re-dequantizes the weights, so long prompts prefill much faster with a wider stride (e.g. 4096 or 8192) while a cache hit re-prefills up to stride-1 tokens" },
     Opt { flag: "prefix-tail-ckpt", env: "GB10_PREFIX_TAIL_CKPT", ty: Ty::Choice(&["0", "1", "2"]), def: "1", cat: Cat::Kv, scope: Scope::Spmd, vis: Vis::Adv,
           help: "tail (message-boundary) prefix checkpoints (tunable prefix.tail_ckpt override; owner default 1)" },
     Opt { flag: "psk", env: "GB10_PSK", ty: Ty::Bool, def: "off", cat: Cat::Exl3, scope: Scope::Spmd, vis: Vis::Adv,

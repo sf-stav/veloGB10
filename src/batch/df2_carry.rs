@@ -94,6 +94,36 @@
         assert_eq!(best_2k, Some(2048));
     }
 
+    #[test]
+    fn ring_ckpt_stride_validation_and_wider_stride_anchors() {
+        use super::admission::pick_ring_slot_idx;
+        use super::{validate_ring_ckpt_stride, PREFILL_CHUNK, RING_CKPT_K, RING_CKPT_STRIDE};
+
+        for ok_v in [512, 1024, 2048, 4096, 8192] {
+            assert_eq!(validate_ring_ckpt_stride(ok_v), Ok(ok_v));
+        }
+        for bad_v in [0, 1, 256, 513, 1000, 4095, PREFILL_CHUNK + RING_CKPT_STRIDE] {
+            assert!(validate_ring_ckpt_stride(bad_v).is_err(), "expected err for {bad_v}");
+        }
+
+        // At stride 4096, every recorded position is still 512-aligned; multi-scale anchors
+        // >= 4096 (4096, 8192, 16384, 32768) stay pinned in anchor slots while non-anchor
+        // multiples (12288, 20480, ...) roll cleanly through tail slots 8..RING_CKPT_K.
+        let st = 4096usize;
+        let mut lens = vec![0usize; RING_CKPT_K];
+        let mut cursor = 0usize;
+        for w in (st..=61440).step_by(st) {
+            let j = pick_ring_slot_idx(w, &lens, &mut cursor);
+            lens[j] = w;
+        }
+        for anchor in [4096, 8192, 16384, 32768] {
+            assert!(lens.contains(&anchor), "missing anchor {anchor} in {lens:?}");
+        }
+        for tail in [40960, 45056, 49152, 53248, 57344, 61440] {
+            assert!(lens.contains(&tail), "missing tail {tail} in {lens:?}");
+        }
+    }
+
     /// Multi-slot miss allocation must use empty slots first (in ascending id order) and then
     /// evict LRU (index 0), rather than `free_slots.pop()` which evicted MRU slot 0 on every
     /// unrelated request (e.g. title-gen / summary / 2nd chat) while slots 1..N sat empty.
@@ -137,4 +167,28 @@
         // With prefix_cache == false, keep LIFO pop() behavior.
         let mut free_off: Vec<usize> = (0..4).rev().collect();
         assert_eq!(pick_miss_slot(&mut free_off, &cache, false), Some(0));
+    }
+
+    /// Grid-reuse load invariance at exact stride boundary (`plen == st`):
+    /// A `plen == 4096` chat prompt with `ckpt_at == 3000` must NOT split at 3000 when
+    /// `grid_reuse` is enabled, because the ring checkpoint saved at 4096 must match the
+    /// single `[0, 4096)` window of a cold 8000-token prompt. `pf_finish` still saves the
+    /// prompt-end checkpoint (`plen >= st`). Prompts strictly below `st` still split at `ckpt_at`.
+    #[test]
+    fn grid_reuse_does_not_split_at_exact_stride_boundary() {
+        use super::admission::{next_pf_window_end, should_save_prompt_end_ckpt};
+        let st = 4096;
+        // Exact stride boundary (plen == st): single unsplit [0, 4096) window, matching cold 8000.
+        assert_eq!(next_pf_window_end(0, 4096, Some(3000), true, true, st), 4096);
+        assert_eq!(next_pf_window_end(0, 8000, Some(3000), true, true, st), 4096);
+        assert!(should_save_prompt_end_ckpt(true, Some(3000), true, 4096, st));
+
+        // Strictly shorter than stride (plen < st): no ring checkpoint can fire, so split at ckpt_at
+        // and do not overwrite the ckpt_at snapshot in pf_finish.
+        assert_eq!(next_pf_window_end(0, 4095, Some(3000), true, true, st), 3000);
+        assert!(!should_save_prompt_end_ckpt(true, Some(3000), true, 4095, st));
+
+        // Token-exact reuse (grid_reuse = false): still splits at ckpt_at even when plen == st.
+        assert_eq!(next_pf_window_end(0, 4096, Some(3000), false, true, st), 3000);
+        assert!(!should_save_prompt_end_ckpt(true, Some(3000), false, 4096, st));
     }
