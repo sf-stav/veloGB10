@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### New model families
+
+- **Qwen4-35B-A3B (`qwen4_moe`)** — first-class support for the production Qwen4 MoE
+  (`Qwen4-35B-A3B-EXL3-5.13bpw_h6_ng8`, EXL3 5.13 bpw): 40 layers (30 GDN + 10 full attention),
+  hidden 2048, 256 routed experts top-8 (`moe_inter 512`), PLE n-gram layer at index 1, MTP head
+  in the pack. Every width in the MoE launch geometry, the PLE row decoder and the PLE ring
+  commit now comes from the pack's config instead of Flash-Next's numbers (`h`, `moe_inter`,
+  `head_dim`); `xq_moe_gate_mul` takes the gate*up row width as an argument, and the decode path
+  now passes the per-row `mi` (it passed the step's flat `m*mi`, which merges every token's row
+  at `m>1` and only looked right at batch 1). TP=1, text-only, **55 tok/s** single-stream on one
+  GB10 with decode graphs. `--mtp auto` resolves to **off** for this pack while the PLE is live:
+  draft rejection does not yet rewind the PLE n-gram history / conv ring, so speculation silently
+  changes output (measured 55.4 tok/s plain vs 58.6 tok/s MTP, divergence at character 7);
+  `--mtp on` still overrides. See `QWEN4_35B_A3B_SETUP.md`.
+
 ## v0.8.2 — Gemma 4, Ling-3.2-Air, Inkling-2-Small, DSV4.1 native quant, Velo-Fabric TP 2/3/4/6/8, elastic pool, faster loads
 
 A large feature release on top of v0.8.1: three new model families (Gemma 4,

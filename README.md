@@ -48,6 +48,7 @@ All numbers are **directly measured** on GB10 clusters (DGX Spark, 128 GB unifie
 | **Qwen3.8-Flash-Next EXL3** | 3.05 bpw DotH-MTP | `127.7` / `113.5` tok/s | `4,209` PF (24K, TP=8) | c=8: `282.3 / 270.0` | TP=1–8 |
 | **Qwen3.8-Flash-Next FP4-Local** | FP4-Local-DotH-MTP | `95.3` / `79.2` tok/s | `4,300` PF (24K, TP=8) | c=4: `136.3 / 105.6` | TP=1–8 |
 | **Qwen3.8-27B** | NVFP4-FULL + DFlash2/MTP | `69.4–72.2` / `52.3–66.6` tok/s | `2,053` / `40.0` (8K) | c=8: `228.0 / 214.0` | TP=1–8 |
+| **Qwen4-35B-A3B** | EXL3 5.13 bpw (MTP off) | `55` tok/s (T=0) | — | — | TP=1 |
 | **Qwen3.6-35B-A3B** | EXL3 3.5 bpw / NVFP4 + DFlash | `138.2` / `145.0` (EXL3) tok/s | `1,248` (2K NVFP4) | — | TP=1–8 |
 | **Qwen3.5 family** (0.8B–122B) | NVFP4-MIXED | `270.7` (0.8B) – `46.1` (122B) tok/s | `504` (122B, 2K) | c=4: `706.4 / 582.8` (0.8B) | TP=1–8 |
 | **Tencent Hy3** (295B-A21B) | NVFP4 (kv=q4) | `~25` tok/s | fits 256K ctx | — | TP=1–8 |
@@ -71,6 +72,7 @@ All numbers are **directly measured** on GB10 clusters (DGX Spark, 128 GB unifie
 | [NAIVE_N0.5_FLASH_SETUP.md](docs/usage-guides/NAIVE_N0.5_FLASH_SETUP.md) | Naive-N0.5-Flash (309B MoE, EXL3) |
 | [QWEN_38_FLASH_NEXT_SETUP.md](docs/usage-guides/QWEN_38_FLASH_NEXT_SETUP.md) | Qwen3.8-Flash-Next (EXL3 packs) |
 | [QWEN_38_FLASH_NEXT_FP4_LOCAL_SETUP.md](docs/usage-guides/QWEN_38_FLASH_NEXT_FP4_LOCAL_SETUP.md) | Qwen3.8-Flash-Next (FP4-Local) |
+| [QWEN4_35B_A3B_SETUP.md](docs/usage-guides/QWEN4_35B_A3B_SETUP.md) | Qwen4-35B-A3B (EXL3, TP=1) |
 | [QWEN_27B_SETUP.md](docs/usage-guides/QWEN_27B_SETUP.md) | Qwen3.8-27B (NVFP4 / FP8 / EXL3) |
 | [QWEN_35_36_FAMILY_SETUP.md](docs/usage-guides/QWEN_35_36_FAMILY_SETUP.md) | Qwen3.5 / Qwen3.6 family + drop-in packs |
 | [HY3_SETUP.md](docs/usage-guides/HY3_SETUP.md) | Tencent Hy3 (295B-A21B) |
