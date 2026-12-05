@@ -158,6 +158,18 @@ pub fn tools_unwrapped_auto_on(unwrapped: Option<&str>, qwen4_moe: bool) -> bool
     qwen4_moe && unwrapped.is_none()
 }
 
+/// Q4-REASONING: does `--unclosed-think` resolve to `content` for this boot? Only for a qwen4_moe
+/// pack, and only when the operator did not say otherwise.
+///
+/// Why: measured on Qwen4-35B-A3B-EXL3-5.13bpw_h6_ng8 (thinking on, 8 varied prompts) every turn
+/// ended on a natural stop token WITHOUT emitting `</think>`, and every one of them carried a
+/// complete answer. The registry default (`reasoning`, owner ruling 2026-10-09) files that text as
+/// reasoning_content and leaves content empty — the client sees an empty message. `content` is the
+/// v0.7.3 behaviour and is what this pack needs; an explicit `--unclosed-think reasoning` still wins.
+pub fn unclosed_think_auto_content(unclosed: Option<&str>, qwen4_moe: bool) -> bool {
+    qwen4_moe && unclosed.is_none()
+}
+
 /// The one boot line for the resolution above.
 pub fn mtp_auto_off_line() -> String {
     "[exl3-serve] resolved defaults: --mtp auto -> off for this pack (Qwen4-35B-A3B with the PLE live): \
@@ -192,6 +204,12 @@ pub fn resolve_exl3(model_dir: &str, world: usize) {
     if tools_unwrapped_auto_on(get("tool-unwrapped").as_deref(), is_qwen4_moe_dir(model_dir)) {
         crate::opts::set(crate::opt!("tool-unwrapped"), "on");
         rows.push(Resolved { flag: "tool-unwrapped", value: "on".to_string(), auto: true });
+    }
+    // Q4-REASONING: same shape. This pack ends its turns inside the think block, so the registry
+    // default would serve an empty content on essentially every turn.
+    if unclosed_think_auto_content(get("unclosed-think").as_deref(), is_qwen4_moe_dir(model_dir)) {
+        crate::opts::set(crate::opt!("unclosed-think"), "content");
+        rows.push(Resolved { flag: "unclosed-think", value: "content".to_string(), auto: true });
     }
     crate::rprintln!("{}", boot_line(fnx, world, &rows));
     *RESOLVED.lock().unwrap_or_else(|e| e.into_inner()) = rows;
@@ -336,6 +354,17 @@ mod tests {
         w(r#"{"model_type":"qwen3_5_moe","text_config":{"model_type":"qwen3_5_moe_text"}}"#);
         assert!(!is_qwen4_moe_dir(d.to_str().unwrap()));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Q4-REASONING: the pack ends its turns inside the think block, so `reasoning` (the registry
+    /// default) would serve an empty content for essentially every turn; `content` is resolved for
+    /// it, and an explicit value always wins.
+    #[test]
+    fn unclosed_think_resolves_to_content_for_the_qwen4_moe_pack() {
+        assert!(unclosed_think_auto_content(None, true), "qwen4_moe, not passed");
+        assert!(!unclosed_think_auto_content(None, false), "Flash-Next keeps the registry default");
+        assert!(!unclosed_think_auto_content(Some("reasoning"), true), "explicit reasoning wins");
+        assert!(!unclosed_think_auto_content(Some("content"), true), "explicit content is a no-op");
     }
 
     #[test]

@@ -116,7 +116,8 @@
         // place that states it; here and `opts::tests::choice_reads_the_row_default`
         assert_eq!((o.def, o.env), ("reasoning", ""), "a CLI option, no environment variable");
         if crate::opts::get(crate::opt!("unclosed-think")).is_none() { assert!(!unclosed_think_as_content()); }
-        assert!(o.help.contains("v0.7.3 and earlier") && o.help.contains("Streaming responses"), "{}", o.help);
+        // the help must still say where the old behaviour came from and what it does to a stream
+        assert!(o.help.contains("v0.7.3 and earlier") && o.help.contains("Streaming follows the same rule"), "{}", o.help);
         // a closed block is untouched: split_think still decides
         let (r, c) = split_think("plan</think>\n\nThe answer is 391.", open, close);
         assert_eq!((r.as_deref(), c.as_str()), (Some("plan"), "The answer is 391."));
