@@ -21,6 +21,9 @@ Copy-paste launch recipes and verified Hugging Face sources for **every model fa
 | **Naive-N0.5-Flash EXL3 (+ FP8 Draft)** *(Preview)* | [doth4580/Naive-N0.5-Flash-EXL3-3.5bpw](https://huggingface.co/doth4580/Naive-N0.5-Flash-EXL3-3.5bpw) + [NaiveAI/Naive-N0.5-Flash-FP8-Draft](https://huggingface.co/NaiveAI/Naive-N0.5-Flash-FP8-Draft) | TP=2, TP=3, TP=4, TP=6, TP=8 | [NAIVE_N0.5_FLASH_SETUP.md](NAIVE_N0.5_FLASH_SETUP.md) |
 | **Tencent Hy3 (295B-A21B NVFP4)** *(Preview)* | [doth4580/Tencent-Hy3-295B-A21B-NVFP4](https://huggingface.co/doth4580/Tencent-Hy3-295B-A21B-NVFP4) | TP=2 | [HY3_SETUP.md](HY3_SETUP.md) |
 | **Amazon Ergo (1.1T / 56.9B `Asym-TFQ5` + `SealKV` & MXFP4 MoE + Ergo-DSpark)** | [doth4580/Ergo-Asym-TFQ5-3.0bpw](https://huggingface.co/doth4580/Ergo-Asym-TFQ5-3.0bpw) (`426.4 GiB`, **Recommended**) · [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) (`626 GB`) + [Amazon-FMR/Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark) | **TP=8 (`35–51 tok/s`, `634–726 pf_tok/s`, `131K` SealKV), TP=6 (`29–35 tok/s`), TP=4 (`20–27 tok/s`)** · TP=1 (4L Slice) | [ERGO_SETUP.md](ERGO_SETUP.md) |
+| **RecursiveSI Flint 1.1 (39.8B-A2.5B `Asym-TFQ5`, `NVFP4`, `Bf12` + `Flint-DFlash2`)** | [doth4580/Flint-v1.1-Asym-TFQ5-3.0bpw](https://huggingface.co/doth4580/Flint-v1.1-Asym-TFQ5-3.0bpw) (`15.95 GB` hybrid / `17.47 GB` `bf12`, **Recommended**) · [RecursiveSI/flint-v1.1-nvfp4](https://huggingface.co/RecursiveSI/flint-v1.1-nvfp4) · [RecursiveSI/flint-v1.1](https://huggingface.co/RecursiveSI/flint-v1.1) + [incoai/Flint-DFlash2](https://huggingface.co/incoai/Flint-DFlash2) | **TP=1 (`161–185 tok/s` math `T=1.0`, `256` `B=4`, `581` `COPYPF+DF2`), TP=2, TP=3, TP=4, TP=6, TP=8** | [FLINT_V11_SETUP.md](FLINT_V11_SETUP.md) |
+| **MiniCPM5-15B-A2.5B (`Asym-TFQ5-3.00bpw` & `BF16` + `SealKV 512K` + `DotH-DWarp-v1`)** | `MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw` (`8.01 GB`) · [openbmb/MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B) + [doth4580/MiniCPM5-15B-A2.5B-DotH-DWarp-v1](https://huggingface.co/doth4580/MiniCPM5-15B-A2.5B-DotH-DWarp-v1) | **TP=1 (`357 tok/s` `T=1.0`, `775` `c=32`), TP=2/3/4/6, TP=8 (`682 tok/s` math / `473` think / `1,366` `c=32`), 8-Box Elastic Pool (`2,351 tok/s` `c=32`)** | [MINICPM5_SETUP.md](MINICPM5_SETUP.md) |
+| **Kimi-K3.1-Pro (~2.8T EXL3 `MCG`/`MUL1` + `KDA` + `DSA BF12` + `DSpark`)** | [wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC](https://huggingface.co/wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC) (`k6-compact`, **Recommended**) · [bullix/kimi-k3.1-pro-exl3-1.0bpw](https://huggingface.co/bullix/kimi-k3.1-pro-exl3-1.0bpw) + [darkmaniac7/Kimi-K3.1-Pro-DSpark-EXL3-K6](https://huggingface.co/darkmaniac7/Kimi-K3.1-Pro-DSpark-EXL3-K6) · [Inferact/Kimi-K3.1-Pro-DSpark](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) | **TP=8 (`24.5–36.5 tok/s` cold `T=0.6–1.0`, `63.8` warm `suffix`, `101.5` pf, `131K` `BF12`), TP=4 (`1.0bpw`)** | [KIMI_K31_PRO_SETUP.md](KIMI_K31_PRO_SETUP.md) |
 
 ---
 
@@ -238,6 +241,58 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
   --thermal-guard on
 ```
 *(Swap `--ergo-dense-dtype nvfp4 --ergo-head-dtype auto` to `--ergo-dense-dtype bf12` for **100% lossless dense precision**; see [ERGO_SETUP.md](ERGO_SETUP.md) for `TP=4` 4-box `Ergo-Asym-TFQ5-3.0bpw` (`27.0 tok/s` greedy / `20+ tok/s` `T=0.7` / `399+ pf_tok/s`), `sealkv-k2v2` ultra-compact KV, and Stock MXFP4 `TP=6` recipes.)*
+
+### RecursiveSI Flint 1.1 (`Asym-TFQ5-3.0bpw` & `NVFP4` + `Flint-DFlash2` — TP=1 / 2 / 3 / 4 / 6 / 8)
+
+```bash
+# TP=1 fastest high-quality sweet spot (15.95 GB + 0.33 GB DF2, -36.7% KL vs NVFP4; 161 tok/s math, 256 B=4, 581 COPYPF)
+./gb10_inference --server --port 9000 \
+  --model-dir ./Flint-v1.1-Asym-TFQ5-3.0bpw \
+  --flint-stock-weights nvfp4 \
+  --draft-dir ./Flint-DFlash2 \
+  --flint-df2-weights nvfp4 \
+  --max-batch 8 --max-seq-len 32768 --max-tokens 16384 \
+  --prefix-cache on --json-schema-enforce on --thermal-guard off
+```
+*(Omit `--flint-stock-weights nvfp4` for exact 0-ULP `Bf12` non-MoE trunk, swap `--model-dir` to `./flint-v1.1-nvfp4` or `./flint-v1.1`, or add `--tp 4|8 --nodes ...` for multi-node — see [FLINT_V11_SETUP.md](FLINT_V11_SETUP.md).)*
+
+### MiniCPM5-15B-A2.5B (`Asym-TFQ5-3.00bpw` + `SealKV 512K` + `DotH-DWarp-v1` — TP=1..8 & 8-Box Elastic Pool)
+
+```bash
+# TP=8 fastest single-lane (682 tok/s math T=0.7, 621 T=1.0, 473 think, 1,366 c=32)
+./gb10_inference --server --port 9000 \
+  --model-dir ./MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw \
+  --draft-dir ./MiniCPM5-15B-A2.5B-DotH-DWarp-v1 \
+  --tp 8 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
+  --minicpm5-dense-dtype fp8 --minicpm5-kv-dtype sealkv-k4v2 --minicpm5-moe-layout dyn-ep \
+  --max-batch 32 --max-seq-len 131072 --thermal-guard off
+
+# 8-box DP4xTP2 Elastic Pool peak multi-user (2,341 tok/s agg c=32 @ 94.2 tok/s/lane!)
+./gb10_inference --server --port 9000 \
+  --exec-mode elastic-pool --pool-tp 2 \
+  --model-dir ./MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw \
+  --draft-dir ./MiniCPM5-15B-A2.5B-DotH-DWarp-v1 \
+  --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
+  --minicpm5-dense-dtype fp8 --minicpm5-kv-dtype sealkv-k4v2 --minicpm5-moe-layout dyn-ep \
+  --max-batch 32 --max-seq-len 65536 --thermal-guard off
+```
+*(Runs on a single GB10 at `357 tok/s` `T=1.0` / `775 tok/s` `c=32` / up to `512K` SealKV by omitting `--tp` and `--nodes` — see [MINICPM5_SETUP.md](MINICPM5_SETUP.md).)*
+
+### Kimi-K3.1-Pro (~2.8T EXL3 `k6-compact` + `BF12` KV + `DSpark-EXL3-K6` & `suffix_draft` — TP=8 / TP=4)
+
+```bash
+# TP=8 recommended (681 GiB -> 85 GiB/box, 24.5-36.5 tok/s cold T=0.6-1.0, 63.8 warm suffix, 101.5 pf, 131K ctx)
+./gb10_inference --server --port 9000 \
+  --model-dir ./Kimi-K3.1-Pro-EXL3-K2-MC \
+  --kimi-core-view k6-compact \
+  --draft-dir ./Kimi-K3.1-Pro-DSpark-EXL3-K6 \
+  --tp 8 --head \
+  --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
+  --max-seq-len 131072 --kv-cache bf12 \
+  --prefix-cache on --suffix-drafter on --history-drafts on \
+  --thermal-guard off
+```
+*(Swap `--model-dir` to `./kimi-k3.1-pro-exl3-1.0bpw` with `--tp 4` for 4-box serving; see [KIMI_K31_PRO_SETUP.md](KIMI_K31_PRO_SETUP.md).)*
 
 ### Multi-User Elastic Pool (`DP2 × TP4` / `DP4 × TP2` — Any Model Family on 4–8 Nodes)
 

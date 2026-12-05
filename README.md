@@ -81,6 +81,9 @@ All numbers are **directly measured** on GB10 clusters (DGX Spark, 128 GB unifie
 | [HY3_SETUP.md](docs/usage-guides/HY3_SETUP.md) | Tencent Hy3 (295B-A21B) |
 | [QWEN4_35B_SETUP.md](docs/usage-guides/QWEN4_35B_SETUP.md) | Qwen4-35B-A3B (Asym-TFQ5, RadixArk NVFP4, DWarp/DFlash2/MTP) |
 | [ERGO_SETUP.md](docs/usage-guides/ERGO_SETUP.md) | Amazon Ergo (1.1T, Asym-TFQ5 + SealKV + Ergo-DSpark) |
+| [KIMI_K31_PRO_SETUP.md](docs/usage-guides/KIMI_K31_PRO_SETUP.md) | Kimi-K3.1-Pro (2.8T, EXL3 K2-MC/K6 + DSpark) |
+| [MINICPM5_SETUP.md](docs/usage-guides/MINICPM5_SETUP.md) | MiniCPM5-15B-A2.5B (Asym-TFQ5 + DWarp-v1) |
+| [FLINT_V11_SETUP.md](docs/usage-guides/FLINT_V11_SETUP.md) | RecursiveSI Flint-v1.1 (NVFP4 / Asym-TFQ5 + Flint-DFlash2) |
 | [MANAGING_CACHE.md](docs/usage-guides/MANAGING_CACHE.md) | TP shard-cache management (`--cached-models-*`) |
 
 More docs in [docs/](docs/): [PERFORMANCE.md](docs/PERFORMANCE.md) (full benchmark tables & conventions), [VELO_FABRIC.md](VELO_FABRIC.md) (multi-box transport), [OPERATIONS.md](docs/OPERATIONS.md), [KV_POOL.md](docs/KV_POOL.md), [VELO_FABRIC_BENCHMARKS.md](docs/VELO_FABRIC_BENCHMARKS.md), [README_ARCHIVE.md](docs/README_ARCHIVE.md) (the pre-overhaul README, kept for reference), and [CHANGELOG.md](CHANGELOG.md).
