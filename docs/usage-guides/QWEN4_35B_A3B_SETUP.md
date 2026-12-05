@@ -12,7 +12,7 @@ This guide walks through bringing up **Qwen4-35B-A3B**, the production MoE membe
 
 > **The PLE n-gram table is the reason for the memory posture.** `ngram_embedding.safetensors` is 20.8 GB; `--ple-ram auto|ram|ssd` decides whether it stays resident or streams from NVMe through the page cache (`1–4%` decode difference, identical outputs).
 
-> **Text only.** The pack ships no vision tower, so image parts are not served; audio and video are not modelled by this family.
+> **Vision is optional, not absent.** The EXL3 conversion ships no vision tower, so images are refused until you add one — the 333 `model.visual.*` bf16 tensors are published separately (see §1). Text always works. Audio is not modelled by this family, and video is untested.
 
 ---
 
@@ -47,6 +47,50 @@ Qwen4-35B-A3B-EXL3-5.13bpw_h6_ng8/
 There is **no separate drafter file**: the MTP draft head is inside the weight shards (`mtp.fc_hidden.*`, `mtp.fc_embedding.*`, …). It loads, and is then not used — see §5.
 
 ---
+
+### Optional: the vision tower (image input)
+
+The EXL3 conversion ships **text only**: its `model.safetensors.index.json` has no `model.visual.*`
+key, while `config.json` still carries the full `vision_config` (27 layers, hidden `1152`, patch
+`16`, 2x2 merge, `out_hidden_size` `2048`) and `preprocessor_config.json` matches it. The weights
+are the only thing missing, so the tower is the only thing that has to be added — no engine flag,
+no config edit, no requantisation.
+
+```bash
+# in the EXL3 pack directory
+hf download posixpositive/Qwen4-35B-A3B-EXL3-vision-tower \
+    vision_tower_bf16.safetensors --local-dir .
+```
+
+`VisualTower::load` prefers that exact filename beside the pack. Confirm it at boot — the line is
+debug-level, so start with `--log-level debug`:
+
+```
+vision ON: tower from vision_tower_bf16.safetensors (original bf16 tower): 27 blocks x 1152 wide
+-> 2048 (1.1 s); images resized to a longer side <= 1024 px (--image-max-edge), mrope section [11, 11, 10]
+```
+
+What it costs and what it does not do (yet):
+
+- **~196 image tokens for a 448x448 image** (28x28 patches, 2x2 merge = one token per merged
+  patch); that image plus a short question measured 233 prompt tokens. Image tokens are ordinary
+  context and count against `--max-seq-len`.
+- `--image-max-edge` (default `1024`) caps the longer side before the model's own grid snap.
+- The tower is **bf16**, loaded beside the quantised text weights (893 MB). That is the supported
+  shape; it is not EXL3 and does not need to be.
+- The pack's `text_config.rope_parameters` already declares `mrope_interleaved: true` with
+  `mrope_section [11, 11, 10]`, which is what the image path requires, and `image_token_id`
+  `248056` is also the loader's default.
+- **Verified:** a rendered image reading `HELLO 42` comes back as `HELLO 42`, a blue disc on white
+  is described as a blue circle, and text-only output is unchanged with the tower loaded.
+- **Not verified:** bit-for-bit agreement with upstream `Qwen4MoeForConditionalGeneration`. The
+  checks above are semantic. If you need numerical parity, diff image embeddings against the
+  unquantised model.
+- **Video is untested.** `temporal_patch_size 2` and `video_preprocessor_config.json` both exist in
+  the pack, but nothing in this port exercises that path.
+
+`tools/build_vision_tower.py` rebuilds the file from the upstream shards if you would rather not
+trust a download, or need it for another bpw of the same base model.
 
 ## 2. Start the nodes (not applicable — TP=1 only)
 
@@ -130,7 +174,7 @@ Notes on the number:
 - **Lane packing / speculation options** (`--lane-pack`, `--spec-lanes-max`, `--copy-span`) all describe speculative rounds; with speculation off they either stay inert or say so on the boot line. `--copy-span on` prints `runs OFF: speculation is off on this boot`.
 - **OpenAI API surface:** `/v1/chat/completions`, `/v1/completions`, `tools`, `thinking` / `enable_thinking`, `stop` sequences, and Prometheus `/metrics`.
 - **Prefix caching (`--prefix-cache on`, the default):** turn-2 prefills reuse the stored prompt state.
-- **Text only:** no vision tower in the pack; image parts are refused, audio/video are not modelled.
+- **Vision is optional:** the pack has no tower until you add one from `posixpositive/Qwen4-35B-A3B-EXL3-vision-tower` (§1); video is untested, audio is not modelled.
 - **No environment variables:** every option is a command-line flag.
 
 ---

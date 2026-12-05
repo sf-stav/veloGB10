@@ -11,11 +11,21 @@
   commit now comes from the pack's config instead of Flash-Next's numbers (`h`, `moe_inter`,
   `head_dim`); `xq_moe_gate_mul` takes the gate*up row width as an argument, and the decode path
   now passes the per-row `mi` (it passed the step's flat `m*mi`, which merges every token's row
-  at `m>1` and only looked right at batch 1). TP=1, text-only, **55 tok/s** single-stream on one
+  at `m>1` and only looked right at batch 1). TP=1, **55 tok/s** single-stream on one
   GB10 with decode graphs. `--mtp auto` resolves to **off** for this pack while the PLE is live:
   draft rejection does not yet rewind the PLE n-gram history / conv ring, so speculation silently
   changes output (measured 55.4 tok/s plain vs 58.6 tok/s MTP, divergence at character 7);
   `--mtp on` still overrides. See `QWEN4_35B_A3B_SETUP.md`.
+
+- **Qwen4-35B-A3B vision (optional)** — the EXL3 conversion drops the 333 `model.visual.*` bf16
+  tensors while keeping `vision_config` and the preprocessor, so the pack served text only. They
+  are published separately (`posixpositive/Qwen4-35B-A3B-EXL3-vision-tower`, 893 MB) and load as
+  they are: `vision_tower.rs` already implements this tower (27 blocks x 1152 -> 2048, patch 16,
+  2x2 merge, mrope `[11, 11, 10]`), so no engine change was needed. Drop the file in the pack
+  directory and images work; a 448x448 image costs ~196 image tokens. `tools/build_vision_tower.py`
+  rebuilds it from the upstream shards. Verified semantically (a rendered `HELLO 42` reads back
+  verbatim, a blue disc is described as a blue circle, text-only output unchanged); numerical
+  parity against the unquantised model is not yet tested, and video is untested.
 
 ## v0.8.2 — Gemma 4, Ling-3.2-Air, Inkling-2-Small, DSV4.1 native quant, Velo-Fabric TP 2/3/4/6/8, elastic pool, faster loads
 
