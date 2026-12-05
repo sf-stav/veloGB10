@@ -71,7 +71,25 @@ impl GpuModel {
         };
         for li in 0..self.layers.len() {
             let nkv = self.eff_num_kv_heads();
-            if let (Some(kc), Some(vc)) = (state.k_cache[li].as_ref(), state.v_cache[li].as_ref()) {
+            if let Some(sl) = state.sealkv_layers[li].as_ref() {
+                let hd = self.cfg.head_dim;
+                let nsub = hd / 128;
+                let per_sink = nkv * SEALKV_SINK_CAP * hd * 2;
+                let per_tail = nkv * SEALKV_TAIL_CAP * hd * 2;
+                let per_seal = nkv * sl.max_blocks * nsub * sl.blk_bytes;
+                for (buf, per) in [
+                    (*sl.k_sink.device_ptr() as u64, per_sink),
+                    (*sl.v_sink.device_ptr() as u64, per_sink),
+                    (*sl.k_tail.device_ptr() as u64, per_tail),
+                    (*sl.v_tail.device_ptr() as u64, per_tail),
+                    (*sl.sealed_buf.device_ptr() as u64, per_seal),
+                ] {
+                    let a = read_range(buf, 0, per);
+                    let b = read_range(buf, per as u64, per);
+                    state_ok &= a == b;
+                    bytes_cmp += per * 2;
+                }
+            } else if let (Some(kc), Some(vc)) = (state.k_cache[li].as_ref(), state.v_cache[li].as_ref()) {
                 let per_k = nkv * kv_stride * self.kv_k_elems_per_pos() * 2;
                 let per_v = nkv * kv_stride * self.kv_v_elems_per_pos() * 2;
                 for (buf, per) in [(*kc.device_ptr() as u64, per_k), (*vc.device_ptr() as u64, per_v)] {
@@ -408,6 +426,22 @@ impl GpuModel {
                     for j in 0..per_slot_conv { let dd=(c[per_slot_conv+j]-c[j]).abs(); if dd>worst_conv{worst_conv=dd;} if dd>wl_c {wl_c=dd;} }
                 }
                 LayerType::FullAttention => {
+                    if let Some(sl) = state.sealkv_layers[li].as_ref() {
+                        for buf in [&sl.k_sink, &sl.v_sink, &sl.k_tail, &sl.v_tail] {
+                            let per_s = buf.len() / 2;
+                            let v = self.dev.dtoh_sync_copy(buf).unwrap();
+                            for j in 0..per_s {
+                                let dk = (half::bf16::to_f32(v[per_s + j]) - half::bf16::to_f32(v[j])).abs();
+                                if dk > worst_kv { worst_kv = dk; }
+                                if dk > wl_k { wl_k = dk; }
+                            }
+                        }
+                        let sb = self.dev.dtoh_sync_copy(&sl.sealed_buf).unwrap();
+                        let per_s = sb.len() / 2;
+                        for j in 0..per_s {
+                            if sb[per_s + j] != sb[j] { worst_kv = worst_kv.max(1.0); wl_k = wl_k.max(1.0); }
+                        }
+                    } else {
                     let kb = state.k_cache[li].as_ref().unwrap();
                     let vb = state.v_cache[li].as_ref().unwrap();
                     let per_slot_k = kb.len() / 2;
@@ -419,6 +453,7 @@ impl GpuModel {
                     }
                     for j in 0..per_slot_v {
                         let dv=(half::bf16::to_f32(v[per_slot_v+j])-half::bf16::to_f32(v[j])).abs(); if dv>worst_kv{worst_kv=dv;} if dv>wl_k {wl_k=dv;}
+                    }
                     }
                 }
             }
@@ -783,6 +818,17 @@ impl GpuModel {
         let v_pp = self.kv_v_elems_per_pos();
         for (li, lt) in self.cfg.layer_types.iter().enumerate() {
             if matches!(lt, LayerType::FullAttention) {
+                if let Some(sl) = state.sealkv_layers[li].as_ref() {
+                    for buf in [&sl.k_sink, &sl.v_sink, &sl.k_tail, &sl.v_tail] {
+                        let ps = buf.len() / 2;
+                        let v = self.dev.dtoh_sync_copy(buf).unwrap();
+                        for j in 0..ps {
+                            let d0 = (half::bf16::to_f32(v[ps + j]) - half::bf16::to_f32(v[j])).abs();
+                            if d0 > d_kv { d_kv = d0; }
+                        }
+                    }
+                    continue;
+                }
                 let k = self.dev.dtoh_sync_copy(state.k_cache[li].as_ref().unwrap()).unwrap();
                 let v = self.dev.dtoh_sync_copy(state.v_cache[li].as_ref().unwrap()).unwrap();
                 for head in 0..nkv {
@@ -833,6 +879,17 @@ impl GpuModel {
                     for j in 0..per_slot_conv { let dd=(c[j]-c[per_slot_conv+j]).abs(); if dd>e_c{e_c=dd;} }
                 }
                 LayerType::FullAttention => {
+                    if let Some(sl) = state.sealkv_layers[li].as_ref() {
+                        for buf in [&sl.k_sink, &sl.v_sink, &sl.k_tail, &sl.v_tail] {
+                            let ps = buf.len() / 2;
+                            let v = self.dev.dtoh_sync_copy(buf).unwrap();
+                            for j in 0..ps {
+                                let d0 = (half::bf16::to_f32(v[ps + j]) - half::bf16::to_f32(v[j])).abs();
+                                if d0 > e_kv { e_kv = d0; }
+                            }
+                        }
+                        continue;
+                    }
                     let k = self.dev.dtoh_sync_copy(state.k_cache[li].as_ref().unwrap()).unwrap();
                     let v = self.dev.dtoh_sync_copy(state.v_cache[li].as_ref().unwrap()).unwrap();
                     for head in 0..nkv {

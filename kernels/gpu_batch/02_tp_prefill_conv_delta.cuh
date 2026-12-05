@@ -621,17 +621,20 @@ extern "C" __global__ void conv1d_b(__nv_bfloat16* x, float* state, const float*
 // sum over `aa` for both dot products. Do not "improve" either into a parallel reduction without
 // changing both paths together and re-running --probe-binv and --bench-mtp.
 
-#define GDN_C 32          // vd columns of S per block. 128/32 = 4 blocks per head.
+#define GDN_C 32          // default vd columns of S per block. 128/32 = 4 blocks per head.
 #define GDN_SP (GDN_C+1)  // padded row stride: kills the 32-way bank conflict on the row passes.
 
-/// One delta-rule step, entirely inside the shared-memory tile `S_sh` [kd][GDN_SP].
-/// `blockDim.x == kd`; `bb0` is this block's first vd column.
-__device__ __forceinline__ void gdn_token(
+/// One delta-rule step, entirely inside the shared-memory tile `S_sh` [kd][C+1].
+/// `blockDim.x == kd`; `bb0` is this block's first vd column. Bit-identical for every C | vd
+/// (every V-column is independent; norms reduce over `kd` identically).
+template <int C>
+__device__ __forceinline__ void gdn_token_c(
     float* S_sh, int kd, int bb0,
     const __nv_bfloat16* q_in, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
     __nv_bfloat16* coreb, int key_head, float beta, float gt,
     float* Srow, float* kv_mem, float* vbuf, float* delta, float* qrow, float* krow)
 {
+    constexpr int SP = C + 1;
     const int a = threadIdx.x;
 
     float qv = b2f(q_in[key_head * kd + a]);
@@ -649,49 +652,68 @@ __device__ __forceinline__ void gdn_token(
 
     // decay — thread a owns ROW a of the tile
     #pragma unroll
-    for (int c = 0; c < GDN_C; c++) S_sh[a * GDN_SP + c] *= gt;
+    for (int c = 0; c < C; c++) S_sh[a * SP + c] *= gt;
     __syncthreads();
 
-    // thread a owns COLUMN a of the tile (only the first GDN_C threads have one)
-    if (a < GDN_C) {
+    // thread a owns COLUMN a of the tile (only the first C threads have one)
+    if (a < C) {
         float km = 0.0f;
-        for (int aa = 0; aa < kd; aa++) km += S_sh[aa * GDN_SP + a] * krow[aa];   // ASCENDING — fixed
+        for (int aa = 0; aa < kd; aa++) km += S_sh[aa * SP + a] * krow[aa];   // ASCENDING — fixed
         kv_mem[a] = km;
         vbuf[a]   = b2f(v_in[bb0 + a]);
     }
     __syncthreads();
-    if (a < GDN_C) delta[a] = (vbuf[a] - kv_mem[a]) * beta;
+    if (a < C) delta[a] = (vbuf[a] - kv_mem[a]) * beta;
     __syncthreads();
 
     // rank-1 update — thread a owns ROW a again
     const float kk = krow[a];
     #pragma unroll
-    for (int c = 0; c < GDN_C; c++) S_sh[a * GDN_SP + c] += kk * delta[c];
+    for (int c = 0; c < C; c++) S_sh[a * SP + c] += kk * delta[c];
     __syncthreads();
 
-    if (a < GDN_C) {
+    if (a < C) {
         float o = 0.0f;
-        for (int aa = 0; aa < kd; aa++) o += S_sh[aa * GDN_SP + a] * qrow[aa];    // ASCENDING — fixed
+        for (int aa = 0; aa < kd; aa++) o += S_sh[aa * SP + a] * qrow[aa];    // ASCENDING — fixed
         coreb[bb0 + a] = f2b(o);
     }
     __syncthreads();
 }
 
-/// Cooperatively move this block's [kd][GDN_C] slice of S between global and shared.
-/// A warp covers exactly one row's GDN_C floats = 128 contiguous bytes.
-__device__ __forceinline__ void gdn_tile_load(float* S_sh, const float* S, int kd, int vd, int bb0) {
-    for (int i = threadIdx.x; i < kd * GDN_C; i += blockDim.x) {
-        int a = i / GDN_C, c = i - a * GDN_C;
-        S_sh[a * GDN_SP + c] = S[(long long)a * vd + bb0 + c];
+__device__ __forceinline__ void gdn_token(
+    float* S_sh, int kd, int bb0,
+    const __nv_bfloat16* q_in, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
+    __nv_bfloat16* coreb, int key_head, float beta, float gt,
+    float* Srow, float* kv_mem, float* vbuf, float* delta, float* qrow, float* krow)
+{
+    gdn_token_c<GDN_C>(S_sh, kd, bb0, q_in, k_in, v_in, coreb, key_head, beta, gt,
+                       Srow, kv_mem, vbuf, delta, qrow, krow);
+}
+
+/// Cooperatively move this block's [kd][C] slice of S between global and shared.
+template <int C>
+__device__ __forceinline__ void gdn_tile_load_c(float* S_sh, const float* S, int kd, int vd, int bb0) {
+    constexpr int SP = C + 1;
+    for (int i = threadIdx.x; i < kd * C; i += blockDim.x) {
+        int a = i / C, c = i - a * C;
+        S_sh[a * SP + c] = S[(long long)a * vd + bb0 + c];
     }
     __syncthreads();
 }
-__device__ __forceinline__ void gdn_tile_store(float* S, const float* S_sh, int kd, int vd, int bb0) {
+template <int C>
+__device__ __forceinline__ void gdn_tile_store_c(float* S, const float* S_sh, int kd, int vd, int bb0) {
+    constexpr int SP = C + 1;
     __syncthreads();
-    for (int i = threadIdx.x; i < kd * GDN_C; i += blockDim.x) {
-        int a = i / GDN_C, c = i - a * GDN_C;
-        S[(long long)a * vd + bb0 + c] = S_sh[a * GDN_SP + c];
+    for (int i = threadIdx.x; i < kd * C; i += blockDim.x) {
+        int a = i / C, c = i - a * C;
+        S[(long long)a * vd + bb0 + c] = S_sh[a * SP + c];
     }
+}
+__device__ __forceinline__ void gdn_tile_load(float* S_sh, const float* S, int kd, int vd, int bb0) {
+    gdn_tile_load_c<GDN_C>(S_sh, S, kd, vd, bb0);
+}
+__device__ __forceinline__ void gdn_tile_store(float* S, const float* S_sh, int kd, int vd, int bb0) {
+    gdn_tile_store_c<GDN_C>(S, S_sh, kd, vd, bb0);
 }
 
 /// DECODE: one token per sequence, `B` sequences in flight. grid = B * nh * (vd/GDN_C).
@@ -762,60 +784,47 @@ extern "C" __global__ void delta_step_b(__nv_bfloat16* core, const __nv_bfloat16
 // byte-identical to the pre-tree scan. Visited in DFS order, so the resident S_sh is usually already the
 // parent's state; only a genuine branch (parent[t] != t-1) reloads it from that parent's checkpoint.
 // nullptr => plain chain (the main prefill). kd,vd packed into one arg to fit the 12-arg launch cap.
-extern "C" __global__ void delta_step_prefill(__nv_bfloat16* core, const __nv_bfloat16* qkv,
+template <int C>
+__device__ __forceinline__ void delta_step_prefill_impl(__nv_bfloat16* core, const __nv_bfloat16* qkv,
     float* state, const __nv_bfloat16* b_in, const __nv_bfloat16* a_in,
     int qkv_ba_stride, int kd_vd, const float* a_log, const float* dt_bias, int N_nkh, float* mid_s,
     const int* parent) {
-    // `parent` is PACKED per column: low 16 bits = DFS parent (two's-complement int16, root = -1),
-    // high 16 bits = the column's lane slot. This keeps the launch at 12 args (cudarc's tuple ceiling)
-    // while routing per-column slot into the forest scan. null `parent` (prefill) => pre-offset `state`.
+    constexpr int SP = C + 1;
     const int kd = kd_vd & 0xFFFF;
     const int vd = kd_vd >> 16;
-    // F0: qkv_ba_stride = (qkv_stride<<15)|ba_stride — the qkv row pitch (conv_dim packed / fused
-    // mtot) and the b/a row pitch (nh packed / fused mtot); the b/a base pointers are pre-offset
-    // by the caller (segment offset + this rank's h0 head range) in the fused-view layout. `nh`
-    // was a launch arg and is now derived from the grid (gridDim.x == nh*nchunk).
     const int qkv_stride = (unsigned)qkv_ba_stride >> 15;
     const int ba_stride = qkv_ba_stride & 0x7FFF;
     const int N = N_nkh & 0xFFFFFF;
     const int n_k_heads = (N_nkh >> 24) & 0xFF;
-    const int nchunk = vd / GDN_C;
+    const int nchunk = vd / C;
     const int chunk = blockIdx.x % nchunk;
     const int head  = blockIdx.x / nchunk;
     const int nh = (int)(gridDim.x / nchunk);
     const int key_head = head * n_k_heads / nh;
     const int key_dim = n_k_heads * kd;
-    const int bb0 = chunk * GDN_C;
+    const int bb0 = chunk * C;
 
     extern __shared__ float sh[];
     float* S_sh   = sh;
-    float* Srow   = S_sh + kd * GDN_SP;
+    float* Srow   = S_sh + kd * SP;
     float* kv_mem = Srow + kd;
-    float* vbuf   = kv_mem + GDN_C;
-    float* delta  = vbuf + GDN_C;
-    float* qrow   = delta + GDN_C;
+    float* vbuf   = kv_mem + C;
+    float* delta  = vbuf + C;
+    float* qrow   = delta + C;
     float* krow   = qrow + kd;
 
     const long long head_off = (long long)head * kd * vd;
     const long long slot_stride = (long long)nh * kd * vd;
 
-    // FOREST scan. Columns are packed lanes: each lane is a chain whose first column is a ROOT
-    // (packed parent low-16 == -1). A root (re)initialises S_sh from ITS lane's committed state
-    // (packed parent high-16 == the lane slot); interior columns continue the resident state, or on a
-    // genuine tree branch reload the parent's mid_s checkpoint. A lane's LAST column commits S_sh back
-    // to its slot. Single lane: one root at t=0, one commit at t=N-1 -> byte-identical to the old chain.
-    // null `parent` (prefill): p_t==t-1, one root at t=0 with slot 0 (state pre-offset), commit at N-1.
     for (int t = 0; t < N; t++) {
         const int slot_t = parent ? (int)((unsigned)parent[t] >> 16) : 0;
         const int p_t    = parent ? (int)(short)((unsigned)parent[t] & 0xFFFF) : (t - 1);
         if (p_t == -1) {
-            // Lane root: load this lane's committed recurrent state. t==0 needs no barrier (S_sh fresh);
-            // an interior root must wait for the previous lane's last readers of S_sh.
             if (t != 0) __syncthreads();
-            gdn_tile_load(S_sh, state + (long long)slot_t * slot_stride + head_off, kd, vd, bb0);
+            gdn_tile_load_c<C>(S_sh, state + (long long)slot_t * slot_stride + head_off, kd, vd, bb0);
         } else if (p_t != t - 1) {
-            __syncthreads();   // every thread past its last S_sh use before we overwrite it
-            gdn_tile_load(S_sh, mid_s + (long long)p_t * slot_stride + head_off, kd, vd, bb0);
+            __syncthreads();
+            gdn_tile_load_c<C>(S_sh, mid_s + (long long)p_t * slot_stride + head_off, kd, vd, bb0);
         }
         const __nv_bfloat16* col = qkv + (long long)t * qkv_stride;
 
@@ -824,26 +833,45 @@ extern "C" __global__ void delta_step_prefill(__nv_bfloat16* core, const __nv_bf
         sp = (sp > 20.0f) ? sp : __logf(1.0f + __expf(sp));
         float gt = __expf(-__expf(a_log[head]) * sp);
 
-        gdn_token(S_sh, kd, bb0, col, col + key_dim, col + 2 * key_dim + head * vd,
-                  core + (long long)t * (nh * vd) + (long long)head * vd,
-                  key_head, beta, gt, Srow, kv_mem, vbuf, delta, qrow, krow);
+        gdn_token_c<C>(S_sh, kd, bb0, col, col + key_dim, col + 2 * key_dim + head * vd,
+                       core + (long long)t * (nh * vd) + (long long)head * vd,
+                       key_head, beta, gt, Srow, kv_mem, vbuf, delta, qrow, krow);
 
         if (t < N - 1 && mid_s) {
             float* mid_S = mid_s + (long long)t * slot_stride + head_off;
-            gdn_tile_store(mid_S, S_sh, kd, vd, bb0);
+            gdn_tile_store_c<C>(mid_S, S_sh, kd, vd, bb0);
             __syncthreads();
         }
-        // Lane boundary: commit this lane's final state to its slot if the next column is a new root
-        // (or this is the last column). Reads S_sh; the next root's load is separated by __syncthreads.
         bool last_of_lane = (t == N - 1);
         if (!last_of_lane && parent) {
             const int next_p = (int)(short)((unsigned)parent[t + 1] & 0xFFFF);
             last_of_lane = (next_p == -1);
         }
         if (last_of_lane) {
-            gdn_tile_store(state + (long long)slot_t * slot_stride + head_off, S_sh, kd, vd, bb0);
+            gdn_tile_store_c<C>(state + (long long)slot_t * slot_stride + head_off, S_sh, kd, vd, bb0);
         }
     }
+}
+
+extern "C" __global__ void delta_step_prefill(__nv_bfloat16* core, const __nv_bfloat16* qkv,
+    float* state, const __nv_bfloat16* b_in, const __nv_bfloat16* a_in,
+    int qkv_ba_stride, int kd_vd, const float* a_log, const float* dt_bias, int N_nkh, float* mid_s,
+    const int* parent) {
+    delta_step_prefill_impl<GDN_C>(core, qkv, state, b_in, a_in, qkv_ba_stride, kd_vd, a_log, dt_bias, N_nkh, mid_s, parent);
+}
+
+extern "C" __global__ void delta_step_prefill_c16(__nv_bfloat16* core, const __nv_bfloat16* qkv,
+    float* state, const __nv_bfloat16* b_in, const __nv_bfloat16* a_in,
+    int qkv_ba_stride, int kd_vd, const float* a_log, const float* dt_bias, int N_nkh, float* mid_s,
+    const int* parent) {
+    delta_step_prefill_impl<16>(core, qkv, state, b_in, a_in, qkv_ba_stride, kd_vd, a_log, dt_bias, N_nkh, mid_s, parent);
+}
+
+extern "C" __global__ void delta_step_prefill_c8(__nv_bfloat16* core, const __nv_bfloat16* qkv,
+    float* state, const __nv_bfloat16* b_in, const __nv_bfloat16* a_in,
+    int qkv_ba_stride, int kd_vd, const float* a_log, const float* dt_bias, int N_nkh, float* mid_s,
+    const int* parent) {
+    delta_step_prefill_impl<8>(core, qkv, state, b_in, a_in, qkv_ba_stride, kd_vd, a_log, dt_bias, N_nkh, mid_s, parent);
 }
 
 // ===========================================================================

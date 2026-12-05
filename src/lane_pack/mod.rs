@@ -27,11 +27,13 @@ use anyhow::Result;
 use crate::exl3_forward::{SampParams, MTP_MAX_K};
 use crate::wp24::RQ_ROW;
 
-/// Requests per packed verify in v1.
+/// Requests per packed verify in v1 (pairs).
 pub(crate) const PACK_K: usize = 2;
+/// Maximum requests per packed verify (pairs + triples, matches `PACK_SEG_MAX = 3`).
+pub(crate) const PACK_K_MAX: usize = 3;
 /// The packed verify's row ceiling (the batch-invariance limit of the serving GEMM, AGENTS 2.4).
 pub(crate) const PACK_ROWS_MAX: usize = 16;
-/// The deepest draft chain one request brings to a pack: the lone verify's own ceiling
+/// The deepest draft chain one request brings to a pair: the lone verify's own ceiling
 /// (`MTP_MAX_K`), lowered if a pair of such chains would not fit the packed verify's rows.
 /// PACK4-REVIEW A4: this was a literal 8 beside `MTP_MAX_K + 1` with no link between them; a
 /// raised `MTP_MAX_K` would have let a planned pair fail inside `pack_rows` AFTER both lanes
@@ -39,31 +41,37 @@ pub(crate) const PACK_ROWS_MAX: usize = 16;
 /// to this, so a planned pair always fits.
 pub(crate) const PACK_DEPTH_MAX: usize =
     if MTP_MAX_K + 1 <= PACK_ROWS_MAX / PACK_K { MTP_MAX_K } else { PACK_ROWS_MAX / PACK_K - 1 };
+/// The deepest draft chain one request brings to a group of `n` lanes (`n=2 -> 7`, `n=3 -> 4`, so `n*(d+1) <= 16`).
+pub(crate) fn pack_depth_cap(n: usize) -> usize {
+    (PACK_ROWS_MAX / n.max(1)).saturating_sub(1).min(MTP_MAX_K)
+}
 /// Rows one request may bring: its draft depth + 1, capped at the lone verify's width.
 pub(crate) const PACK_SEG_ROWS_MAX: usize = PACK_DEPTH_MAX + 1;
 const _: () = assert!(PACK_K * PACK_SEG_ROWS_MAX <= PACK_ROWS_MAX && PACK_SEG_ROWS_MAX <= MTP_MAX_K + 1,
                       "a pair of maximal segments must fit the packed verify and never exceed the lone verify's width");
-/// The packed widths a boot precaptures: every R a pair can form (2 + 2 ..= 8 + 8).
+/// The packed widths a boot precaptures for pairs (2 + 2 ..= 8 + 8) and triples (2 + 2 + 2 ..= 5 + 5 + 5 + 1).
 pub(crate) const PACK_WIDTHS: std::ops::RangeInclusive<usize> = 4..=PACK_ROWS_MAX;
+pub(crate) const PACK_WIDTHS_3: std::ops::RangeInclusive<usize> = 6..=PACK_ROWS_MAX;
 
-/// `--lane-pack off|on|2` (default ON since v0.7.4, owner ruling 2026-10-12; `on` == 2 in v1). The registry row
+/// `--lane-pack off|on|2|3` (default ON = pairs + triples + mixed-regime; `2` = pairs only). The registry row
 /// (`opts_table.rs`) holds the default; every reader goes through `LanePack::from_opts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LanePack {
     /// The scheduler decision is master's, bit for bit: no packed scratch, no packed graph.
     Off,
-    /// Two packable busy requests share one packed speculative verify.
+    /// Two same-regime packable busy requests share one packed speculative verify (`--lane-pack 2`).
     Pairs,
+    /// Two or three packable busy requests (including mixed dense+sparse) share one packed speculative verify (`--lane-pack on|3`).
+    Triples,
 }
 
 impl LanePack {
     pub(crate) fn parse(v: Option<&str>) -> Result<LanePack> {
         match v.map(str::trim) {
             None | Some("") | Some("off") => Ok(LanePack::Off),
-            Some("on") | Some("2") => Ok(LanePack::Pairs),
-            Some("3") => anyhow::bail!("--lane-pack 3: three requests in one verify are not built (v1 packs pairs: \
-                                        the expert kernel costs 0.59 ms per distinct expert at 15 rows against a 0.60 stop line); use on or 2"),
-            Some(other) => anyhow::bail!("--lane-pack must be off, on or 2 (got '{other}')"),
+            Some("2") => Ok(LanePack::Pairs),
+            Some("on") | Some("3") => Ok(LanePack::Triples),
+            Some(other) => anyhow::bail!("--lane-pack must be off, on, 2 or 3 (got '{other}')"),
         }
     }
 
@@ -74,11 +82,21 @@ impl LanePack {
         LanePack::parse(Some(crate::opts::choice(crate::opt!("lane-pack")).as_str()))
     }
 
-    pub(crate) fn on(self) -> bool { self == LanePack::Pairs }
+    pub(crate) fn on(self) -> bool { self != LanePack::Off }
+    pub(crate) fn triples(self) -> bool { self == LanePack::Triples }
 
     pub(crate) fn name(self) -> &'static str {
-        match self { LanePack::Off => "off", LanePack::Pairs => "on (pairs)" }
+        match self {
+            LanePack::Off => "off",
+            LanePack::Pairs => "2 (pairs)",
+            LanePack::Triples => "on (pairs+triples, mixed-regime)",
+        }
     }
+}
+
+/// `--lane-pack-draft batched|serial` (default batched).
+pub(crate) fn draft_batched() -> bool {
+    crate::opts::choice(crate::opt!("lane-pack-draft")) != "serial"
 }
 
 /// The largest TP world the packed arm runs at: 4 = TP=1, TP=2 and TP=4. Owner, 2026-10-10: the
@@ -375,21 +393,46 @@ pub(crate) struct LaneView {
     pub clamped: bool,
 }
 
-/// One scheduler step's packing: `pairs` (slots, ascending inside a pair) and every other busy
-/// lane with the reason it runs outside a pack.
+/// One scheduler step's packing: `pairs` (2-slot groups, ascending), `groups` (all groups of
+/// 2..=3 slots, ordered dense-first then sparse, deterministic by `(regime, slot)`), and every
+/// other busy lane with the reason it runs outside a pack.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub(crate) struct Plan {
     pub pairs: Vec<[usize; 2]>,
+    pub groups: Vec<Vec<usize>>,
     pub lone: Vec<(usize, Skip)>,
 }
 
 impl Plan {
-    /// The slot's partner and whether the slot is the pair's FIRST (lower) slot.
+    /// The slot's partner pair (2-slot groups only).
     pub(crate) fn pair_of(&self, slot: usize) -> Option<[usize; 2]> {
         self.pairs.iter().copied().find(|p| p[0] == slot || p[1] == slot)
     }
+    /// The slot's packed group (2 or 3 slots, dense segments first).
+    pub(crate) fn group_of(&self, slot: usize) -> Option<&[usize]> {
+        self.groups.iter().find(|g| g.contains(&slot)).map(|g| g.as_slice())
+    }
     pub(crate) fn skip_of(&self, slot: usize) -> Option<Skip> {
         self.lone.iter().find(|(s, _)| *s == slot).map(|(_, r)| *r)
+    }
+}
+
+/// Partition `items` (len >= 2) into groups of 3 and 2 with ZERO remainder, rotating fairly when len >= 4.
+/// Inside each group, lanes are sorted by `(regime, slot)` so dense segments (`regime == 0`) ALWAYS precede
+/// sparse segments (`regime != 0`) for exact mixed-regime packed verify (`rows 0..md` dense, `md..R` sparse).
+fn partition_23(items: &[&LaneView], rot: u64, out: &mut Vec<Vec<usize>>) {
+    let n = items.len();
+    debug_assert!(n >= 2);
+    let r0 = if n >= 4 { (rot % n as u64) as usize } else { 0 };
+    let mut rem: Vec<&LaneView> = (0..n).map(|i| items[(r0 + i) % n]).collect();
+    let mut pos = 0usize;
+    while pos < rem.len() {
+        let left = rem.len() - pos;
+        let take = if left == 4 || left == 2 { 2 } else { 3 };
+        let mut g: Vec<&LaneView> = rem[pos..pos + take].to_vec();
+        g.sort_by_key(|l| (l.regime, l.slot));
+        out.push(g.into_iter().map(|l| l.slot).collect());
+        pos += take;
     }
 }
 
@@ -398,13 +441,12 @@ impl Plan {
 /// today — the single-request protection rule is this early return, not a check deep inside).
 ///
 /// `lanes` = the busy lanes in slot order; `rot` = the scheduler's rotation counter (it advances
-/// once per step that consulted a plan). Packable lanes (no `block`) are grouped by (regime,
-/// clamped); a group of n >= 2 is rotated left by `rot % n` and paired off in that order, so with
-/// an odd n the lone role moves to a different lane every step and every lane is the odd one
-/// exactly once per n steps (three lanes: lone = c, a, b, c, ...). Every busy lane still gets
-/// exactly one round per scheduler step, packed or not, so no lane can starve; the rotation
-/// only spreads the odd lane's slightly dearer accounting (its round time is not shared).
-/// A PURE function of lane state and `rot`: under TP every rank would form the same pairs.
+/// once per step that consulted a plan).
+/// - `LanePack::Pairs` (`--lane-pack 2`): groups by `(regime, clamped)` and pairs off with rotation.
+/// - `LanePack::Triples` (`--lane-pack on|3`, default): packs 2 or 3 lanes per verify (`PACK_K_MAX = 3`)
+///   and allows mixed dense+sparse groups (dense segments ordered first, `rows 0..md`), eliminating
+///   both `OddLane` and `MixedRegime` skips for any `n >= 2` packable lanes.
+/// A PURE function of lane state and `rot`: under TP every rank forms the exact same groups.
 pub(crate) fn plan(mode: LanePack, lanes: &[LaneView], rot: u64) -> Option<Plan> {
     if !mode.on() || lanes.len() < 2 { return None; }
     let mut out = Plan::default();
@@ -412,7 +454,35 @@ pub(crate) fn plan(mode: LanePack, lanes: &[LaneView], rot: u64) -> Option<Plan>
         if let Some(why) = l.block { out.lone.push((l.slot, why)); }
     }
     let packable: Vec<&LaneView> = lanes.iter().filter(|l| l.block.is_none()).collect();
-    // groups in order of their first lane (slot order)
+    if mode == LanePack::Triples {
+        if packable.len() == 1 {
+            out.lone.push((packable[0].slot, Skip::FewPackable));
+        } else if packable.len() >= 2 {
+            let dense: Vec<&LaneView> = packable.iter().copied().filter(|l| l.regime == 0).collect();
+            let sparse: Vec<&LaneView> = packable.iter().copied().filter(|l| l.regime != 0).collect();
+            if dense.len() != 1 && sparse.len() != 1 {
+                // Both sides partition cleanly into 2s/3s with zero stragglers — keep pure-regime groups!
+                if !dense.is_empty() { partition_23(&dense, rot, &mut out.groups); }
+                if !sparse.is_empty() { partition_23(&sparse, rot, &mut out.groups); }
+            } else {
+                // At least one side has 1 lane: mix dense (first) + sparse (second) so zero lanes are stranded!
+                let mut combined: Vec<&LaneView> = Vec::with_capacity(packable.len());
+                combined.extend_from_slice(&dense);
+                combined.extend_from_slice(&sparse);
+                partition_23(&combined, rot, &mut out.groups);
+            }
+            out.groups.sort_by_key(|g| g.iter().copied().min().unwrap_or(usize::MAX));
+            for g in &out.groups {
+                if g.len() == 2 {
+                    out.pairs.push([g[0].min(g[1]), g[0].max(g[1])]);
+                }
+            }
+            out.pairs.sort();
+        }
+        out.lone.sort_by_key(|(s, _)| *s);
+        return Some(out);
+    }
+    // LanePack::Pairs (`--lane-pack 2`): same-regime, same-clamp pairs with rotating odd lane
     let mut groups: Vec<Vec<&LaneView>> = Vec::new();
     for l in &packable {
         match groups.iter_mut().find(|g| g[0].regime == l.regime && g[0].clamped == l.clamped) {
@@ -438,13 +508,18 @@ pub(crate) fn plan(mode: LanePack, lanes: &[LaneView], rot: u64) -> Option<Plan>
         let order: Vec<usize> = (0..n).map(|i| g[(r0 + i) % n].slot).collect();
         for c in order.chunks(2) {
             match c {
-                [a, b] => out.pairs.push([*a.min(b), *a.max(b)]),
+                [a, b] => {
+                    let pair = [*a.min(b), *a.max(b)];
+                    out.pairs.push(pair);
+                    out.groups.push(vec![pair[0], pair[1]]);
+                }
                 [a] => out.lone.push((*a, Skip::OddLane)),
                 _ => unreachable!(),
             }
         }
     }
     out.pairs.sort();
+    out.groups.sort_by_key(|g| g[0]);
     out.lone.sort_by_key(|(s, _)| *s);
     Some(out)
 }
@@ -462,7 +537,11 @@ pub(crate) fn ctrl_period(adaptive: bool, ema_plain: f64, lane_cost: f64) -> usi
 /// serial rounds would, so the pair must not pack when either landing is a control: the two
 /// lanes then run serial and the cadence is the serial arm's, count for count.
 pub(crate) fn pair_owes_control(ctrl_round: usize, period_a: usize, period_b: usize) -> bool {
-    (ctrl_round + 1) % period_a.max(1) == 0 || (ctrl_round + 2) % period_b.max(1) == 0
+    group_owes_control(ctrl_round, &[period_a, period_b])
+}
+
+pub(crate) fn group_owes_control(ctrl_round: usize, periods: &[usize]) -> bool {
+    periods.iter().enumerate().any(|(i, &p)| (ctrl_round + i + 1) % p.max(1) == 0)
 }
 
 /// A packed round's wall time as ONE lane's round time: the pair's time divided by its lanes.
@@ -496,35 +575,50 @@ pub(crate) struct SegIn<'a> {
 /// The packed verify's staging, as the device kernels read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PackMeta {
-    /// (slot, token, position) per row: segment 0's rows, then segment 1's. Exactly R rows.
+    /// (slot, token, position) per row: segment 0's rows, then segment 1's (, then segment 2's). Exactly R rows.
     pub rows: Vec<(usize, i32, usize)>,
-    /// `{slot, row_start, len, flags}` per segment; flags bit 0 = nostore (the verify never
-    /// writes live recurrent state: the per-segment commit replays rows 0..=a from live).
-    pub segs: [[i32; 4]; PACK_K],
+    /// `{slot, row_start, len, flags}` per segment (2..=3 segments); flags bit 0 = nostore.
+    pub segs: Vec<[i32; 4]>,
     /// Draft ids at their segment's row offset (`xq_accept_seg` compares d[row0 + i] with the
     /// verify's row row0 + i for i < len - 1); `d_len` words, zero elsewhere.
     pub d_dev: Vec<i32>,
     pub r: usize,
 }
 
-/// Build the staging of one packed pair. Segment j occupies rows row0_j .. row0_j + m_j with
-/// m_j = drafts + 1: row 0 carries `b`, row i carries draft i - 1, positions p .. p + m_j - 1.
-/// No row past R is staged (see the module note on padding rows).
+/// Build the staging of one packed pair (backwards-compatible wrapper around `pack_meta_slice`).
 pub(crate) fn pack_meta(s0: &SegIn, s1: &SegIn, d_len: usize) -> Result<PackMeta> {
-    let (m0, m1, r) = pack_rows(s0.drafts.len(), s1.drafts.len())
-        .ok_or_else(|| anyhow::anyhow!("lane-pack: a pair of {} + {} drafts is not packable", s0.drafts.len(), s1.drafts.len()))?;
-    anyhow::ensure!(s0.slot != s1.slot, "lane-pack: a pair needs two slots (both are slot {})", s0.slot);
+    pack_meta_slice(&[s0, s1], d_len)
+}
+
+/// Build the staging of a packed group of 2..=3 segments. Segment j occupies rows row0_j .. row0_j + m_j
+/// with m_j = drafts + 1 <= PACK_SEG_ROWS_MAX and total R <= PACK_ROWS_MAX.
+pub(crate) fn pack_meta_slice(ss: &[&SegIn], d_len: usize) -> Result<PackMeta> {
+    anyhow::ensure!((2..=PACK_K_MAX).contains(&ss.len()), "lane-pack: group size {} outside 2..={PACK_K_MAX}", ss.len());
+    let mut r = 0usize;
+    for (i, s) in ss.iter().enumerate() {
+        anyhow::ensure!(!s.drafts.is_empty(), "lane-pack: segment {i} (slot {}) has 0 drafts", s.slot);
+        let m = s.drafts.len() + 1;
+        anyhow::ensure!(m <= PACK_SEG_ROWS_MAX, "lane-pack: segment {i} (slot {}) has {m} rows > {PACK_SEG_ROWS_MAX}", s.slot);
+        for prev in &ss[..i] {
+            anyhow::ensure!(prev.slot != s.slot, "lane-pack: duplicate slot {} in packed group", s.slot);
+        }
+        r += m;
+    }
+    anyhow::ensure!(r <= PACK_ROWS_MAX, "lane-pack: packed group has {r} rows > {PACK_ROWS_MAX}");
     anyhow::ensure!(d_len >= r, "lane-pack: draft buffer of {d_len} words is narrower than {r} rows");
     let mut rows = Vec::with_capacity(r);
-    for s in [s0, s1] {
+    let mut segs = Vec::with_capacity(ss.len());
+    let mut d_dev = vec![0i32; d_len];
+    let mut row0 = 0usize;
+    for s in ss {
+        let m = s.drafts.len() + 1;
         for i in 0..=s.drafts.len() {
             rows.push((s.slot, if i == 0 { s.b } else { s.drafts[i - 1] }, s.p + i));
         }
+        segs.push([s.slot as i32, row0 as i32, m as i32, 1]);
+        d_dev[row0..row0 + s.drafts.len()].copy_from_slice(s.drafts);
+        row0 += m;
     }
-    let segs = [[s0.slot as i32, 0, m0 as i32, 1], [s1.slot as i32, m0 as i32, m1 as i32, 1]];
-    let mut d_dev = vec![0i32; d_len];
-    d_dev[..s0.drafts.len()].copy_from_slice(s0.drafts);
-    d_dev[m0..m0 + s1.drafts.len()].copy_from_slice(s1.drafts);
     Ok(PackMeta { rows, segs, d_dev, r })
 }
 
@@ -578,7 +672,8 @@ pub(crate) struct PackSamp {
 /// (both kernels return on flag 0 and the argmax id stands). The lone round stages flag 2 on
 /// all k + 1 rows and lets the launch argument `nratio = w` select the draft rows; here the
 /// flag itself is the selector, because segment 0's bonus row sits below the packed `nratio`.
-pub(crate) fn pack_samp(segs: &[[i32; 4]; PACK_K], samp: &[SegSamp; PACK_K], rows: usize) -> Result<PackSamp> {
+pub(crate) fn pack_samp(segs: &[[i32; 4]], samp: &[SegSamp], rows: usize) -> Result<PackSamp> {
+    anyhow::ensure!(segs.len() == samp.len() && !segs.is_empty(), "lane-pack: segs/samp length mismatch ({} vs {})", segs.len(), samp.len());
     let mut words = vec![0u32; rows * 8];
     let (mut samp_live, mut rq_live) = (false, false);
     for (sg, s) in segs.iter().zip(samp.iter()) {

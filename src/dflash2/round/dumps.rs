@@ -43,7 +43,8 @@ impl Df2Round {
         let (nq, nkv) = (self.nq_l, self.nkv_l);
         let nh_packed = ((nq << 20) | (head_dim() << 10) | nkv) as i32;
         let ntot_stride = ((ntot as u64) << 16) | ring_stride() as u64;
-        let window_b = ((window << crate::dflash2::DF2_WB_SHIFT) | block()) as i32;
+        let causal_bit = if crate::dflash2::is_causal() { crate::dflash2::DF2_WB_CAUSAL } else { 0 };
+        let window_b = (causal_bit | (window << crate::dflash2::DF2_WB_SHIFT) | block()) as i32;
         klaunch!(self, "gqa_attn_band_b", ((block() * nq) as u32, 1, 1), (head_dim() as u32, 1, 1), smem as u32,
             (d(&self.blk.attn), d(&self.blk.q), d(&self.k_ring[0]), d(&self.v_ring[0]),
              d(&self.pos_blk), ntot_stride, nh_packed, window_b, fbits(scale)));
@@ -83,7 +84,8 @@ impl Df2Round {
         let (nq, nkv) = (self.nq_l, self.nkv_l);
         let nh_packed = ((nq << 20) | (head_dim() << 10) | nkv) as i32;
         let packed = (((ntot as u64) << 32) | ((ring() as u64) << 16) | ring_stride() as u64);
-        let window_b = ((window << crate::dflash2::DF2_WB_SHIFT) | block()) as i32;
+        let causal_bit = if crate::dflash2::is_causal() { crate::dflash2::DF2_WB_CAUSAL } else { 0 };
+        let window_b = (causal_bit | (window << crate::dflash2::DF2_WB_SHIFT) | block()) as i32;
         klaunch!(self, "gqa_attn_band_ring_b", ((block() * nq) as u32, 1, 1), (head_dim() as u32, 1, 1), smem as u32,
             (d(&self.ctl_attn_ref), d(&self.blk.q), d(&self.k_ring[0]), d(&self.v_ring[0]),
              d(&self.pos_blk), packed, self.ntot_dev, nh_packed, window_b, fbits(scale)));

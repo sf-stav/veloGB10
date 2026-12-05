@@ -29,6 +29,13 @@ pub fn linear(g: &Gpu, what: &'static str, w: &(DenseWeight, BackendKind), x: &A
     let need = b.scratch_bytes(&w.0, x.rows);
     ensure!(need <= s.bytes, "{}: scratch {} B < {need} B", w.0.key, s.bytes);
     let cls = b.dense(&g.l(), &w.0, x, y, acc, Scratch { ptr: DevPtr(s.ptr), bytes: s.bytes })?;
+    let dfmt = match w.1 {
+        BackendKind::Exl3 => crate::dispatch_assert::FMT_NVFP4,
+        BackendKind::Native => crate::dispatch_assert::FMT_FP8_BLK,
+        BackendKind::Plain => crate::dispatch_assert::FMT_BF16,
+    };
+    let darm = if x.rows <= 32 { crate::dispatch_assert::ARM_MMA } else { crate::dispatch_assert::ARM_PREFILL };
+    crate::dispatch_assert::record(dfmt, x.rows, darm, 32, what);
     receipts::count(what, w.1, entry_of(w.1, x.rows), x.rows, cls);
     Ok(cls)
 }

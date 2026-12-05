@@ -138,11 +138,12 @@ impl FwdModel {
     }
 
     /// Arbitrary-W vocab-parallel row all-gather tail (TP2/3/4/6/8):
-    /// World 2 = untouched `vp_gather_rows` (TP-H2, byte-exact pin);
-    /// Worlds 3, 4, 6, 8 = `vp_gather_rows_fabric` (1-RTT dual-rail GPU-validated Velo-Fabric all-gather + async 2D unpack;
-    /// supports both equal and uneven 128-aligned vocab shards).
+    /// World 2 with m >= 2 uses `vp_gather_rows_fabric` (1-RTT dual-rail GPU-validated Velo-Fabric all-gather,
+    /// bit-identical `sc.logits` to `vp_gather_rows`, halving multi-row wire latency); m == 1 stays on `vp_gather_rows`.
+    /// Worlds 3, 4, 6, 8 = `vp_gather_rows_fabric`.
     pub(super) fn vp_gather_tail(&self, l: &Launcher, sc: &mut Scratch, m: usize) -> Result<()> {
         match self.tp.as_ref().map(|t| t.world) {
+            Some(2) if m >= 2 => self.vp_gather_rows_fabric(l, sc, m),
             Some(2) => self.vp_gather_rows(l, sc, m),
             Some(3 | 4 | 6 | 8) => self.vp_gather_rows_fabric(l, sc, m),
             w => anyhow::bail!("vp gather: unsupported world {w:?}"),

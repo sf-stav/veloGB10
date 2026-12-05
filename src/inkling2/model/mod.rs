@@ -783,6 +783,10 @@ impl GpuModel {
                 relive(&mut live, &keep);
             }
             for (kk, l) in (c.loop_start..c.loop_end).enumerate() {
+                let visit_idx = c.loop_start + pass * c.loop_len() + kk;
+                if m > super::gpu::k1::VERIFY_MAX_ROWS && visit_idx > 0 && visit_idx % crate::thermal::PASS_EVERY_LAYERS == 0 {
+                    crate::thermal::pace_pass(false, || self.k.sync())?;
+                }
                 if pass > 0 {
                     let (off, mr) = sp_ref.map_or((0u64, m), |s| (s.off_f32, s.my_m));
                     let vals: Vec<u64> = prev.iter().map(|&i| dp(&ws.pool[i]) + off).collect();
@@ -1311,6 +1315,7 @@ impl GpuModel {
         let n: usize = segs.iter().map(|s| s.1.len()).sum();
         let max_r = self.max_verify_rows();
         ensure!(n >= 1 && n <= max_r && !self.decode_tc, "verify_lanes: {n} rows (1..={max_r}), decode_tc {}", self.decode_tc);
+        crate::dispatch_assert::record(crate::dispatch_assert::FMT_NVFP4, n, crate::dispatch_assert::ARM_MMA, max_r, "ink2_verify_lanes");
         let mut ri = vec![0i32; 4 * LANES_MAXR];
         let mut r = 0usize;
         for (i, &(li, toks)) in segs.iter().enumerate() {
@@ -1585,6 +1590,9 @@ impl GpuModel {
         let mut i = 0;
         while i < ids.len() {
             let m = (ids.len() - i).min(CHUNK);
+            let max_r = self.max_verify_rows();
+            let arm = if m <= max_r { crate::dispatch_assert::ARM_MMA } else { crate::dispatch_assert::ARM_PREFILL };
+            crate::dispatch_assert::record(crate::dispatch_assert::FMT_NVFP4, m, arm, max_r, "ink2_prefill");
             let last = i + m == ids.len();
             let p0 = lanes[li].pos;
             let outr = [m - 1];
@@ -1611,6 +1619,87 @@ pub struct TopK128Row {
 }
 
 impl GpuModel {
+    /// Apply sparse in-place OpenAI repetition / frequency / presence penalties to `ws.logits[0..sp.rows, 0..vn]`
+    /// in lockstep across all TP ranks (zero cost when penalties are default because callers skip this call).
+    pub fn apply_penalties_sparse(&self, ws: &Work, sp: &crate::sampler::SparsePenalties) -> Result<()> {
+        self.mirror(|| Op::ApplyPenalties(sp.clone()))?;
+        let vn = self.head.n;
+        let v0 = self.rank.v0;
+        let mut h_rows = Vec::new();
+        let mut h_cols = Vec::new();
+        let mut h_cnts = Vec::new();
+        for &(r, gid, cnt) in &sp.entries {
+            let g = gid as usize;
+            if g >= v0 && g < v0 + vn && (r as usize) < sp.rows {
+                h_rows.push(r as u32);
+                h_cols.push((g - v0) as u32);
+                h_cnts.push(cnt);
+            }
+        }
+        if h_rows.is_empty() {
+            return Ok(());
+        }
+        let d_rows = self.dev.htod_sync_copy(&h_rows)?;
+        let d_cols = self.dev.htod_sync_copy(&h_cols)?;
+        let d_cnts = self.dev.htod_sync_copy(&h_cnts)?;
+        let d_rep = self.dev.htod_sync_copy(&sp.rep)?;
+        let d_freq = self.dev.htod_sync_copy(&sp.freq)?;
+        let d_pres = self.dev.htod_sync_copy(&sp.pres)?;
+        let n = h_rows.len();
+        crate::ink2_launch!(
+            &self.dev,
+            "ink2_apply_penalties_sparse",
+            (n.div_ceil(256) as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            (
+                dp(&ws.logits),
+                dp(&d_rows),
+                dp(&d_cols),
+                dp(&d_cnts),
+                dp(&d_rep),
+                dp(&d_freq),
+                dp(&d_pres),
+                n as i32,
+                vn as i32
+            )
+        )?;
+        self.k.sync()?;
+        Ok(())
+    }
+
+    /// Apply per-row JSON-schema allowed-token bitsets to `ws.logits[0..rows, 0..vn]`
+    /// in lockstep across all TP ranks (zero cost when no lane has an armed schema).
+    pub fn apply_schema_mask(&self, ws: &Work, rows: usize, words: &[u32], nw: usize, flags: &[i32]) -> Result<()> {
+        self.mirror(|| Op::ApplySchemaMask {
+            rows,
+            words: words.to_vec(),
+            nw,
+            flags: flags.to_vec(),
+        })?;
+        let vn = self.head.n;
+        let v0 = self.rank.v0;
+        let d_words = self.dev.htod_sync_copy(words)?;
+        let d_flags = self.dev.htod_sync_copy(flags)?;
+        crate::ink2_launch!(
+            &self.dev,
+            "ink2_apply_schema_mask",
+            (vn.div_ceil(256) as u32, rows as u32, 1),
+            (256, 1, 1),
+            0,
+            (
+                dp(&ws.logits),
+                dp(&d_words),
+                dp(&d_flags),
+                nw as i32,
+                vn as i32,
+                v0 as i32
+            )
+        )?;
+        self.k.sync()?;
+        Ok(())
+    }
+
     /// Exact 3-stage ordered-FP32 radix vocab-parallel top-128 + local `(max, sumexp)` over `ws.logits[0..n]`.
     /// Exchanges only `n * 1040` bytes across TP ranks (100x-1500x smaller than full-vocab gather).
     pub fn vp_topk128(&self, ws: &mut Work, n: usize, inv_t: &[f32]) -> Result<Vec<TopK128Row>> {

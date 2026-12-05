@@ -681,7 +681,7 @@ mod h5_direct_print_baseline_tests {
             ("src/copy_span/tests.rs", 2), // SPLIT1 copy_span: no row before (0 outside cfg(test)); the moved test file (no cfg(test) wrapper in its own file) is counted raw: +2
             ("src/dflash.rs", 2),
             // SPLIT1: src/dflash2/round.rs split into src/dflash2/round/*.rs; the 7 prints are spread over the rows below.
-            ("src/dflash2/round/draft.rs", 6),
+            ("src/dflash2/round/draft.rs", 4),
             ("src/dflash2/round/load.rs", 1),
             ("src/dflash2/stepdump.rs", 4),
             ("src/dspark/round.rs", 4),
@@ -862,7 +862,7 @@ mod h5_direct_print_baseline_tests {
             ("src/gpu/gptq_rot.rs", 1),
             ("src/gpu/graphs.rs", 2),
             ("src/gpu/launch_gemm.rs", 2),
-            ("src/gpu/load.rs", 22),
+            ("src/gpu/load.rs", 25), // boot-time load diagnostics (Asym-TFQ5 2D layout + ModelOpt FP8/NVFP4)
             ("src/gpu/moe_batch.rs", 2),
             ("src/gpu/mtp.rs", 5),
             ("src/gpu/pool.rs", 28),
@@ -871,7 +871,7 @@ mod h5_direct_print_baseline_tests {
             ("src/gpu/probes_mxfp4.rs", 46),
             ("src/gpu/probes_verify.rs", 27),
             ("src/gpu/qsa.rs", 4),
-            ("src/gpu/qwen4_exp.rs", 2),
+            ("src/gpu/qwen4_exp.rs", 6), // boot-time PLE table load lines (NVFP4/FP8/BF16 device/SSD)
             ("src/gpu/shard_ops.rs", 1),
             ("src/gpu/shard_raw_real_tests.rs", 3),
             ("src/gpu/tp_comm.rs", 5),

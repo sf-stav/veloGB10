@@ -12,16 +12,63 @@
         for v in [None, Some(""), Some("off"), Some(" off ")] {
             assert_eq!(LanePack::parse(v).unwrap(), LanePack::Off, "{v:?}");
         }
-        for v in [Some("on"), Some("2"), Some(" 2 ")] {
+        for v in [Some("2"), Some(" 2 ")] {
             assert_eq!(LanePack::parse(v).unwrap(), LanePack::Pairs, "{v:?}");
         }
-        let e = LanePack::parse(Some("3")).unwrap_err().to_string();
-        assert!(e.contains("not built") && e.contains("use on or 2"), "{e}");
+        for v in [Some("on"), Some("3"), Some(" 3 ")] {
+            assert_eq!(LanePack::parse(v).unwrap(), LanePack::Triples, "{v:?}");
+        }
         for bad in ["1", "0", "4", "auto", "yes", "true"] {
             let e = LanePack::parse(Some(bad)).unwrap_err().to_string();
-            assert!(e.starts_with("--lane-pack must be off, on or 2"), "{bad}: {e}");
+            assert!(e.starts_with("--lane-pack must be off, on, 2 or 3"), "{bad}: {e}");
         }
-        assert!(!LanePack::Off.on() && LanePack::Pairs.on());
+        assert!(!LanePack::Off.on() && LanePack::Pairs.on() && LanePack::Triples.on());
+    }
+
+    #[test]
+    fn triples_and_mixed_regime_plan_without_stragglers() {
+        // 3 same-regime lanes -> 1 triple, 0 odd_lane skips
+        let p = plan(LanePack::Triples, &[ok(0), ok(1), ok(2)], 0).unwrap();
+        assert_eq!(p.groups, vec![vec![0, 1, 2]]);
+        assert!(p.lone.is_empty());
+        // 1 dense (slot 2) + 2 sparse (slots 0, 1) -> 1 mixed triple with dense FIRST [2, 0, 1]!
+        let p = plan(LanePack::Triples, &[lv(0, None, 1, false), lv(1, None, 1, false), lv(2, None, 0, false)], 0).unwrap();
+        assert_eq!(p.groups, vec![vec![2, 0, 1]]);
+        assert!(p.lone.is_empty());
+        // 1 dense (slot 1) + 1 sparse (slot 0) -> 1 mixed pair with dense FIRST [1, 0]!
+        let p = plan(LanePack::Triples, &[lv(0, None, 1, false), lv(1, None, 0, false)], 0).unwrap();
+        assert_eq!(p.groups, vec![vec![1, 0]]);
+        assert!(p.lone.is_empty());
+        // 2 dense + 2 sparse -> 2 pure-regime pairs (no unnecessary mixing)
+        let p = plan(LanePack::Triples, &[lv(0, None, 0, false), lv(1, None, 1, false), lv(2, None, 0, false), lv(3, None, 1, false)], 0).unwrap();
+        assert_eq!(p.groups, vec![vec![0, 2], vec![1, 3]]);
+        assert!(p.lone.is_empty());
+        // 5 lanes -> 1 triple + 1 pair, 0 odd_lane skips
+        let p = plan(LanePack::Triples, &[ok(0), ok(1), ok(2), ok(3), ok(4)], 0).unwrap();
+        assert_eq!(p.groups.iter().map(|g| g.len()).sum::<usize>(), 5);
+        assert!(p.lone.is_empty());
+        // 3-lane pack_meta_slice + pack_samp (5 + 5 + 5 = 15 rows <= 16)
+        let (d0, d1, d2) = ([10, 11, 12, 13], [20, 21, 22, 23], [30, 31, 32, 33]);
+        let s0 = SegIn { slot: 2, b: 1, p: 100, drafts: &d0 };
+        let s1 = SegIn { slot: 0, b: 2, p: 3000, drafts: &d1 };
+        let s2 = SegIn { slot: 1, b: 3, p: 4000, drafts: &d2 };
+        let meta = pack_meta_slice(&[&s0, &s1, &s2], 16).unwrap();
+        assert_eq!(meta.r, 15);
+        assert_eq!(meta.segs, vec![[2, 0, 5, 1], [0, 5, 5, 1], [1, 10, 5, 1]]);
+        assert_eq!(&meta.d_dev[0..4], &d0);
+        assert_eq!(&meta.d_dev[5..9], &d1);
+        assert_eq!(&meta.d_dev[10..14], &d2);
+        let sp = SampParams::sampled(1.0, 0.95, 20, 0.0, 42, 7).unwrap();
+        let ss = SegSamp { samp: Some(sp), ratio: true };
+        let ps = pack_samp(&meta.segs, &[ss, ss, ss], 16).unwrap();
+        assert!(ps.samp_live && ps.rq_live);
+        // bonus rows (4, 9, 14) have flag 1; draft rows have flag 2
+        assert_eq!(ps.words[0], 2);
+        assert_eq!(ps.words[4 * 8], 1);
+        assert_eq!(ps.words[5 * 8], 2);
+        assert_eq!(ps.words[9 * 8], 1);
+        assert_eq!(ps.words[10 * 8], 2);
+        assert_eq!(ps.words[14 * 8], 1);
     }
 
     #[test]
@@ -201,9 +248,10 @@
     fn the_default_is_on_and_a_failed_build_falls_back() {
         let row = crate::opts::lookup("lane-pack").expect("registered").def();
         assert_eq!(row.def, "on", "the registry default");
-        assert_eq!(LanePack::parse(Some(row.def)).unwrap(), LanePack::Pairs);
+        assert_eq!(LanePack::parse(Some(row.def)).unwrap(), LanePack::Triples);
         assert_eq!(LanePack::parse(Some("off")).unwrap(), LanePack::Off, "--lane-pack off restores the old behaviour");
-        assert_eq!(LanePack::parse(Some("2")).unwrap(), LanePack::Pairs, "2 keeps its meaning");
+        assert_eq!(LanePack::parse(Some("2")).unwrap(), LanePack::Pairs, "2 keeps pairs-only mode");
+        assert_eq!(LanePack::parse(Some("3")).unwrap(), LanePack::Triples, "3 selects pairs+triples");
         assert_eq!(LanePack::parse(None).unwrap(), LanePack::Off, "an absent raw value is the raw-argv meaning");
         // the real call shape: Ok passes through, Err becomes a plain reason that names the cause
         let ok: std::result::Result<u32, String> = build_or_fall_back(|| Ok(7));
@@ -288,7 +336,7 @@
     #[test]
     fn two_lanes() {
         let p = plan(LanePack::Pairs, &[ok(0), ok(1)], 0).unwrap();
-        assert_eq!(p, Plan { pairs: vec![[0, 1]], lone: vec![] });
+        assert_eq!(p, Plan { pairs: vec![[0, 1]], groups: vec![vec![0, 1]], lone: vec![] });
         // the rotation does not change a two-lane pair (and the pair is stored slot-ascending)
         for rot in 0..6 {
             assert_eq!(plan(LanePack::Pairs, &[ok(2), ok(5)], rot).unwrap().pairs, vec![[2, 5]]);

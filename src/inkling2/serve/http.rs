@@ -45,38 +45,37 @@ pub struct App {
     pub tok: Arc<QwenTokenizer>,
     pub forward: Arc<dyn Forward>,
     pub created: i64,
+    pub otel: Option<Arc<crate::otel::OtelSink>>,
 }
 
 pub fn router(app: Arc<App>) -> Router {
-    Router::new()
-        .route("/v1/chat/completions", post(chat))
-        .route("/v1/completions", post(completions))
-        .route("/v1/models", get(models))
-        .route("/v1/models/*id", get(model_one))
-        .route("/v1/tokenize", post(tokenize))
-        .route("/v1/detokenize", post(detokenize))
-        .route("/health", get(health))
-        .route("/metrics", get(metrics))
-        .layer(tower_http::cors::CorsLayer::new().allow_origin(tower_http::cors::Any).allow_methods(tower_http::cors::Any).allow_headers(tower_http::cors::Any))
-        .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
-        .with_state(app)
+    crate::server::apply_common_shell(
+        Router::new()
+            .route("/v1/chat/completions", post(chat))
+            .route("/v1/completions", post(completions))
+            .route("/v1/models", get(models))
+            .route("/v1/models/*id", get(model_one))
+            .route("/v1/tokenize", post(tokenize))
+            .route("/v1/detokenize", post(detokenize))
+            .route("/health", get(health))
+            .route("/metrics", get(metrics)),
+    )
+    .with_state(app)
 }
 
 fn json_response(status: u16, body: String) -> Response {
-    let mut r = Response::new(Body::from(body));
-    *r.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    r
+    crate::server::json_response(status, body)
 }
 fn api_error(e: &ApiError) -> Response { json_response(e.status, e.json()) }
-fn model_json(a: &App) -> Value { serde_json::json!({"id": a.settings.model_name, "object": "model", "created": a.created, "owned_by": "velogb10", "max_model_len": a.settings.max_seq_len}) }
+fn model_json(a: &App) -> Value {
+    crate::server::model_card(&a.settings.model_name, a.created, "velogb10", a.settings.max_seq_len)
+}
 
-async fn models(State(a): State<Arc<App>>) -> Response { json_response(200, serde_json::json!({"object": "list", "data": [model_json(&a)]}).to_string()) }
+async fn models(State(a): State<Arc<App>>) -> Response {
+    crate::server::models_list_response(model_json(&a))
+}
 async fn model_one(State(a): State<Arc<App>>, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
-    if id == a.settings.model_name { return json_response(200, model_json(&a).to_string()); }
-    let mut r = Response::new(Body::from(format!("Model '{}' not found. Available: {}", id, a.settings.model_name)));
-    *r.status_mut() = StatusCode::NOT_FOUND;
-    r
+    crate::server::model_one_response(&id, &a.settings.model_name, model_json(&a))
 }
 
 /// The shared server's error body for the tokenizer routes.
@@ -192,11 +191,11 @@ async fn detokenize(State(a): State<Arc<App>>, body: String) -> Response {
         Err(_) => tok_bad("detokenization panicked".into()),
     }
 }
-async fn health() -> Response { json_response(200, "{\"status\":\"ok\"}".into()) }
-async fn metrics() -> Response {
-    let mut r = Response::new(Body::from(m::render_all(true)));
-    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; version=0.0.4"));
-    r
+async fn health(State(a): State<Arc<App>>) -> Response {
+    crate::server::health_response(a.forward.alive())
+}
+async fn metrics(State(a): State<Arc<App>>) -> Response {
+    crate::server::metrics_response(m::render_all(a.forward.alive()))
 }
 
 fn num(v: Option<&Value>, what: &str) -> Result<Option<f64>, ApiError> {
@@ -224,14 +223,26 @@ struct Plan {
     max_new: usize,
     temperature: f32,
     top_p: f32,
+    min_p: f32,
     top_k: usize,
+    repetition_penalty: f32,
+    frequency_penalty: f32,
+    presence_penalty: f32,
     seed: Option<u64>,
+    think_budget: Option<crate::think_budget::ThinkBudget>,
+    schema: Option<Arc<crate::json_schema::SchemaMask>>,
+    schema_enforced: bool,
+    schema_unenforced: bool,
     stops: Vec<String>,
     stream: bool,
     include_usage: bool,
+    scrub_mode: crate::tool_scrub::Mode,
+    scrub_msgs: Option<Vec<crate::tokenizer::ChatMessage>>,
+    trace: Option<crate::tool_trace::Turn>,
+    otel_req: Option<crate::otel::OtelRequest>,
 }
 
-fn plan(body: &str, a: &App) -> Result<Plan, ApiError> {
+fn plan(body: &str, header_sid: Option<&str>, cid: &str, a: &App) -> Result<Plan, ApiError> {
     let v: Value = serde_json::from_str(body).map_err(|e| ApiError::bad(format!("the request body is not valid JSON ({e})")))?;
     if !v.is_object() { return Err(ApiError::bad("the request body must be a JSON object")); }
     let d = Defaults { effort: a.settings.effort.clone(), max_seq_len: a.settings.max_seq_len };
@@ -250,11 +261,60 @@ fn plan(body: &str, a: &App) -> Result<Plan, ApiError> {
     let top_p = num(v.get("top_p"), "top_p")?.map_or(a.settings.top_p, |x| x as f32);
     if !(temperature >= 0.0) || !(top_p > 0.0 && top_p <= 1.0) { return Err(ApiError::bad("'temperature' must be >= 0 and 'top_p' in (0, 1]")); }
     let top_k = num(v.get("top_k"), "top_k")?.map_or(a.settings.top_k, |x| if x <= 0.0 { 0 } else { x as usize });
+    let (min_p, repetition_penalty, frequency_penalty, presence_penalty) =
+        crate::sampler::parse_min_p_and_penalties(&v).map_err(ApiError::bad)?;
+    let think_budget = match crate::think_budget::parse_value(v.get("thinking_token_budget")).map_err(ApiError::bad)? {
+        Some(b) => {
+            if let Some(m) = crate::think_budget::Markers::from_encoder(|s| a.tok.encode(s, false).ok(), crate::think_budget::reasoning_cfg()) {
+                crate::metrics::think_budget_applied();
+                Some(crate::think_budget::ThinkBudget::new(b, m, &rendered.prompt_ids))
+            } else {
+                crate::think_budget::note_unsupported(Some(b), "Inkling-2");
+                None
+            }
+        }
+        None => None,
+    };
+    let needs_defer = rendered.prompt_ids.last().copied() != Some(super::super::chat::special::CONTENT_TEXT);
+    let req_schema = crate::json_schema::compile_request_schema(
+        v.get("response_format"),
+        &a.tok,
+        needs_defer,
+        Some(super::super::chat::special::CONTENT_TEXT),
+    );
+    let schema_enforced = req_schema.enforced();
+    let schema_unenforced = req_schema.is_unenforced();
+    let schema = req_schema.mask;
     let seed = num(v.get("seed"), "seed")?.map(|x| x as u64);
     let stops = parse_stops(v.get("stop"))?;
     let stream = matches!(v.get("stream"), Some(Value::Bool(true)));
     let include_usage = v.get("stream_options").and_then(|o| o.get("include_usage")).and_then(|x| x.as_bool()).unwrap_or(true);
-    Ok(Plan { rendered, max_new: asked.min(room), temperature, top_p, top_k, seed, stops, stream, include_usage })
+    let scrub_mode = crate::tool_scrub::Mode::from_opt();
+    let scrub_msgs = (scrub_mode != crate::tool_scrub::Mode::Off)
+        .then(|| crate::tool_scrub::messages_from_json(v.get("messages")));
+    let trace = if crate::tool_trace::has_tool_context(&v) {
+        crate::tool_trace::capture(
+            &rendered.prompt_text,
+            serde_json::json!({
+                "family": "inkling2", "model": a.settings.model_name, "stream": stream,
+                "temperature": temperature, "top_p": top_p, "min_p": min_p, "top_k": top_k, "seed": seed,
+                "tools_offered": rendered.tools_offered,
+            }),
+        )
+    } else {
+        None
+    };
+    let otel_req = if stream {
+        a.otel.as_ref().map(|sink| sink.open_from_json(header_sid, &v, cid).1)
+    } else {
+        None
+    };
+    Ok(Plan {
+        rendered, max_new: asked.min(room), temperature, top_p, min_p, top_k,
+        repetition_penalty, frequency_penalty, presence_penalty, seed, think_budget,
+        schema, schema_enforced, schema_unenforced, stops, stream, include_usage,
+        scrub_mode, scrub_msgs, trace, otel_req,
+    })
 }
 
 struct TextPlan {
@@ -263,8 +323,16 @@ struct TextPlan {
     max_new: usize,
     temperature: f32,
     top_p: f32,
+    min_p: f32,
     top_k: usize,
+    repetition_penalty: f32,
+    frequency_penalty: f32,
+    presence_penalty: f32,
     seed: Option<u64>,
+    think_budget: Option<crate::think_budget::ThinkBudget>,
+    schema: Option<Arc<crate::json_schema::SchemaMask>>,
+    schema_enforced: bool,
+    schema_unenforced: bool,
     stops: Vec<String>,
     stream: bool,
     include_usage: bool,
@@ -307,11 +375,33 @@ fn plan_completion(body: &str, a: &App) -> Result<TextPlan, ApiError> {
     let top_p = num(v.get("top_p"), "top_p")?.map_or(a.settings.top_p, |x| x as f32);
     if !(temperature >= 0.0) || !(top_p > 0.0 && top_p <= 1.0) { return Err(ApiError::bad("'temperature' must be >= 0 and 'top_p' in (0, 1]")); }
     let top_k = num(v.get("top_k"), "top_k")?.map_or(a.settings.top_k, |x| if x <= 0.0 { 0 } else { x as usize });
+    let (min_p, repetition_penalty, frequency_penalty, presence_penalty) =
+        crate::sampler::parse_min_p_and_penalties(&v).map_err(ApiError::bad)?;
+    let think_budget = match crate::think_budget::parse_value(v.get("thinking_token_budget")).map_err(ApiError::bad)? {
+        Some(b) => {
+            if let Some(m) = crate::think_budget::Markers::from_encoder(|s| a.tok.encode(s, false).ok(), crate::think_budget::reasoning_cfg()) {
+                crate::metrics::think_budget_applied();
+                Some(crate::think_budget::ThinkBudget::new(b, m, &prompt_ids))
+            } else {
+                crate::think_budget::note_unsupported(Some(b), "Inkling-2");
+                None
+            }
+        }
+        None => None,
+    };
+    let req_schema = crate::json_schema::compile_request_schema(v.get("response_format"), &a.tok, false, None);
+    let schema_enforced = req_schema.enforced();
+    let schema_unenforced = req_schema.is_unenforced();
+    let schema = req_schema.mask;
     let seed = num(v.get("seed"), "seed")?.map(|x| x as u64);
     let stops = parse_stops(v.get("stop"))?;
     let stream = matches!(v.get("stream"), Some(Value::Bool(true)));
     let include_usage = v.get("stream_options").and_then(|o| o.get("include_usage")).and_then(|x| x.as_bool()).unwrap_or(true);
-    Ok(TextPlan { prompt_ids, echo_text, max_new: asked.min(room), temperature, top_p, top_k, seed, stops, stream, include_usage })
+    Ok(TextPlan {
+        prompt_ids, echo_text, max_new: asked.min(room), temperature, top_p, min_p, top_k,
+        repetition_penalty, frequency_penalty, presence_penalty, seed, think_budget,
+        schema, schema_enforced, schema_unenforced, stops, stream, include_usage,
+    })
 }
 
 fn count_request(p: &Plan) {
@@ -374,17 +464,78 @@ fn spawn_sse_stream(mut rx: mpsc::UnboundedReceiver<Msg>, first: Option<Msg>) ->
     r
 }
 
-async fn chat(State(a): State<Arc<App>>, body: String) -> Response {
+fn scrub_deltas(sc: Option<&mut crate::tool_scrub::Scrubber>, ds: Vec<Delta>) -> Vec<Delta> {
+    let Some(sc) = sc else { return ds };
+    let mut out = Vec::with_capacity(ds.len());
+    for d in ds {
+        match d {
+            Delta::Reasoning(t) => {
+                let s = sc.push_reasoning(&t).into_owned();
+                if !s.is_empty() { out.push(Delta::Reasoning(s)); }
+            }
+            Delta::Content(t) => {
+                let r = sc.finish_reasoning("");
+                if !r.is_empty() { out.push(Delta::Reasoning(r)); }
+                let s = sc.push_content(&t).into_owned();
+                if !s.is_empty() { out.push(Delta::Content(s)); }
+            }
+            Delta::Call { index, id, name, arguments } => {
+                let r = sc.finish_reasoning("");
+                if !r.is_empty() { out.push(Delta::Reasoning(r)); }
+                let c = sc.finish_content("");
+                if !c.is_empty() { out.push(Delta::Content(c)); }
+                let arguments = sc.scrub_full(&arguments).into_owned();
+                out.push(Delta::Call { index, id, name, arguments });
+            }
+        }
+    }
+    out
+}
+
+fn scrub_tail(sc: Option<&mut crate::tool_scrub::Scrubber>) -> Vec<Delta> {
+    let Some(sc) = sc else { return Vec::new() };
+    let mut out = Vec::new();
+    let r = sc.finish_reasoning("");
+    if !r.is_empty() { out.push(Delta::Reasoning(r)); }
+    let c = sc.finish_content("");
+    if !c.is_empty() { out.push(Delta::Content(c)); }
+    out
+}
+
+fn log_tool_trace(turn: Option<&crate::tool_trace::Turn>, raw_bytes: &[u8], raw_deltas: &[Delta], finish: &str) {
+    let Some(turn) = turn else { return };
+    let raw = String::from_utf8_lossy(raw_bytes);
+    let mut content = String::new();
+    let mut calls = Vec::new();
+    for d in raw_deltas {
+        match d {
+            Delta::Content(s) => content.push_str(s),
+            Delta::Call { id, name, arguments, .. } => calls.push(crate::tokenizer::ToolCall {
+                id: id.clone(),
+                kind: "function".into(),
+                function: crate::tokenizer::FunctionCall { name: name.clone(), arguments: arguments.clone() },
+            }),
+            Delta::Reasoning(_) => {}
+        }
+    }
+    crate::tool_trace::log(turn, &raw, &raw, Some(&content), &calls, finish);
+}
+
+async fn chat(State(a): State<Arc<App>>, headers: axum::http::HeaderMap, body: String) -> Response {
+    let (cid, created, model) = (format!("chatcmpl-{:x}", rand_id()), a.created, a.settings.model_name.clone());
+    let header_sid = headers.get("x-session-id").and_then(|h| h.to_str().ok()).map(str::to_string);
     let a2 = a.clone();
-    let p = match tokio::task::spawn_blocking(move || plan(&body, &a2)).await {
+    let cid_plan = cid.clone();
+    let p = match tokio::task::spawn_blocking(move || plan(&body, header_sid.as_deref(), &cid_plan, &a2)).await {
         Ok(Ok(p)) => p,
         Ok(Err(e)) => { m::inc(&m::REQ_BAD); return api_error(&e); }
         Err(_) => { m::inc(&m::REQ_BAD); return api_error(&ApiError::bad("request preparation panicked")); }
     };
     count_request(&p);
-    let (cid, created, model) = (format!("chatcmpl-{:x}", rand_id()), a.created, a.settings.model_name.clone());
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let stream = p.stream;
+    let schema_enforced = p.schema_enforced;
+    let schema_unenforced = p.schema_unenforced;
     let is_stub = a.forward.name() == "not-built";
     let a3 = a.clone();
     let (cid2, model2) = (cid.clone(), model.clone());
@@ -395,15 +546,21 @@ async fn chat(State(a): State<Arc<App>>, body: String) -> Response {
             match msg { Msg::Frame(s) => text = Some(s), Msg::Err(e) => return forward_error(&e), Msg::End => break }
         }
         m::inc(&m::NON_STREAMED);
-        return json_response(200, text.unwrap_or_default());
+        let mut r = json_response(200, text.unwrap_or_default());
+        crate::json_schema::attach_schema_header(&mut r, schema_enforced, schema_unenforced);
+        return r;
     }
     if is_stub {
         let first = match rx.recv().await { Some(Msg::Err(e)) => return forward_error(&e), Some(x) => x, None => Msg::End };
         m::inc(&m::STREAMED);
-        return spawn_sse_stream(rx, Some(first));
+        let mut r = spawn_sse_stream(rx, Some(first));
+        crate::json_schema::attach_schema_header(&mut r, schema_enforced, schema_unenforced);
+        return r;
     }
     m::inc(&m::STREAMED);
-    spawn_sse_stream(rx, None)
+    let mut r = spawn_sse_stream(rx, None);
+    crate::json_schema::attach_schema_header(&mut r, schema_enforced, schema_unenforced);
+    r
 }
 
 async fn completions(State(a): State<Arc<App>>, body: String) -> Response {
@@ -417,6 +574,8 @@ async fn completions(State(a): State<Arc<App>>, body: String) -> Response {
     let (cid, created, model) = (format!("cmpl-{:x}", rand_id()), a.created, a.settings.model_name.clone());
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let stream = p.stream;
+    let schema_enforced = p.schema_enforced;
+    let schema_unenforced = p.schema_unenforced;
     let is_stub = a.forward.name() == "not-built";
     let a3 = a.clone();
     tokio::task::spawn_blocking(move || run_completion(a3, p, tx, cid, created, model));
@@ -426,15 +585,21 @@ async fn completions(State(a): State<Arc<App>>, body: String) -> Response {
             match msg { Msg::Frame(s) => text = Some(s), Msg::Err(e) => return forward_error(&e), Msg::End => break }
         }
         m::inc(&m::NON_STREAMED);
-        return json_response(200, text.unwrap_or_default());
+        let mut r = json_response(200, text.unwrap_or_default());
+        crate::json_schema::attach_schema_header(&mut r, schema_enforced, schema_unenforced);
+        return r;
     }
     if is_stub {
         let first = match rx.recv().await { Some(Msg::Err(e)) => return forward_error(&e), Some(x) => x, None => Msg::End };
         m::inc(&m::STREAMED);
-        return spawn_sse_stream(rx, Some(first));
+        let mut r = spawn_sse_stream(rx, Some(first));
+        crate::json_schema::attach_schema_header(&mut r, schema_enforced, schema_unenforced);
+        return r;
     }
     m::inc(&m::STREAMED);
-    spawn_sse_stream(rx, None)
+    let mut r = spawn_sse_stream(rx, None);
+    crate::json_schema::attach_schema_header(&mut r, schema_enforced, schema_unenforced);
+    r
 }
 
 fn rand_id() -> u64 {
@@ -445,24 +610,49 @@ fn rand_id() -> u64 {
 /// The blocking part of a chat request: the forward drives the assembler + WP08 LoopDetector; frames go to the response.
 fn run(a: Arc<App>, p: Plan, tx: mpsc::UnboundedSender<Msg>, cid: String, created: i64, model: String) {
     let mut asm = Assembler::with_stops(&a.tok, p.rendered.catalogue.clone(), p.rendered.parse.clone(), p.stops.clone());
+    let mut scrubber = p.scrub_msgs.as_ref().map(|m| crate::tool_scrub::Scrubber::new(p.scrub_mode, m));
+    let trace_on = p.trace.is_some();
+    let mut raw_bytes = Vec::new();
+    let mut trace_deltas = Vec::new();
     let mut loop_det = a.settings.loop_detect.map(|(w, r)| crate::loop_detect::LoopDetector::for_stop_on_loop(w, r));
     let mut looped = false;
     let cached_tok = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut job = Job::from_rendered(&p.rendered, p.max_new, p.temperature, p.top_p, p.top_k, p.seed);
+    job.min_p = p.min_p;
+    job.repetition_penalty = p.repetition_penalty;
+    job.frequency_penalty = p.frequency_penalty;
+    job.presence_penalty = p.presence_penalty;
+    job.think_budget = p.think_budget.clone();
+    job.schema = p.schema.clone();
     job.cached_tokens = Some(cached_tok.clone());
     let prompt_n = p.rendered.prompt_ids.len();
     let mut all: Vec<Delta> = Vec::new();
     let mut sent_role = false;
     let mut bad: Option<anyhow::Error> = None;
     let streaming = p.stream;
+    let otel_req = p.otel_req;
+    if streaming {
+        if let Some(ot) = otel_req.as_ref() {
+            ot.start(crate::otel::sse_json(&o::role_chunk(&cid, created, &model)));
+        }
+    }
     let mut emit = |id: u32| -> bool {
+        if trace_on {
+            raw_bytes.extend_from_slice(&a.tok.token_bytes(id, false));
+        }
         match asm.push(id) {
             Err(e) => { bad = Some(e.into()); false }
             Ok(ds) => {
-                for d in ds {
+                if trace_on {
+                    trace_deltas.extend(ds.iter().cloned());
+                }
+                let served = scrub_deltas(scrubber.as_mut(), ds);
+                for d in served {
                     if streaming {
                         if !sent_role { sent_role = true; if tx.send(Msg::Frame(o::role_chunk(&cid, created, &model))).is_err() { return false; } }
-                        if tx.send(Msg::Frame(o::delta_chunk(&cid, created, &model, &d))).is_err() { return false; }
+                        let frame = o::delta_chunk(&cid, created, &model, &d);
+                        if let Some(ot) = otel_req.as_ref() { ot.delta(crate::otel::sse_json(&frame)); }
+                        if tx.send(Msg::Frame(frame)).is_err() { return false; }
                     } else { all.push(d); }
                 }
                 if asm.stopped() || asm.parser_done() {
@@ -490,19 +680,32 @@ fn run(a: Arc<App>, p: Plan, tx: mpsc::UnboundedSender<Msg>, cid: String, create
     if let Some(e) = bad { m::inc(&m::REQ_ENGINE_ERR); asm.abort(); let _ = tx.send(Msg::Err(e)); return; }
     let raw_end = match res { Ok(e) => e, Err(e) => { let _ = tx.send(Msg::Err(e)); return; } };
     let end = if looped { super::forward::End::LoopDetected } else if asm.stopped() { super::forward::End::Stop } else { raw_end };
-    let tail = asm.finish(end);
+    let raw_tail = asm.finish(end);
+    if trace_on {
+        trace_deltas.extend(raw_tail.iter().cloned());
+    }
+    let mut tail = scrub_deltas(scrubber.as_mut(), raw_tail);
+    tail.extend(scrub_tail(scrubber.as_mut()));
     o::count_stats(asm.stats());
     let completion = asm.tokens;
     let reasoning_tokens = asm.reasoning_tokens;
     m::add(&m::GEN_TOKENS, completion as u64);
     let calls = asm.calls();
-    m::inc(match o::finish_reason(end, calls) { "tool_calls" => &m::FINISH_TOOLS, "length" => &m::FINISH_LENGTH, _ => &m::FINISH_STOP });
+    let fr = o::finish_reason(end, calls);
+    log_tool_trace(p.trace.as_ref(), &raw_bytes, &trace_deltas, fr);
+    m::inc(match fr { "tool_calls" => &m::FINISH_TOOLS, "length" => &m::FINISH_LENGTH, _ => &m::FINISH_STOP });
     m::inc(&m::REQ_OK);
     let cached_n = cached_tok.load(std::sync::atomic::Ordering::Relaxed);
     if streaming {
         if !sent_role { let _ = tx.send(Msg::Frame(o::role_chunk(&cid, created, &model))); }
-        for d in tail { let _ = tx.send(Msg::Frame(o::delta_chunk(&cid, created, &model, &d))); }
-        let _ = tx.send(Msg::Frame(o::finish_chunk(&cid, created, &model, end, calls)));
+        for d in tail {
+            let frame = o::delta_chunk(&cid, created, &model, &d);
+            if let Some(ot) = otel_req.as_ref() { ot.delta(crate::otel::sse_json(&frame)); }
+            let _ = tx.send(Msg::Frame(frame));
+        }
+        let fin = o::finish_chunk(&cid, created, &model, end, calls);
+        if let Some(ot) = otel_req.as_ref() { ot.end(crate::otel::sse_json(&fin)); }
+        let _ = tx.send(Msg::Frame(fin));
         if p.include_usage { let _ = tx.send(Msg::Frame(o::usage_chunk_full(&cid, created, &model, prompt_n, completion, reasoning_tokens, cached_n))); }
         let _ = tx.send(Msg::Frame(o::DONE.to_string()));
     } else {
@@ -529,8 +732,14 @@ fn run_completion(a: Arc<App>, p: TextPlan, tx: mpsc::UnboundedSender<Msg>, cid:
         max_new: p.max_new,
         temperature: p.temperature,
         top_p: p.top_p,
+        min_p: p.min_p,
         top_k: p.top_k,
+        repetition_penalty: p.repetition_penalty,
+        frequency_penalty: p.frequency_penalty,
+        presence_penalty: p.presence_penalty,
         seed: p.seed,
+        think_budget: p.think_budget.clone(),
+        schema: p.schema.clone(),
         cached_tokens: None,
     };
     let mut emit = |id: u32| -> bool {

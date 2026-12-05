@@ -182,9 +182,11 @@ impl Config {
         // `GpuModel::load_from_dir` on a DSV4 bundle fails with a clear pointer instead of
         // mis-parsing it as Qwen35.
         let model_type = root["model_type"].as_str().unwrap_or("");
+        let tc_model_type = root["text_config"]["model_type"].as_str().unwrap_or("");
+        let is_q4_mt = |s: &str| matches!(s, "qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text");
         let family = if model_type == "hy_v3" { Family::HyV3 }
                      else if model_type == "deepseek_v4" { Family::Dsv4 }
-                     else if model_type == "qwen4_exp" || model_type == "qwen4_exp_text" { Family::Qwen4Exp }
+                     else if is_q4_mt(model_type) || is_q4_mt(tc_model_type) { Family::Qwen4Exp }
                      else { Family::Qwen35 };
         if family == Family::Dsv4 {
             anyhow::bail!(
@@ -195,7 +197,7 @@ impl Config {
             );
         }
         let tc_owned;
-        let tc: &serde_json::Value = if family == Family::HyV3 {
+        let tc: &serde_json::Value = if family == Family::HyV3 || !root["text_config"].is_object() {
             tc_owned = root.clone(); &tc_owned
         } else {
             &root["text_config"]

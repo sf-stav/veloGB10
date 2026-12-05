@@ -582,6 +582,41 @@ extern "C" __global__ void verify_chain_params_b(
     for (int d = 0; d < max_verify; d++) path[t * max_verify + d] = (unsigned char)d;
 }
 
+// verify_tree2_params_b — expand a static 2-branch Pivot-Tree topology ON DEVICE for CUDA-graphed
+// tree verify (e.g., Tree-6: a_len=3, b_len=2; Tree-8: a_len=4, b_len=3). Bit-identical to
+// `GpuModel::topo_from_parent`: Branch A = cols 1..=a_len, Branch B = cols (1+a_len)..n-1 rooted at 0.
+extern "C" __global__ void verify_tree2_params_b(
+    const int* params,   // [pos_start, slot, n, ck, a_len]
+    int* pos, int* rope, int* slot_ids, int* winsrc, int* parent, unsigned char* path,
+    int max_verify) {
+    const int pos_start = params[0];
+    const int slot = params[1];
+    const int n = params[2];
+    const int ck = params[3];
+    const int a_len = params[4];
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n) return;
+    const int par = (t == 0) ? -1 : ((t == 1 + a_len) ? 0 : (t - 1));
+    const int dep = (t <= a_len) ? t : (t - a_len);
+    pos[t] = pos_start + t;
+    rope[t] = pos_start + dep;
+    slot_ids[t] = slot;
+    parent[t] = ((slot & 0xFFFF) << 16) | (par & 0xFFFF);
+    for (int d = 0; d < max_verify; d++) {
+        unsigned char p = 0;
+        if (d > 0 && d <= dep) {
+            p = (t <= a_len) ? (unsigned char)d : (unsigned char)(a_len + d);
+        }
+        path[t * max_verify + d] = p;
+    }
+    for (int j = 0; j < ck; j++) {
+        const int wd = dep - (ck - 1) + j;
+        int ws = wd;
+        if (wd > 0) ws = (t <= a_len) ? wd : (a_len + wd);
+        winsrc[t * ck + j] = ws;
+    }
+}
+
 // ---- R3.2 (L2): vocab-parallel LM head under TP=2 — the 8 B maxloc exchange ----
 // dsv4_argmax_pair_b: single-block (val, idx) argmax over n fp32 logits, total order (val
 // desc, idx asc) — the same order as the host dsv4_argmax (sequential ascending, strict >) and

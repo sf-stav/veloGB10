@@ -712,6 +712,11 @@ impl FwdModel {
     /// toks/pos/slots from the persistent device staging buffers.
     pub(super) fn head_launches(&self, l: &Launcher, sc: &mut Scratch, head: &DraftHead, m: usize, qsa: bool,
                      want_logits: bool) -> Result<()> {
+        self.head_launches_md(l, sc, head, m, qsa, 0, want_logits)
+    }
+
+    pub(super) fn head_launches_md(&self, l: &Launcher, sc: &mut Scratch, head: &DraftHead, m: usize, qsa: bool,
+                     md: usize, want_logits: bool) -> Result<()> {
         let cfg = &self.cfg;
         let h = cfg.hidden_size;
         let hcn = cfg.hc_count.max(1);
@@ -744,6 +749,29 @@ impl FwdModel {
         if qsa && a.idx.is_some() && !qsa_disabled() && !head_qsa_off() {
             // Head QSA: past qsa_limit the draft attends its own indexer's selection (spec).
             self.qsa_attn_step(l, sc, a, HEAD_ATT, m, idx_pre, false)?;
+            if md > 0 {
+                // Mixed-regime batched draft: rows 0..md are dense (<= qsa_limit); overwrite sc.normed[0..md]
+                // with exact dense head attention (mirrors forward_step.rs:446-458).
+                if draft_attn_legacy() || cfg.head_dim != 256 {
+                    xqlaunch!(l, "xq_attn_decode", ((md as u32) * (cfg.num_heads as u32), 1, 1), (cfg.head_dim as u32, 1, 1), 0,
+                              (&mut sc.normed, &sc.qg, &sc.kp, &sc.vp,
+                               (*head.kv.device_ptr()) as u64,
+                               &a.qnkn, &sc.cos, &sc.slots,
+                               nh_p, hd_p, self.mpf(), cfg.rms_eps))?;
+                } else if !self.w4s_draft_attn(l, sc, head, a, md)? {
+                    xqlaunch!(l, "xq_attn_prep", ((md * cfg.num_kv_heads) as u32, 1, 1), (cfg.head_dim as u32, 1, 1), 0,
+                              (&mut sc.qstage, (*head.kv.device_ptr()) as u64,
+                               &sc.qg, &sc.kp, &sc.vp, &a.qnkn, &sc.cos, &sc.slots,
+                               nh_p, hd_p, self.mpf(), cfg.rms_eps))?;
+                    let geom: u64 = (DRAFT_ATTN_SPLITS as u64) | ((self.mpf() as u32 as u64) << 32);
+                    xqlaunch!(l, "xq_attn_dense_splitk4", ((md * cfg.num_kv_heads * DRAFT_ATTN_SPLITS) as u32, 1, 1), (256, 1, 1), 0,
+                              (&mut sc.dpm, &mut sc.dpl, &mut sc.dpacc, &sc.qstage,
+                               (*head.kv.device_ptr()) as u64, &sc.slots, nh_p, geom as i64))?;
+                    xqlaunch!(l, "xq_attn_sel_combine", ((md * cfg.num_heads) as u32, 1, 1), (cfg.head_dim as u32, 1, 1), 0,
+                              (&mut sc.normed, &sc.dpm, &sc.dpl, &sc.dpacc, &sc.qg,
+                               nh_p, DRAFT_ATTN_SPLITS as i32, self.rows_kvf(md)))?;
+                }
+            }
         } else if draft_attn_legacy() || cfg.head_dim != 256 {
             self.qsa_keys_append_dense(l, sc, a, HEAD_ATT, m, idx_pre)?;
             xqlaunch!(l, "xq_attn_decode", ((m as u32) * (cfg.num_heads as u32), 1, 1), (cfg.head_dim as u32, 1, 1), 0,

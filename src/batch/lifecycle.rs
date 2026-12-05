@@ -22,10 +22,17 @@ impl BatchScheduler {
         self.prose_lane_greedy = on;
     }
 
-    /// DF2_CARRY: `--df2-carry on|off` (default off — SPEC §7 gates the default flip). SPMD:
+    /// DF2_CARRY: `--df2-carry on|off` (default ON for DWarp, OFF for stock DFlash2). SPMD:
     /// ships on TpConfig, so every rank resolves the same value and makes the same admit choice.
+    /// When `on && prefix_cache && max_batch > 1`, also enables `Df2Round`'s lazy per-slot ring
+    /// bank so interleaved multi-session traffic never evicts cached DWarp rings back to MTP.
     pub fn set_df2_carry(&mut self, on: bool) {
         self.df2_carry_enabled = on;
+        if on && self.prefix_cache {
+            if let Some(df2) = self.df2.as_mut() {
+                df2.enable_slot_ring_bank(self.max_batch.max(1));
+            }
+        }
     }
 
     /// S5F: `new` + the DFlash2 round (loaded by the caller; `None` = absent/failed artifact → the
@@ -34,7 +41,7 @@ impl BatchScheduler {
                     rx: mpsc::UnboundedReceiver<BatchRequest>,
                     mtp: MtpPolicy, prefix_cache: bool, ngram_draft: usize, tree_draft: bool,
                     mtp_lanes: bool,
-                    df2: Option<crate::dflash2::round::Df2Round>,
+                    mut df2: Option<crate::dflash2::round::Df2Round>,
                     df2_sink: Option<std::sync::Arc<crate::dflash2::capture::Df2TapSink>>,
                     df2_prime: Option<std::sync::Arc<crate::dflash2::capture::Df2PrimeSink>>,
                     mut dspark: Option<crate::dspark::round::DsparkRound>,
@@ -185,6 +192,15 @@ impl BatchScheduler {
             println!("Skipping CUDA graphs: PLE table is SSD-resident (host gather inside the forward).");
             usize::MAX
         };
+        // Wave 4D: Attach `df2_sink_tree` BEFORE `capture_decode_graph`/`capture_decode_sample_graph`
+        // so Phase-B `batched_decode` CUDA graphs at `b > df2::block()` also capture causal taps!
+        let df2_sink_tree = if df2.is_some()
+            && (matches!(mtp.spec_source(), SpecSource::DFlash2Tree) || copy_arm.is_some() || max_batch > 1)
+        {
+            let ws = std::sync::Arc::new(crate::dflash2::capture::Df2TapSink::new_cols(gpu.dev(), crate::gpu::MAX_VERIFY));
+            gpu.set_df2_capture_tree(ws.clone());
+            Some(ws)
+        } else { None };
         let mut graphs = std::collections::HashMap::new();
         if smem_bytes <= 48 * 1024 {
             if crate::boot_report::debug() {
@@ -326,19 +342,23 @@ impl BatchScheduler {
             if let Some(sk) = &dspark_sink { gpu.set_dspark_capture(sk.clone()); ds.attach_sink(sk); }
             if let Some(ps) = &dspark_prime { gpu.set_dspark_prime_sink(ps.clone()); }
         }
-        let df2_sink_tree = if matches!(mtp.spec_source(), SpecSource::DFlash2Tree) {
-            let ws = std::sync::Arc::new(crate::dflash2::capture::Df2TapSink::new_cols(gpu.dev(), crate::gpu::MAX_VERIFY));
-            gpu.set_df2_capture_tree(ws.clone());
-            Some(ws)
-        } else if copy_arm.is_some() && df2.is_some() {
-            // COPY27B: a copy round wider than the DFlash2 block verifies more than 8 columns; their
-            // taps land in this WIDE sink (the capture arm for n > block) and the accepted span is
-            // injected into the ring from it in block-sized pieces. Only verifies wider than the block
-            // write it (copy rounds; the forest verify when --mtp-lanes is on).
-            let ws = std::sync::Arc::new(crate::dflash2::capture::Df2TapSink::new_cols(gpu.dev(), crate::gpu::MAX_VERIFY));
-            gpu.set_df2_capture_tree(ws.clone());
-            Some(ws)
-        } else { None };
+        if max_batch > 1 {
+            if let Some(d) = df2.as_mut() {
+                d.enable_slot_ring_bank(max_batch);
+            }
+        }
+        let pool_gb = crate::opts::ranged(crate::opt!("prefix-pool-gb"))
+            .unwrap_or(32).max(0) as u64;
+        let pool_floor_gb = crate::opts::ranged(crate::opt!("prefix-pool-floor-gb"))
+            .unwrap_or(20).max(0) as u64;
+        let pool_cap = if prefix_cache && pool_gb > 0 { pool_gb << 30 } else { 0 };
+        let prefix_pool = crate::prefix_pool::Pool::<BatchPoolEntry>::new(pool_cap);
+        crate::metrics::pfx_pool_state(pool_cap, 0, 0);
+        if pool_cap > 0 {
+            crate::reprintln!(
+                "[cache] prefix pool ON — up to {pool_gb} GiB/box across lanes (floor {pool_floor_gb} GiB on TP=1; DWarp ring carry included; --prefix-pool-gb 0 = off)"
+            );
+        }
         let mut s = Self {
             dflash: None,
             gpu, pool, state, bufs, graphs, kv_stride, eos, max_batch, rx,
@@ -354,6 +374,8 @@ impl BatchScheduler {
             ring_cursor: vec![0usize; max_batch],
             slot_dspark_len: vec![0usize; max_batch],
             prefix_cache,
+            prefix_pool,
+            prefix_pool_floor_bytes: pool_floor_gb << 30,
             ngram_draft,
             tree_draft,
             mtp_lanes,
@@ -426,6 +448,8 @@ impl BatchScheduler {
             df2_stat_accepted: 0,
             df2_stat_emitted: 0,
             df2_stat_published: 0,
+            dwarp_cal_p0: 64.0,
+            dwarp_cal_a0: 64.0,
             dflash_stat_steps: 0,
             dflash_stat_drafts: 0,
             dflash_stat_accepted: 0,

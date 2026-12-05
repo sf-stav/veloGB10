@@ -22,6 +22,9 @@ impl Engine {
     pub fn load_spec_lanes(dev: Arc<CudaDevice>, pack: &NaivePack, shard: Shard, max_pos: usize, n_layers: usize, head: bool, chunk: usize,
                            spec: Option<&SpecCfg>, lanes: usize) -> Result<Engine> {
         ensure!((1..=4).contains(&lanes), "--naive-lanes {lanes} (1..=4)");
+        if shard.world > 1 {
+            crate::kv_vmm::note_tp_role();
+        }
         crate::metrics::NAIVE_LANES.store(lanes as u64, std::sync::atomic::Ordering::Relaxed);
         // the lane count is this server's capacity: running vs waiting and the uptime clock come from it (was never set: "up 0 min")
         crate::metrics::set_max_batch(lanes);
@@ -127,7 +130,7 @@ impl Engine {
         dev.synchronize()?;
         Ok(Engine { model, max_pos, pf_ws, dec, chunk, ver, vers, spec: hs, pf_taps, xd, block, conf, draft_temp, last_width: 0, guard,
                     sp_cur: SampleParams::GREEDY, seed_cur: 0, smp_round: 0, smp_fallbacks: 0, smp_nolist: 0, sharded, batched, node_drafts: None, draft_secs: 0.0, draft_onehot: true,
-                    lanes, lane_tab, lsteps, pfx: Vec::new(), lane_ctx, ctx_live: None, spec_id: u64::MAX, slots_cur: Vec::new() })
+                    lanes, lane_tab, lsteps, pfx: Vec::new(), pfx_pool: crate::prefix_pool::Pool::new(0), lane_ctx, ctx_live: None, spec_id: u64::MAX, slots_cur: Vec::new() })
     }
 
     /// Prefix reuse: allocate the snapshot buffers (`--prefix-cache on`), one set per KV slot (one per lane).
@@ -152,10 +155,180 @@ impl Engine {
         }
         dev.synchronize()?;
         self.pfx = sets;
+        self.pfx_pool = crate::prefix_pool::Pool::new(crate::prefix_pool::cap_bytes_from_opts(8));
         Ok(())
     }
 
     pub fn pfx_on(&self) -> bool { !self.pfx.is_empty() }
+
+    /// Evict oldest entries from the cross-lane prefix pool when GB10 UMA approaches the watchdog floor.
+    /// Returns evicted entry IDs so TP head can drop identical entries on peer nodes via `Ctl::PoolDrop`.
+    pub fn evict_prefix_under_pressure(&mut self) -> Vec<u64> {
+        if self.pfx_pool.is_empty() {
+            return Vec::new();
+        }
+        let deficit = crate::prefix_pool::uma_pressure_deficit_live();
+        if deficit == 0 {
+            return Vec::new();
+        }
+        let ev = self.pfx_pool.evict_for_pressure(deficit);
+        if ev.is_empty() {
+            return Vec::new();
+        }
+        let ids: Vec<u64> = ev.iter().map(|e| e.id).collect();
+        drop(ev);
+        crate::uma_mem::trim(&self.model.dev);
+        ids
+    }
+
+    /// Lockstep TP node drop of cross-lane prefix pool entries evicted by head.
+    pub fn drop_pool_ids(&mut self, ids: &[u64]) {
+        let mut dropped = false;
+        for &id in ids {
+            if !self.pfx_pool.remove_id(id).is_empty() {
+                dropped = true;
+            }
+        }
+        if dropped {
+            crate::uma_mem::trim(&self.model.dev);
+        }
+    }
+
+    /// Archive `slot`'s resident snapshot (`swa` + `dr` + full-attention K/V/indexer rows `[0..at)`)
+    /// into `self.pfx_pool` before `slot` is overwritten by another prompt.
+    fn archive_slot_to_pool(&mut self, slot: usize) -> Result<()> {
+        if !self.pfx_on() || !self.pfx_pool.on() {
+            return Ok(());
+        }
+        let Some(toks) = self.pfx[slot].toks.clone() else {
+            return Ok(());
+        };
+        let at = toks.len();
+        if at == 0 || self.pfx_pool.contains(&toks) {
+            return Ok(());
+        }
+        let dev = self.model.dev.clone();
+        let s = self.model.stream.stream;
+        let (hd, vd, ihd) = (self.model.cfg.head_dim, self.model.cfg.v_head_dim, self.model.cfg.index_head_dim);
+        let cp = |dst: u64, src: u64, bytes: usize| -> Result<()> {
+            if bytes == 0 { return Ok(()); }
+            unsafe { cudarc::driver::result::memcpy_dtod_async(dst, src, bytes, s) }
+                .map_err(|e| anyhow::anyhow!("prefix pool archive copy: {e:?}"))
+        };
+        // Estimate exact device bytes before allocating so PFXPOOL3 `make_room` can refuse cheaply.
+        let mut est: u64 = 0;
+        for (_, ks, vs) in &self.pfx[slot].swa {
+            est += ((cudarc::driver::DeviceSlice::len(ks) + cudarc::driver::DeviceSlice::len(vs)) * 2) as u64;
+        }
+        for (ks, vs) in &self.pfx[slot].dr {
+            est += ((cudarc::driver::DeviceSlice::len(ks) + cudarc::driver::DeviceSlice::len(vs)) * 2) as u64;
+        }
+        for l in &self.model.layers {
+            if l.kind != super::config::AttnKind::Dsa { continue; }
+            est += (l.kv_l * at * (hd + vd) * 2) as u64;
+            if l.idx.is_some() {
+                est += (at * (ihd + 4)) as u64;
+            }
+        }
+        est = est.max(1);
+        if self.pfx_pool.make_room(est, at).is_none() {
+            return Ok(());
+        }
+        let mut swa = Vec::with_capacity(self.pfx[slot].swa.len());
+        for (li, ks, vs) in &self.pfx[slot].swa {
+            let klen = cudarc::driver::DeviceSlice::len(ks);
+            let vlen = cudarc::driver::DeviceSlice::len(vs);
+            let kd = dev.alloc_zeros::<u16>(klen)?;
+            let vd_b = dev.alloc_zeros::<u16>(vlen)?;
+            cp(dptr(&kd), dptr(ks), klen * 2)?;
+            cp(dptr(&vd_b), dptr(vs), vlen * 2)?;
+            swa.push((*li, kd, vd_b));
+        }
+        let mut dr = Vec::with_capacity(self.pfx[slot].dr.len());
+        for (ks, vs) in &self.pfx[slot].dr {
+            let klen = cudarc::driver::DeviceSlice::len(ks);
+            let vlen = cudarc::driver::DeviceSlice::len(vs);
+            let kd = dev.alloc_zeros::<u16>(klen)?;
+            let vd_b = dev.alloc_zeros::<u16>(vlen)?;
+            cp(dptr(&kd), dptr(ks), klen * 2)?;
+            cp(dptr(&vd_b), dptr(vs), vlen * 2)?;
+            dr.push((kd, vd_b));
+        }
+        let mut full = Vec::new();
+        for (li, l) in self.model.layers.iter().enumerate() {
+            if l.kind != super::config::AttnKind::Dsa { continue; }
+            ensure!(at <= l.slots, "archive_slot_to_pool: at {at} > slots {}", l.slots);
+            let kd = dev.alloc_zeros::<u16>(l.kv_l * at * hd)?;
+            let vd_b = dev.alloc_zeros::<u16>(l.kv_l * at * vd)?;
+            let kc_base = dptr(&l.kc) + ((slot * l.kv_l * l.slots * hd) * 2) as u64;
+            let vc_base = dptr(&l.vc) + ((slot * l.kv_l * l.slots * vd) * 2) as u64;
+            for kh in 0..l.kv_l {
+                cp(dptr(&kd) + (kh * at * hd * 2) as u64, kc_base + (kh * l.slots * hd * 2) as u64, at * hd * 2)?;
+                cp(dptr(&vd_b) + (kh * at * vd * 2) as u64, vc_base + (kh * l.slots * vd * 2) as u64, at * vd * 2)?;
+            }
+            let idx_snap = if let Some(ix) = &l.idx {
+                let kq_d = dev.alloc_zeros::<u8>(at * ihd)?;
+                let ks_d = dev.alloc_zeros::<f32>(at)?;
+                let kq_src = dptr(&ix.kq) + (slot * self.max_pos * ihd) as u64;
+                let ks_src = dptr(&ix.ks) + (slot * self.max_pos * 4) as u64;
+                cp(dptr(&kq_d), kq_src, at * ihd)?;
+                cp(dptr(&ks_d), ks_src, at * 4)?;
+                Some((kq_d, ks_d))
+            } else {
+                None
+            };
+            full.push((li, kd, vd_b, idx_snap));
+        }
+        let dr_ok = self.pfx[slot].dr_ok;
+        self.pfx_pool.insert(toks, est, NaivePoolSnap { at, dr_ok, swa, full, dr, bytes: est });
+        Ok(())
+    }
+
+    /// Restore a pooled entry matching `prompt[..reuse]` into `slot` (full-attention K/V/indexer + SWA + drafter).
+    fn restore_from_pool(&mut self, slot: usize, prompt: &[u32], reuse: usize, dr: bool) -> Result<bool> {
+        let Some((idx, _)) = self.pfx_pool.lookup_matching(prompt, reuse, |ps| ps.at == reuse && (!dr || ps.dr_ok)) else {
+            return Ok(false);
+        };
+        self.pfx_pool.touch(idx);
+        let s = self.model.stream.stream;
+        let (hd, vd, ihd) = (self.model.cfg.head_dim, self.model.cfg.v_head_dim, self.model.cfg.index_head_dim);
+        let cp = |dst: u64, src: u64, bytes: usize| -> Result<()> {
+            if bytes == 0 { return Ok(()); }
+            unsafe { cudarc::driver::result::memcpy_dtod_async(dst, src, bytes, s) }
+                .map_err(|e| anyhow::anyhow!("prefix pool restore copy: {e:?}"))
+        };
+        let entry = self.pfx_pool.get(idx).unwrap();
+        let ps = &entry.buf;
+        let at = ps.at;
+        // Restore full-attention K/V and indexer rows [0..at) into `slot`.
+        for (li, kd, vd_b, idx_snap) in &ps.full {
+            let l = &self.model.layers[*li];
+            let kc_base = dptr(&l.kc) + ((slot * l.kv_l * l.slots * hd) * 2) as u64;
+            let vc_base = dptr(&l.vc) + ((slot * l.kv_l * l.slots * vd) * 2) as u64;
+            for kh in 0..l.kv_l {
+                cp(kc_base + (kh * l.slots * hd * 2) as u64, dptr(kd) + (kh * at * hd * 2) as u64, at * hd * 2)?;
+                cp(vc_base + (kh * l.slots * vd * 2) as u64, dptr(vd_b) + (kh * at * vd * 2) as u64, at * vd * 2)?;
+            }
+            if let (Some((kq_s, ks_s)), Some(ix)) = (idx_snap, &l.idx) {
+                let kq_dst = dptr(&ix.kq) + (slot * self.max_pos * ihd) as u64;
+                let ks_dst = dptr(&ix.ks) + (slot * self.max_pos * 4) as u64;
+                cp(kq_dst, dptr(kq_s), at * ihd)?;
+                cp(ks_dst, dptr(ks_s), at * 4)?;
+            }
+        }
+        // Populate slot's resident `PrefixSnap` (`swa` + `dr`) so `prefix_copy(slot, reuse, false, dr)` restores rings identically.
+        for ((_, dst_k, dst_v), (_, src_k, src_v)) in self.pfx[slot].swa.iter().zip(&ps.swa) {
+            cp(dptr(dst_k), dptr(src_k), cudarc::driver::DeviceSlice::len(src_k) * 2)?;
+            cp(dptr(dst_v), dptr(src_v), cudarc::driver::DeviceSlice::len(src_v) * 2)?;
+        }
+        for ((dst_k, dst_v), (src_k, src_v)) in self.pfx[slot].dr.iter().zip(&ps.dr) {
+            cp(dptr(dst_k), dptr(src_k), cudarc::driver::DeviceSlice::len(src_k) * 2)?;
+            cp(dptr(dst_v), dptr(src_v), cudarc::driver::DeviceSlice::len(src_v) * 2)?;
+        }
+        self.pfx[slot].toks = Some(entry.toks.clone());
+        self.pfx[slot].dr_ok = ps.dr_ok;
+        Ok(true)
+    }
 
     /// G1 + prefix reuse: the free KV slot a new request should take: the one whose snapshot it resumes furthest into,
     /// else one holding no snapshot (keep the others' conversations), else the most recently freed. Returns (index into
@@ -182,7 +355,19 @@ impl Engine {
         if !self.pfx_on() { return (0, None); }
         let p = &self.pfx[slot];
         let held = if feeds && self.spec.is_some() && !p.dr_ok { None } else { p.toks.as_deref() };
-        plan_prefix(held, prompt, ckpt_at, self.chunk, self.model.cfg.sliding_window)
+        let (mut best_r, mut best_sn) = plan_prefix(held, prompt, ckpt_at, self.chunk, self.model.cfg.sliding_window);
+        if !self.pfx_pool.is_empty() && prompt.len() > 1 {
+            let dr_req = feeds && self.spec.is_some();
+            if let Some((idx, _)) = self.pfx_pool.lookup_matching(prompt, prompt.len() - 1, |ps| !dr_req || ps.dr_ok) {
+                let pe = self.pfx_pool.get(idx).unwrap();
+                let (pr, psn) = plan_prefix(Some(&pe.toks), prompt, ckpt_at, self.chunk, self.model.cfg.sliding_window);
+                if pr > best_r {
+                    best_r = pr;
+                    best_sn = psn;
+                }
+            }
+        }
+        (best_r, best_sn)
     }
 
     /// `to_snap`: the sliding-window state at position `at` -> the snapshot (else back into the rings). Every SWA
@@ -229,14 +414,23 @@ impl Engine {
         use std::sync::atomic::Ordering::Relaxed;
         let dr = feed && self.spec.is_some();
         if reuse > 0 {
-            ensure!(self.pfx_on() && self.pfx[slot].toks.as_ref().is_some_and(|t| t.len() == reuse && prompt.len() > reuse && prompt[..reuse] == t[..])
-                    && (!dr || self.pfx[slot].dr_ok),
-                    "prefix reuse at {reuse} in slot {slot}: this rank's slot does not hold that prefix (the ranks' prefix state diverged)");
+            let slot_matches = self.pfx_on()
+                && self.pfx[slot].toks.as_ref().is_some_and(|t| t.len() == reuse && prompt.len() > reuse && prompt[..reuse] == t[..])
+                && (!dr || self.pfx[slot].dr_ok);
+            if !slot_matches {
+                let _ = self.archive_slot_to_pool(slot);
+                let restored = self.restore_from_pool(slot, prompt, reuse, dr)?;
+                ensure!(
+                    restored,
+                    "prefix reuse at {reuse} in slot {slot}: neither slot nor cross-lane prefix pool holds that prefix (the ranks' prefix state diverged)"
+                );
+            }
             self.prefix_copy(slot, reuse, false, dr)?;
             crate::metrics::NAIVE_PREFIX_HITS.fetch_add(1, Relaxed);
             crate::metrics::NAIVE_PREFIX_REUSED.fetch_add(reuse as u64, Relaxed);
         } else if self.pfx_on() {
             crate::metrics::NAIVE_PREFIX_MISSES.fetch_add(1, Relaxed);
+            let _ = self.archive_slot_to_pool(slot);
             self.pfx[slot].toks = None; // the prefill below rewrites the slot from position 0
         }
         if let Some(c) = snap.filter(|&c| self.pfx_on() && c > reuse && c < prompt.len()) {
@@ -522,6 +716,20 @@ impl Engine {
         self.model.sync()?;
         self.model.dev.htod_sync_copy_into(&v, &mut self.model.sids_buf)?;
         self.slots_cur = v;
+        Ok(())
+    }
+
+    /// Stage JSON-schema allowed-token bitsets for `masks.len()` active lanes (fast no-op when all `None`).
+    pub fn set_schema_masks(&mut self, masks: &[Option<std::sync::Arc<Vec<u32>>>]) -> Result<()> {
+        let m = masks.len();
+        if m <= 1 {
+            let bits = masks.first().and_then(|o| o.as_deref()).map(|v| v.as_slice());
+            self.dec.set_vmask_row(&self.model, 0, bits)?;
+        } else if m - 2 < self.lsteps.len() {
+            for (j, mo) in masks.iter().enumerate() {
+                self.lsteps[m - 2].set_vmask_row(&self.model, j, mo.as_deref().map(|v| v.as_slice()))?;
+            }
+        }
         Ok(())
     }
 

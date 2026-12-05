@@ -211,7 +211,7 @@ impl WireRequest {
             rep_penalty: self.rep_penalty,
             presence_penalty: self.presence_penalty,
             frequency_penalty: self.frequency_penalty,
-            min_p: 0.0, // the NVFP4 sampler has no min-p (WP08)
+            min_p: self.min_p,
             tx,
             seed: self.seed,
             ckpt_at: self.ckpt_at,

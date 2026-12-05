@@ -208,6 +208,9 @@ pub fn node_loop(
     stream: &mut std::net::TcpStream,
 ) -> Result<()> {
     // Pin peer compute loop off hot Cluster 1 zone0 cores (15..19) and RDMA proxy cores.
+    crate::kv_vmm::note_tp_role();
+    crate::thermal::start();
+    crate::cpu_affinity::ensure_worker_mask(&[5, 18, 19]);
     crate::net::pin_thread(5);
     let mut prev: Vec<u32> = Vec::new();
     let mut snaps: HashMap<u64, KvSnapshot> = HashMap::new();
@@ -219,6 +222,7 @@ pub fn node_loop(
             Ok(o) => o,
             Err(e) => return Err(e.context("gemma4 node: head control stream closed")),
         };
+        crate::thermal::pace();
         match op {
             Op::Forward { segs, ids, spans, out, img, taps: want_taps } => {
                 let s: Vec<Seg> = segs.iter().map(|&(lane, p0, m)| Seg { lane, p0, m }).collect();
@@ -253,6 +257,12 @@ pub fn node_loop(
                     g.rank.rank
                 );
                 prev = g.sample(ws, &params)?;
+            }
+            Op::ApplyPenalties { rows, entries, rep, freq, pres } => {
+                g.apply_penalties_sparse(ws, rows, &entries, &rep, &freq, &pres)?;
+            }
+            Op::ApplySchemaMask { rows, words, nw, flags } => {
+                g.apply_schema_mask(ws, rows, &words, nw, &flags)?;
             }
             Op::VerifyAndSample { segs, graph, taps: want_taps, params, ingest_copy, check } => {
                 ensure!(
@@ -308,6 +318,7 @@ pub fn node_loop(
                         ver_params.push(SampleParams {
                             temperature: samp0.temperature,
                             top_p: samp0.top_p,
+                            min_p: samp0.min_p,
                             top_k: samp0.top_k,
                             seed: samp0.seed.wrapping_add(j as u64),
                         });
@@ -388,6 +399,19 @@ pub fn node_loop(
                     if let (Some((d, _, dkv)), Some(ds)) = (dflash.as_mut(), snap.dflash.as_ref()) {
                         dkv.restore_snapshot(&d.dev, lane, ds)?;
                     }
+                }
+            }
+            Op::SnapEvict { keys } => {
+                let mut removed = false;
+                for k in keys {
+                    if let Some(old) = snaps.remove(&k) {
+                        snap_tokens = snap_tokens.saturating_sub(old.pos);
+                        removed = true;
+                    }
+                }
+                if removed {
+                    snap_order.retain(|k| snaps.contains_key(k));
+                    crate::uma_mem::trim(&g.dev);
                 }
             }
             Op::Shutdown => return Ok(()),

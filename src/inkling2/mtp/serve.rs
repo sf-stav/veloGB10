@@ -13,7 +13,10 @@
 //! (`policy::trunc_probs`, the law `cpu_sample` draws from) with the same exact rule; counted (`spec_trunc_rounds`).
 //! Prefix cache: the drafter's lane state is saved / restored with the target's at prompt ends (`MtpSnap`).
 
-use super::super::model::serve::{cpu_sample, emit_tok, mix, needs_cpu, sample_from_topk128, trunc_support_from_topk128, Active};
+use super::super::model::serve::{
+    apply_verify_penalties, cpu_sample_min_p, emit_tok, has_penalties, mix, needs_cpu,
+    sample_from_topk128_min_p, trunc_support_from_topk128_min_p, Active,
+};
 use super::super::model::{GpuModel, Lane, TopK128Row, Work, MAX_OUT};
 use super::super::serve::metrics as mt;
 use super::gpu::{DraftReq, LMAX};
@@ -243,7 +246,10 @@ fn round_df2(
     let mut plan: Vec<(usize, Vec<u32>, Vec<f32>)> = vec![(0, vec![], vec![]); rows.len()];
     for (k, &i) in rows.iter().enumerate() {
         let a = act[i].as_ref().unwrap();
-        let room = lanes[i].max_ctx.saturating_sub(lanes[i].pos + 1).min(a.req.max_new.saturating_sub(a.gen + 1));
+        let room = if a.schema.is_some() { 0 } else { crate::think_budget::clamp_drafts(
+            lanes[i].max_ctx.saturating_sub(lanes[i].pos + 1).min(a.req.max_new.saturating_sub(a.gen + 1)),
+            a.think_budget.as_ref(),
+        ) };
         let lcap = cap.min(room);
         if !(spec && lcap > 0) { continue; }
         let seed = mix(a.req.seed ^ mix(a.step ^ 0x5bec));
@@ -261,10 +267,15 @@ fn round_df2(
     }
     let segs: Vec<(usize, &[u32])> = rows.iter().zip(&toks_l).map(|(&i, t)| (i, &t[..])).collect();
     let nrows: usize = toks_l.iter().map(|t| t.len()).sum();
+    let any_pen = rows.iter().any(|&i| has_penalties(&act[i].as_ref().unwrap().req));
     let all_greedy = rows.iter().all(|&i| act[i].as_ref().unwrap().req.temperature <= 0.0);
-    ws.greedy_head = all_greedy && nrows <= MAX_OUT;
+    let any_schema = rows.iter().any(|&i| act[i].as_ref().unwrap().schema.is_some());
+    ws.greedy_head = !any_pen && !any_schema && all_greedy && nrows <= MAX_OUT;
     g.verify_lanes(ws, lanes, &segs, true)?;
     ws.greedy_head = false;
+    if any_pen {
+        apply_verify_penalties(g, ws, rows, act, &toks_l)?;
+    }
     mt::inc(&mt::FWD_DECODE_STEPS);
     mt::add(&mt::FWD_DECODE_ROWS, nrows as u64);
     let taps = dp(ws.taps.as_ref().unwrap());
@@ -293,11 +304,11 @@ fn round_df2(
             let lh = lfull.as_ref().unwrap();
             let seed = mix(a.req.seed ^ mix(a.step ^ 0x7c0b));
             for j in 0..c {
-                let tok = cpu_sample(&lh[(r0 + j) * v..(r0 + j + 1) * v], a.req.temperature, a.req.top_p, a.req.top_k, mix(seed ^ (j as u64)));
+                let tok = cpu_sample_min_p(&lh[(r0 + j) * v..(r0 + j + 1) * v], a.req.temperature, a.req.top_p, a.req.min_p, a.req.top_k, mix(seed ^ (j as u64)));
                 if tok == plan[k].1[j] { acc += 1; } else { nt = tok; break; }
             }
             if acc == c {
-                nt = cpu_sample(&lh[(r0 + c) * v..(r0 + c + 1) * v], a.req.temperature, a.req.top_p, a.req.top_k, mix(seed ^ (c as u64)));
+                nt = cpu_sample_min_p(&lh[(r0 + c) * v..(r0 + c + 1) * v], a.req.temperature, a.req.top_p, a.req.min_p, a.req.top_k, mix(seed ^ (c as u64)));
             }
             mt::add(&mt::FWD_CPU_SAMPLED, (acc + 1) as u64);
         }
@@ -322,6 +333,7 @@ fn round_df2(
         for &t in &emitted {
             a.next = t;
             a.step += 1;
+            a.gen_toks.push(t);
             if !emit_tok(&mut a, eos, lanes[i].max_ctx, lanes[i].pos) { alive = false; break; }
         }
         if alive { act[i] = Some(a); }
@@ -417,7 +429,10 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
     let mut cs_drafts_used = 0usize;
     for (k, &i) in rows.iter().enumerate() {
         let a = act[i].as_mut().unwrap();
-        let room = lanes[i].max_ctx.saturating_sub(lanes[i].pos + 1).min(a.req.max_new.saturating_sub(a.gen + 1));
+        let room = if a.schema.is_some() { 0 } else { crate::think_budget::clamp_drafts(
+            lanes[i].max_ctx.saturating_sub(lanes[i].pos + 1).min(a.req.max_new.saturating_sub(a.gen + 1)),
+            a.think_budget.as_ref(),
+        ) };
         let cs_cap = per_lane_cap.min(room);
         if cs_cap >= 1 {
             if let Some(prop) = a.copy_span.as_mut().and_then(|cs| cs.propose_with(cs_cap, copy_rec.as_deref_mut())) {
@@ -482,7 +497,10 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
                 if cs_props[k].is_some() || !suffix_ok || tot_rows >= tile_cap { continue; }
                 let a = act[i].as_ref().unwrap();
                 if a.req.temperature > 0.0 || needs_cpu(&a.req) { continue; }
-                let room = lanes[i].max_ctx.saturating_sub(lanes[i].pos + 1).min(a.req.max_new.saturating_sub(a.gen + 1));
+                let room = if a.schema.is_some() { 0 } else { crate::think_budget::clamp_drafts(
+            lanes[i].max_ctx.saturating_sub(lanes[i].pos + 1).min(a.req.max_new.saturating_sub(a.gen + 1)),
+            a.think_budget.as_ref(),
+        ) };
                 let lane_left = (LANE_ROWS - 1).min(room).saturating_sub(c0);
                 let max_ext = lane_left.min(tile_cap - tot_rows).min(8);
                 if max_ext == 0 { continue; }
@@ -517,10 +535,15 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
     }
     let segs: Vec<(usize, &[u32])> = rows.iter().zip(&toks_l).map(|(&i, t)| (i, &t[..])).collect();
     let nrows: usize = toks_l.iter().map(|t| t.len()).sum();
-    // Certified Lazy LM Head (100% mathematically bit-exact greedy argmax) for up to 48 greedy verify rows!
-    ws.greedy_head = nrows <= MAX_OUT && rows.iter().all(|&i| act[i].as_ref().unwrap().req.temperature <= 0.0);
+    // Certified Lazy LM Head (100% mathematically bit-exact greedy argmax) for up to 48 greedy verify rows (disabled if penalties active)!
+    let any_pen = rows.iter().any(|&i| has_penalties(&act[i].as_ref().unwrap().req));
+    let any_schema = rows.iter().any(|&i| act[i].as_ref().unwrap().schema.is_some());
+    ws.greedy_head = !any_pen && !any_schema && nrows <= MAX_OUT && rows.iter().all(|&i| act[i].as_ref().unwrap().req.temperature <= 0.0);
     g.verify_lanes(ws, lanes, &segs, true)?;
     ws.greedy_head = false;
+    if any_pen {
+        apply_verify_penalties(g, ws, rows, act, &toks_l)?;
+    }
     let ids_len = nrows;
     mt::inc(&mt::FWD_DECODE_STEPS);
     mt::add(&mt::FWD_DECODE_ROWS, ids_len as u64);
@@ -597,7 +620,7 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
             let mut supps = Vec::with_capacity(c + 1);
             let mut ok = true;
             for j in 0..=c {
-                if let Some(s) = trunc_support_from_topk128(&tkr[r0 + j], a.req.temperature, a.req.top_p, a.req.top_k) {
+                if let Some(s) = trunc_support_from_topk128_min_p(&tkr[r0 + j], a.req.temperature, a.req.top_p, a.req.min_p, a.req.top_k) {
                     supps.push(s);
                 } else {
                     ok = false;
@@ -642,13 +665,13 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
                 let tkr = tk_rows.as_ref().unwrap();
                 for j in 0..=c {
                     let seed = mix(a.req.seed ^ mix(a.step + j as u64));
-                    let tok = if let Some(tok) = sample_from_topk128(&tkr[r0 + j], a.req.temperature, a.req.top_p, a.req.top_k, seed) {
+                    let tok = if let Some(tok) = sample_from_topk128_min_p(&tkr[r0 + j], a.req.temperature, a.req.top_p, a.req.min_p, a.req.top_k, seed) {
                         mt::inc(&mt::FWD_GPU_SAMPLED);
                         tok
                     } else {
                         mt::inc(&mt::FWD_CPU_SAMPLED);
                         let lh = host_rows.as_ref().unwrap();
-                        cpu_sample(&lh[(r0 + j) * v..(r0 + j + 1) * v], a.req.temperature, a.req.top_p, a.req.top_k, seed)
+                        cpu_sample_min_p(&lh[(r0 + j) * v..(r0 + j + 1) * v], a.req.temperature, a.req.top_p, a.req.min_p, a.req.top_k, seed)
                     };
                     if j < c && tok == plan[k].1[j] { acc += 1; } else { nt = tok; break; }
                 }
@@ -696,7 +719,7 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
                     g.dev.dtoh_sync_copy_into(&sp.w[i].step.slice(0..c * v), &mut st)?;
                 }
                 let d: Vec<usize> = plan[k].1[..c].iter().map(|&x| x as usize).collect();
-                let (a_cnt, tok) = super::policy::accept_lazy(c, &d, &mut |j| super::policy::trunc_probs(&l[(r0 + j) * v..(r0 + j + 1) * v], t, tp, tk),
+                let (a_cnt, tok) = super::policy::accept_lazy(c, &d, &mut |j| super::policy::trunc_probs_min_p(&l[(r0 + j) * v..(r0 + j + 1) * v], t, tp, a.req.min_p, tk),
                                                               &mut |j| super::policy::softmax_t(&st[j * v..(j + 1) * v], t), &u, uni(seed ^ 0xff));
                 mt::inc(&mt::SPEC_TRUNC_ROUNDS);
                 mt::add(&mt::FWD_CPU_SAMPLED, (a_cnt + 1) as u64);
@@ -708,13 +731,13 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
             (acc, tt)
         } else if needs_cpu(&a.req) {
             let seed = mix(a.req.seed ^ mix(a.step));
-            let nt = if let Some(tok) = tk_rows.as_ref().and_then(|tkr| sample_from_topk128(&tkr[r0], a.req.temperature, a.req.top_p, a.req.top_k, seed)) {
+            let nt = if let Some(tok) = tk_rows.as_ref().and_then(|tkr| sample_from_topk128_min_p(&tkr[r0], a.req.temperature, a.req.top_p, a.req.min_p, a.req.top_k, seed)) {
                 mt::inc(&mt::FWD_GPU_SAMPLED);
                 tok
             } else {
                 mt::inc(&mt::FWD_CPU_SAMPLED);
                 let l = host_rows.as_ref().unwrap();
-                cpu_sample(&l[r0 * v..(r0 + 1) * v], a.req.temperature, a.req.top_p, a.req.top_k, seed)
+                cpu_sample_min_p(&l[r0 * v..(r0 + 1) * v], a.req.temperature, a.req.top_p, a.req.min_p, a.req.top_k, seed)
             };
             pending_commits.push((i, r0, 1, p0));
             (0, vec![nt])
@@ -817,7 +840,10 @@ fn round_dwarp(
 
     for (k, &i) in rows.iter().enumerate() {
         let a = act[i].as_mut().unwrap();
-        let room = lanes[i].max_ctx.saturating_sub(lanes[i].pos + 1).min(a.req.max_new.saturating_sub(a.gen + 1));
+        let room = if a.schema.is_some() { 0 } else { crate::think_budget::clamp_drafts(
+            lanes[i].max_ctx.saturating_sub(lanes[i].pos + 1).min(a.req.max_new.saturating_sub(a.gen + 1)),
+            a.think_budget.as_ref(),
+        ) };
         let cs_cap = per_lane_cap.min(room);
         if cs_cap >= 1 {
             if let Some(prop) = a.copy_span.as_mut().and_then(|cs| cs.propose_with(cs_cap, copy_rec.as_deref_mut())) {
@@ -912,7 +938,10 @@ fn round_dwarp(
                 if cs_props[k].is_some() || !suffix_ok || tot_rows >= tile_cap { continue; }
                 let a = act[i].as_ref().unwrap();
                 if a.req.temperature > 0.0 || needs_cpu(&a.req) { continue; }
-                let room = lanes[i].max_ctx.saturating_sub(lanes[i].pos + 1).min(a.req.max_new.saturating_sub(a.gen + 1));
+                let room = if a.schema.is_some() { 0 } else { crate::think_budget::clamp_drafts(
+            lanes[i].max_ctx.saturating_sub(lanes[i].pos + 1).min(a.req.max_new.saturating_sub(a.gen + 1)),
+            a.think_budget.as_ref(),
+        ) };
                 let lane_left = (LANE_ROWS - 1).min(room).saturating_sub(c0);
                 let max_ext = lane_left.min(tile_cap - tot_rows).min(8);
                 if max_ext == 0 { continue; }
@@ -945,9 +974,14 @@ fn round_dwarp(
     }
     let segs: Vec<(usize, &[u32])> = rows.iter().zip(&toks_l).map(|(&i, t)| (i, &t[..])).collect();
     let nrows: usize = toks_l.iter().map(|t| t.len()).sum();
-    ws.greedy_head = nrows <= MAX_OUT && rows.iter().all(|&i| act[i].as_ref().unwrap().req.temperature <= 0.0);
+    let any_pen = rows.iter().any(|&i| has_penalties(&act[i].as_ref().unwrap().req));
+    let any_schema = rows.iter().any(|&i| act[i].as_ref().unwrap().schema.is_some());
+    ws.greedy_head = !any_pen && !any_schema && nrows <= MAX_OUT && rows.iter().all(|&i| act[i].as_ref().unwrap().req.temperature <= 0.0);
     g.verify_lanes(ws, lanes, &segs, true)?;
     ws.greedy_head = false;
+    if any_pen {
+        apply_verify_penalties(g, ws, rows, act, &toks_l)?;
+    }
     let ids_len = nrows;
     mt::inc(&mt::FWD_DECODE_STEPS);
     mt::add(&mt::FWD_DECODE_ROWS, ids_len as u64);
@@ -1018,7 +1052,7 @@ fn round_dwarp(
             let mut supps = Vec::with_capacity(c + 1);
             let mut ok = true;
             for j in 0..=c {
-                if let Some(s) = trunc_support_from_topk128(&tkr[r0 + j], a.req.temperature, a.req.top_p, a.req.top_k) {
+                if let Some(s) = trunc_support_from_topk128_min_p(&tkr[r0 + j], a.req.temperature, a.req.top_p, a.req.min_p, a.req.top_k) {
                     supps.push(s);
                 } else {
                     ok = false;
@@ -1061,13 +1095,13 @@ fn round_dwarp(
                 let tkr = tk_rows.as_ref().unwrap();
                 for j in 0..=c {
                     let seed = mix(a.req.seed ^ mix(a.step + j as u64));
-                    let tok = if let Some(tok) = sample_from_topk128(&tkr[r0 + j], a.req.temperature, a.req.top_p, a.req.top_k, seed) {
+                    let tok = if let Some(tok) = sample_from_topk128_min_p(&tkr[r0 + j], a.req.temperature, a.req.top_p, a.req.min_p, a.req.top_k, seed) {
                         mt::inc(&mt::FWD_GPU_SAMPLED);
                         tok
                     } else {
                         mt::inc(&mt::FWD_CPU_SAMPLED);
                         let lh = host_rows.as_ref().unwrap();
-                        cpu_sample(&lh[(r0 + j) * v..(r0 + j + 1) * v], a.req.temperature, a.req.top_p, a.req.top_k, seed)
+                        cpu_sample_min_p(&lh[(r0 + j) * v..(r0 + j + 1) * v], a.req.temperature, a.req.top_p, a.req.min_p, a.req.top_k, seed)
                     };
                     if j < c && tok == plan[k].1[j] { acc += 1; } else { nt = tok; break; }
                 }
@@ -1101,7 +1135,7 @@ fn round_dwarp(
                     let it = 1.0f64 / (t as f64);
                     let (a_cnt, tok) = super::policy::accept_lazy(
                         c, &d,
-                        &mut |j| super::policy::trunc_probs(&l[(r0 + j) * v..(r0 + j + 1) * v], t, tp, tk),
+                        &mut |j| super::policy::trunc_probs_min_p(&l[(r0 + j) * v..(r0 + j + 1) * v], t, tp, a.req.min_p, tk),
                         &mut |j| {
                             let mut q = vec![0.0f64; v];
                             for s in 0..sl {
@@ -1156,7 +1190,7 @@ fn round_dwarp(
                 let d: Vec<usize> = plan[k].1[..c].iter().map(|&x| x as usize).collect();
                 let (a_cnt, tok) = super::policy::accept_lazy(
                     c, &d,
-                    &mut |j| super::policy::trunc_probs(&l[(r0 + j) * v..(r0 + j + 1) * v], t, tp, tk),
+                    &mut |j| super::policy::trunc_probs_min_p(&l[(r0 + j) * v..(r0 + j + 1) * v], t, tp, a.req.min_p, tk),
                     &mut |j| super::policy::softmax_t(&st[j * v..(j + 1) * v], t),
                     &u, uni(seed ^ 0xff),
                 );
@@ -1173,13 +1207,13 @@ fn round_dwarp(
             (acc, tt)
         } else if needs_cpu(&a.req) {
             let seed = mix(a.req.seed ^ mix(a.step));
-            let nt = if let Some(tok) = tk_rows.as_ref().and_then(|tkr| sample_from_topk128(&tkr[r0], a.req.temperature, a.req.top_p, a.req.top_k, seed)) {
+            let nt = if let Some(tok) = tk_rows.as_ref().and_then(|tkr| sample_from_topk128_min_p(&tkr[r0], a.req.temperature, a.req.top_p, a.req.min_p, a.req.top_k, seed)) {
                 mt::inc(&mt::FWD_GPU_SAMPLED);
                 tok
             } else {
                 mt::inc(&mt::FWD_CPU_SAMPLED);
                 let l = host_rows.as_ref().unwrap();
-                cpu_sample(&l[r0 * v..(r0 + 1) * v], a.req.temperature, a.req.top_p, a.req.top_k, seed)
+                cpu_sample_min_p(&l[r0 * v..(r0 + 1) * v], a.req.temperature, a.req.top_p, a.req.min_p, a.req.top_k, seed)
             };
             if g.tp.is_some() {
                 g.mirror_op(super::super::tp::Op::MtpCommit { lane: i, tap_off: r0, rows: 1, p0 })?;

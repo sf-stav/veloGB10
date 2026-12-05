@@ -67,6 +67,8 @@ pub struct Prepared {
     pub catalogue: Option<Catalogue>,
     pub parse: ParseOptions,
     pub wants_logprobs: bool,
+    pub schema: Option<Arc<crate::json_schema::SchemaMask>>,
+    pub schema_enforced: bool,
     pub unenforced_format: bool,
     pub tools_offered: bool,
     pub effort_desc: String,
@@ -366,7 +368,8 @@ pub fn prepare(body: &str, st: &ServeSettings, tok: &QwenTokenizer) -> Result<Pr
     }
     if let Some(t) = &prepared.prompt_tools { attach_tools(&mut messages, t).map_err(|e| ApiError::bad(e.to_string()))?; }
     // ---- response_format ----
-    let rf = response_format(g("response_format"))?;
+    let rf_raw = g("response_format");
+    let rf = response_format(rf_raw)?;
     let json_channel = rf.is_some();
     if let Some(rf) = &rf {
         if jx::get(&messages[0], "role").and_then(|r| r.as_str()) == Some("system") {
@@ -375,6 +378,18 @@ pub fn prepare(body: &str, st: &ServeSettings, tok: &QwenTokenizer) -> Result<Pr
             messages.insert(0, jx::obj(vec![("role", jx::s("system")), ("content", jx::s("")), ("response_format", rf.clone())]));
         }
     }
+    let req_schema = if json_channel {
+        let rf_val: Option<serde_json::Value> = rf_raw
+            .and_then(|v| serde_json::from_str(&crate::dsv41::chat::pyjson::to_json(v)).ok());
+        crate::json_schema::compile_request_schema(
+            rf_val.as_ref(),
+            tok,
+            thinking_on,
+            Some(crate::dsv41::chat::special::THINK_END_ID),
+        )
+    } else {
+        crate::json_schema::RequestSchema::default()
+    };
     // ---- the prompt ----
     let mut opts = EncodeOptions::new(resolved.mode);
     opts.reasoning_effort = resolved.effort.clone();
@@ -433,7 +448,10 @@ pub fn prepare(body: &str, st: &ServeSettings, tok: &QwenTokenizer) -> Result<Pr
         prompt_ids, prompt_text: enc.prompt, max_new, min_tokens, ignore_eos, sampling, seed, seeded,
         stop_strings: stop_list(g("stop"))?, stream, include_usage, thinking: thinking_on, think_budget,
         tools_offered: prepared.catalogue.is_some(), catalogue: prepared.catalogue, parse, wants_logprobs,
-        unenforced_format: json_channel, effort_desc, scrub_msgs, trace, text_shape: false, echo_text: None,
+        schema_enforced: req_schema.enforced(),
+        unenforced_format: req_schema.is_unenforced(),
+        schema: req_schema.mask,
+        effort_desc, scrub_msgs, trace, text_shape: false, echo_text: None,
         vl_types, vl_images, image_spans,
     })
 }
@@ -447,9 +465,13 @@ fn read_sampling(req: &Json, st: &ServeSettings, prompt_ids: &[u32]) -> Result<(
     if !(temperature >= 0.0) || !(top_p > 0.0 && top_p <= 1.0) {
         return Err(ApiError::bad("'temperature' must be >= 0 and 'top_p' in (0, 1]"));
     }
+    let min_p = num(g("min_p"), "min_p")?.map_or(d.min_p, |x| x as f32);
+    if !(0.0..=1.0).contains(&min_p) {
+        return Err(ApiError::bad("'min_p' must be in [0, 1]"));
+    }
     let top_k = match num(g("top_k"), "top_k")? { None => d.top_k, Some(x) if x <= 0.0 => 0, Some(x) => x as usize };
     let sampling = Sampling {
-        temperature, top_p, top_k,
+        temperature, top_p, top_k, min_p,
         presence_penalty: num(g("presence_penalty"), "presence_penalty")?.map_or(d.presence_penalty, |x| x as f32),
         frequency_penalty: num(g("frequency_penalty"), "frequency_penalty")?.map_or(d.frequency_penalty, |x| x as f32),
         repetition_penalty: num(g("repetition_penalty"), "repetition_penalty")?.map_or(d.repetition_penalty, |x| x as f32),
@@ -509,6 +531,7 @@ pub fn prepare_completion(body: &str, st: &ServeSettings, tok: &QwenTokenizer) -
         prompt_ids, prompt_text: String::new(), max_new, min_tokens, ignore_eos, sampling, seed, seeded,
         stop_strings: stop_list(g("stop"))?, stream, include_usage, thinking: false, think_budget: None,
         tools_offered: false, catalogue: None, parse: ParseOptions::new(false), wants_logprobs,
+        schema: None, schema_enforced: false,
         unenforced_format: false, effort_desc: "default".into(), scrub_msgs: None, trace: None, text_shape: true, echo_text,
         vl_types: Vec::new(), vl_images: Vec::new(), image_spans: Vec::new(),
     })

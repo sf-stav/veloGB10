@@ -413,6 +413,8 @@ macro_rules! src_text {
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/kernels/gpu_batch/12_moe_fold_descriptor.cuh")),
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/kernels/gpu_batch/13_gdn_rollback_fp8_ple.cuh")),
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/kernels/gpu_batch/14_qsa_indexer.cuh")),
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/kernels/gpu_batch/15_gptq.cuh"))
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/kernels/gpu_batch/15_gptq.cuh")),
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/kernels/gpu_batch/16_moe_tfq5.cuh")),
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/kernels/gpu_batch/17_kv_sealkv.cuh"))
     ) };
 }

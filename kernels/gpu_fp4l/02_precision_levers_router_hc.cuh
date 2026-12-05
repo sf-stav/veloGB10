@@ -717,6 +717,153 @@ extern "C" __global__ __launch_bounds__(256) void xf_dhs_rescore(const uint16_t*
     }
 }
 
+// Batched FP4L draft-head screen for M in 2..=4 lanes (reads 84 MB Q ONCE across all M lanes; bit-identical per row
+// to xf_dhs_screen / xf_dhs_select / xf_dhs_rescore). Dynamic smem = M * 32 * (K/32 + 1) * sizeof(float).
+template <int TM>
+__device__ __forceinline__ void xf_dhs_screen_m_body(const uint8_t* __restrict__ Q, const float* __restrict__ SS,
+        const __half* __restrict__ X, float* __restrict__ bmax, __half* __restrict__ logits, int K, int N2) {
+    extern __shared__ float xs[];
+    __shared__ float wm[TM][8];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int nch = K >> 5, cs = nch + 1, row_stride = 32 * cs;
+    #pragma unroll
+    for (int t = 0; t < TM; ++t) {
+        const __half* xt = X + (size_t)t * K;
+        float* xst = xs + t * row_stride;
+        for (int i = tid; i < K; i += 256) xst[(i & 31) * cs + (i >> 5)] = __half2float(xt[i]);
+        if (tid < 64) reinterpret_cast<uint32_t*>(logits + (size_t)t * N2 + (size_t)blockIdx.x * 128)[tid] = 0xFC00FC00u;
+    }
+    __syncthreads();
+    const int K2 = K >> 1;
+    float best[TM];
+    #pragma unroll
+    for (int t = 0; t < TM; ++t) best[t] = -INFINITY;
+    #pragma unroll 1
+    for (int rr = 0; rr < 16; rr += 2) {
+        const int r0 = blockIdx.x * 128 + warp * 16 + rr;
+        float acc[TM][2];
+        #pragma unroll
+        for (int t = 0; t < TM; ++t) { acc[t][0] = 0.f; acc[t][1] = 0.f; }
+        for (int off = lane * 16; off < K2; off += 512) {
+            const uint4 v0 = xf_ldw4(Q + (size_t)r0 * K2 + off);
+            const uint4 v1 = xf_ldw4(Q + (size_t)(r0 + 1) * K2 + off);
+            const int c = off >> 4;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t u0 = w == 0 ? v0.x : w == 1 ? v0.y : w == 2 ? v0.z : v0.w;
+                const uint32_t u1 = w == 0 ? v1.x : w == 1 ? v1.y : w == 2 ? v1.z : v1.w;
+                #pragma unroll
+                for (int nb = 0; nb < 8; ++nb) {
+                    const float fq0 = (float)(((int)(u0 << (28 - 4 * nb))) >> 28);
+                    const float fq1 = (float)(((int)(u1 << (28 - 4 * nb))) >> 28);
+                    const int base = (w * 8 + nb) * cs + c;
+                    #pragma unroll
+                    for (int t = 0; t < TM; ++t) {
+                        const float xv = xs[t * row_stride + base];
+                        acc[t][0] = fmaf(fq0, xv, acc[t][0]);
+                        acc[t][1] = fmaf(fq1, xv, acc[t][1]);
+                    }
+                }
+            }
+        }
+        const float s0 = SS[r0], s1 = SS[r0 + 1];
+        #pragma unroll
+        for (int t = 0; t < TM; ++t) {
+            float a0 = acc[t][0], a1 = acc[t][1];
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                a0 += __shfl_xor_sync(0xffffffffu, a0, o);
+                a1 += __shfl_xor_sync(0xffffffffu, a1, o);
+            }
+            best[t] = fmaxf(best[t], fmaxf(a0 * s0, a1 * s1));
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int t = 0; t < TM; ++t) wm[t][warp] = best[t];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const int nblk = gridDim.x;
+        #pragma unroll
+        for (int t = 0; t < TM; ++t) {
+            float m = wm[t][0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) m = fmaxf(m, wm[t][w]);
+            bmax[(size_t)t * nblk + blockIdx.x] = m;
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) xf_dhs_screen_m(const uint8_t* __restrict__ Q, const float* __restrict__ SS,
+        const __half* __restrict__ X, float* __restrict__ bmax, __half* __restrict__ logits, int K, int N2, int M) {
+    XF_PDL_ENTRY();
+    if (M == 2) xf_dhs_screen_m_body<2>(Q, SS, X, bmax, logits, K, N2);
+    else if (M == 3) xf_dhs_screen_m_body<3>(Q, SS, X, bmax, logits, K, N2);
+    else if (M == 4) xf_dhs_screen_m_body<4>(Q, SS, X, bmax, logits, K, N2);
+}
+// grid (M, 1, 1), block 512: per-row XF_DHS_T best blocks
+extern "C" __global__ void __launch_bounds__(512) xf_dhs_select_m(const float* __restrict__ bmax, int* __restrict__ cand, int nblk) {
+    XF_PDL_ENTRY();
+    __shared__ float v[512];
+    const int t = blockIdx.x;
+    const int i = threadIdx.x;
+    const float* bm = bmax + (size_t)t * nblk;
+    int* cd = cand + (size_t)t * XF_DHS_T;
+    v[i] = i < nblk ? bm[i] : -INFINITY;
+    __syncthreads();
+    if (i >= nblk) return;
+    const float mine = v[i];
+    int rank = 0;
+    for (int j = 0; j < nblk; ++j) { const float o = v[j]; rank += (o > mine) || (o == mine && j < i); }
+    if (rank < XF_DHS_T) cd[rank] = i;
+}
+// grid (XF_DHS_T, M, 1), block 256: exact BF16 rescore of each lane's XF_DHS_T candidate blocks
+extern "C" __global__ void __launch_bounds__(256) xf_dhs_rescore_m(const uint16_t* __restrict__ W, const __half* __restrict__ X,
+        __half* __restrict__ logits, const int* __restrict__ cand, int K, int N2) {
+    XF_PDL_ENTRY();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+    const int t = blockIdx.y;
+    const int tile = cand[t * XF_DHS_T + blockIdx.x] * 8 + warp;
+    const int n0w = tile * 16;
+    float acc[2][4];
+    #pragma unroll
+    for (int h = 0; h < 2; ++h)
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) acc[h][r] = 0.f;
+    const __half* xa = X + (size_t)t * K + 8 * tig;
+    const uint16_t* wt = W + (size_t)tile * (K >> 5) * 512 + lane * 8;
+    int k = 0;
+    for (; k + 128 <= K; k += 128) {
+        uint4 b0[4], b1[4], xa4[4];
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            b0[g] = xf_ldw4(wt + (size_t)(k + 32 * g) * 16);
+            b1[g] = xf_ldw4(wt + (size_t)(k + 32 * g) * 16 + 256);
+            xa4[g] = xf_lda4(xa + k + 32 * g);
+        }
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            uint4 ah, al;
+            xf_split4(xa4[g], ah, al);
+            xf_bf_group(acc[0], ah, al, ah, al, b0[g]);
+            xf_bf_group(acc[1], ah, al, ah, al, b1[g]);
+        }
+    }
+    for (; k < K; k += 32) {
+        const uint4 b0 = xf_ldw4(wt + (size_t)k * 16), b1 = xf_ldw4(wt + (size_t)k * 16 + 256);
+        uint4 ah, al;
+        xf_split4(xf_lda4(xa + k), ah, al);
+        xf_bf_group(acc[0], ah, al, ah, al, b0);
+        xf_bf_group(acc[1], ah, al, ah, al, b1);
+    }
+    if (gid == 0) {
+        __half* lg = logits + (size_t)t * N2;
+        #pragma unroll
+        for (int h = 0; h < 2; ++h)
+            *reinterpret_cast<__half2*>(&lg[n0w + 8 * h + 2 * tig]) = __floats2half2_rn(acc[h][0], acc[h][1]);
+    }
+}
+
 // ------------------------------------------------------------------------------------------------
 // --fp4l-mtp-sidecar: an EXL3 trellis MTP head's DENSE linears served next to the FP4L trunk (draft-only). An
 // FP4L-owned copy of the EXL3 trellis decode (exl3_dq_from, bit-identical arithmetic) and of the m16 x N128 dense

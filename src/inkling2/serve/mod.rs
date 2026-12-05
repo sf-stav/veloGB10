@@ -197,12 +197,20 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
 
 /// Serve `app` on `listener` until the server stops. (Tests call this with their own listener.)
 pub async fn serve_on(listener: tokio::net::TcpListener, app: Arc<http::App>) -> Result<()> {
+    crate::kv_vmm::bind_notice();
     axum::serve(listener, http::router(app)).tcp_nodelay(true).await.context("axum serve")
 }
 
 /// The entry of `--server --model-dir <Inkling-2 pack>` (one dispatch line in `src/cli/serve.rs`): the skeleton, no model.
 pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     let su = setup(args, model_dir)?;
+    crate::dispatch_assert::init_from_opts();
+    debug_assert!(crate::elastic_pool::supports_family("inkling2"));
+    crate::family_defaults::record_family("inkling2", su.tp, vec![
+        crate::family_defaults::resolved("max-batch", su.lanes.to_string()),
+        crate::family_defaults::resolved("kv-cache", if su.kv_fp8 { "fp8" } else { "f16" }),
+        crate::family_defaults::resolved("prefix-cache", if su.prefix_on { "on" } else { "off" }),
+    ]);
     let pack_probe = super::pack::Inkling2Pack::open(Path::new(model_dir));
     let Ok(pack_info) = pack_probe else {
         crate::boot_report::notice("this Inkling-2 pack is not a supported NVFP4/MXFP8 or EXL3 mul1 layout: serving the chat surface with the not-built error");
@@ -425,6 +433,13 @@ pub fn serve_with(args: &[String], model_dir: &str, forward: Arc<dyn Forward>) -
     let dir = Path::new(model_dir);
     let tok = Arc::new(QwenTokenizer::from_file(&dir.join("tokenizer.json").to_string_lossy()).context("tokenizer.json")?);
     let su = setup(args, model_dir)?;
+    crate::dispatch_assert::init_from_opts();
+    debug_assert!(crate::elastic_pool::supports_family("inkling2"));
+    crate::family_defaults::record_family("inkling2", su.tp, vec![
+        crate::family_defaults::resolved("max-batch", su.lanes.to_string()),
+        crate::family_defaults::resolved("kv-cache", if su.kv_fp8 { "fp8" } else { "f16" }),
+        crate::family_defaults::resolved("prefix-cache", if su.prefix_on { "on" } else { "off" }),
+    ]);
     for n in &su.notices { crate::boot_report::notice(n); }
     if forward.name() == "not-built" {
         crate::boot_report::notice("the Inkling-2 forward is not built yet: this server answers the chat surface (template, reasoning and tool-call parsing, /metrics) but every chat request gets a clear error until the model is plugged in");
@@ -439,11 +454,18 @@ pub fn serve_with(args: &[String], model_dir: &str, forward: Arc<dyn Forward>) -
     metrics::set(&metrics::LANES_REQUESTED, su.lanes_requested as u64);
     metrics::set(&metrics::PREFIX_ON, su.prefix_on as u64);
     crate::metrics::set_max_batch_requested(su.lanes_requested);
+    crate::tool_scrub::boot_notice();
     let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let (lanes, ctx, model, port, prefix_on, mtp, tp, kv_fp8) = (su.lanes, su.settings.max_seq_len, su.settings.model_name.clone(), su.port, su.prefix_on, su.mtp.clone(), su.tp, su.kv_fp8);
-    let app = Arc::new(http::App { settings: su.settings, tok, forward, created });
+    let otel_sink = crate::otel::sink_from_args(args, &model, Some(tp.max(1) as u32))?;
+    let app = Arc::new(http::App { settings: su.settings, tok, forward, created, otel: otel_sink.clone() });
+    crate::thermal::start();
+    let _ = crate::cpu_affinity::apply_for_serve(args, &[5, 18, 19], "inkling2")?;
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().context("tokio runtime")?;
     rt.block_on(async move {
+        if let Some(sink) = otel_sink {
+            tokio::spawn(crate::otel::run_sender(sink));
+        }
         let listener = crate::server::http_listen(port).await;
         let url = listener.local_addr().map_or_else(|_| format!("http://0.0.0.0:{port}"), |a| format!("http://{a}"));
         let sp = spec_opts(args, &mtp, dir);

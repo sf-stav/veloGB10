@@ -80,6 +80,7 @@ fn reduced_weights(cfg: &Dflash2Config) -> Dflash2Weights {
         hidden_projection: lin(&mut rng, rank, h),
         predecessor_codebook: lin(&mut rng, vocab, rank),
         successor_codebook: lin(&mut rng, vocab, rank),
+        dwarp: None,
     }
 }
 

@@ -927,6 +927,31 @@ extern "C" __global__ void xq_draft_setup(int* __restrict__ toks, int* __restric
     slots[1] = p;
     if (i == 0) toks[0] = meta[0];
 }
+// Batched packed-draft pass setup for n <= 16 lanes: metas[j*4..+4] = {b, p, slot, dctr}.
+extern "C" __global__ void xq_pack_draft_setup(int* __restrict__ toks, int* __restrict__ pos,
+                                               int* __restrict__ slots, int* __restrict__ slot_ids,
+                                               const int* __restrict__ metas, int n, int i) {
+    XQ_PDL_ENTRY();
+    const int j = threadIdx.x;
+    if (j >= n) return;
+    const int p = metas[j * 4 + 1] + i;
+    const int s = metas[j * 4 + 2];
+    pos[j] = p;
+    slots[j * 2] = s;
+    slots[j * 2 + 1] = p;
+    slot_ids[j] = s;
+    if (i == 0) toks[j] = metas[j * 4 + 0];
+}
+// Batched packed-draft pass tail: save argmax[0..n] to d_all[i*n..+n] and feed toks[0..n] for pass i+1.
+extern "C" __global__ void xq_pack_draft_store(int* __restrict__ d_all, int* __restrict__ toks,
+                                               const int* __restrict__ argmax, int n, int i) {
+    XQ_PDL_ENTRY();
+    const int j = threadIdx.x;
+    if (j >= n) return;
+    const int tok = argmax[j];
+    d_all[i * n + j] = tok;
+    toks[j] = tok;
+}
 
 // ---- REPRIME (w2, SURPASS WP22 rung 1 + graphed re-prime): the head re-prime at a FIXED row
 // count R from device state only (graph-capturable, no host round trip). Target: baseline sm_121

@@ -63,6 +63,50 @@ impl GpuModel {
     pub(super) fn tp_all_reduce_bf16(&self, buf: &mut B, n: usize) {
         let buf_ptr = *buf.device_ptr();
         if let Some(fab) = &self.tp_fabric {
+            // Wide BF16 frames at world >= 3 (long prefill chunks >= 512 KiB, i.e. >= 128 tokens at h=2048):
+            // route through 2-RTT dual-rail BF16 Direct RS+AG (`1.75x` wire at W=8 vs `7x` all-to-all = 4x less wire!).
+            // Keep short prompts (< 512 KiB) on 1-RTT dual-rail `xcd` (~55 us vs 251 us 2-RTT latency!).
+            if let Some(rsag_chunk) = (n * 2 >= 512 * 1024)
+                .then(|| fab.wide_bf16_direct_rsag_chunk(n, self.tp_f32_scratch.len()))
+                .flatten()
+            {
+                let sp = self.tp_f32_scratch_ptr();
+                let g = 8 * (self.tp_world as usize);
+                let min_b = fab.direct_rsag_min_bytes();
+                let mut off = 0usize;
+                while off < n {
+                    let rem = n - off;
+                    let c = if rem > rsag_chunk {
+                        rsag_chunk
+                    } else if rem >= g && rem % g != 0 && rem * 2 >= min_b {
+                        (rem / g) * g
+                    } else {
+                        rem
+                    };
+                    let bp = buf_ptr + (off * 2) as u64;
+                    if c * 2 < min_b && c % 8 == 0
+                        && fab.all_reduce_bf16_io_raw(self.stream.stream, &self.stream, bp, c)
+                            .expect("velo-fabric native bf16_io tail")
+                    {
+                        off += c;
+                        continue;
+                    }
+                    unsafe {
+                        self.k.bf16tof32.clone().unwrap().launch_on_stream(&self.stream,
+                            cudarc::driver::LaunchConfig { grid_dim: grid(c), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                            (sp, bp, c as i32)).unwrap();
+                    }
+                    fab.all_reduce_raw_b16(self.stream.stream, &self.stream, sp, c, None)
+                        .expect("velo-fabric wide bf16 direct RS+AG");
+                    unsafe {
+                        self.k.f32tobf16.clone().unwrap().launch_on_stream(&self.stream,
+                            cudarc::driver::LaunchConfig { grid_dim: grid(c), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                            (bp, sp, c as i32)).unwrap();
+                    }
+                    off += c;
+                }
+                return;
+            }
             // Phase 1b: native BF16-direct stage/collect (no bf16<->f32 kernels or tp_f32_scratch DRAM bounce).
             let chunk = (fab.graph_safe_floats_b16() & !7).max(8);
             let mut off = 0usize;

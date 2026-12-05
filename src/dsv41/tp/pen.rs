@@ -4,7 +4,7 @@
 //! (`Round::verify`). Row j of a lane's chain sees the counts plus the drafts before it (d1..dj), as the host sampler
 //! sees the history. The draft distribution is not penalised (any proposal distribution is exact in the acceptance rule).
 
-use super::tpk::{PenArgs, TpfKernels};
+use super::tpk::{PenArgs, TpfKernels, VmaskArgs};
 use crate::dsv41::fwd::dev::{Buf, Gpu};
 use anyhow::Result;
 use cudarc::driver::CudaStream;
@@ -60,5 +60,80 @@ impl Pen {
             self.k.penalty(cs, &a)?;
         }
         Ok(())
+    }
+}
+
+/// JSON-schema constrained decoding bitsets per lane on this rank's vocabulary slice.
+/// Zero GPU launches when no active lane carries a schema mask.
+pub struct Vmask {
+    k: TpfKernels,
+    buf: Buf,
+    nw: usize,
+    v0: usize,
+    vlocal: usize,
+    active: Vec<bool>,
+    nospec: Vec<bool>,
+}
+
+impl Vmask {
+    pub fn new(g: &Gpu, lanes: usize, vocab: usize, v0: usize, vlocal: usize) -> Result<Self> {
+        let nw = crate::json_schema::vocab_words(vocab).max(1);
+        Ok(Self {
+            k: TpfKernels::load(&g.dev)?,
+            buf: g.buf(lanes.max(1) * nw * 4)?,
+            nw,
+            v0,
+            vlocal,
+            active: vec![false; lanes],
+            nospec: vec![false; lanes],
+        })
+    }
+
+    pub fn dev_bytes(&self) -> u64 {
+        self.buf.bytes as u64
+    }
+
+    pub fn set(&mut self, g: &Gpu, lane: usize, bits: Option<&[u32]>, nospec: bool) -> Result<()> {
+        self.nospec[lane] = nospec;
+        if let Some(words) = bits {
+            let mut pad = vec![0u32; self.nw];
+            let take = words.len().min(self.nw);
+            pad[..take].copy_from_slice(&words[..take]);
+            let dst = self.buf.ptr() + (lane * self.nw * 4) as u64;
+            g.h2d_async(dst, &pad)?;
+            self.active[lane] = true;
+        } else {
+            self.active[lane] = false;
+        }
+        Ok(())
+    }
+
+    pub fn clear(&mut self, lane: usize) {
+        if lane < self.active.len() {
+            self.active[lane] = false;
+            self.nospec[lane] = false;
+        }
+    }
+
+    pub fn any_active(&self) -> bool {
+        self.active.iter().any(|&a| a)
+    }
+
+    pub fn nospec(&self, lane: usize) -> bool {
+        self.nospec.get(lane).copied().unwrap_or(false)
+    }
+
+    pub fn apply(&self, cs: &CudaStream, lane: usize, row_ptr: u64) -> Result<()> {
+        if !self.active.get(lane).copied().unwrap_or(false) {
+            return Ok(());
+        }
+        let a = VmaskArgs {
+            logits: row_ptr,
+            words: self.buf.ptr() + (lane * self.nw * 4) as u64,
+            v0: self.v0 as i64,
+            vlocal: self.vlocal as i32,
+            nw: self.nw as i32,
+        };
+        self.k.schema_mask(cs, &a)
     }
 }

@@ -52,9 +52,32 @@ pub struct KvMirror {
     pub up_to: usize,    // watermark: rows [0, up_to) are valid
 }
 
+/// Per-FullAttention-layer SealKV storage (`[BF16 Sink-128 | Sealed B=16 Blocks | BF16 Tail-Ring-2048]`)
+/// plus a 64-byte device-resident `SealKvDesc` descriptor whose fixed pointer is passed through
+/// `kc_ptr` so CUDA graphs capture stably and never hit the 12-arg launch cap.
+pub struct SealKvLayer {
+    pub k_sink: B,
+    pub v_sink: B,
+    pub k_tail: B,
+    pub v_tail: B,
+    pub sealed_buf: cudarc::driver::CudaSlice<u8>,
+    pub desc_dev: cudarc::driver::CudaSlice<u64>,
+    pub max_blocks: usize,
+    pub blk_bytes: usize,
+}
+
 pub struct BatchGpuState {
     pub k_cache: Vec<Option<B>>,
     pub v_cache: Vec<Option<B>>,
+    /// Per-layer SealKV storage (Some on FullAttention layers iff `GpuModel::kv_sealkv`).
+    pub sealkv_layers: Vec<Option<SealKvLayer>>,
+    /// Per-slot `seal_end` boundary on device (`[kv_slots]` i32, initialized to `SEALKV_SINK_CAP`).
+    /// Read dynamically inside attention kernels -> zero CUDA-graph recaptures as sealing advances!
+    pub sealkv_seal_end_dev: Option<cudarc::driver::CudaSlice<i32>>,
+    /// Host shadow of `sealkv_seal_end_dev` (`[kv_slots]`).
+    pub sealkv_seal_end_host: Vec<usize>,
+    /// Number of KV slots allocated in this state.
+    pub kv_slots: usize,
     pub conv_state: Vec<Option<S>>,
     pub s_state: Vec<Option<S>>,
     /// [layer][slot] packed-KV dequant mirrors (q4/TQ/k8v4); empty Vec for GDN layers, None per
@@ -91,6 +114,22 @@ pub struct BatchGpuState {
     pub qsa_keys: Vec<Option<B>>,
 }
 
+impl BatchGpuState {
+    /// Device pointers for layer `li`'s KV cache: under SealKV, `kc_ptr` is the 64-byte device
+    /// `SealKvDesc` pointer and `vc_ptr` is 0; otherwise the standard `(k_cache, v_cache)` pair.
+    #[inline]
+    pub fn kv_ptrs(&self, li: usize) -> (u64, u64) {
+        if let Some(Some(sl)) = self.sealkv_layers.get(li) {
+            (*sl.desc_dev.device_ptr() as u64, 0u64)
+        } else {
+            (
+                *self.k_cache[li].as_ref().unwrap().device_ptr() as u64,
+                *self.v_cache[li].as_ref().unwrap().device_ptr() as u64,
+            )
+        }
+    }
+}
+
 /// LM-head logits handed from `forward_decode_logits` to `forward_decode_select`. The two arms
 /// differ in dtype (hy_v3's fp32-logits contract vs the bf16 family); the select half owns and
 /// releases the buffer.
@@ -111,6 +150,7 @@ pub struct DecodeBuffers {
     pub temps_dev: cudarc::driver::CudaSlice<f32>,
     pub topk_dev: cudarc::driver::CudaSlice<i32>,
     pub topp_dev: cudarc::driver::CudaSlice<f32>,
+    pub minp_dev: cudarc::driver::CudaSlice<f32>,
     pub seeds_dev: cudarc::driver::CudaSlice<u32>,
     pub rep_pen_dev: cudarc::driver::CudaSlice<f32>,
     pub presence_dev: cudarc::driver::CudaSlice<f32>,
@@ -339,6 +379,15 @@ pub struct VerifySample {
     pub p_of_draft: Vec<f32>, // [depth-1] p_j(drafted_token) — target prob of drafted token
     pub resid_tok:  Vec<u32>, // [depth-1] token ~ normalize(max(0, p_j \ {draft}))
     pub bonus_tok:  u32,      // token ~ p_{depth-1} (all-accept bonus)
+}
+
+/// Output of 2-branch Pivot-Tree real-q verification (`verify_forward_sample_rq_tree2`).
+pub struct VerifySampleTree2 {
+    /// `[0..n]` = per-column `p_j(draft_j)` for internal cols; `[n]` = exact Stage-1 residual `p^(1)(B1)`.
+    pub p_of_draft: Vec<f32>,
+    /// `[0]` = Stage-2 root residual; `[a_len]` = Branch A leaf bonus; `[n-1]` = Branch B leaf bonus;
+    /// other internal cols = exact `relu(p_j - q_j)` residual draw.
+    pub resid_tok:  Vec<u32>,
 }
 
 /// Penalty device-buffer pointers for the MTP DRAFT path (single column, for the MTP head before

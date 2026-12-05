@@ -1,6 +1,7 @@
 //! `ling32::gpu` — `gpu_ling32` PTX loader (`sm_121a`), KERNEL_BUILD_ID handshake, PDL launch wrapper,
 //! `host_wait::stream_wait` sync, and unified ModelOpt MXFP8+NVFP4 / Stock FP8-b128 weights & dispatch.
 
+pub mod stage;
 pub mod weights;
 
 use anyhow::{anyhow, ensure, Result};
@@ -124,6 +125,8 @@ pub const FNS: &[&str] = &[
     "ling32_vp_topk64",
     "ling32_vp_topk64_packed",
     "ling32_vp_merge_topk64",
+    "ling32_apply_penalties_sparse",
+    "ling32_apply_schema_mask",
     "ling32_mtp_step_setup",
     "ling32_mtp_vp_local_pick",
     "ling32_mtp_vp_merge_pick",

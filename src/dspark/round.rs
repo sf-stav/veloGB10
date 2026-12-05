@@ -512,6 +512,9 @@ impl DsparkRound {
             BorrowedW::TwoStage { .. } => {
                 panic!("TwoStage borrow on the embed (contract violation)");
             }
+            BorrowedW::Fp8 { .. } => {
+                panic!("Fp8 borrow on the embed (contract violation)");
+            }
             BorrowedW::Nvfp4(p) => {
                 klaunch!(self, "embed_gather_fp4_tiled_b", grid(HIDDEN * BLOCK), (256, 1, 1), 0,
                     (d(&self.h), p.qweight, p.scales, p.gs, d(&self.toks_blk), HIDDEN as i32, BLOCK as i32));
@@ -594,6 +597,11 @@ impl DsparkRound {
                 klaunch!(self, "gemm_mma_fp4_b", (persistent, 1, 1), (256, 1, 1), 0,
                     (d(&self.logits), p.qweight, p.scales, p.gs,
                      d(&self.h_final), VOCAB as i32, HIDDEN as i32, BLOCK as i32, 0u64, 0i32));
+            }
+            BorrowedW::Fp8 { data, row_scale } => {
+                klaunch!(self, "gemm_mma_fp8_b", ((VOCAB / 16) as u32, 1, 1), (256, 1, 1), 0,
+                    (d(&self.logits), data, row_scale, d(&self.h_final),
+                     VOCAB as i32, HIDDEN as i32, BLOCK as i32, 0u64));
             }
             BorrowedW::Bf16 { ptr } => {
                 let smem = (BLOCK * 256 * 4) as u32;

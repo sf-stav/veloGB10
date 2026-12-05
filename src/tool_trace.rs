@@ -61,6 +61,15 @@ pub fn tail_of(s: &str, n: usize) -> &str {
     &s[cut..]
 }
 
+/// True when a chat request involves tools (offers `tools` or carries a `role == "tool"` / `"function"` turn).
+pub fn has_tool_context(v: &serde_json::Value) -> bool {
+    let offers = v.get("tools").and_then(|x| x.as_array()).map_or(false, |a| !a.is_empty());
+    let has_tool_msg = v.get("messages").and_then(|x| x.as_array()).map_or(false, |arr| {
+        arr.iter().any(|m| matches!(m.get("role").and_then(|r| r.as_str()), Some("tool" | "function")))
+    });
+    offers || has_tool_msg
+}
+
 /// Capture the request side of a traced turn. `None` (cheap) when the flag is off.
 pub fn capture(prompt: &str, meta: serde_json::Value) -> Option<Turn> {
     let path = armed()?;

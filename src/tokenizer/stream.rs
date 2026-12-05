@@ -44,16 +44,27 @@ pub(super) fn piece_bytes(piece: &str, inv: &std::collections::HashMap<char, u8>
 }
 
 /// Special-token ids from tokenizer.json's `added_tokens` (honoring the `special` flag, the
-/// crate's skip_special_tokens semantics). Empty on any parse failure (never fires in
-/// practice — the crate parsed the same file).
+/// crate's skip_special_tokens semantics). Structural chat-stream markup tokens (`<think>`,
+/// `</think>`, `<tool_call>`, `</tool_call>`, and hy_v3's `:opensource` think tags) are NEVER
+/// hidden here even when a model's `tokenizer.json` marks them `"special": true` (Qwen4-35B-A3B):
+/// the streaming think-splitter and XML tool-call parser must see them verbatim before stripping
+/// them from client-visible `content`.
 pub(super) fn special_ids(tokenizer_path: &str) -> std::collections::HashSet<u32> {
+    const KEEP_VISIBLE: &[&str] = &[
+        "<think>", "</think>",
+        "<tool_call>", "</tool_call>",
+        "<think:opensource>", "</think:opensource>",
+    ];
     let mut set = std::collections::HashSet::new();
     if let Ok(raw) = std::fs::read(tokenizer_path) {
         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) {
             if let Some(arr) = v["added_tokens"].as_array() {
                 for tok in arr {
                     if tok["special"].as_bool().unwrap_or(false) {
-                        if let Some(id) = tok["id"].as_u64() { set.insert(id as u32); }
+                        let keep = tok["content"].as_str().map_or(false, |c| KEEP_VISIBLE.contains(&c));
+                        if !keep {
+                            if let Some(id) = tok["id"].as_u64() { set.insert(id as u32); }
+                        }
                     }
                 }
             }
@@ -65,7 +76,16 @@ pub(super) fn special_ids(tokenizer_path: &str) -> std::collections::HashSet<u32
 /// The tokenizer.json the stream decoder reads its special set from: `<model_dir>/tokenizer.json`
 /// (the legacy `stream_decoder()` expression, unchanged).
 pub(super) fn stream_json_path(model_dir: Option<&Path>) -> String {
-    model_dir.map(|d| d.join("tokenizer.json").to_string_lossy().into_owned()).unwrap_or_default()
+    let Some(d) = model_dir else { return String::new() };
+    let direct = d.join("tokenizer.json");
+    if direct.exists() {
+        return direct.to_string_lossy().into_owned();
+    }
+    let compat = d.join("tokenizer-compat").join("tokenizer.json");
+    if compat.exists() {
+        return compat.to_string_lossy().into_owned();
+    }
+    direct.to_string_lossy().into_owned()
 }
 
 impl TokCache {

@@ -307,12 +307,37 @@ impl GpuModel {
         if fuse {
             blaunch_e9!(self, "rmsnorm_b", (batch as u32,1,1), (1024,1,1), (4096) as u32, (d(&normed), d(&residual), d(&self.layers[0].input_ln), h as i32, batch as i32, fbits(cfg.rms_eps)));
         }
+        let mut hc_pend: Option<B> = None;
         for (li, layer) in self.layers.iter().enumerate() {
             if q4 {
                 if let Some(ple) = &layer.ple {
+                    if let Some(p) = hc_pend.take() {
+                        self.hc_post(d(&residual), &p, inj.as_ref().unwrap(), batch);
+                        pool.release_bf16(p, h * batch);
+                    }
                     self.ple_forward(pool, d(&residual), ple, state, tokens_ptr, slot_ids_ptr, 0, 0, false, batch, None, true);
                 }
-                self.hc_pre(pool, &normed, inj.as_ref(), d(&residual), &layer.hc.as_ref().unwrap().0, batch);
+                self.hc_pre_p(pool, &normed, inj.as_ref(), d(&residual), &layer.hc.as_ref().unwrap().0, batch, hc_pend.as_ref());
+                if let Some(p) = hc_pend.take() { pool.release_bf16(p, h * batch); }
+                if batch <= crate::dflash2::block() {
+                    if let Some(sink) = &self.df2_capture {
+                        if crate::dflash2::is_causal() {
+                            if let Some(k) = crate::dflash2::tap_layers().iter().position(|&l| l + 1 == li) {
+                                crate::dflash2::capture::capture_cols(&self.dev, &self.stream, sink,
+                                    d(&normed), h, 1, batch, k);
+                            }
+                        }
+                    }
+                } else if batch <= MAX_VERIFY {
+                    if let Some(sink) = &self.df2_capture_tree {
+                        if crate::dflash2::is_causal() {
+                            if let Some(k) = crate::dflash2::tap_layers().iter().position(|&l| l + 1 == li) {
+                                crate::dflash2::capture::capture_cols(&self.dev, &self.stream, sink,
+                                    d(&normed), h, 1, batch, k);
+                            }
+                        }
+                    }
+                }
             } else if !fuse {
                 blaunch_e9!(self, "rmsnorm_b", (batch as u32,1,1), (1024,1,1), (4096) as u32, (d(&normed), d(&residual), d(&layer.input_ln), h as i32, batch as i32, fbits(cfg.rms_eps)));
             }
@@ -337,8 +362,7 @@ impl GpuModel {
                         state_tap_active().then(|| state.s_state[li].as_ref().unwrap()))
                 }
                 LayerType::FullAttention => {
-                    let kc_ptr = *state.k_cache[li].as_ref().unwrap().device_ptr();
-                    let vc_ptr = *state.v_cache[li].as_ref().unwrap().device_ptr();
+                    let (kc_ptr, vc_ptr) = state.kv_ptrs(li);
                     let qsa = self.qsa_in(state, layer.fa.as_ref().unwrap(), li, kv_stride, *pos_dev.device_ptr() as u64, 0, 0);
                     self.full_attn_batch(pool, &normed, layer.fa.as_ref().unwrap(),
                         &pos_dev, max_pc, kv_stride, kc_ptr, vc_ptr, &cos, &sin, slot_ids_ptr, batch, None,
@@ -347,17 +371,28 @@ impl GpuModel {
             };
             if q4 {
                 let ReduceOut::Full(m) = mixer else { unreachable!("qwen4_exp: fused TP reduce is not supported") };
-                self.hc_post(d(&residual), &m, inj.as_ref().unwrap(), batch);
+                self.hc_pre_p(pool, &normed, inj.as_ref(), d(&residual), &layer.hc.as_ref().unwrap().1, batch, Some(&m));
                 pool.release_bf16(m, h * batch);
-                self.hc_pre(pool, &normed, inj.as_ref(), d(&residual), &layer.hc.as_ref().unwrap().1, batch);
             } else {
                 self.mixer_epilogue(pool, d(&normed), d(&residual), mixer, &layer.post_ln, h, batch, true);
             }
             let mlp_out = self.ffn_batch(pool, &normed, &layer.mlp, batch, self.ffn_shard_factor() > 1, reduce_fuse && fuse);
             if q4 {
                 let ReduceOut::Full(m) = mlp_out else { unreachable!("qwen4_exp: fused TP reduce is not supported") };
-                self.hc_post(d(&residual), &m, inj.as_ref().unwrap(), batch);
-                pool.release_bf16(m, h * batch);
+                let needs_res_now = xchain_active()
+                    || self.dflash_tap.as_ref().is_some_and(|t| t.tap_index(li).is_some())
+                    || (batch <= crate::dflash2::block() && self.df2_capture.is_some()
+                        && !crate::dflash2::is_causal() && crate::dflash2::tap_layers().contains(&li))
+                    || (batch <= crate::dspark::BLOCK && self.dspark_capture.is_some()
+                        && crate::dspark::TAP_LAYERS.iter().any(|&l| (l as i32 + Self::dspark_tap_shift()) == li as i32))
+                    || state_tap_active()
+                    || (crate::opts::var(crate::opt!("f9-xhash")).as_deref() == Ok("2") && batch <= 8);
+                if needs_res_now {
+                    self.hc_post(d(&residual), &m, inj.as_ref().unwrap(), batch);
+                    pool.release_bf16(m, h * batch);
+                } else {
+                    hc_pend = Some(m);
+                }
             } else {
             let next_w = if li + 1 < nlayers { &self.layers[li + 1].input_ln } else { &self.final_norm };
             // F5 (EXPERT_FUSION_PASSES_RESPONSE §3.5): the FFN epilogue's flavor-Q kernel is
@@ -411,9 +446,11 @@ impl GpuModel {
             // OFF (df2_capture == None): this branch reads one Option and exits — free.
             if batch <= crate::dflash2::block() {
                 if let Some(sink) = &self.df2_capture {
-                    if let Some(k) = crate::dflash2::tap_layers().iter().position(|&l| l == li) {
-                        crate::dflash2::capture::capture_cols(&self.dev, &self.stream, sink,
-                            *residual.device_ptr() as u64, h, hcn, batch, k);
+                    if !(q4 && crate::dflash2::is_causal()) {
+                        if let Some(k) = crate::dflash2::tap_layers().iter().position(|&l| l == li) {
+                            crate::dflash2::capture::capture_cols(&self.dev, &self.stream, sink,
+                                *residual.device_ptr() as u64, h, hcn, batch, k);
+                        }
                     }
                 }
             }
@@ -446,7 +483,8 @@ impl GpuModel {
         let out = if q4 {
             // The final hyper-connection mixer: streams → one hidden (no final norm on this family).
             let o = pool.get_bf16(h*batch);
-            self.hc_pre(pool, &o, None, d(&residual), self.hc_mixer.as_ref().unwrap(), batch);
+            self.hc_pre_p(pool, &o, inj.as_ref(), d(&residual), self.hc_mixer.as_ref().unwrap(), batch, hc_pend.as_ref());
+            if let Some(p) = hc_pend.take() { pool.release_bf16(p, h * batch); }
             pool.release_bf16(normed, h*batch);
             o
         } else if fuse {

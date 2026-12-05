@@ -272,19 +272,28 @@ pub fn accept_host(p: &[Vec<f64>], q: &[Vec<f64>], d: &[usize], c: usize, u: &[f
 /// the plain path draws from. Only the candidates are sorted (every non-candidate is below every candidate), so the
 /// cost is one pass over the row plus a sort of the kept neighbourhood, not a 200K sort.
 pub fn trunc_probs(l: &[f32], t: f32, top_p: f32, top_k: usize) -> Vec<f64> {
+    trunc_probs_min_p(l, t, top_p, 0.0, top_k)
+}
+
+/// Exact truncated target distribution with `top_k`, `min_p`, and `top_p` (matches `model::serve::cpu_sample`
+/// and `model::serve::trunc_support_from_topk128` bit-for-bit).
+pub fn trunc_probs_min_p(l: &[f32], t: f32, top_p: f32, min_p: f32, top_k: usize) -> Vec<f64> {
     let n = l.len();
     let it = 1.0 / t as f64;
     let mx = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
     let w: Vec<f64> = l.iter().map(|&x| ((x as f64 - mx) * it).exp()).collect();
     let tot: f64 = w.iter().sum();
-    // candidates: the k largest (top_k), else every token above a logit floor whose mass reaches top_p (lowered until
-    // it does); always a superset of the kept set and closed under "logit >= the smallest candidate"
+    // candidates: the k largest (top_k), else min_p floor / top_p floor
     let desc = |a: &usize, b: &usize| l[*b].partial_cmp(&l[*a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(b));
     let mut cand: Vec<usize>;
     if top_k > 0 && top_k < n {
         let mut idx: Vec<usize> = (0..n).collect();
         idx.select_nth_unstable_by(top_k - 1, desc);
         cand = idx[..top_k].to_vec();
+    } else if min_p > 0.0 {
+        let floor = min_p as f64;
+        cand = (0..n).filter(|&i| w[i] >= floor).collect();
+        if cand.is_empty() { cand = (0..n).collect(); }
     } else if top_p < 1.0 {
         let mut gap = 8.0f64; // in units of t (logit distance below the max)
         loop {
@@ -298,8 +307,16 @@ pub fn trunc_probs(l: &[f32], t: f32, top_p: f32, top_k: usize) -> Vec<f64> {
         cand = (0..n).collect();
     }
     cand.sort_by(desc);
-    // top-k mass (the nucleus is taken within the top-k, renormalised over it, as cpu_sample does)
-    let kmass: f64 = if top_k > 0 && top_k < n { cand.iter().map(|&i| w[i]).sum() } else { tot };
+    if min_p > 0.0 && cand.len() > 1 {
+        let floor = min_p as f64;
+        let mut m = 1usize;
+        for (j, &i) in cand.iter().enumerate().skip(1) {
+            if w[i] >= floor { m = j + 1; } else { break; }
+        }
+        cand.truncate(m);
+    }
+    // surviving mass (renormalised after top_k / min_p before applying top_p)
+    let kmass: f64 = if (top_k > 0 && top_k < n) || min_p > 0.0 { cand.iter().map(|&i| w[i]).sum() } else { tot };
     let mut keep = cand.len();
     if top_p < 1.0 {
         let mut c = 0.0;

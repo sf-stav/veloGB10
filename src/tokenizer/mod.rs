@@ -50,6 +50,9 @@ pub struct QwenTokenizer {
     /// reference renders verbatim inside `<function=…>` (RENDER_AUDIT.md 2.2). Templates without
     /// the branch still need the parsed-object form (they iterate `arguments | items`).
     pub raw_tool_args_history: bool,
+    /// True when the loaded chat template uses the Qwen4 reasoning-effort vocabulary
+    /// (`('xhigh', 'high', 'low', 'off')`, where `high` and `off` are native and `medium` is invalid).
+    pub qwen4_effort_vocab: bool,
     /// WP01: vocab-derived tables built ONCE at load (think markers, eos, vocab size, the stream
     /// decoder's id->bytes/special tables). `None` only under `--wp01-off=1`, which restores the
     /// legacy per-call rebuilds (a 248K-entry `get_vocab(true)` HashMap per call + a 12.8 MB

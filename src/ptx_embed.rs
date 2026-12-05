@@ -66,3 +66,11 @@ pub static GPU_DSV41: &str = include_str!("ptx/gpu_dsv41.ptx");
 pub static GPU_GEMMA4: &str = include_str!("ptx/gpu_gemma4.ptx");
 /// `gpu_ling32.cu` (sm_121a): the inclusionAI/Ling-3.2-air family kernels (src/ling32/gpu/mod.rs only).
 pub static GPU_LING32: &str = include_str!("ptx/gpu_ling32.ptx");
+/// `gpu_ergo.cu` (sm_121a): Amazon-FMR/Ergo + Ergo-dspark family kernels (src/ergo/gpu/mod.rs only).
+pub static GPU_ERGO: &str = include_str!("ptx/gpu_ergo.ptx");
+/// `gpu_minicpm5.cu` (sm_121a): openbmb/MiniCPM5-15B-A2.5B + DotH-DWarp-v1 family kernels (src/minicpm5/gpu/mod.rs only).
+pub static GPU_MINICPM5: &str = include_str!("ptx/gpu_minicpm5.ptx");
+/// `gpu_flint.cu` (sm_121a): the RecursiveSI/flint-v1.1 family kernels (src/flint/gpu/mod.rs only).
+pub static GPU_FLINT: &str = include_str!("ptx/gpu_flint.ptx");
+/// `gpu_kimi31.cu` (sm_121a): the moonshotai/Kimi-K3.1-Pro family kernels (src/kimi31/gpu/mod.rs only).
+pub static GPU_KIMI31: &str = include_str!("ptx/gpu_kimi31.ptx");

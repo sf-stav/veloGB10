@@ -40,6 +40,9 @@ impl GpuModel {
     pub(super) fn shared_expert_shard_factor(&self) -> usize {
         shared_expert_shard_factor_for(&self.cfg, self.tp_world.max(1) as usize, self.tp_shard_mixers())
     }
+    pub(super) fn eff_shared_inter(&self) -> usize {
+        shared_expert_span_for(&self.cfg, self.tp_rank.max(0) as usize, self.tp_world.max(1) as usize, self.tp_shard_mixers()).1
+    }
 
     /// Effective (TP-local) dense FFN intermediate size for this rank.
     pub(super) fn eff_inter(&self) -> usize {

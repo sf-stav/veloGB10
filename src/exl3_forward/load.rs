@@ -465,6 +465,13 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             None => None,
         };
         let mut bytes_round = 0u64;
+        // Post-gather O_DIRECT flat binary NVMe stage cache for routed MoE expert slabs (--stage-cache).
+        let moe_stage_rd = std::cell::RefCell::new(if !dense_mlp {
+            stage::MoeStageReader::try_open(pack_dir, &cfg, tp_rw, fxp.is_some(), split_moe).ok().flatten()
+        } else {
+            None
+        });
+        let moe_stage_was_hit = moe_stage_rd.borrow().is_some();
         // Stacked-experts loader, shared by the trunk layers and the MTP draft head (S-A3-e M1).
         let mk_moe = |p: String, tag: String, ep_rank: Option<(usize, usize)>| -> Result<MoeLayer> {
             let ne = cfg.num_experts;
@@ -537,6 +544,54 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                     }
                 }
                 let h = cfg.hidden_size;
+                let nl = local.len();
+                let staged_split = if li < cfg.layer_types.len() {
+                    let mut g = moe_stage_rd.borrow_mut();
+                    match g.as_mut().map(|rd| rd.next_split(&dev, li, nl)) {
+                        Some(Ok(st)) => Some(st),
+                        Some(Err(_)) => { *g = None; None }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(st) = staged_split {
+                    let offs_e: Vec<u64> = (0..nl as u64).map(|i| i * st.gu_words).collect();
+                    let offs_d: Vec<u64> = (0..nl as u64).map(|i| i * st.d_words).collect();
+                    let (ga_len, dc_len, sha_len, sva_len, shc_len, svc_len) = (
+                        st.gu_tr.len(), st.d_tr.len(), st.suh_gu.len(), st.svh_gu.len(), st.suh_d.len(), st.svh_d.len(),
+                    );
+                    return Ok(MoeLayer {
+                        router: get_plain_f16(&format!("{p}.gate.weight"))?,
+                        sg: get_plain_f16(&format!("{p}.shared_expert_gate.weight"))?,
+                        gu_tr: st.gu_tr, d_tr: st.d_tr, suh_gu: st.suh_gu, svh_gu: st.svh_gu, suh_d: st.suh_d, svh_d: st.svh_d,
+                        sh_gate: match sh_split { Some(r) => get_quad_sl(&format!("{p}.shared_expert.gate_proj"), None, Some(&[r]), false)?,
+                                                  None => get_quad(&format!("{p}.shared_expert.gate_proj"))? },
+                        sh_up: match sh_split { Some(r) => get_quad_sl(&format!("{p}.shared_expert.up_proj"), None, Some(&[r]), false)?,
+                                                None => get_quad(&format!("{p}.shared_expert.up_proj"))? },
+                        sh_down: match sh_split { Some(r) => get_quad_sl(&format!("{p}.shared_expert.down_proj"), Some(&[r]), None, false)?,
+                                                  None => get_quad(&format!("{p}.shared_expert.down_proj"))? },
+                        gu_words: st.gu_words, d_words: st.d_words, bits: st.bits, k2: st.k2, li, dense: false,
+                        pf_offs_gu: dev.htod_sync_copy(&offs_e)?,
+                        pf_offs_d: dev.htod_sync_copy(&offs_d)?,
+                        ep: match ep_rank {
+                            Some((r, w)) => {
+                                let mut e = xtp::EpShard::new(&dev, ne, r, w, &local, &tag,
+                                                              ga_len, dc_len, sha_len, sva_len, shc_len, svc_len,
+                                                              st.gu_words, st.d_words, cfg.hidden_size, mi, true)?;
+                                e.shared_split = sh_split.is_some();
+                                Some(e)
+                            }
+                            None => None,
+                        },
+                        split: Some(SplitGu {
+                            up_tr: st.up_tr, suh_u: st.suh_u, svh_u: st.svh_u,
+                            offs_e: dev.htod_sync_copy(&offs_e)?,
+                            offs_d: dev.htod_sync_copy(&offs_d)?,
+                        }),
+                        fx: None, router_bf: false, sg_bf: None,
+                    });
+                }
                 // The layer's accumulators and the per-tensor read buffer come from the shared
                 // MoeScratch (capacity kept across layers/experts).
                 let mut sc_guard = moe_scratch.borrow_mut();
@@ -632,8 +687,21 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                         xtp::TrunkSplit { rank: r, world: w }.shared(mi).ok(),
                     _ => None,
                 };
-                let fxm = fp4l_fwd::fx_experts(&dev, fp, &p, &local, cfg.hidden_size, mi)
-                    .with_context(|| format!("FP4L experts @{tag}{shard_tag}"))?;
+                let staged_fx = if li < cfg.layer_types.len() {
+                    let mut g = moe_stage_rd.borrow_mut();
+                    match g.as_mut().map(|rd| rd.next_fx(&dev, li, local.len())) {
+                        Some(Ok(fxm)) => Some(fxm),
+                        Some(Err(_)) => { *g = None; None }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let fxm = match staged_fx {
+                    Some(fxm) => fxm,
+                    None => fp4l_fwd::fx_experts(&dev, fp, &p, &local, cfg.hidden_size, mi)
+                        .with_context(|| format!("FP4L experts @{tag}{shard_tag}"))?,
+                };
                 let one = || -> Result<CudaSlice<u16>> { Ok(dev.htod_sync_copy(&[0u16])?) };
                 let n_loc = local.len();
                 // --fp4l-plain exact: the router as stored (bf16) and the shared-expert gate through xf_sg_gate:
@@ -685,6 +753,46 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                 }
                 _ => None,
             };
+            let staged_fused = if li < cfg.layer_types.len() {
+                let mut g = moe_stage_rd.borrow_mut();
+                match g.as_mut().map(|rd| rd.next_fused(&dev, li, local.len())) {
+                    Some(Ok(st)) => Some(st),
+                    Some(Err(_)) => { *g = None; None }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            if let Some(st) = staged_fused {
+                let (ga_len, db_len, sha_len, sva_len, shb_len, svb_len) = (
+                    st.gu_tr.len(), st.d_tr.len(), st.suh_gu.len(), st.svh_gu.len(), st.suh_d.len(), st.svh_d.len(),
+                );
+                return Ok(MoeLayer {
+                    router: get_plain_f16(&format!("{p}.gate.weight"))?,
+                    sg: get_plain_f16(&format!("{p}.shared_expert_gate.weight"))?,
+                    gu_tr: st.gu_tr, d_tr: st.d_tr, suh_gu: st.suh_gu, svh_gu: st.svh_gu, suh_d: st.suh_d, svh_d: st.svh_d,
+                    sh_gate: match sh_split { Some(r) => get_quad_sl(&format!("{p}.shared_expert.gate_proj"), None, Some(&[r]), false)?,
+                                              None => get_quad(&format!("{p}.shared_expert.gate_proj"))? },
+                    sh_up: match sh_split { Some(r) => get_quad_sl(&format!("{p}.shared_expert.up_proj"), None, Some(&[r]), false)?,
+                                            None => get_quad(&format!("{p}.shared_expert.up_proj"))? },
+                    sh_down: match sh_split { Some(r) => get_quad_sl(&format!("{p}.shared_expert.down_proj"), Some(&[r]), None, false)?,
+                                              None => get_quad(&format!("{p}.shared_expert.down_proj"))? },
+                    gu_words: st.gu_words, d_words: st.d_words,
+                    pf_offs_gu: dev.htod_sync_copy(&(0..local.len() as u64).map(|e| e * st.gu_words).collect::<Vec<u64>>())?,
+                    pf_offs_d: dev.htod_sync_copy(&(0..local.len() as u64).map(|e| e * st.d_words).collect::<Vec<u64>>())?,
+                    bits: st.bits, k2: st.k2, li, dense: false, split: None, fx: None, router_bf: false, sg_bf: None,
+                    ep: match ep_rank {
+                        Some((r, w)) => {
+                            let mut e = xtp::EpShard::new(&dev, ne, r, w, &local, &tag,
+                                                          ga_len, db_len, sha_len, sva_len, shb_len, svb_len,
+                                                          st.gu_words, st.d_words, cfg.hidden_size, mi, false)?;
+                            e.shared_split = sh_split.is_some();
+                            Some(e)
+                        }
+                        None => None,
+                    },
+                });
+            }
             let mut gu_words = 0u64;
             let mut d_words = 0u64;
             let (mut ebits, mut ek2) = (0usize, 0usize);
@@ -990,6 +1098,11 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             }
         }
         load_prog.finish();
+        if let Some(rd) = moe_stage_rd.borrow_mut().take() {
+            let _ = rd.finish();
+        } else if !moe_stage_was_hit && !dense_mlp {
+            let _ = stage::try_save_moe(&dev, pack_dir, &cfg, tp_rw, fxp.is_some(), split_moe, &layers);
+        }
 
         let hc_mixer = if cfg.hc_lowrank == 0 {
             // EXL27B: plain residual — the final norm is the trunk's model.language_model.norm
@@ -1813,6 +1926,17 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             }
             crate::dprintln!("EXL3 hc mixers: {n} quantized to int8 (per-row fp32 scales) in {:.1}s — DEFAULT; --hc-fp16 = bit-exact fp16 mixer",
                      t0q.elapsed().as_secs_f32());
+        } else if fxp.is_some() && fp4l_fwd::mtp_prec_mx8() && cfg.hc_lowrank > 0 {
+            // Draft-only: quantize ONLY the 3 MTP HC mixers to int8 (trunk's 97 HC mixers keep exact bf16).
+            if let Some(h) = mtp.as_mut() {
+                let t0q = std::time::Instant::now();
+                let (lr, rw) = (cfg.hc_lowrank, cfg.hidden_size * cfg.hc_count.max(1));
+                hc_quantize_i8(&dev, &mut h.hc_attn, lr, rw, wp11_cap.0 > 0)?;
+                hc_quantize_i8(&dev, &mut h.hc_mlp, lr, rw, wp11_cap.0 > 0)?;
+                hc_quantize_i8(&dev, &mut h.mixer, lr, rw, wp11_cap.0 > 0)?;
+                crate::rprintln!("[fp4l] MTP draft precision: dense mtp.* linears MXFP8 + 3 MTP HC mixers int8 in {:.2}s (draft-only: served output unchanged; --fp4l-mtp-prec bf16 = stored bf16)",
+                                 t0q.elapsed().as_secs_f32());
+            }
         }
 
         let snap = if crate::opts::var(crate::opt!("exl3-prefix")).as_deref() == Ok("1") {
@@ -2017,7 +2141,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             qsa_mrope,
             qsa_full,
             cos_gather_ok,
-            graphs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            graphs: std::sync::Mutex::new(crate::cuda_graph::BoundedGraphMap::new(crate::cuda_graph::EXL3_GRAPH_CAP)),
             qsa_keys: qsa_keys_vec,
             qsa_pool: qsa_pool_vec,
             qsa_cos,
@@ -2041,6 +2165,15 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             df2_embed_bf16: std::sync::Mutex::new(None),
             df2_q_head: std::sync::OnceLock::new(),
         });
+        if crate::l2_pin::init_persisting_l2(&model.dev) > 0 {
+            let hot_ptr = model.s_state.first().map(|s| *s.device_ptr()).unwrap_or_else(|| *model.embed.device_ptr());
+            let _ = crate::l2_pin::pin_stream_window(
+                model.stream.stream,
+                hot_ptr,
+                crate::l2_pin::target_bytes(),
+                1.0,
+            );
+        }
         model.vmm_boot()?; // KVPOOL
         Ok(model)
     }

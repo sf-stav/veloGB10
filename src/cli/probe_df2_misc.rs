@@ -50,6 +50,12 @@ pub(crate) fn run_probe_df2_lossless(args: &[String]) {
                 ranges.push((*b.device_ptr() as u64, (b.len() * 2) as u64));
             }
         }
+        for sl in state.sealkv_layers.iter().flatten() {
+            for b in [&sl.k_sink, &sl.v_sink, &sl.k_tail, &sl.v_tail] {
+                ranges.push((*b.device_ptr() as u64, (b.len() * 2) as u64));
+            }
+            ranges.push((*sl.sealed_buf.device_ptr() as u64, sl.sealed_buf.len() as u64));
+        }
         let mut ok = true;
         for i in 0..ranges.len() {
             for j in (i + 1)..ranges.len() {

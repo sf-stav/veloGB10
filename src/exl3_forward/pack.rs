@@ -40,22 +40,23 @@ pub struct PackVerifyMs {
 
 /// S-B9-CF-PACK4: the once-per-boot LIVE line of the served packed verify (AGENTS 4: a new
 /// dispatch path names the entry that served it — identical hashes are not a liveness receipt).
-fn pack_live_note(r: usize, qsa: bool) {
+fn pack_live_note(r: usize, k_seg: usize, qsa: bool, md: usize) {
     static LIVE: std::sync::Once = std::sync::Once::new();
-    LIVE.call_once(|| crate::drprintln!("[exl3] lane-pack LIVE: a packed speculative verify replayed ONE graph for two requests (the readback and the per-segment tripwires follow; first at R = {r} rows, {} regime; seg kernels xq_gdn_step_chunk_seg / xq_conv1d_chunk_seg_ns / xq_ple_conv_chunk_seg, accept xq_accept_seg, commit xq_conv_commit_seg / xq_gdn_commit_ring_seg / xq_ple_ring_commit_seg)",
-                                       if qsa { "sparse" } else { "dense" }));
+    LIVE.call_once(|| crate::drprintln!("[exl3] lane-pack LIVE: a packed speculative verify replayed ONE graph for {k_seg} requests (the readback and the per-segment tripwires follow; first at R = {r} rows, {} regime; seg kernels xq_gdn_step_chunk_seg / xq_conv1d_chunk_seg_ns / xq_ple_conv_chunk_seg, accept xq_accept_seg, commit xq_conv_commit_seg / xq_gdn_commit_ring_seg / xq_ple_ring_commit_seg)",
+                                       if md > 0 { format!("mixed dense({md})+sparse({})", r - md) } else if qsa { "sparse".to_string() } else { "dense".to_string() }));
 }
 
 /// S-B9-CF-PACK4S: the once-per-boot LIVE lines of SAMPLED rows in a packed verify — one for
 /// the real-q family (`xq_sample_rows_rq` in the replayed graph) and one for match-mode rows
-/// (`xq_sample_rows` of the greedy family), each naming the staging of the pair that hit it.
-fn pack_sampled_live_note(r: usize, rq: bool, kinds: [&str; 2]) {
+/// (`xq_sample_rows` of the greedy family), each naming the staging of the group that hit it.
+fn pack_sampled_live_note(r: usize, rq: bool, kinds: &[&str]) {
     static RQ: std::sync::Once = std::sync::Once::new();
     static MATCH: std::sync::Once = std::sync::Once::new();
+    let desc = || kinds.iter().enumerate().map(|(i, k)| format!("segment {i} = a {k} lane")).collect::<Vec<_>>().join(", ");
     if rq {
-        RQ.call_once(|| crate::drprintln!("[exl3] lane-pack LIVE (sampled, real-q): a packed verify of R = {r} rows replayed the rq graph family (xq_sample_rows_rq; segment 0 = a {} lane, segment 1 = a {} lane; per-row sampler blocks with each lane's own seed and counters, draft lists at each segment's row offset)", kinds[0], kinds[1]));
+        RQ.call_once(|| crate::drprintln!("[exl3] lane-pack LIVE (sampled, real-q): a packed verify of R = {r} rows ({} segments) replayed the rq graph family (xq_sample_rows_rq; {}; per-row sampler blocks with each lane's own seed and counters, draft lists at each segment's row offset)", kinds.len(), desc()));
     } else {
-        MATCH.call_once(|| crate::drprintln!("[exl3] lane-pack LIVE (sampled, match rule): a packed verify of R = {r} rows sampled its rows with xq_sample_rows (segment 0 = a {} lane, segment 1 = a {} lane; the greedy graph family)", kinds[0], kinds[1]));
+        MATCH.call_once(|| crate::drprintln!("[exl3] lane-pack LIVE (sampled, match rule): a packed verify of R = {r} rows ({} segments) sampled its rows with xq_sample_rows ({}; the greedy graph family)", kinds.len(), desc()));
     }
 }
 
@@ -126,8 +127,13 @@ impl FwdModel {
 
     fn verify_block_packed_graphable(&self, l: &Launcher, sc: &mut Scratch, rpad: usize,
                                      k_seg: usize, qsa: bool) -> Result<()> {
+        self.verify_block_packed_graphable_md(l, sc, rpad, k_seg, qsa, 0)
+    }
+
+    fn verify_block_packed_graphable_md(&self, l: &Launcher, sc: &mut Scratch, rpad: usize,
+                                        k_seg: usize, qsa: bool, md: usize) -> Result<()> {
         let _tc = tune::enter(tune::Ctx::fam(tune::Fam::Verify, rpad).regime(qsa));
-        self.verify_kernels(l, sc, rpad, qsa, 0, k_seg)?;
+        self.verify_kernels_md(l, sc, rpad, qsa, 0, k_seg, md)?;
         xqlaunch!(l, "xq_accept_seg", (k_seg as u32, 1, 1), (32, 1, 1), 0,
                   (&sc.d_dev, &sc.argmax, &mut sc.accept_out, &mut sc.acc_seg, &sc.seg))?;
         self.verify_commit_seg(l, sc, k_seg)
@@ -159,6 +165,11 @@ impl FwdModel {
     /// Stream capture RECORDS only — nothing executes.
     pub(super) fn capture_verify_graph_packed(&self, l: &Launcher, sc: &mut Scratch, rpad: usize,
                                    k_seg: usize, qsa: bool, pkey: usize) {
+        self.capture_verify_graph_packed_md(l, sc, rpad, k_seg, qsa, 0, pkey);
+    }
+
+    pub(super) fn capture_verify_graph_packed_md(&self, l: &Launcher, sc: &mut Scratch, rpad: usize,
+                                   k_seg: usize, qsa: bool, md: usize, pkey: usize) {
         use cudarc::driver::sys;
         let raw = self.stream.stream;
         unsafe {
@@ -166,16 +177,16 @@ impl FwdModel {
             crate::metrics::exl3_frac_capture_reset(); // K35: this capture's fractional-expert round tally starts at 0
             if r != sys::CUresult::CUDA_SUCCESS {
                 crate::rprintln!("EXL3_GRAPH: packed BeginCapture failed ({r:?}) at rpad={rpad} — staying eager");
-                crate::metrics::graph_capture_lost("packed-verify", &format!("rpad={rpad}, k_seg={k_seg}, qsa={qsa}"), &format!("{r:?}"));
+                crate::metrics::graph_capture_lost("packed-verify", &format!("rpad={rpad}, k_seg={k_seg}, qsa={qsa}, md={md}"), &format!("{r:?}"));
                 return;
             }
         }
-        let cap = self.verify_block_packed_graphable(l, sc, rpad, k_seg, qsa);
+        let cap = self.verify_block_packed_graphable_md(l, sc, rpad, k_seg, qsa, md);
         let mut graph: sys::CUgraph = std::ptr::null_mut();
         let r2 = unsafe { sys::cuStreamEndCapture(raw, &mut graph) };
         if r2 != sys::CUresult::CUDA_SUCCESS || cap.is_err() {
             crate::rprintln!("EXL3_GRAPH: packed capture failed (end={r2:?}, body={:?}) at rpad={rpad} — staying eager", cap.err());
-            crate::metrics::graph_capture_lost("packed-verify", &format!("rpad={rpad}, k_seg={k_seg}, qsa={qsa}"), &capture_lost_status(r2));
+            crate::metrics::graph_capture_lost("packed-verify", &format!("rpad={rpad}, k_seg={k_seg}, qsa={qsa}, md={md}"), &capture_lost_status(r2));
             return;
         }
         crate::exl3_wp27::finish(graph, "packed-verify", rpad);
@@ -186,11 +197,11 @@ impl FwdModel {
             sys::cuGraphDestroy(graph);
             if r3 == sys::CUresult::CUDA_SUCCESS {
                 precap_upload(exec, raw);
-                crate::metrics::set_graph_entries({ let mut g = self.graphs.lock().unwrap(); g.insert(pkey, crate::gpu::CudaGraph::from_exec(exec, raw).with_frac_rounds(crate::metrics::exl3_frac_capture_take())); g.len() as u64 });
-                if graph_log_on() { crate::rprintln!("EXL3_GRAPH: captured packed verify at rpad={rpad} (k_seg={k_seg}, qsa={qsa})"); }
+                crate::metrics::set_graph_entries({ let mut g = self.graphs.lock().unwrap(); g.insert_pinned(pkey, crate::gpu::CudaGraph::from_exec(exec, raw).with_frac_rounds(crate::metrics::exl3_frac_capture_take())); g.len() as u64 });
+                if graph_log_on() { crate::rprintln!("EXL3_GRAPH: captured packed verify at rpad={rpad} (k_seg={k_seg}, qsa={qsa}, md={md})"); }
             } else {
                 crate::rprintln!("EXL3_GRAPH: packed instantiate failed ({r3:?}) at rpad={rpad} — staying eager");
-                crate::metrics::graph_capture_lost("packed-verify", &format!("rpad={rpad}, k_seg={k_seg}, qsa={qsa}"), &format!("instantiate {r3:?}"));
+                crate::metrics::graph_capture_lost("packed-verify", &format!("rpad={rpad}, k_seg={k_seg}, qsa={qsa}, md={md}"), &format!("instantiate {r3:?}"));
             }
         }
     }
@@ -261,8 +272,13 @@ impl FwdModel {
     /// S-B9-CF-PACK5; zero at TP=1, where there is no vocab-parallel head, so every TP=1 key is
     /// PACK4S's bit for bit) and the packed scratch's id.
     fn pack_fam_key(&self, scp: &Scratch, r: usize, sparse: bool, qb: usize, fam: crate::lane_pack::PackFam) -> usize {
+        self.pack_fam_key_ex(scp, r, crate::lane_pack::PACK_K, sparse, qb, 0, fam)
+    }
+
+    fn pack_fam_key_ex(&self, scp: &Scratch, r: usize, k_seg: usize, sparse: bool, qb: usize, md: usize,
+                       fam: crate::lane_pack::PackFam) -> usize {
         let (samp, rq) = fam.state();
-        pack_key(r, sparse, qb, rq) | self.vp_key_st(samp, false, rq, r) | sk(scp)
+        pack_key_ex(r, k_seg, sparse, qb, md, rq) | self.vp_key_st(samp, false, rq, r) | sk(scp)
     }
 
     /// Boot precapture of the packed families on `scp`: every exact width R in 4..=16 for each
@@ -327,6 +343,18 @@ its packed graph set will differ from its peer's — the TP boot agree must refu
                                         if sparse { "sparse" } else { "dense" }, fam.label());
                         n += 1;
                     }
+                    if self.width >= 3 {
+                        for r in crate::lane_pack::PACK_WIDTHS_3 {
+                            let key = self.pack_fam_key_ex(scp, r, 3, sparse, qb, 0, fam);
+                            if self.graphs.lock().unwrap().contains_key(&key) { continue; }
+                            scp.qsa_grid_nblk = qg;
+                            self.capture_verify_graph_packed(&l, scp, r, 3, sparse, key);
+                            anyhow::ensure!(self.graphs.lock().unwrap().contains_key(&key),
+                                            "lane-pack: the 3-lane packed verify graph at R = {r} ({} regime, {} family) did not capture — boot with --lane-pack 2",
+                                            if sparse { "sparse" } else { "dense" }, fam.label());
+                            n += 1;
+                        }
+                    }
                 }
             }
             Ok(())
@@ -352,7 +380,10 @@ its packed graph set will differ from its peer's — the TP boot agree must refu
         let Some(&(_, p)) = self.pack_regimes().iter().find(|(s, _)| *s == sparse) else { return false };
         let (_, qb) = self.qsa_grid_bucket_key(p);
         let g = self.graphs.lock().unwrap();
-        crate::lane_pack::PACK_WIDTHS.clone().all(|r| g.contains_key(&self.pack_fam_key(scp, r, sparse, qb, fam)))
+        let ok2 = crate::lane_pack::PACK_WIDTHS.clone().all(|r| g.contains_key(&self.pack_fam_key(scp, r, sparse, qb, fam)));
+        let ok3 = self.width < 3
+            || crate::lane_pack::PACK_WIDTHS_3.clone().all(|r| g.contains_key(&self.pack_fam_key_ex(scp, r, 3, sparse, qb, 0, fam)));
+        ok2 && ok3
     }
 
     /// S-B9-CF-PACK5: the packed graph set this rank holds, as (graphs present, FNV digest of the
@@ -375,6 +406,16 @@ its packed graph set will differ from its peer's — the TP boot agree must refu
                     for b in [fi as u8, sparse as u8, r as u8, present as u8] {
                         h ^= b as u32;
                         h = h.wrapping_mul(0x0100_0193);
+                    }
+                }
+                if self.width >= 3 {
+                    for r in crate::lane_pack::PACK_WIDTHS_3 {
+                        let present = g.contains_key(&self.pack_fam_key_ex(scp, r, 3, sparse, qb, 0, fam));
+                        have += present as usize;
+                        for b in [fi as u8, sparse as u8, 3u8, r as u8, present as u8] {
+                            h ^= b as u32;
+                            h = h.wrapping_mul(0x0100_0193);
+                        }
                     }
                 }
                 n += have;
@@ -457,7 +498,7 @@ its packed graph set will differ from its peer's — the TP boot agree must refu
     /// completed on the host (wp24::xcheck_round: the draft draw, q', the accept test, the
     /// residual support, the bonus row) from the PACKED scratch's own rows — the list rows at
     /// the segment's row offset, its sampler blocks and its drafts. Diagnostics; syncs.
-    fn pack_xcheck(&self, scp: &Scratch, meta: &crate::lane_pack::PackMeta, ds: [&PackDraft; 2], acc: [usize; 2]) -> Result<()> {
+    fn pack_xcheck_slice(&self, scp: &Scratch, meta: &crate::lane_pack::PackMeta, ds: &[PackDraft], acc: &[usize]) -> Result<()> {
         static SEGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let v = self.cfg.vocab_size;
         self.dsync()?;
@@ -465,7 +506,7 @@ its packed graph set will differ from its peer's — the TP boot agree must refu
         let emitted = self.dtoh(&scp.argmax)?;
         let samp = self.dtoh(&scp.samp)?;
         let list = self.dtoh(&scp.rq_list)?;
-        for (j, d) in ds.into_iter().enumerate() {
+        for (j, d) in ds.iter().enumerate() {
             let (Some(rq), true) = (d.rq, d.samp.ratio) else { continue };
             let (row0, m) = (meta.segs[j][1] as usize, meta.segs[j][2] as usize);
             let w = m - 1;
@@ -487,44 +528,210 @@ its packed graph set will differ from its peer's — the TP boot agree must refu
         Ok(())
     }
 
-    /// ONE packed verify for two drafted requests: stage both segments on the packed scratch,
-    /// replay the R-keyed graph (seg trunk + per-segment accept + per-segment commit) between
-    /// the eager PLE-ring shadow and the taps hand-off into the SERVED scratch's per-slot
-    /// windows, read back once, and restore each slot's host n-gram ring to its accepted
-    /// prefix. Each returned round is what `mtp_verify` returns for that request alone.
-    /// PACK4S: the rows carry each lane's own sampler block (`set_pack_sampling`); a real-q
-    /// lane's draft lists were already copied to its row offset (`pack_list_handoff`), and a
-    /// pair holding one replays the rq family.
-    pub fn pack_verify(&self, sc: &mut Scratch, scp: &mut Scratch, d0: &PackDraft, d1: &PackDraft) -> Result<([MtpRoundOut; 2], PackVerifyMs)> {
-        use crate::lane_pack::{pack_meta, seg_result, SegIn};
+    /// Batched CUDA-graphed MTP drafting for 2..=3 packed lanes simultaneously (greedy AND exact real-q T>0).
+    /// Writes real-q top-32 draft lists directly into `scp.rq_list` at each lane's `row0[j]` offset (zero
+    /// `pack_list_handoff` copies needed), uses batched `dhs_logits_m` on FP4-Local (reading 84 MB int4 screen
+    /// ONCE across all lanes), and replays ONE CUDA graph for all `k` passes when all lanes share depth `k`.
+    pub fn pack_draft_batch(&self, sc: &mut Scratch, scp: &mut Scratch, lanes: &[WideLane]) -> Result<Vec<PackDraft>> {
+        use cudarc::driver::sys;
+        let head = self.mtp.as_ref().context("pack_draft_batch: no MTP head")?;
+        let l = Launcher { dev: &self.dev, stream: &self.stream };
+        let n = lanes.len();
+        anyhow::ensure!((2..=crate::lane_pack::PACK_K_MAX).contains(&n) && n <= sc.toks.len(),
+                        "pack_draft_batch: {n} lanes outside 2..={}", crate::lane_pack::PACK_K_MAX);
+        let kmax = lanes.iter().map(|x| x.k).max().unwrap_or(1);
+        anyhow::ensure!(kmax >= 1 && kmax <= MTP_MAX_K, "pack_draft_batch: depth {kmax}");
+        let uniform_k = lanes.iter().all(|x| x.k == kmax);
+        let he = self.cfg.hc_count.max(1) * self.cfg.hidden_size;
+        let grid = |m: i64| (((m + 255) / 256).max(1) as u32, 1, 1);
+        let q = self.lm_head_draft.as_ref().unwrap_or(&self.lm_head);
+        let vd = q.n as usize;
+        let mut rq_mask = 0u8;
+        let mut ds_words = vec![0u32; 4 * 8];
+        let mut metas = vec![0i32; 4 * 4];
+        let mut row0 = Vec::with_capacity(n);
+        let mut at = 0usize;
+        for (j, x) in lanes.iter().enumerate() {
+            row0.push(at);
+            at += x.k + 1;
+            if x.samp.ratio {
+                rq_mask |= 1u8 << j;
+                anyhow::ensure!(crate::wp24::draft_fits(vd), "pack_draft_batch: draft vocab {vd} outside real-q envelope");
+                if let Some(rq) = x.rq {
+                    ds_words[j * 8..j * 8 + 8].copy_from_slice(&rq.pack());
+                }
+            }
+            metas[j * 4..j * 4 + 4].copy_from_slice(&[x.b, x.p as i32, x.slot as i32, x.rq.map_or(0, |r| r.dctr as i32)]);
+        }
+        anyhow::ensure!(at <= crate::lane_pack::PACK_ROWS_MAX, "pack_draft_batch: {at} rows > {}", crate::lane_pack::PACK_ROWS_MAX);
+        // Attention regime across the group: dense lanes FIRST (`0..md`), sparse lanes AFTER (`md..n`).
+        let qs: Vec<bool> = lanes.iter().map(|x| self.qsa_live(x.p + x.k)).collect();
+        let any_qsa = qs.iter().any(|&q| q);
+        let md = if any_qsa {
+            let m_d = qs.iter().take_while(|&&q| !q).count();
+            anyhow::ensure!(qs[m_d..].iter().all(|&q| q), "pack_draft_batch: dense lane behind sparse lane");
+            m_d
+        } else { 0 };
+        let max_p = lanes.iter().map(|x| x.p + x.k).max().unwrap_or(0);
+        let (qg, qb) = self.qsa_grid_bucket_key(max_p);
+        sc.qsa_grid_nblk = qg;
+        // Stage taps (async on compute stream) + per-lane metas/dsamp
+        for (j, x) in lanes.iter().enumerate() {
+            let tb = self.tap_base(sc, x.slot)?;
+            xqlaunch!(l, "xq_copy_f32", grid(he as i64), (256, 1, 1), 0,
+                      (&mut sc.resid, &sc.taps_keep, he as i64, (j * he) as i64, (tb + x.tap_row * he) as i64))?;
+        }
+        self.dev.htod_copy_into(metas, &mut sc.pack_dmeta)?;
+        if rq_mask != 0 {
+            self.dev.htod_copy_into(ds_words, &mut sc.pack_dsamp)?;
+        }
+        let use_dhs = self.fx_dhs.is_some() && self.lm_head_draft.is_some();
+        let launch_chain = |sc: &mut Scratch, scp: &mut Scratch, eager_k: Option<&[WideLane]>| -> Result<()> {
+            let nb = if rq_mask != 0 { crate::wp24::draft_nb(vd) } else { 0 };
+            let rq = crate::wp24::RQ_ROW;
+            for i in 0..kmax {
+                xqlaunch!(l, "xq_pack_draft_setup", (1, 1, 1), (32, 1, 1), 0,
+                          (&mut sc.toks, &mut sc.pos, &mut sc.slots, &mut sc.slot_ids, &sc.pack_dmeta, n as i32, i as i32))?;
+                self.head_launches_md(&l, sc, head, n, any_qsa, md, false)?;
+                if use_dhs {
+                    fp4l_fwd::dhs_logits_m(&l, self.fx_dhs.as_ref().unwrap(), q,
+                                           *sc.x.device_ptr() as u64, *sc.logits.device_ptr() as u64, n)?;
+                } else {
+                    exl3_chain(&l, q, &sc.x, &mut sc.chain_xh, &mut sc.chain_yraw, &mut sc.logits, n, &sc.chain_ws)?;
+                }
+                self.argmax_rows(&l, sc, n, vd)?;
+                if rq_mask != 0 {
+                    for j in 0..n {
+                        if ((rq_mask >> j) & 1) == 0 { continue; }
+                        if let Some(ls) = eager_k { if i >= ls[j].k { continue; } }
+                        xqlaunch!(l, "xq_rq_draft", (nb as u32, 1, 1), (256, 1, 1), 0,
+                                  (*sc.argmax.device_ptr() as u64 + (j * 4) as u64,
+                                   *sc.logits.device_ptr() as u64 + (j * vd * 2) as u64,
+                                   vd as i32, &mut sc.rq_part, &mut sc.rq_cnt,
+                                   *scp.rq_list.device_ptr() as u64 + (row0[j] * rq * 4) as u64,
+                                   *sc.pack_dsamp.device_ptr() as u64 + (j * 8 * 4) as u64,
+                                   *sc.pack_dmeta.device_ptr() as u64 + (j * 4 * 4) as u64,
+                                   i as i32, 2i32))?;
+                    }
+                }
+                xqlaunch!(l, "xq_pack_draft_store", (1, 1, 1), (32, 1, 1), 0,
+                          (&mut sc.pack_d_all, &mut sc.toks, &sc.argmax, n as i32, i as i32))?;
+            }
+            Ok(())
+        };
+        let graph_ok = uniform_k
+            && crate::opts::var(crate::opt!("exl3-no-graph")).is_err()
+            && tune::get_cur(&T_DRAFT_GRAPH) != 0;
+        let mut launched_graph = false;
+        if graph_ok {
+            let gkey = pack_draft_key(n, kmax, any_qsa, qb, md, rq_mask, sc, scp);
+            if !self.graphs.lock().unwrap().contains_key(&gkey) {
+                let raw = self.stream.stream;
+                let r = unsafe { sys::cuStreamBeginCapture_v2(raw, sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) };
+                if r == sys::CUresult::CUDA_SUCCESS {
+                    crate::metrics::exl3_frac_capture_reset();
+                    let cap = launch_chain(sc, scp, None);
+                    let mut graph: sys::CUgraph = std::ptr::null_mut();
+                    let r2 = unsafe { sys::cuStreamEndCapture(raw, &mut graph) };
+                    if r2 == sys::CUresult::CUDA_SUCCESS && cap.is_ok() {
+                        crate::exl3_wp27::finish(graph, "pack-draft-batch", n);
+                        if self.tp_spine_audit(graph, "pack-draft-batch", n) {
+                            let mut exec: sys::CUgraphExec = std::ptr::null_mut();
+                            let r3 = unsafe { crate::exl3_wp27::instantiate(&mut exec, graph) };
+                            unsafe { sys::cuGraphDestroy(graph); }
+                            if r3 == sys::CUresult::CUDA_SUCCESS {
+                                crate::metrics::set_graph_entries({
+                                    let mut g = self.graphs.lock().unwrap();
+                                    g.insert_pinned(gkey, crate::gpu::CudaGraph::from_exec(exec, raw)
+                                        .with_frac_rounds(crate::metrics::exl3_frac_capture_take()));
+                                    g.len() as u64
+                                });
+                                if graph_log_on() {
+                                    crate::rprintln!("EXL3_GRAPH: captured batched pack draft (n={n}, k={kmax}, qsa={any_qsa}, md={md}, rq={rq_mask:#x})");
+                                }
+                            }
+                        } else {
+                            unsafe { sys::cuGraphDestroy(graph); }
+                        }
+                    } else if !graph.is_null() {
+                        unsafe { sys::cuGraphDestroy(graph); }
+                    }
+                }
+            }
+            if let Some(g) = self.graphs.lock().unwrap().get(&gkey) {
+                g.launch();
+                launched_graph = true;
+            }
+        }
+        if !launched_graph {
+            launch_chain(sc, scp, Some(lanes))?;
+        }
+        static LIVE: std::sync::Once = std::sync::Once::new();
+        LIVE.call_once(|| crate::drprintln!("[exl3] lane-pack batched draft LIVE: n={n} lanes x k={kmax} passes ({}; qsa={any_qsa}, md={md}, rq_mask={rq_mask:#x}, screen={use_dhs})",
+                                           if launched_graph { "CUDA graph" } else { "eager" }));
+        self.dsync()?;
+        let all = self.dtoh(&sc.pack_d_all)?;
+        let v = self.cfg.vocab_size as i32;
+        Ok(lanes.iter().enumerate().map(|(j, x)| {
+            let drafts: Vec<i32> = (0..x.k).map(|i| { let d = all[i * n + j]; if d < 0 || d >= v { 0 } else { d } }).collect();
+            PackDraft { slot: x.slot, b: x.b, p: x.p, drafts, confs: Vec::new(), spec: false, samp: x.samp, rq: x.rq,
+                        launched: kmax, wasted: false }
+        }).collect())
+    }
+
+    /// ONE packed verify for 2..=3 drafted requests (pairs or triples, pure or mixed dense+sparse):
+    /// dense segments MUST precede sparse segments (enforced by `lane_pack::plan`).
+    pub fn pack_verify_group(&self, sc: &mut Scratch, scp: &mut Scratch, ds: &[PackDraft]) -> Result<(Vec<MtpRoundOut>, PackVerifyMs)> {
+        use crate::lane_pack::{pack_meta_slice, seg_result, SegIn, SegSamp};
         let tv0 = std::time::Instant::now();
         let l = Launcher { dev: &self.dev, stream: &self.stream };
+        let k_seg = ds.len();
+        anyhow::ensure!((2..=crate::lane_pack::PACK_K_MAX).contains(&k_seg),
+                        "pack_verify_group: {k_seg} lanes outside 2..={}", crate::lane_pack::PACK_K_MAX);
         let he = self.cfg.hc_count.max(1) * self.cfg.hidden_size;
         let grid = |n: i64| (((n + 255) / 256).max(1) as u32, 1, 1);
-        for d in [d0, d1] {
-            // WP02: verify rows p..p+k write trunk K/V, indexer keys and read cos_tab — all max_pos rows
+        for d in ds {
             anyhow::ensure!(d.p + d.drafts.len() < self.max_pos,
-                            "pack_verify: slot {} rows {}..={} past the KV window (max_pos {})", d.slot, d.p, d.p + d.drafts.len(), self.max_pos);
+                            "pack_verify_group: slot {} rows {}..={} past the KV window (max_pos {})", d.slot, d.p, d.p + d.drafts.len(), self.max_pos);
         }
-        let meta = pack_meta(&SegIn { slot: d0.slot, b: d0.b, p: d0.p, drafts: &d0.drafts },
-                             &SegIn { slot: d1.slot, b: d1.b, p: d1.p, drafts: &d1.drafts }, scp.d_dev.len())?;
-        // one regime for the whole verify, from each request's LAST row (the lone verify's rule)
-        let (q0, q1) = (self.qsa_live(d0.p + d0.drafts.len()), self.qsa_live(d1.p + d1.drafts.len()));
-        anyhow::ensure!(q0 == q1, "pack_verify: slots {} and {} are on different sides of the sparse switch", d0.slot, d1.slot);
-        let (qg, qb) = self.qsa_grid_bucket_key((d0.p + d0.drafts.len()).max(d1.p + d1.drafts.len()));
-        // PACK4S: per-row sampler blocks (segment j row i = lane j's params, counter ctr_j + i);
-        // an all-greedy pair stages nothing and keeps the greedy family
-        let ps = crate::lane_pack::pack_samp(&meta.segs, &[d0.samp, d1.samp], scp.samp.len() / 8)?;
+        let seg_ins: Vec<SegIn> = ds.iter().map(|d| SegIn { slot: d.slot, b: d.b, p: d.p, drafts: &d.drafts }).collect();
+        let seg_refs: Vec<&SegIn> = seg_ins.iter().collect();
+        let meta = pack_meta_slice(&seg_refs, scp.d_dev.len())?;
+        // Per-segment regime: dense segments FIRST (0..md rows), sparse segments AFTER (md..R rows).
+        let qs: Vec<bool> = ds.iter().map(|d| self.qsa_live(d.p + d.drafts.len())).collect();
+        let any_sparse = qs.iter().any(|&q| q);
+        let md: usize = if any_sparse {
+            let mut m_d = 0usize;
+            let mut seen_sparse = false;
+            for (d, &q) in ds.iter().zip(&qs) {
+                if q {
+                    seen_sparse = true;
+                } else {
+                    anyhow::ensure!(!seen_sparse, "pack_verify_group: dense slot {} sits behind a sparse segment", d.slot);
+                    m_d += d.drafts.len() + 1;
+                }
+            }
+            m_d
+        } else { 0 };
+        let max_p = ds.iter().map(|d| d.p + d.drafts.len()).max().unwrap_or(0);
+        let (qg, qb) = self.qsa_grid_bucket_key(max_p);
+        let samps: Vec<SegSamp> = ds.iter().map(|d| d.samp).collect();
+        let ps = crate::lane_pack::pack_samp(&meta.segs, &samps, scp.samp.len() / 8)?;
         self.set_pack_sampling(scp, &ps)?;
-        // the family the staged state selects: PACK3's key + the real-q bit + (TP) the vp tail bits
-        let pkey = pack_key(meta.r, q0, qb, scp.rq_live) | self.vp_key_st(scp.samp_live, false, scp.rq_live, meta.r) | sk(scp);
+        let pkey = pack_key_ex(meta.r, k_seg, any_sparse, qb, md, scp.rq_live)
+            | self.vp_key_st(scp.samp_live, false, scp.rq_live, meta.r)
+            | sk(scp);
+        if md > 0 && !self.graphs.lock().unwrap().contains_key(&pkey) {
+            // Mixed-regime packed verify graphs are captured lazily on first hit (pinned!) in TP lockstep.
+            scp.qsa_grid_nblk = qg;
+            self.capture_verify_graph_packed_md(&l, scp, meta.r, k_seg, any_sparse, md, pkey);
+        }
         anyhow::ensure!(self.graphs.lock().unwrap().contains_key(&pkey),
-                        "pack_verify: no packed graph at R = {} (qsa {q0}, {} family) — the arm must not have packed this pair",
+                        "pack_verify_group: no packed graph at R = {} (k_seg {k_seg}, qsa {any_sparse}, md {md}, {} family)",
                         meta.r, crate::lane_pack::fam_of(scp.samp_live, scp.rq_live).label());
-        // the host n-gram ring pair of each slot BEFORE the staging advances it
         let hp: Vec<(i32, i32)> = {
             let h = self.ple_hist.lock().unwrap();
-            [d0, d1].iter().map(|d| (h[d.slot * 2], h[d.slot * 2 + 1])).collect()
+            ds.iter().map(|d| (h[d.slot * 2], h[d.slot * 2 + 1])).collect()
         };
         self.pack2_stage(scp, &meta.rows)?;
         self.dev.htod_copy_into(meta.d_dev.clone(), &mut scp.d_dev)?;
@@ -535,13 +742,11 @@ its packed graph set will differ from its peer's — the TP boot agree must refu
         self.pack_eager_tail_pre(&l, scp, &meta.segs)?;
         let tv1 = std::time::Instant::now();
         self.graphs.lock().unwrap().get(&pkey).unwrap().launch();
-        pack_live_note(meta.r, q0);
+        pack_live_note(meta.r, k_seg, any_sparse, md);
         if ps.samp_live {
-            let kind = |d: &PackDraft| if d.samp.samp.is_none() { "greedy" } else if d.samp.ratio { "real-q sampled" } else { "match-rule sampled" };
-            pack_sampled_live_note(meta.r, ps.rq_live, [kind(d0), kind(d1)]);
+            let kinds: Vec<&str> = ds.iter().map(|d| if d.samp.samp.is_none() { "greedy" } else if d.samp.ratio { "real-q sampled" } else { "match-rule sampled" }).collect();
+            pack_sampled_live_note(meta.r, ps.rq_live, &kinds);
         }
-        // taps: segment rows row0..row0+len of the packed resid -> rows 0..len of the slot's
-        // window in the SERVED scratch (the lone verify's snapshot, per segment)
         for sg in meta.segs.iter() {
             let (slot, row0, len) = (sg[0] as usize, sg[1] as usize, sg[2] as usize);
             let tb = self.tap_base(sc, slot)?;
@@ -552,12 +757,12 @@ its packed graph set will differ from its peer's — the TP boot agree must refu
         let tv2 = std::time::Instant::now();
         let out = self.dtoh(&scp.accept_out)?;
         let acc = self.dtoh(&scp.acc_seg)?;
-        if let Some(st) = sc.wp05.as_mut() { st.inflight = false; } // WP05: the draft stage's copies retired
-        let mut res: Vec<MtpRoundOut> = Vec::with_capacity(2);
-        for (j, d) in [d0, d1].into_iter().enumerate() {
+        if let Some(st) = sc.wp05.as_mut() { st.inflight = false; }
+        let mut res: Vec<MtpRoundOut> = Vec::with_capacity(k_seg);
+        let mut acc_v: Vec<usize> = Vec::with_capacity(k_seg);
+        for (j, d) in ds.iter().enumerate() {
             let (a, emitted) = seg_result(&out, &acc, j, &meta.segs[j])?;
-            anyhow::ensure!(a <= d.drafts.len(), "pack_verify: slot {} accept {a} past its {} drafts", d.slot, d.drafts.len());
-            // host ring restore (mtp_verify's rule): the staging advanced it by m; a + 1 tokens committed
+            anyhow::ensure!(a <= d.drafts.len(), "pack_verify_group: slot {} accept {a} past its {} drafts", d.slot, d.drafts.len());
             {
                 let mut hist = self.ple_hist.lock().unwrap();
                 if a == 0 {
@@ -570,18 +775,25 @@ its packed graph set will differ from its peer's — the TP boot agree must refu
                 }
             }
             let last = emitted[a];
+            acc_v.push(a);
             res.push(MtpRoundOut { a, emitted, pos_next: d.p + a + 1, last_tok: last, tap_row: a,
                                    drafts: d.drafts.clone(), diag_ms: 0.0 });
         }
-        let r1 = res.pop().unwrap();
-        let r0 = res.pop().unwrap();
         let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e3;
         let tv3 = std::time::Instant::now();
-        // PACK4S diagnostics (off unless --wp24-xcheck): the host re-derivation of the real-q segments
         if ps.rq_live && crate::wp24::xcheck_on() {
-            self.pack_xcheck(scp, &meta, [d0, d1], [r0.a, r1.a])?;
+            self.pack_xcheck_slice(scp, &meta, ds, &acc_v)?;
         }
-        Ok(([r0, r1], PackVerifyMs { stage: ms(tv0, tv1), graph: ms(tv1, tv2), read: ms(tv2, tv3), diag: tv3.elapsed().as_secs_f64() * 1e3 }))
+        Ok((res, PackVerifyMs { stage: ms(tv0, tv1), graph: ms(tv1, tv2), read: ms(tv2, tv3), diag: tv3.elapsed().as_secs_f64() * 1e3 }))
+    }
+
+    /// Backwards-compatible 2-lane wrapper around `pack_verify_group`.
+    pub fn pack_verify(&self, sc: &mut Scratch, scp: &mut Scratch, d0: &PackDraft, d1: &PackDraft) -> Result<([MtpRoundOut; 2], PackVerifyMs)> {
+        let ds = [d0.clone(), d1.clone()];
+        let (mut v, pvm) = self.pack_verify_group(sc, scp, &ds)?;
+        let r1 = v.pop().unwrap();
+        let r0 = v.pop().unwrap();
+        Ok(([r0, r1], pvm))
     }
 
     /// The per-request tail of a packed round: where the speculative next pass expects this
@@ -601,6 +813,120 @@ its packed graph set will differ from its peer's — the TP boot agree must refu
             }
         }
         self.head_reprime(sc, head, d.slot, d.p, &out.drafts[..out.a])
+    }
+
+    /// Batched CUDA-graphed head re-prime across all `n` lanes of a packed round: gathers every lane's
+    /// accepted tap rows (`a_j` rows per lane, total `m = sum(a_j) <= sc.toks.len()`) in ONE
+    /// `xq_gather_tap_rows` launch and runs ONE `head_reprime_launches_inner(..., Some(pairs))` pass
+    /// (CUDA-graphed by `m`), replacing `n` separate weight-streaming head passes + `4*n` htod uploads.
+    /// Bit-identical per row to per-lane `pack_finish` (`S-C4PRIMEA` contract).
+    pub fn pack_finish_batch(&self, sc: &mut Scratch, head: &DraftHead, ds: &[PackDraft], outs: &[MtpRoundOut]) -> Result<()> {
+        use cudarc::driver::sys;
+        if let Some(rp) = sc.rp.as_mut() { rp.pending = None; }
+        for (d, out) in ds.iter().zip(outs) {
+            if d.spec {
+                if let Some(np) = sc.wp05.as_mut().and_then(|s| s.spec.as_mut()).and_then(|s| s.next_p.get_mut(d.slot)) {
+                    *np = out.pos_next;
+                }
+            }
+        }
+        if crate::opts::var(crate::opt!("exl3-reprime")).as_deref() == Ok("0") {
+            return Ok(());
+        }
+        if crate::opts::var(crate::opt!("exl3-reprime")).as_deref() == Ok("full") {
+            for (d, out) in ds.iter().zip(outs) {
+                self.head_reprime(sc, head, d.slot, d.p, &out.drafts[..out.a])?;
+            }
+            return Ok(());
+        }
+        let m_tot: usize = outs.iter().map(|o| o.a).sum();
+        if m_tot == 0 { return Ok(()); }
+        let w = sc.toks.len();
+        if m_tot == 1 || m_tot > w || m_tot > sc.pack_dmeta.len() {
+            for (d, out) in ds.iter().zip(outs) {
+                if out.a > 0 { self.head_reprime(sc, head, d.slot, d.p, &out.drafts[..out.a])?; }
+            }
+            return Ok(());
+        }
+        let hcn = self.cfg.hc_count.max(1);
+        let he = hcn * self.cfg.hidden_size;
+        let shared = a_flags().taps_shared;
+        let win = sc.vrows * he;
+        let mut meta = vec![0i32; sc.pack_dmeta.len()];
+        let mut toks_v = vec![0i32; w];
+        let mut pos_v = vec![0i32; w];
+        let mut slotpos = vec![0i32; w * 2];
+        let mut sids = vec![0i32; sc.slot_ids.len()];
+        let mut idx = 0usize;
+        for (d, out) in ds.iter().zip(outs) {
+            if out.a == 0 { continue; }
+            anyhow::ensure!(out.a <= sc.vrows && d.p + out.a < self.max_pos,
+                            "pack_finish_batch: slot {} a={} p={} out of range", d.slot, out.a, d.p);
+            if !shared {
+                let base = self.tap_base(sc, d.slot)?;
+                anyhow::ensure!(base + out.a * he <= sc.taps_keep.len(),
+                                "pack_finish_batch: tap window OOB (slot {})", d.slot);
+            }
+            for i in 0..out.a {
+                let p = d.p + 1 + i;
+                meta[idx] = if shared { (i as i32) << 12 } else { (d.slot as i32) | ((i as i32) << 12) };
+                toks_v[idx] = out.drafts[i];
+                pos_v[idx] = p as i32;
+                slotpos[idx * 2] = d.slot as i32;
+                slotpos[idx * 2 + 1] = p as i32;
+                if idx < sids.len() { sids[idx] = d.slot as i32; }
+                idx += 1;
+            }
+        }
+        self.dev.htod_copy_into(meta, &mut sc.pack_dmeta)?;
+        self.dev.htod_copy_into(toks_v, &mut sc.toks)?;
+        self.dev.htod_copy_into(pos_v, &mut sc.pos)?;
+        self.dev.htod_copy_into(slotpos, &mut sc.slots)?;
+        self.dev.htod_copy_into(sids, &mut sc.slot_ids)?;
+        let l = Launcher { dev: &self.dev, stream: &self.stream };
+        let launch_body = |sc: &mut Scratch| -> Result<()> {
+            xqlaunch!(l, "xq_gather_tap_rows", (m_tot as u32, 1, 1), (256, 1, 1), 0,
+                      (&mut sc.resid, &sc.taps_keep, &sc.pack_dmeta, win as i64, he as i32, m_tot as i32))?;
+            self.head_reprime_launches_inner(&l, sc, head, m_tot, 0, 0, Some(*sc.slots.device_ptr() as u64))
+        };
+        let graph_ok = crate::opts::var(crate::opt!("exl3-no-graph")).is_err();
+        if graph_ok {
+            let gkey = pack_reprime_key(m_tot, sc);
+            if !self.graphs.lock().unwrap().contains_key(&gkey) {
+                let raw = self.stream.stream;
+                if unsafe { sys::cuStreamBeginCapture_v2(raw, sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) }
+                    == sys::CUresult::CUDA_SUCCESS
+                {
+                    crate::metrics::exl3_frac_capture_reset();
+                    let cap = launch_body(sc);
+                    let mut graph: sys::CUgraph = std::ptr::null_mut();
+                    let r2 = unsafe { sys::cuStreamEndCapture(raw, &mut graph) };
+                    if r2 == sys::CUresult::CUDA_SUCCESS && cap.is_ok() {
+                        let mut exec: sys::CUgraphExec = std::ptr::null_mut();
+                        let r3 = unsafe { crate::exl3_wp27::instantiate(&mut exec, graph) };
+                        unsafe { sys::cuGraphDestroy(graph); }
+                        if r3 == sys::CUresult::CUDA_SUCCESS {
+                            crate::metrics::set_graph_entries({
+                                let mut g = self.graphs.lock().unwrap();
+                                g.insert_pinned(gkey, crate::gpu::CudaGraph::from_exec(exec, raw)
+                                    .with_frac_rounds(crate::metrics::exl3_frac_capture_take()));
+                                g.len() as u64
+                            });
+                            if graph_log_on() {
+                                crate::rprintln!("EXL3_GRAPH: captured batched pack re-prime (m={m_tot})");
+                            }
+                        }
+                    } else if !graph.is_null() {
+                        unsafe { sys::cuGraphDestroy(graph); }
+                    }
+                }
+            }
+            if let Some(g) = self.graphs.lock().unwrap().get(&gkey) {
+                g.launch();
+                return Ok(());
+            }
+        }
+        launch_body(sc)
     }
 
 }

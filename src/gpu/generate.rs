@@ -124,6 +124,9 @@ impl GpuModel {
                 self.forward_decode(&mut pool, &mut bufs, &mut state, max_seq_len, max_pc, 1)
             };
             last = next[0];
+            if self.kv_sealkv {
+                self.sealkv_advance_slot(&mut state, 0, pos_val + 1);
+            }
             let t_all = t_tok.elapsed().as_nanos() as u64;
             host_pre_ns.push(t_pre);
             host_post_ns.push(t_all.saturating_sub(t_gpu_end));
@@ -359,6 +362,9 @@ impl GpuModel {
             // ---- 6. advance ----
             committed = bonus;
             start += nacc + 1;
+            if self.kv_sealkv {
+                self.sealkv_advance_slot(&mut state, 0, start);
+            }
             block[0] = committed;
             // eos: stop like plain decode (which breaks right after emitting eos). Any emitted
             // token this step may be eos — truncate the chain at the first one.

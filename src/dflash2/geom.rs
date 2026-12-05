@@ -64,6 +64,14 @@ pub struct Geom {
     /// the live block is `--df2-block` (see [`super::set_block`]); a mismatch is logged at
     /// install.
     pub block_size: usize,
+    /// True when `config.json` carries `"dwarp_version": "qwen4-dwarp-v1"` (the 97-tensor
+    /// DWarp-v1 superset with slot_pos_embed, Carry-Over Edit, sampler MLP, delta_down,
+    /// pair_gate, conf_head, and Top-64 shortlist).
+    pub is_dwarp_v1: bool,
+    /// Late-depth convergence delta rank (`dwarp_config.delta_rank`, 256 for DWarp-v1, 0 otherwise).
+    pub delta_rank: usize,
+    /// Maximum trained block size (`dwarp_config.max_block_size`, 16 for DWarp-v1).
+    pub max_block_size: usize,
 }
 
 impl Default for Geom {
@@ -89,6 +97,9 @@ impl Default for Geom {
             tap_layers: TAP_LAYERS.to_vec(),
             num_target_layers: 64,
             block_size: BLOCK,
+            is_dwarp_v1: false,
+            delta_rank: 0,
+            max_block_size: MAX_BLOCK,
         }
     }
 }
@@ -106,19 +117,23 @@ impl Geom {
     pub fn conv_groups(&self) -> usize {
         self.hidden / self.conv_group
     }
-    /// Exact tensor count of the checkpoint: 6 globals + 15 per draft layer (the
-    /// reconciliation in `mod.rs::N_TENSORS` generalized).
+    /// Exact tensor count of the checkpoint: 6 globals + 15 per draft layer (+16 for DWarp-v1).
     pub fn n_tensors(&self) -> usize {
-        6 + 15 * self.n_layers
+        if self.is_dwarp_v1 {
+            6 + 16 + 15 * self.n_layers
+        } else {
+            6 + 15 * self.n_layers
+        }
     }
     /// The honest trunk-compatibility predicate (core of `GpuModel::df2_round_compatible`,
     /// free-standing so unit tests can exercise it without a GPU model): the trunk must match
-    /// the draft's hidden width, cover the borrowed head's row count, and have exactly the
-    /// depth the artifact declares (every tap layer must exist, with room for the +1 offset).
+    /// the draft's hidden width, cover the borrowed head's row count, and match `num_target_layers`
+    /// when the artifact specifies it (`0` = `null` in config.json, accept any depth above the
+    /// highest tap layer, e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`).
     pub fn trunk_compatible(&self, trunk_hidden: usize, trunk_vocab: usize, trunk_layers: usize) -> bool {
         trunk_hidden == self.hidden
             && trunk_vocab >= self.vocab
-            && trunk_layers == self.num_target_layers
+            && (self.num_target_layers == 0 || trunk_layers == self.num_target_layers)
             && trunk_layers > *self.tap_layers.last().unwrap_or(&0)
     }
 
@@ -126,9 +141,11 @@ impl Geom {
         anyhow::ensure!(!self.tap_layers.is_empty(), "draft config.json: target_layer_ids empty");
         anyhow::ensure!(self.tap_layers.windows(2).all(|w| w[0] < w[1]),
             "draft config.json: target_layer_ids must be strictly increasing (got {:?})", self.tap_layers);
-        anyhow::ensure!(*self.tap_layers.last().unwrap() < self.num_target_layers,
-            "draft config.json: tap layer {} not below num_target_layers {}",
-            self.tap_layers.last().unwrap(), self.num_target_layers);
+        if self.num_target_layers > 0 {
+            anyhow::ensure!(*self.tap_layers.last().unwrap() < self.num_target_layers,
+                "draft config.json: tap layer {} not below num_target_layers {}",
+                self.tap_layers.last().unwrap(), self.num_target_layers);
+        }
         anyhow::ensure!(self.hidden > 0 && self.hidden % self.conv_group == 0,
             "draft config.json: hidden_size {0} must be a positive multiple of conv_group_size {1}",
             self.hidden, self.conv_group);
@@ -154,22 +171,50 @@ impl Geom {
 pub fn geom_from_config_json(text: &str) -> anyhow::Result<Geom> {
     let v: serde_json::Value = serde_json::from_str(text)
         .map_err(|e| anyhow::anyhow!("draft config.json parse: {e}"))?;
+    let is_dwarp_v1 = v.get("dwarp_version").and_then(|x| x.as_str()) == Some("qwen4-dwarp-v1");
+    let dw = v.get("dwarp_config");
+    let df_opt = v.get("dflash_config");
     let req = |k: &str| -> anyhow::Result<u64> {
-        v.get(k).and_then(|x| x.as_u64())
+        v.get(k)
+            .or_else(|| dw.and_then(|d| d.get(k)))
+            .and_then(|x| x.as_u64())
             .ok_or_else(|| anyhow::anyhow!("draft config.json: missing/invalid `{k}`"))
     };
-    let df = v.get("dflash_config").cloned()
-        .ok_or_else(|| anyhow::anyhow!("draft config.json: missing `dflash_config`"))?;
+    let df = if is_dwarp_v1 {
+        dw.or(df_opt).cloned()
+            .ok_or_else(|| anyhow::anyhow!("draft config.json: missing `dwarp_config` / `dflash_config`"))?
+    } else {
+        df_opt.cloned()
+            .ok_or_else(|| anyhow::anyhow!("draft config.json: missing `dflash_config`"))?
+    };
     let dreq = |k: &str| -> anyhow::Result<u64> {
-        df.get(k).and_then(|x| x.as_u64())
-            .ok_or_else(|| anyhow::anyhow!("draft config.json: missing/invalid `dflash_config.{k}`"))
+        df.get(k)
+            .or_else(|| if is_dwarp_v1 { v.get(k) } else { None })
+            .or_else(|| if is_dwarp_v1 { df_opt.and_then(|d| d.get(k)) } else { None })
+            .and_then(|x| x.as_u64())
+            .ok_or_else(|| anyhow::anyhow!("draft config.json: missing/invalid `{k}`"))
     };
     let tap_layers: Vec<usize> = df.get("target_layer_ids")
+        .or_else(|| if is_dwarp_v1 { v.get("target_layer_ids") } else { None })
+        .or_else(|| df_opt.and_then(|d| d.get("target_layer_ids")))
         .and_then(|x| x.as_array())
-        .ok_or_else(|| anyhow::anyhow!("draft config.json: missing/invalid `dflash_config.target_layer_ids`"))?
+        .ok_or_else(|| anyhow::anyhow!("draft config.json: missing/invalid `target_layer_ids`"))?
         .iter().map(|x| x.as_u64().map(|u| u as usize))
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| anyhow::anyhow!("draft config.json: target_layer_ids not all integers"))?;
+    let delta_rank = if is_dwarp_v1 {
+        df.get("delta_rank").and_then(|x| x.as_u64()).unwrap_or(256) as usize
+    } else {
+        0
+    };
+    let max_block_size = if is_dwarp_v1 {
+        df.get("max_block_size")
+            .or_else(|| v.get("max_block_size"))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(MAX_BLOCK as u64) as usize
+    } else {
+        MAX_BLOCK
+    };
     let g = Geom {
         hidden: req("hidden_size")? as usize,
         num_heads: req("num_attention_heads")? as usize,
@@ -179,7 +224,10 @@ pub fn geom_from_config_json(text: &str) -> anyhow::Result<Geom> {
         vocab: req("vocab_size")? as usize,
         n_layers: req("num_hidden_layers")? as usize,
         mask_token_id: dreq("mask_token_id")? as u32,
-        rope_theta: v.pointer("/rope_parameters/rope_theta").and_then(|x| x.as_f64())
+        rope_theta: v.pointer("/rope_parameters/rope_theta")
+            .or_else(|| v.get("rope_theta"))
+            .or_else(|| dw.and_then(|d| d.get("rope_theta")))
+            .and_then(|x| x.as_f64())
             .unwrap_or(ROPE_THETA as f64) as f32,
         rms_eps: v.get("rms_norm_eps").and_then(|x| x.as_f64()).unwrap_or(RMS_EPS as f64) as f32,
         max_positions: req("max_position_embeddings")? as usize,
@@ -191,11 +239,55 @@ pub fn geom_from_config_json(text: &str) -> anyhow::Result<Geom> {
         selector_rank: dreq("selector_rank")? as usize,
         selector_top_k: dreq("selector_top_k")? as usize,
         tap_layers,
-        num_target_layers: req("num_target_layers")? as usize,
+        num_target_layers: v.get("num_target_layers")
+            .or_else(|| df.get("num_target_layers"))
+            .and_then(|x| x.as_u64())
+            .map(|u| u as usize)
+            .unwrap_or(0),
         block_size: dreq("block_size")? as usize,
+        is_dwarp_v1,
+        delta_rank,
+        max_block_size,
     };
     g.validate()?;
     Ok(g)
+}
+
+/// Fast probe: returns true iff `<dir>/config.json` declares `"dwarp_version": "qwen4-dwarp-v1"` (or `"qwen4-dwarp-v2"`).
+pub fn is_dwarp_v1_dir(dir: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(std::path::Path::new(dir).join("config.json")) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    matches!(
+        v.get("dwarp_version").and_then(|x| x.as_str()),
+        Some("qwen4-dwarp-v1" | "qwen4-dwarp-v2")
+    )
+}
+
+/// Fast probe (<100 us): returns true iff `<dir>` is a `DWarp-v2` artifact (BF16 or NVFP4 bake),
+/// which trained real-rejection Carry-Over Edit (`--df2-edit auto` positive lift across TP=1/4/8).
+pub fn is_dwarp_v2_dir(dir: &str) -> bool {
+    let p = std::path::Path::new(dir);
+    let Ok(text) = std::fs::read_to_string(p.join("config.json")) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let ver = v.get("dwarp_version").and_then(|x| x.as_str());
+    if ver == Some("qwen4-dwarp-v2") {
+        return true;
+    }
+    if ver != Some("qwen4-dwarp-v1") {
+        return false;
+    }
+    if let Some(src_sha) = v.get("df2_quant_source_sha256").and_then(|x| x.as_str()) {
+        return src_sha.eq_ignore_ascii_case(super::QWEN4_35B_DWARP_V2_SHA256);
+    }
+    p.join("probe_result.json").exists()
 }
 
 /// The installed geometry, or the 27B default before any install.
@@ -280,6 +372,9 @@ pub fn install_geom_from_dir(dir: &str) -> anyhow::Result<Geom> {
 #[inline] pub fn tap_concat_dim() -> usize { geom().tap_concat_dim() }
 #[inline] pub fn n_tensors() -> usize { geom().n_tensors() }
 #[inline] pub fn num_target_layers() -> usize { geom().num_target_layers }
+#[inline] pub fn is_dwarp_v1() -> bool { geom().is_dwarp_v1 }
+#[inline] pub fn delta_rank() -> usize { geom().delta_rank }
+#[inline] pub fn max_block_size() -> usize { geom().max_block_size }
 /// The tap layer ids (a fresh Vec per call — call sites are per-round, never per-element).
 #[inline] pub fn tap_layers() -> Vec<usize> { geom().tap_layers.clone() }
 /// The safe absolute-context bound for the round = the artifact's trained positions.
@@ -291,7 +386,8 @@ pub fn n_params() -> u64 {
 }
 
 /// The tensor inventory for an arbitrary geometry (mod.rs's `inventory()` generalized:
-/// 6 globals then `n_layers` draft layers, exact names per the safetensors header).
+/// 6 globals then `n_layers` draft layers, exact names per the safetensors header;
+/// plus the 16 DWarp-v1 tensors when `g.is_dwarp_v1` is true).
 pub fn inventory_geom(g: &Geom) -> Vec<(String, Vec<usize>)> {
     let mut v = Vec::with_capacity(g.n_tensors());
     let tap_concat = g.tap_concat_dim();
@@ -301,26 +397,67 @@ pub fn inventory_geom(g: &Geom) -> Vec<(String, Vec<usize>)> {
     v.push(("fc.weight".to_string(), vec![g.hidden, tap_concat]));
     v.push(("hidden_norm.weight".to_string(), vec![g.hidden]));
     v.push(("norm.weight".to_string(), vec![g.hidden]));
-    v.push(("candidate_selector.hidden_projection.weight".to_string(), vec![g.selector_rank, g.hidden]));
-    v.push(("candidate_selector.predecessor_codebook".to_string(), vec![g.vocab, g.selector_rank]));
-    v.push(("candidate_selector.successor_codebook".to_string(), vec![g.vocab, g.selector_rank]));
-    for i in 0..g.n_layers {
-        let lp = format!("layers.{i}");
-        v.push((format!("{lp}.self_attn.q_proj.weight"), vec![q, g.hidden]));
-        v.push((format!("{lp}.self_attn.k_proj.weight"), vec![kv, g.hidden]));
-        v.push((format!("{lp}.self_attn.v_proj.weight"), vec![kv, g.hidden]));
-        v.push((format!("{lp}.self_attn.o_proj.weight"), vec![g.hidden, q]));
-        v.push((format!("{lp}.self_attn.q_norm.weight"), vec![g.head_dim]));
-        v.push((format!("{lp}.self_attn.k_norm.weight"), vec![g.head_dim]));
-        v.push((format!("{lp}.input_layernorm.weight"), vec![g.hidden]));
-        v.push((format!("{lp}.post_attention_layernorm.weight"), vec![g.hidden]));
-        v.push((format!("{lp}.mlp.gate_proj.weight"), vec![g.inter, g.hidden]));
-        v.push((format!("{lp}.mlp.up_proj.weight"), vec![g.inter, g.hidden]));
-        v.push((format!("{lp}.mlp.down_proj.weight"), vec![g.hidden, g.inter]));
-        v.push((format!("{lp}.attention_conv.base_kernel"), vec![2, g.conv_kernel, g.hidden]));
-        v.push((format!("{lp}.attention_conv.kernel_projection.weight"), vec![conv, g.hidden]));
-        v.push((format!("{lp}.mlp_conv.base_kernel"), vec![2, g.conv_kernel, g.hidden]));
-        v.push((format!("{lp}.mlp_conv.kernel_projection.weight"), vec![conv, g.hidden]));
+    if g.is_dwarp_v1 {
+        v.push(("head.hidden_projection.weight".to_string(), vec![g.selector_rank, g.hidden]));
+        v.push(("head.predecessor_codebook.weight".to_string(), vec![g.vocab, g.selector_rank]));
+        v.push(("head.successor_codebook.weight".to_string(), vec![g.vocab, g.selector_rank]));
+        // 16 DWarp-v1 tensors (verified against Qwen4-35B-A3B-DotH-DWarp-v1/model.safetensors).
+        v.push(("slot_pos_embed".to_string(), vec![g.max_block_size, g.hidden]));
+        v.push(("commit_embed".to_string(), vec![g.hidden]));
+        v.push(("edit_gate".to_string(), vec![g.hidden]));
+        v.push(("edit_proj.weight".to_string(), vec![g.hidden, g.hidden]));
+        v.push(("samp_fc1.weight".to_string(), vec![32, 4]));
+        v.push(("samp_fc1.bias".to_string(), vec![32]));
+        v.push(("samp_fc2.weight".to_string(), vec![16, 32]));
+        v.push(("samp_fc2.bias".to_string(), vec![16]));
+        v.push(("samp_to_h.weight".to_string(), vec![g.hidden, 16]));
+        v.push(("head.delta_down.weight".to_string(), vec![g.delta_rank, g.hidden]));
+        v.push(("head.pair_gate.weight".to_string(), vec![g.selector_rank, g.hidden + g.delta_rank + 16]));
+        v.push(("head.pair_gate.bias".to_string(), vec![g.selector_rank]));
+        v.push(("head.conf_fc1.weight".to_string(), vec![64, g.hidden + g.selector_rank + g.delta_rank + 16]));
+        v.push(("head.conf_fc1.bias".to_string(), vec![64]));
+        v.push(("head.conf_fc2.weight".to_string(), vec![1, 64]));
+        v.push(("head.conf_fc2.bias".to_string(), vec![1]));
+        for i in 0..g.n_layers {
+            let lp = format!("layers.{i}");
+            v.push((format!("{lp}.q_proj.weight"), vec![q, g.hidden]));
+            v.push((format!("{lp}.k_proj.weight"), vec![kv, g.hidden]));
+            v.push((format!("{lp}.v_proj.weight"), vec![kv, g.hidden]));
+            v.push((format!("{lp}.o_proj.weight"), vec![g.hidden, q]));
+            v.push((format!("{lp}.q_norm.weight"), vec![g.head_dim]));
+            v.push((format!("{lp}.k_norm.weight"), vec![g.head_dim]));
+            v.push((format!("{lp}.input_layernorm.weight"), vec![g.hidden]));
+            v.push((format!("{lp}.post_attention_layernorm.weight"), vec![g.hidden]));
+            v.push((format!("{lp}.gate_proj.weight"), vec![g.inter, g.hidden]));
+            v.push((format!("{lp}.up_proj.weight"), vec![g.inter, g.hidden]));
+            v.push((format!("{lp}.down_proj.weight"), vec![g.hidden, g.inter]));
+            v.push((format!("{lp}.attention_conv.base_kernel"), vec![2, g.conv_kernel, g.hidden]));
+            v.push((format!("{lp}.attention_conv.kernel_projection.weight"), vec![conv, g.hidden]));
+            v.push((format!("{lp}.mlp_conv.base_kernel"), vec![2, g.conv_kernel, g.hidden]));
+            v.push((format!("{lp}.mlp_conv.kernel_projection.weight"), vec![conv, g.hidden]));
+        }
+    } else {
+        v.push(("candidate_selector.hidden_projection.weight".to_string(), vec![g.selector_rank, g.hidden]));
+        v.push(("candidate_selector.predecessor_codebook".to_string(), vec![g.vocab, g.selector_rank]));
+        v.push(("candidate_selector.successor_codebook".to_string(), vec![g.vocab, g.selector_rank]));
+        for i in 0..g.n_layers {
+            let lp = format!("layers.{i}");
+            v.push((format!("{lp}.self_attn.q_proj.weight"), vec![q, g.hidden]));
+            v.push((format!("{lp}.self_attn.k_proj.weight"), vec![kv, g.hidden]));
+            v.push((format!("{lp}.self_attn.v_proj.weight"), vec![kv, g.hidden]));
+            v.push((format!("{lp}.self_attn.o_proj.weight"), vec![g.hidden, q]));
+            v.push((format!("{lp}.self_attn.q_norm.weight"), vec![g.head_dim]));
+            v.push((format!("{lp}.self_attn.k_norm.weight"), vec![g.head_dim]));
+            v.push((format!("{lp}.input_layernorm.weight"), vec![g.hidden]));
+            v.push((format!("{lp}.post_attention_layernorm.weight"), vec![g.hidden]));
+            v.push((format!("{lp}.mlp.gate_proj.weight"), vec![g.inter, g.hidden]));
+            v.push((format!("{lp}.mlp.up_proj.weight"), vec![g.inter, g.hidden]));
+            v.push((format!("{lp}.mlp.down_proj.weight"), vec![g.hidden, g.inter]));
+            v.push((format!("{lp}.attention_conv.base_kernel"), vec![2, g.conv_kernel, g.hidden]));
+            v.push((format!("{lp}.attention_conv.kernel_projection.weight"), vec![conv, g.hidden]));
+            v.push((format!("{lp}.mlp_conv.base_kernel"), vec![2, g.conv_kernel, g.hidden]));
+            v.push((format!("{lp}.mlp_conv.kernel_projection.weight"), vec![conv, g.hidden]));
+        }
     }
     debug_assert_eq!(v.len(), g.n_tensors());
     v
@@ -427,6 +564,71 @@ mod tests {
         assert_eq!(l4q.1, vec![4096, 2560]);
         let cb = inv.iter().find(|(n, _)| n == "candidate_selector.successor_codebook").unwrap();
         assert_eq!(cb.1, vec![248320, 256]);
+    }
+
+    const QWEN4_35B_CFG: &str = r#"{
+        "hidden_size": 2048, "num_attention_heads": 16, "num_key_value_heads": 2,
+        "head_dim": 128, "intermediate_size": 6144, "num_hidden_layers": 5,
+        "vocab_size": 248320, "rms_norm_eps": 1e-06, "max_position_embeddings": 1048576,
+        "num_target_layers": null, "is_causal": true, "sliding_window": 2048,
+        "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"},
+        "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2,
+            "mask_token_id": 248077, "selector_rank": 256, "selector_top_k": 16,
+            "num_target_layers": null, "target_layer_ids": [19, 23, 27, 31, 35]}
+    }"#;
+
+    #[test]
+    fn qwen4_35b_geometry_parses_and_compat() {
+        let g = geom_from_config_json(QWEN4_35B_CFG).expect("qwen4-35b df2 config parses");
+        assert_eq!(g.hidden, 2048);
+        assert_eq!(g.num_heads, 16);
+        assert_eq!(g.num_kv_heads, 2);
+        assert_eq!(g.inter, 6144);
+        assert_eq!(g.n_layers, 5);
+        assert!(g.is_causal);
+        assert_eq!(g.num_target_layers, 0);
+        assert_eq!(g.tap_layers, vec![19, 23, 27, 31, 35]);
+        assert_eq!(g.n_tensors(), 81);
+        assert_eq!(reconcile_params_geom(&g), 395_158_784u64);
+        assert!(g.trunk_compatible(2048, 248320, 40));
+        assert!(!g.trunk_compatible(2048, 248320, 35));
+        assert!(!g.trunk_compatible(2560, 248320, 40));
+    }
+
+    const QWEN4_35B_DWARP_V1_CFG: &str = r#"{
+        "hidden_size": 2048, "num_attention_heads": 16, "num_key_value_heads": 2,
+        "head_dim": 128, "intermediate_size": 6144, "num_hidden_layers": 5,
+        "vocab_size": 248320, "rms_norm_eps": 1e-06, "max_position_embeddings": 1048576,
+        "num_target_layers": null, "is_causal": true, "sliding_window": 2048,
+        "block_size": 16, "max_block_size": 16, "selector_top_k": 64,
+        "dwarp_version": "qwen4-dwarp-v1",
+        "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"},
+        "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2,
+            "mask_token_id": 248077, "selector_rank": 256, "selector_top_k": 16,
+            "num_target_layers": null, "target_layer_ids": [19, 23, 27, 31, 35]},
+        "dwarp_config": {"block_size": 16, "max_block_size": 16, "conv_group_size": 16,
+            "conv_kernel_size": 2, "mask_token_id": 248077, "selector_rank": 256,
+            "selector_top_k": 64, "delta_rank": 256, "target_layer_ids": [19, 23, 27, 31, 35]}
+    }"#;
+
+    #[test]
+    fn qwen4_35b_dwarp_v1_geometry_parses_and_compat() {
+        let g = geom_from_config_json(QWEN4_35B_DWARP_V1_CFG).expect("qwen4-35b dwarp-v1 config parses");
+        assert!(g.is_dwarp_v1);
+        assert_eq!(g.hidden, 2048);
+        assert_eq!(g.num_heads, 16);
+        assert_eq!(g.num_kv_heads, 2);
+        assert_eq!(g.inter, 6144);
+        assert_eq!(g.n_layers, 5);
+        assert!(g.is_causal);
+        assert_eq!(g.block_size, 16);
+        assert_eq!(g.max_block_size, 16);
+        assert_eq!(g.selector_top_k, 64);
+        assert_eq!(g.delta_rank, 256);
+        assert_eq!(g.tap_layers, vec![19, 23, 27, 31, 35]);
+        assert_eq!(g.n_tensors(), 97);
+        assert_eq!(reconcile_params_geom(&g), 400_706_865u64);
+        assert!(g.trunk_compatible(2048, 248320, 40));
     }
 
     #[test]

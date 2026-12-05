@@ -747,33 +747,50 @@ extern "C" __global__ void conv1d_prefill(__nv_bfloat16* out, const __nv_bfloat1
 // F0: `in_stride` is the `in` row pitch (conv_dim packed, or the fused GDN mtot for a qkv view).
 extern "C" __global__ void conv1d_prefill_state(float* state, const __nv_bfloat16* in,
                                                 int conv_dim, int k, int last_t, int lane_len,
-                                                const int* slot_ids, int in_stride) {
+                                                const int* slot_ids, int in_stride,
+                                                const int* win_src) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= conv_dim) return;
-    // Carry ONE lane's final conv window into its committed slot. The lane ends at column `last_t` and
-    // spans `lane_len` columns; a window position before the lane start (offset < 0) falls back to the
-    // lane's own committed tail (via slot_ids[last_t]). Launched once per lane by the host. Single lane
-    // (last_t==N-1, lane_len==N; slot_ids null=>pre-offset): byte-identical to the pre-forest carry.
+    // Carry ONE lane's final conv window into its committed slot. When `win_src` is non-null
+    // (verify/tree), reads the exact ancestor window `win_src[last_t * k + 0..k)` so tree leaves
+    // commit the true branch history instead of linear `last_t - 3..last_t`.
     const long long lslot = slot_ids ? (long long)slot_ids[last_t] : 0;
     float* st = state + lslot * ((long long)conv_dim * k) + (long long)c * k;
 
     if (k == 4) {
         // Scalar registers — same local-memory trap as conv1d_prefill (32 B stack frame via ptxas).
-        const int off0 = lane_len - 4;
-        const long long base = (long long)last_t - 3;
-        const float n0 = (off0 + 0 < 0) ? st[off0 + 4] : b2f(in[(base + 0) * in_stride + c]);
-        const float n1 = (off0 + 1 < 0) ? st[off0 + 5] : b2f(in[(base + 1) * in_stride + c]);
-        const float n2 = (off0 + 2 < 0) ? st[off0 + 6] : b2f(in[(base + 2) * in_stride + c]);
-        const float n3 = (off0 + 3 < 0) ? st[off0 + 7] : b2f(in[(base + 3) * in_stride + c]);
+        float n0, n1, n2, n3;
+        if (win_src) {
+            const int v0 = win_src[last_t * 4 + 0];
+            const int v1 = win_src[last_t * 4 + 1];
+            const int v2 = win_src[last_t * 4 + 2];
+            const int v3 = win_src[last_t * 4 + 3];
+            n0 = (v0 < 0) ? st[v0 + 4] : b2f(in[(long long)v0 * in_stride + c]);
+            n1 = (v1 < 0) ? st[v1 + 4] : b2f(in[(long long)v1 * in_stride + c]);
+            n2 = (v2 < 0) ? st[v2 + 4] : b2f(in[(long long)v2 * in_stride + c]);
+            n3 = (v3 < 0) ? st[v3 + 4] : b2f(in[(long long)v3 * in_stride + c]);
+        } else {
+            const int off0 = lane_len - 4;
+            const long long base = (long long)last_t - 3;
+            n0 = (off0 + 0 < 0) ? st[off0 + 4] : b2f(in[(base + 0) * in_stride + c]);
+            n1 = (off0 + 1 < 0) ? st[off0 + 5] : b2f(in[(base + 1) * in_stride + c]);
+            n2 = (off0 + 2 < 0) ? st[off0 + 6] : b2f(in[(base + 2) * in_stride + c]);
+            n3 = (off0 + 3 < 0) ? st[off0 + 7] : b2f(in[(base + 3) * in_stride + c]);
+        }
         st[0] = n0; st[1] = n1; st[2] = n2; st[3] = n3;   // read-all-then-write-all
         return;
     }
 
     float nx[8];
     for (int j = 0; j < k; j++) {
-        const int off = (lane_len - k) + j;      // offset from lane start; < 0 => committed tail
-        nx[j] = (off < 0) ? st[off + k]
-                          : b2f(in[(long long)(last_t - (k - 1) + j) * in_stride + c]);
+        if (win_src) {
+            const int v = win_src[last_t * k + j];
+            nx[j] = (v < 0) ? st[v + k] : b2f(in[(long long)v * in_stride + c]);
+        } else {
+            const int off = (lane_len - k) + j;      // offset from lane start; < 0 => committed tail
+            nx[j] = (off < 0) ? st[off + k]
+                              : b2f(in[(long long)(last_t - (k - 1) + j) * in_stride + c]);
+        }
     }
     for (int j = 0; j < k; j++) st[j] = nx[j];   // read-all-then-write-all: no self-overlap hazard
 }

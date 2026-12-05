@@ -50,7 +50,9 @@ pub enum Ctl {
     /// `reuse` = the position the prefill resumes at (prefix reuse; 0 = from the start), `snap` = the chunk boundary
     /// where this prompt's own snapshot is taken: the head decides both, every rank does the same
     Admit { prompt: Vec<u32>, max_new: usize, seed: u64, sp: SampleParams, min_new: usize, ignore_eos: bool,
-            #[serde(default)] reuse: usize, #[serde(default)] snap: Option<usize> },
+            #[serde(default)] reuse: usize, #[serde(default)] snap: Option<usize>,
+            #[serde(default)] think_budget: Option<(usize, crate::think_budget::Markers)>,
+            #[serde(default)] schema: Option<(serde_json::Value, Option<u32>)> },
     Tok { t: u32, stop: bool },
     /// S8: one speculative round's committed tokens (the lagging lockstep check of the node)
     Round { toks: Vec<u32>, stop: bool },
@@ -65,13 +67,21 @@ pub enum Ctl {
     /// Wave 1A: steady-state coalesced `LIter { fin: [], admits: [] } + LStep { drop: [], kind, check }`
     /// — halves control-plane TCP messages per round.
     LQuick { kind: u8, check: Vec<Vec<u32>> },
+    /// Cross-lane prefix pool UMA pressure eviction (head -> nodes lockstep drop + uma_mem::trim).
+    PoolDrop { ids: Vec<u64> },
     Shutdown,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct LAdmit { pub lane: usize, pub slot: usize, pub prompt: Vec<u32>, pub max_new: usize, pub seed: u64, pub sp: SampleParams, pub owner: bool,
                     /// prefix reuse in this slot: the resume point and the snapshot point (the head's decision, as in `Admit`)
-                    #[serde(default)] pub reuse: usize, #[serde(default)] pub snap: Option<usize> }
+                    #[serde(default)] pub reuse: usize, #[serde(default)] pub snap: Option<usize>,
+                    /// Sarathi-Serve effective prefill chunk width (0 = engine default)
+                    #[serde(default)] pub chunk: usize,
+                    /// Optional THINKBUDGET1 `(budget, markers)` replicated in lockstep across all TP ranks
+                    #[serde(default)] pub think_budget: Option<(usize, crate::think_budget::Markers)>,
+                    /// Optional JSON-schema `(response_format, defer_until)` replicated in lockstep across all TP ranks
+                    #[serde(default)] pub schema: Option<(serde_json::Value, Option<u32>)> }
 
 /// S8: the head's drafter (the node has none: drafts travel in a slot exchange).
 pub struct HeadSpec {
@@ -208,6 +218,9 @@ pub struct Engine {
     pub lsteps: Vec<DecodeStep>,
     /// prefix reuse state (`--prefix-cache on`): one snapshot per KV slot (lanes 1 = slot 0); empty = off
     pub pfx: Vec<PrefixSnap>,
+    /// Cross-lane cost-weighted prefix pool (PFXPOOL3): archives outgoing slot states (SWA + full DSA + indexer + drafter)
+    /// so any free lane can resume evicted conversations and UMA pressure eviction reclaims cleanly.
+    pub pfx_pool: crate::prefix_pool::Pool<NaivePoolSnap>,
     /// G1 + speculation: every lane's own drafter context (per drafter layer the K and V ring), so a request that is left
     /// alone can speculate whichever lane it was admitted on. The drafter's own ring buffers hold the LIVE lane's context
     /// (`ctx_live`); `lane_ctx[j]` holds lane j's while it is parked, and a spare while j is live (making a lane live swaps
@@ -223,6 +236,17 @@ pub struct Engine {
 
 /// SWA ring depth (positions): a power of two >= 2 x the 128 window; small, the ring is per rank.
 pub const SWA_RING: usize = 4096;
+
+/// Self-contained archived prefix state for cross-lane `crate::prefix_pool::Pool` restore:
+/// SWA rings + full-attention K/V/indexer rows `[0..at)` + optional drafter context rings.
+pub struct NaivePoolSnap {
+    pub at: usize,
+    pub dr_ok: bool,
+    pub swa: Vec<(usize, CudaSlice<u16>, CudaSlice<u16>)>,
+    pub full: Vec<(usize, CudaSlice<u16>, CudaSlice<u16>, Option<(CudaSlice<u8>, CudaSlice<f32>)>)>,
+    pub dr: Vec<(CudaSlice<u16>, CudaSlice<u16>)>,
+    pub bytes: u64,
+}
 
 /// Prefix reuse (`--prefix-cache on`, one request at a time): without a message boundary from the template, the
 /// snapshot goes at least this many tokens before the prompt's end (the next turn re-renders the generation prompt)

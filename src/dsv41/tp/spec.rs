@@ -144,6 +144,8 @@ pub struct TpSpec<'a> {
     pub t_end: Option<std::time::Instant>,
     /// leg SE: the request penalties (None = never configured)
     pub pen: Option<super::pen::Pen>,
+    /// JSON-schema constrained decoding bitsets per lane (0 launches when inactive)
+    pub vmask: super::pen::Vmask,
     /// leg SE2: per-lane top-k / top-p, the exchange its candidates travel on, and the cut arrays ([cap][RPL] f32 / i32)
     pub cutcfg: Vec<super::cut::CutCfg>,
     pub cx: TpXchg<'a>,
@@ -418,6 +420,7 @@ impl<'a> TpSpec<'a> {
             taps: g.buf(tap_rows * cfg.dspark_targets.len() * d * 2)?, mrow: g.buf(tap_rows * d * 4)?,
             mpos: g.buf(2 * tap_rows * 4)?, mlane: g.buf(16)?, freq,
             host: vec![Lane::default(); cap], stats: vec![LaneStats::default(); cap], policy, t_draft: 0.0, t_verify: 0.0, t_end: None, pen: None,
+            vmask: super::pen::Vmask::new(g, cap, cfg.vocab, sh.v0, sh.vlocal)?,
             cutcfg: vec![super::cut::CutCfg::default(); cap], cx, cut_bytes, cut_send: g.buf(cut_bytes)?, cut_recv: g.buf(comm.world() * cut_bytes)?,
             cut_a: g.buf(cap * WIDE_RPL * 4)?, cut_id: g.buf(cap * WIDE_RPL * 4)?, test_flags: 0, mc: None, mc_rounds: 0, drafter_off: false,
             copy: super::copy::from_flags()?.map(|c| super::copy::CopyDraft::new_world(cap, c, comm.world())), copy_ok: true,
@@ -432,7 +435,7 @@ impl<'a> TpSpec<'a> {
                         &self.conf, &self.tlog, &self.taps, &self.mrow, &self.mpos, &self.mlane, &self.freq, &self.tlog_c, &self.early_t].iter().map(|b| b.bytes as u64).sum();
         let cut: u64 = [&self.cut_send, &self.cut_recv, &self.cut_a, &self.cut_id].iter().map(|b| b.bytes as u64).sum();
         own + cut + self.round.dev_bytes() + self.x.frame.bytes as u64 + self.pen.as_ref().map_or(0, |p| p.dev_bytes())
-            + self.mc.as_ref().map_or(0, |c| c.dev_bytes()) + self.cpv.dev_bytes()
+            + self.vmask.dev_bytes() + self.mc.as_ref().map_or(0, |c| c.dev_bytes()) + self.cpv.dev_bytes()
     }
 
     pub(super) fn ring_q_ptr(&self) -> u64 { self.ring_q.ptr() }
@@ -608,6 +611,7 @@ impl<'a> TpSpec<'a> {
         } else {
             m.head_logits(last_row, 1, self.tlog.ptr() + (lane * vl * 4) as u64)?;
         }
+        self.vmask.apply(self.x.cs, lane, self.tlog.ptr() + (lane * vl * 4) as u64)?;
         // the drafter's rings from the prompt tail (main_proj K-split partial, its own reduce here); none when the drafter
         // never runs (leg PH1: every rank has the same `drafter_off`, so the reduce is skipped on all of them)
         if !self.drafter_off {
@@ -668,6 +672,11 @@ impl<'a> TpSpec<'a> {
         let hr = m.head_logits(0, b_n, self.tlog.ptr());
         m.last = prev_last;
         hr?;
+        if self.vmask.any_active() {
+            for (i, &(lane, ..)) in items.iter().enumerate() {
+                self.vmask.apply(self.x.cs, lane, self.tlog.ptr() + (i * vl * 4) as u64)?;
+            }
+        }
         super::metrics::head_launches(1, b_n);
         m.f.b.off = mark;
 
@@ -897,6 +906,11 @@ impl<'a> TpSpec<'a> {
         // a lane with a proposal verifies its copied tokens instead of drafts, and all-copy rounds skip `draft()`.
         let t0 = std::time::Instant::now();
         let mut copies: Vec<Vec<u32>> = if self.copy.is_some() && !self.drafter_off && self.copy_ok { self.copy_propose(m, nl, &active) } else { vec![Vec::new(); nl] };
+        for &l in &active {
+            if self.vmask.nospec(l) {
+                copies[l].clear();
+            }
+        }
         if self.round.stop_ids[0] >= 0 {
             for &l in &active {
                 let sup = self.host[l].suppress_eos.max(0) as usize;
@@ -910,7 +924,7 @@ impl<'a> TpSpec<'a> {
         let dact: Vec<usize> = active.iter().copied().filter(|&l| copies[l].is_empty()).collect();
         let ncopy = active.len() - dact.len();
         let k_all = k;
-        let k = if dact.is_empty() {
+        let k = if dact.is_empty() || dact.iter().all(|&l| self.vmask.nospec(l)) {
             0
         } else if dact.len() == 1 && ncopy == 0 && self.policy.decides_after_draft() && self.policy.alloc == policy::Alloc::Lanes {
             k.min(self.held[dact[0]].max(1))
@@ -1037,6 +1051,13 @@ impl<'a> TpSpec<'a> {
         let cs_d = cs;
         let (active, na) = (act_all, na_all);
         let mut cs: Vec<usize> = active.iter().map(|&l| if copies[l].is_empty() { cs_d[dact.iter().position(|&x| x == l).unwrap()] } else { copies[l].len() }).collect();
+        for (i, &l) in active.iter().enumerate() {
+            if self.vmask.nospec(l) && cs[i] > 0 {
+                cs[i] = 0;
+                self.host[l].k = 0;
+                need_lanes_upload = true;
+            }
+        }
         if active.len() > 1 {
             let mut total_rows: usize = active.len() + cs.iter().sum::<usize>();
             let mut trimmed = false;
@@ -1109,6 +1130,16 @@ impl<'a> TpSpec<'a> {
                     };
                     p.apply(g, self.x.cs, l, row_ptr, cs[i], &toks[i][1..])?;
                 }
+            }
+        }
+        if self.vmask.any_active() {
+            for &l in &active {
+                let row_ptr = if packed_tlog {
+                    self.tlog.ptr() + ((self.host[l].trow0_p1 as usize - 1) * vl * 4) as u64
+                } else {
+                    self.tlog.ptr() + (l * lane_stride * 4) as u64
+                };
+                self.vmask.apply(self.x.cs, l, row_ptr)?;
             }
         }
         let tcut = self.target_cut(g, nl, rpl_v, lane_stride)?;
@@ -1285,11 +1316,29 @@ impl<'a> TpSpec<'a> {
         ok
     }
 
-    /// Legs CD1 + P7COPY: deterministic lockstep `CopySpan` + `COPYLANES` proposer run identically on every TP rank (zero RDMA).
+    /// Legs CD1 + P7COPY + Suffix: deterministic lockstep `CopySpan` + `COPYLANES` + `suffix_draft` proposer run identically on every TP rank (zero RDMA).
     fn copy_propose(&mut self, m: &TpModel, nl: usize, active: &[usize]) -> Vec<Vec<u32>> {
         let pen_act: Vec<bool> = (0..nl).map(|l| self.pen.as_ref().map_or(false, |p| p.active(l))).collect();
         let Some(cd) = self.copy.as_mut() else { return vec![Vec::new(); nl] };
-        cd.propose_round(nl, active, &m.lanes, &self.host, &pen_act, m.cfg.eos, self.policy.max_rows, &self.early_t_host, m.rank == 0)
+        let mut out = cd.propose_round(nl, active, &m.lanes, &self.host, &pen_act, m.cfg.eos, self.policy.max_rows, &self.early_t_host, m.rank == 0);
+        if crate::suffix_draft::enabled() && active.len() == 1 {
+            let l = active[0];
+            if l < out.len() && out[l].is_empty() && !pen_act[l] && self.host[l].active != 0 {
+                let seq_room = m.lanes[l].max_seq.saturating_sub(m.lanes[l].pos + 3);
+                let cap = self.host[l].k.max(0).min(8).min(seq_room as i32) as usize;
+                let mut ext = crate::suffix_draft::propose_from_ctx(cd.lanes[l].span.ctx(), cap, cd.record.as_ref());
+                if let Some(pos) = ext.iter().position(|&t| t == m.cfg.eos) {
+                    ext.truncate(pos);
+                }
+                if ext.len() >= 2 {
+                    let mut dg = cd.last_digest ^ ((l as u32) << 16) ^ (ext.len() as u32);
+                    for &t in &ext { dg = dg.wrapping_mul(0x0100_0193) ^ t; }
+                    cd.last_digest = dg;
+                    out[l] = ext;
+                }
+            }
+        }
+        out
     }
 
     /// Leg PS3 + P7COPY: the head's logits of a round whose lanes verify different counts: ONE head launch over the call's

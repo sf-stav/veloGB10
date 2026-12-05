@@ -39,12 +39,22 @@ impl GpuModel {
             if !matches!(lt, LayerType::FullAttention) { continue; }
             if let Some(k) = state.k_cache[li].as_mut() { self.dev.memset_zeros(k).unwrap(); }
             if let Some(v) = state.v_cache[li].as_mut() { self.dev.memset_zeros(v).unwrap(); }
+            if let Some(sl) = state.sealkv_layers[li].as_mut() {
+                self.dev.memset_zeros(&mut sl.k_sink).unwrap();
+                self.dev.memset_zeros(&mut sl.v_sink).unwrap();
+                self.dev.memset_zeros(&mut sl.k_tail).unwrap();
+                self.dev.memset_zeros(&mut sl.v_tail).unwrap();
+                self.dev.memset_zeros(&mut sl.sealed_buf).unwrap();
+            }
         }
         // BASICS (owner 2026-11-02): one step per context size, as a percentage at the normal level
         let points = mtp_calib_ctx_points(kv_stride);
         let prog = crate::boot_report::Progress::new("measuring the speculation cost", points.len() as u64,
                                                      crate::boot_report::Unit::Items("context sizes"));
         let out: Vec<(usize, Vec<(usize, f32)>)> = points.iter().map(|&ctx| {
+            if self.kv_sealkv {
+                self.sealkv_set_seal_end(state, 0, sealkv_target_end(ctx));
+            }
             let rows = self.time_mtp_phases_at_ctx(pool, state, ctx, kv_stride, 3);
             prog.add(1);
             let get = |k: &str| rows.iter().find(|r| r.0.trim().starts_with(k)).map(|r| r.1).unwrap_or(0.0);
@@ -62,6 +72,9 @@ impl GpuModel {
             }).collect();
             (ctx, table)
         }).collect();
+        if self.kv_sealkv {
+            self.sealkv_set_seal_end(state, 0, SEALKV_SINK_CAP);
+        }
         prog.finish();
         out
     }
@@ -107,7 +120,7 @@ impl GpuModel {
     fn time_mtp_phases_at_ctx(&self, pool: &mut Pool, state: &mut BatchGpuState, ctx: usize,
                               kv_stride: usize, iters: usize) -> Vec<(String, f64)> {
         let _spin = crate::host_wait::SpinScope::new(); // CPUIDLE: policy timings see the exact (spin) path
-        let h = self.cfg.hidden_size;
+        let h = self.mtp_hidden_width();
         let _nkv = self.cfg.num_kv_heads; let hd = self.cfg.head_dim;
         let mut bufs = self.new_decode_buffers(3);
         let mut mtp_kc = self.dev.alloc_zeros::<half::bf16>(self.mtp_kc_elems(kv_stride)).unwrap();
@@ -190,7 +203,7 @@ impl GpuModel {
             let mut f = || {
                 let (_vs, res) = self.verify_forward_sample(
                     p, &toks, s, 0, kv_stride, ctx - d, Some(2), None,
-                    &drafts, &qp, 0.7, 20, 0.8, &seeds, None);
+                    &drafts, &qp, 0.7, 20, 0.8, 0.0, &seeds, None);
                 p.release_bf16(res, h * d);
             };
             time_it(&format!("verify_forward_sample N={}", d), iters, &mut f);
@@ -206,7 +219,7 @@ impl GpuModel {
     /// a token would otherwise cost) so the overhead can be attributed instead of guessed at.
     pub fn profile_mtp(&self, pool: &mut Pool, state: &mut BatchGpuState, prompt: &[u32],
                        kv_stride: usize, iters: usize) -> Vec<(String, f64)> {
-        let h = self.cfg.hidden_size;
+        let h = self.mtp_hidden_width();
         let plen = prompt.len();
         let _nkv = self.cfg.num_kv_heads; let hd = self.cfg.head_dim;
         let mut bufs = self.new_decode_buffers(3);
@@ -355,7 +368,7 @@ impl GpuModel {
             let mut f = || {
                 let (_vs, res) = self.verify_forward_sample(
                     p, &toks, s, 0, kv_stride, plen, Some(2), None,
-                    &drafts, &qp, 0.7, 20, 0.8, &seeds, None);
+                    &drafts, &qp, 0.7, 20, 0.8, 0.0, &seeds, None);
                 p.release_bf16(res, h * d);
             };
             time_it(&format!("verify_forward_sample N={}", d), iters, &mut f);
@@ -411,7 +424,7 @@ impl GpuModel {
                             rng_base: u64)
                            -> MtpSampleStats {
         use crate::batch::{rng_u32, rng_uniform, splitmix64, RNG_DOM_VERIFY, RNG_DOM_ACCEPT};
-        let h = self.cfg.hidden_size;
+        let h = self.mtp_hidden_width();
         let vocab = self.cfg.vocab_size;
         let plen = prompt.len();
         let _nkv = self.cfg.num_kv_heads; let hd = self.cfg.head_dim;
@@ -464,7 +477,7 @@ impl GpuModel {
     pub fn bench_accept(&self, pool: &mut Pool, state: &mut BatchGpuState, prompt: &[u32],
                         kv_stride: usize, depth: usize, max_new: usize, ngram: usize)
                         -> anyhow::Result<(Vec<AcceptSample>, Vec<u32>)> {
-        let h = self.cfg.hidden_size;
+        let h = self.mtp_hidden_width();
         let vocab = self.cfg.vocab_size;
         let plen = prompt.len();
         let nkv = self.cfg.num_kv_heads; let hd = self.cfg.head_dim;
@@ -903,6 +916,10 @@ impl GpuModel {
 
             mtp_pos = main_pos + nacc;
             main_pos += nacc + 1;
+            if self.kv_sealkv {
+                self.sealkv_advance_slot(state, 0, main_pos);
+                self.sealkv_advance_slot(state, 1, spos);
+            }
             committed_tok = bonus;
             if mtp_tokens.len() >= max_new { break; }
         }

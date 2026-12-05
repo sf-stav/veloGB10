@@ -887,3 +887,52 @@ extern "C" __global__ __launch_bounds__(256) void ink2_lm_head_cert_exact_bf12(
         }
     }
 }
+
+// Sparse in-place OpenAI repetition / frequency / presence penalty kernel on local shard logits [rows, vn].
+// Launched ONLY when penalties are non-default (0 ns overhead when default).
+extern "C" __global__ __launch_bounds__(256) void ink2_apply_penalties_sparse(
+        float* __restrict__ logits,
+        const uint32_t* __restrict__ rows,
+        const uint32_t* __restrict__ cols,
+        const uint32_t* __restrict__ counts,
+        const float* __restrict__ rep_ps,
+        const float* __restrict__ freq_ps,
+        const float* __restrict__ pres_ps,
+        int n_entries, int vn) {
+    INK2_PDL_ENTRY();
+    const int i = (int)blockIdx.x * 256 + threadIdx.x;
+    if (i >= n_entries) return;
+    const uint32_t r = rows[i];
+    const uint32_t c = cols[i];
+    const float cnt = (float)counts[i];
+    const float rep = rep_ps[r];
+    const float freq = freq_ps[r];
+    const float pres = pres_ps[r];
+    const size_t idx = (size_t)r * (size_t)vn + (size_t)c;
+    float l = logits[idx];
+    if (rep != 1.0f) {
+        l = (l > 0.0f) ? (l / rep) : (l * rep);
+    }
+    l -= freq * cnt + pres;
+    logits[idx] = l;
+}
+
+// JSON-schema constrained decoding: mask local shard f32 logits [rows, vn] (global ids v0 + i).
+// Launched ONLY when at least one row carries an armed schema mask (0 ns overhead otherwise).
+extern "C" __global__ __launch_bounds__(256) void ink2_apply_schema_mask(
+        float* __restrict__ logits,
+        const uint32_t* __restrict__ words,
+        const int* __restrict__ flags,
+        int nw, int vn, int v0) {
+    INK2_PDL_ENTRY();
+    const int row = (int)blockIdx.y;
+    if (flags[row] == 0) return;
+    const int i = (int)blockIdx.x * 256 + threadIdx.x;
+    if (i >= vn) return;
+    const int t = v0 + i;
+    const int w = t >> 5;
+    const uint32_t* W = words + (size_t)row * (size_t)nw;
+    if (w >= nw || ((W[w] >> (t & 31)) & 1u) == 0u) {
+        logits[(size_t)row * (size_t)vn + (size_t)i] = -__int_as_float(0x7f800000);
+    }
+}

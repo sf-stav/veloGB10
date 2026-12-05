@@ -99,13 +99,28 @@ impl GpuModel {
             pf_prologue += now.duration_since(pf_phase).as_secs_f64();
             pf_phase = now;
         }
+        let mut hc_pend: Option<B> = None;
         for (li, layer) in self.layers.iter().enumerate().skip(lo).take(hi - lo) {
             if q4 {
                 if let Some(ple) = &layer.ple {
+                    if let Some(p) = hc_pend.take() {
+                        self.hc_post(d(&residual), &p, inj.as_ref().unwrap(), n);
+                        pool.release_bf16(p, h * n);
+                    }
                     self.ple_forward(pool, d(&residual), ple, state, *q4_toks.as_ref().unwrap().device_ptr() as u64,
                                      0, slot, 0, true, n, None, false);
                 }
-                self.hc_pre(pool, &normed, inj.as_ref(), d(&residual), &layer.hc.as_ref().unwrap().0, n);
+                self.hc_pre_p(pool, &normed, inj.as_ref(), d(&residual), &layer.hc.as_ref().unwrap().0, n, hc_pend.as_ref());
+                if let Some(p) = hc_pend.take() { pool.release_bf16(p, h * n); }
+                if let Some(ps) = &self.df2_prime {
+                    if crate::dflash2::is_causal() {
+                        if let Some(k) = crate::dflash2::tap_layers().iter().position(|&l| l + 1 == li) {
+                            crate::dflash2::capture::capture_cols_into(&self.dev, &self.stream,
+                                *ps.taps.device_ptr() as u64, crate::dflash2::tap_concat_dim(),
+                                d(&normed), h, 1, n, k);
+                        }
+                    }
+                }
             } else {
             blaunch!(self, "rmsnorm_b", (n as u32,1,1), (1024,1,1), (4096) as u32,
                 (d(&normed), d(&residual), d(&layer.input_ln), h as i32, n as i32, fbits(cfg.rms_eps)));
@@ -180,7 +195,7 @@ impl GpuModel {
                         (d(&convo), d(&qkv), conv_ptr, d(&la.conv1d),
                          conv_dim as i32, ck as i32, n as i32, mid_conv_ptr, 0u64, 0u64, conv_dim as i32));
                     blaunch!(self, "conv1d_prefill_state", grid(conv_dim), (256,1,1), 0,
-                        (conv_ptr, d(&qkv), conv_dim as i32, ck as i32, (n - 1) as i32, n as i32, 0u64, conv_dim as i32));
+                        (conv_ptr, d(&qkv), conv_dim as i32, ck as i32, (n - 1) as i32, n as i32, 0u64, conv_dim as i32, 0u64));
                     std::mem::swap(&mut qkv, &mut convo);
                     pool.release_bf16(convo, conv_dim * n);
                     let core = pool.get_bf16(lin_nh * vd * n);
@@ -487,8 +502,10 @@ impl GpuModel {
                     let gdn_time = crate::opts::var(crate::opt!("gdn-time")).is_ok();
                     if gdn_time { self.sync_stream(); }   // F: drain the queue BEFORE the stopwatch
                     let t_k = std::time::Instant::now();
-                    blaunch!(self, "delta_step_prefill", ((lin_nh*nchunk) as u32,1,1), (kd as u32,1,1), smem,
-                        (d(&core), d(&qkv), s_ptr, d(&b), d(&a), stride_pack as i32, (kd as i32) | ((vd as i32) << 16),
+                    let (gdn_k, gdn_c) = gdn_prefill_c(lin_nh, vd);
+                    let (nchunk_c, smem_c) = gdn_launch_c(kd, vd, gdn_c);
+                    blaunch!(self, gdn_k, ((lin_nh*nchunk_c) as u32,1,1), (kd as u32,1,1), smem_c,
+                        (d(&core), d(&qkv), s_ptr, d(&b) + ba_off_pf, d(&a) + ba_off_pf, stride_pack as i32, (kd as i32) | ((vd as i32) << 16),
                          d(&la.a_log), d(&la.dt_bias), (n as i32 & 0xFFFFFF) | ((self.eff_lin_k_heads() as i32 & 0xFF) << 24),
                          mid_s_ptr, 0u64));
                     if gdn_time {
@@ -515,12 +532,18 @@ impl GpuModel {
                 }
                 LayerType::FullAttention => {
                     let fa = layer.fa.as_ref().unwrap();
-                    // K and V slot bases diverge under k8v4 (K rows 20 B/16, V rows 12 B/16) —
-                    // the prefill write/dequant kernels address each cache with its own row size.
-                    let k_off = (slot * nkv * kv_stride * self.kv_k_elems_per_pos() * 2) as u64;
-                    let v_off = (slot * nkv * kv_stride * self.kv_v_elems_per_pos() * 2) as u64;
-                    let kc_ptr = *state.k_cache[li].as_ref().unwrap().device_ptr() + k_off;
-                    let vc_ptr = *state.v_cache[li].as_ref().unwrap().device_ptr() + v_off;
+                    let (kc_ptr, vc_ptr) = if self.kv_sealkv {
+                        state.kv_ptrs(li)
+                    } else {
+                        // K and V slot bases diverge under k8v4 (K rows 20 B/16, V rows 12 B/16) —
+                        // the prefill write/dequant kernels address each cache with its own row size.
+                        let k_off = (slot * nkv * kv_stride * self.kv_k_elems_per_pos() * 2) as u64;
+                        let v_off = (slot * nkv * kv_stride * self.kv_v_elems_per_pos() * 2) as u64;
+                        (
+                            *state.k_cache[li].as_ref().unwrap().device_ptr() + k_off,
+                            *state.v_cache[li].as_ref().unwrap().device_ptr() + v_off,
+                        )
+                    };
                     // qwen3_5 fuses a sigmoid output-gate into q_proj ([q|gate]); hy_v3's q_proj is bare.
                     let qmul = if cfg.attn_out_gate() { 2 } else { 1 };
                     let np = self.pf8_pad(n);
@@ -568,22 +591,29 @@ impl GpuModel {
                     // The INNER loop needs no shared memory at all — it is warp shuffles and registers.
                     let nw = (hd / 32) as u32;                 // warps per block (blockDim = hd)
                     let smem = (nw * hd as u32 + 2 * nw) * 4;
-                    if self.kv_quant || self.kv_tq || self.kv_k8v4 || self.kv_k8v8 {
-                        // Quantized cache: quantize at write, dequantize for the attention readers
-                        // (the TQ dequant materializes decode_k/decode_v, the values the splitk
-                        // score path is consistent with). E2 Fix 2: the dequant is INCREMENTAL
-                        // into a persistent per-(layer, slot) bf16 mirror — the old code re-
-                        // dequantized the whole prefix from position 0 into a fresh scratch PER
-                        // LAYER PER WINDOW (O(L²): 15 windows × 79 layers × full prefix at 128K).
-                        // The mirror allocates lazily on the slot's SECOND window (single-window
-                        // prompts — the common case — pay nothing), advances a watermark by only
-                        // the new range, and feeds the same readers via their stride argument
-                        // (mirror head-stride = budget). Values are bit-identical by construction:
-                        // the dequant is position-stateless, so mirror rows equal the corresponding
-                        // rows of a full re-dequant. All the risk is the bookkeeping below.
-                        // k8v4: K packs via kv8_pack16 (20 B/16), V via kvq16_pack (12 B/16); the
-                        // mirror pair is dequant_kv_k8v4 (K) + dequant_kv_q4 (V) under ONE watermark.
-                        if self.kv_tq {
+                    if self.kv_quant || self.kv_tq || self.kv_k8v4 || self.kv_k8v8 || self.kv_sealkv {
+                        let sealkv_old_end = if self.kv_sealkv { state.sealkv_seal_end_host[slot] } else { 0 };
+                        let mut sealkv_cur_end = sealkv_old_end;
+                        if self.kv_sealkv {
+                            // Sub-chunk write + seal (<= 1024 tokens per sub-chunk) so the 2048-entry
+                            // tail ring can never wrap around an unsealed token even at PREFILL_CHUNK=8192.
+                            let nsub = hd / 128;
+                            for off in (0..n).step_by(1024) {
+                                let sub_n = (n - off).min(1024);
+                                let sub_ps = pos_start + off;
+                                let kp = d(&k) + (off * nkv * hd * 2) as u64;
+                                let vp = d(&v) + (off * nkv * hd * 2) as u64;
+                                blaunch!(self, "write_kv_prefill_sealkv_b", ((sub_n * nkv * nsub) as u32, 1, 1), (32, 1, 1), 0,
+                                    (kc_ptr, kp, vp, slot as i32, nkv as i32, hd as i32, sub_n as i32, sub_ps as i32));
+                                let next_end = sealkv_target_end(sub_ps + sub_n);
+                                if next_end > sealkv_cur_end {
+                                    let first_blk = (sealkv_cur_end - SEALKV_SINK_CAP) / SEALKV_BLK_TOKENS;
+                                    let num_new = (next_end - sealkv_cur_end) / SEALKV_BLK_TOKENS;
+                                    self.sealkv_seal_layer_range(kc_ptr, slot, first_blk, num_new);
+                                    sealkv_cur_end = next_end;
+                                }
+                            }
+                        } else if self.kv_tq {
                             blaunch!(self, "write_kv_prefill_tq", ((n*nkv) as u32,1,1), (128,1,1),
                                 if self.kv_tq_b3 { TQ_ENCODE_SMEM_BYTES_B3 } else { TQ_ENCODE_SMEM_BYTES },
                                 (kc_ptr, vc_ptr, d(&k), d(&v), d(&self.tq_tables), kv_stride as i32, nkv as i32, n as i32, pos_start as i32));
@@ -599,7 +629,7 @@ impl GpuModel {
                         }
                         let npos = pos_start + n;
                         let budget = self.kv_mirror_budget(kv_stride);
-                        // qwen4_exp QSA on a packed cache (k8v4; qsa_enabled refuses q4/tq): raw keys
+                        // qwen4_exp QSA on a packed cache (k8v4/SealKV; qsa_enabled refuses q4/tq/k8v8): raw keys
                         // -> the slot's indexer cache, then per-query block selection. The selected
                         // attention below reads the bf16 dequant (mirror or scratch), never the
                         // packed rows — the same values the tiled path would read.
@@ -618,12 +648,26 @@ impl GpuModel {
                                 v: self.dev.alloc_zeros::<half::bf16>(nkv * budget * hd).unwrap(),
                                 up_to: 0,
                             });
-                            let (mk, mv, wm) = (d(&m.k), d(&m.v), m.up_to);
+                            // Under SealKV, rows [sealkv_old_end .. pos_start) may have just been
+                            // sealed in this window; rewind wm to sealkv_old_end so mirror rows match
+                            // the sealed cache bit-for-bit (at most ~256 extra tokens).
+                            let wm = if self.kv_sealkv && sealkv_cur_end > sealkv_old_end {
+                                m.up_to.min(sealkv_old_end)
+                            } else {
+                                m.up_to
+                            };
+                            let (mk, mv) = (d(&m.k), d(&m.v));
                             if npos > wm {
                                 let len = npos - wm;
                                 // Rows land at (head*budget + wm + t): out head-stride = budget,
                                 // base shifted by wm rows (head-uniform shift — see the kernel).
-                                if self.kv_tq {
+                                if self.kv_sealkv {
+                                    let nsub = hd / 128;
+                                    let dq_k = if self.kv_sealkv_k2v2 { "dequant_kv_sealkv_k2v2_b" } else { "dequant_kv_sealkv_k4v2_b" };
+                                    blaunch!(self, dq_k, ((len.div_ceil(4) * nkv * nsub) as u32, 1, 1), (128, 1, 1), 0,
+                                        (mk + (wm * hd * 2) as u64, mv + (wm * hd * 2) as u64, kc_ptr,
+                                         slot as i32, nkv as i32, hd as i32, len as i32, wm as i32, budget as i32, sealkv_cur_end as i32));
+                                } else if self.kv_tq {
                                     blaunch!(self, "dequant_kv_tq", ((len*nkv) as u32,1,1), (128,1,1), TQ_DEQ_SMEM_BYTES,
                                         (mk + (wm * hd * 2) as u64, mv + (wm * hd * 2) as u64, kc_ptr, vc_ptr,
                                          d(&self.tq_tables), nkv as i32, kv_stride as i32,
@@ -672,7 +716,12 @@ impl GpuModel {
                         // in the mirror arm above.
                         let mut kdq = pool.get_bf16(nkv * npos * hd);
                         let mut vdq = pool.get_bf16(nkv * npos * hd);
-                        if self.kv_tq {
+                        if self.kv_sealkv {
+                            let nsub = hd / 128;
+                            let dq_k = if self.kv_sealkv_k2v2 { "dequant_kv_sealkv_k2v2_b" } else { "dequant_kv_sealkv_k4v2_b" };
+                            blaunch!(self, dq_k, ((npos.div_ceil(4) * nkv * nsub) as u32, 1, 1), (128, 1, 1), 0,
+                                (d(&kdq), d(&vdq), kc_ptr, slot as i32, nkv as i32, hd as i32, npos as i32, 0i32, npos as i32, sealkv_cur_end as i32));
+                        } else if self.kv_tq {
                             blaunch!(self, "dequant_kv_tq", ((npos*nkv) as u32,1,1), (128,1,1), TQ_DEQ_SMEM_BYTES,
                                 (d(&kdq), d(&vdq), kc_ptr, vc_ptr, d(&self.tq_tables),
                                  nkv as i32, kv_stride as i32, npos as i32, 0i32, npos as i32));
@@ -760,8 +809,7 @@ impl GpuModel {
                 pf_phase = now;
             }
             if q4 {
-                self.hc_post(d(&residual), &mixer, inj.as_ref().unwrap(), n);
-                self.hc_pre(pool, &normed, inj.as_ref(), d(&residual), &layer.hc.as_ref().unwrap().1, n);
+                self.hc_pre_p(pool, &normed, inj.as_ref(), d(&residual), &layer.hc.as_ref().unwrap().1, n, Some(&mixer));
             } else {
             blaunch!(self, "fused_res_rmsnorm_b", (n as u32,1,1), (1024,1,1), (4096) as u32,
                 (d(&normed), d(&residual), d(&mixer), d(&layer.post_ln), h as i32, n as i32, fbits(cfg.rms_eps)));
@@ -808,9 +856,23 @@ impl GpuModel {
             }
             let tot = h * n;
             if q4 {
-                self.hc_post(d(&residual), &mlp_out, inj.as_ref().unwrap(), n);
+                let needs_res_now = xchain_active()
+                    || crate::opts::var(crate::opt!("layer-csum")).is_ok()
+                    || crate::opts::var(crate::opt!("layer-fullhash")).is_ok()
+                    || self.dflash_tap.as_ref().is_some_and(|t| t.wide.is_some() && t.tap_index(li).is_some())
+                    || (self.df2_prime.is_some() && !crate::dflash2::is_causal()
+                        && crate::dflash2::tap_layers().contains(&li))
+                    || (self.dspark_prime.is_some()
+                        && crate::dspark::TAP_LAYERS.iter().any(|&l| (l as i32 + Self::dspark_tap_shift()) == li as i32));
+                if needs_res_now {
+                    self.hc_post(d(&residual), &mlp_out, inj.as_ref().unwrap(), n);
+                    pool.release_bf16(mlp_out, h * n);
+                } else {
+                    hc_pend = Some(mlp_out);
+                }
             } else {
-            blaunch!(self, "add_residual_b", grid(tot), (256,1,1), 0, (d(&residual), d(&residual), d(&mlp_out), tot as i32));
+                blaunch!(self, "add_residual_b", grid(tot), (256,1,1), 0, (d(&residual), d(&residual), d(&mlp_out), tot as i32));
+                pool.release_bf16(mlp_out, h * n);
             }
             // Flake hunt (2026-08-26): fingerprint the post-FFN residual per layer (rows
             // 0 / n/2 / n-1 as f32) so a dual-prefill divergence names its FIRST layer.
@@ -887,10 +949,12 @@ impl GpuModel {
             // width n (up to PREFILL_CHUNK ≫ 8), so the tap lands in the WIDE prime sink, not the
             // 8-column staging. DEFAULT OFF (df2_prime == None): one Option read per layer — free.
             if let Some(ps) = &self.df2_prime {
-                if let Some(k) = crate::dflash2::tap_layers().iter().position(|&l| l == li) {
-                    crate::dflash2::capture::capture_cols_into(&self.dev, &self.stream,
-                        *ps.taps.device_ptr() as u64, crate::dflash2::tap_concat_dim(),
-                        *residual.device_ptr() as u64, h, hcn, n, k);
+                if !(q4 && crate::dflash2::is_causal()) {
+                    if let Some(k) = crate::dflash2::tap_layers().iter().position(|&l| l == li) {
+                        crate::dflash2::capture::capture_cols_into(&self.dev, &self.stream,
+                            *ps.taps.device_ptr() as u64, crate::dflash2::tap_concat_dim(),
+                            *residual.device_ptr() as u64, h, hcn, n, k);
+                    }
                 }
             }
             // WI1 DSpark prompt-prime twin (same wide buffer shape, dspark taps).
@@ -901,23 +965,39 @@ impl GpuModel {
                         *residual.device_ptr() as u64, h, hcn, n, k);
                 }
             }
-            pool.release_bf16(mixer, h*n); pool.release_bf16(mlp_out, h*n);
+            pool.release_bf16(mixer, h*n);
         }
-        if let Some(i) = inj { pool.release(i, hcn * n); }
         if hi < self.layers.len() {
+            if let Some(p) = hc_pend.take() {
+                self.hc_post(d(&residual), &p, inj.as_ref().unwrap(), n);
+                pool.release_bf16(p, h * n);
+            }
+            if let Some(i) = inj { pool.release(i, hcn * n); }
+            pool.release(cos, n * rdim);
+            pool.release(sin, n * rdim);
             // PP-prefill lower range: no final norm / LM head here. The residual stream is the
             // chunk's crossing artifact (bf16 [n, h]) — return it; the caller ships it to the
             // upper-range box or resumes in-process (on-box split validation).
             pool.release_bf16(normed, h*n);
             return (0u32, residual);
         }
+        if self.kv_sealkv {
+            let target = sealkv_target_end(pos_start + n);
+            if target > state.sealkv_seal_end_host[slot] {
+                self.sealkv_set_seal_end(state, slot, target);
+            }
+        }
+        pool.release(cos, n * rdim);
+        pool.release(sin, n * rdim);
         let out = pool.get_bf16(h * n);
         if q4 {
-            self.hc_pre(pool, &out, None, d(&residual), self.hc_mixer.as_ref().unwrap(), n);
+            self.hc_pre_p(pool, &out, inj.as_ref(), d(&residual), self.hc_mixer.as_ref().unwrap(), n, hc_pend.as_ref());
+            if let Some(p) = hc_pend.take() { pool.release_bf16(p, h * n); }
         } else {
         blaunch!(self, "rmsnorm_b", (n as u32,1,1), (1024,1,1), (4096) as u32,
             (d(&out), d(&residual), d(&self.final_norm), h as i32, n as i32, fbits(cfg.rms_eps)));
         }
+        if let Some(i) = inj { pool.release(i, hcn * n); }
         let _ = rw;
         pool.release_bf16(normed, h*n);
         // NOTE: `residual` (the pre-final-RMSNorm backbone hidden) is kept and returned — the MTP

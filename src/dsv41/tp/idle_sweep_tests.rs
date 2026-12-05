@@ -157,7 +157,7 @@ fn request(r: &Rig, http: bool) -> (Duration, Duration) {
     *r.probe.submitted.lock().unwrap() = Some(t0);
     if http { (r.arrive)(); }
     let job = Job { prompt: (100..116).collect(), max_new: 6, min_tokens: 0, sampling: Sampling::default(), seed: 7, ignore_eos: true, starts_in_think: false,
-                    think_budget: None, cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)), tx, score: false,
+                    think_budget: None, schema: None, cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)), tx, score: false,
                     vl_types: Vec::new(), vl_images: Vec::new(), image_spans: Vec::new() };
     assert!(r.h.submit(job).is_ok(), "the engine is not running");
     let mut first: Option<Duration> = None;

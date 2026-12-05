@@ -77,3 +77,15 @@ extern "C" __global__ void __launch_bounds__(256) d41se_pen(d41se_pen_args a) {
     x -= a.freq * (float)c + a.pres;
     a.logits[i] = x;
 }
+
+// JSON-schema constrained decoding: mask one row of this rank's f32 target logits [vlocal] (global ids v0 + i).
+// Disallowed tokens become -inf, giving zero mass in both greedy and sampled (T > 0) paths.
+struct d41se_vmask_args { float* logits; const unsigned int* words; long long v0; int vlocal, nw; };
+extern "C" __global__ void __launch_bounds__(256) d41se_schema_mask(d41se_vmask_args a) {
+    D41_PDL_ENTRY();
+    const int i = (int)blockIdx.x * 256 + threadIdx.x;
+    if (i >= a.vlocal) return;
+    const long long id = a.v0 + i;
+    const int w = (int)(id >> 5);
+    if (w >= a.nw || ((a.words[w] >> ((int)id & 31)) & 1u) == 0u) a.logits[i] = -__int_as_float(0x7f800000);
+}

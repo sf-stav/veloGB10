@@ -128,7 +128,7 @@ impl Forward for RStub {
 fn job(prompt: usize, max_new: usize, budget: Option<u64>) -> (Job, tokio::sync::mpsc::UnboundedReceiver<Out>) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     (Job { prompt: (0..prompt as u32).collect(), max_new, min_tokens: 0, sampling: Sampling::default(), seed: 1, ignore_eos: false, starts_in_think: true,
-           think_budget: budget, cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)), tx, score: false,
+           think_budget: budget, schema: None, cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)), tx, score: false,
            vl_types: Vec::new(), vl_images: Vec::new(), image_spans: Vec::new() }, rx)
 }
 
@@ -279,7 +279,7 @@ fn dsv41_p7_concurrent_burst_runs_batched_prefill_and_batched_start() {
         drop(dummy_rx);
         std::mem::replace(j, Job {
             prompt: Vec::new(), max_new: 1, min_tokens: 0, sampling: Sampling::default(), seed: 0,
-            ignore_eos: false, starts_in_think: false, think_budget: None,
+            ignore_eos: false, starts_in_think: false, think_budget: None, schema: None,
             cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)), tx, score: false,
             vl_types: Vec::new(), vl_images: Vec::new(), image_spans: Vec::new(),
         })
@@ -297,4 +297,86 @@ fn dsv41_p7_concurrent_burst_runs_batched_prefill_and_batched_start() {
     let l = log.lock().unwrap().clone();
     assert!(l.iter().any(|s| s == "prefill_batch [0, 1, 2, 3]"), "expected batched prefill across all 4 lanes: {l:?}");
     assert!(l.iter().any(|s| s == "start_lanes [0, 1, 2, 3]"), "expected batched start across all 4 lanes: {l:?}");
+}
+
+struct JunkLogitsFwd { vocab: usize }
+impl Forward for JunkLogitsFwd {
+    fn vocab(&self) -> usize { self.vocab }
+    fn lanes(&self) -> usize { 1 }
+    fn max_seq_len(&self) -> usize { 64 }
+    fn name(&self) -> &'static str { "junk-logits" }
+    fn prefill(&mut self, _lane: usize, _from: usize, _tokens: &[u32]) -> Result<RowOut> {
+        // Give huge logit to disallowed junk token 7 ("JUNK") and flat logits to JSON pieces 0..7.
+        let mut logits = vec![1.0f32; self.vocab];
+        logits[7] = 50.0;
+        Ok(RowOut { logits, sink: None })
+    }
+    fn step(&mut self, rows: &[StepRow]) -> Result<Vec<RowOut>> {
+        Ok(rows.iter().map(|_| {
+            let mut logits = vec![1.0f32; self.vocab];
+            logits[7] = 50.0;
+            RowOut { logits, sink: None }
+        }).collect())
+    }
+    fn snapshot(&mut self, _lane: usize, pos: usize) -> Result<Snapshot> {
+        Ok(Snapshot { pos, bytes: 0, data: Box::new(()), min_suffix: 0, tail: false })
+    }
+    fn restore(&mut self, _lane: usize, _snap: &Snapshot) -> Result<()> { Ok(()) }
+    fn truncate(&mut self, _lane: usize, _to: usize) -> Result<()> { Ok(()) }
+    fn release(&mut self, _lane: usize) {}
+}
+
+#[test]
+fn dsv41_json_schema_mask_enforces_valid_json_at_greedy_and_sampled_temps() {
+    let pieces: Vec<(u32, Vec<u8>)> = vec![
+        (0, b"{".to_vec()),
+        (1, b"}".to_vec()),
+        (2, b"\"".to_vec()),
+        (3, b"n".to_vec()),
+        (4, b":".to_vec()),
+        (5, b"1".to_vec()),
+        (6, b"2".to_vec()),
+        (7, b"JUNK".to_vec()),
+    ];
+    let rf = serde_json::json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "num",
+            "schema": {
+                "type": "object",
+                "properties": { "n": { "type": "integer", "minimum": 1, "maximum": 9 } },
+                "required": ["n"],
+                "additionalProperties": false
+            }
+        }
+    });
+    let mut sm = crate::json_schema::compile_response_format(&rf).unwrap().unwrap();
+    sm.set_vocab(pieces.clone());
+    let sm = Arc::new(sm);
+
+    for (temp, seed) in [(0.0f32, 1u64), (0.85, 7), (0.85, 42), (1.0, 99)] {
+        let mut c = EngineCfg::simple(1, vec![99]);
+        c.prefill_chunk = 64;
+        let h = engine::spawn(Box::new(JunkLogitsFwd { vocab: 8 }), c);
+        let (mut j, rx) = job(4, 32, None);
+        j.starts_in_think = false;
+        j.sampling.temperature = temp;
+        j.sampling.top_p = 0.9;
+        j.sampling.min_p = 0.05;
+        j.seed = seed;
+        j.schema = Some(sm.clone());
+        assert!(h.submit(j).is_ok());
+        let (toks, fin, err) = drain(rx);
+        assert!(err.is_none(), "temp={temp} seed={seed}: {err:?}");
+        assert_eq!(fin, Some(Finish::Stop), "temp={temp} seed={seed}: toks={toks:?}");
+        assert!(!toks.contains(&7), "disallowed junk token leaked at temp={temp}: {toks:?}");
+        let mut text = String::new();
+        for t in toks {
+            text.push_str(std::str::from_utf8(&pieces[t as usize].1).unwrap());
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("temp={temp} seed={seed} invalid JSON {text:?}: {e}"));
+        let n = parsed.get("n").and_then(|v| v.as_i64()).expect("object with integer 'n'");
+        assert!((1..=9).contains(&n), "n={n} out of schema range in {text:?}");
+    }
 }

@@ -56,6 +56,39 @@ pub fn extend_from_ctx(ctx: &[u32], query: &[u32], min_n: usize, max_ext: usize)
     ctx[best_cont..best_cont + avail].to_vec()
 }
 
+/// Whether `--suffix-drafter` is enabled (defaults to `on`, SPMD across all TP ranks).
+#[inline]
+pub fn enabled() -> bool {
+    crate::opts::choice(crate::opt!("suffix-drafter")) != "off"
+}
+
+/// Propose up to `max_ext` continuation tokens directly from `ctx` (`min_n = DEFAULT_MIN_CTX_N = 6`)
+/// with fallback to cross-request `CopyRecord` (`min_n = copy_record::KEY_LEN = 8`).
+/// 100% deterministic across TP ranks and lossless under both greedy (`T == 0`) and exact one-hot
+/// Leviathan / coupled Gumbel-Max verification (`T > 0`).
+pub fn propose_from_ctx(
+    ctx: &[u32],
+    max_ext: usize,
+    copy_rec: Option<&crate::copy_record::CopyRecord>,
+) -> Vec<u32> {
+    if max_ext == 0 || ctx.len() <= DEFAULT_MIN_CTX_N {
+        return Vec::new();
+    }
+    let q_start = ctx.len().saturating_sub(MAX_SUFFIX_N);
+    let q = &ctx[q_start..];
+    let local = extend_from_ctx(ctx, q, DEFAULT_MIN_CTX_N, max_ext);
+    if !local.is_empty() {
+        return local;
+    }
+    if let Some(rec) = copy_rec {
+        let m = rec.ids.longest(q);
+        if m.len >= crate::copy_record::KEY_LEN {
+            return rec.ids.copy(m.at, max_ext);
+        }
+    }
+    Vec::new()
+}
+
 /// Extend a greedy neural draft (`draft`, len >= 1) by up to `max_ext` free tokens using:
 ///   1. Request-local suffix match over `ctx` (`min_n = DEFAULT_MIN_CTX_N`), and
 ///   2. Cross-request `CopyRecord` match (`min_n = copy_record::KEY_LEN = 8`) if local missed.
@@ -109,5 +142,14 @@ mod tests {
         // Exact 6-token match capped at max_ext = 1
         let ctx2 = vec![1, 2, 3, 4, 5, 6, 77, 88, 99];
         assert_eq!(extend_from_ctx(&ctx2, &[1, 2, 3, 4, 5, 6], 6, 1), vec![77]);
+    }
+
+    #[test]
+    fn propose_from_ctx_finds_local_and_respects_cap() {
+        let mut ctx = vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 1, 2, 3];
+        ctx.extend_from_slice(&[10, 20, 30, 40, 50, 60]);
+        assert_eq!(propose_from_ctx(&ctx, 2, None), vec![70, 80]);
+        assert_eq!(propose_from_ctx(&ctx, 5, None), vec![70, 80, 90, 1, 2]);
+        assert!(propose_from_ctx(&[1, 2, 3], 4, None).is_empty());
     }
 }

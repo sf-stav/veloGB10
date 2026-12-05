@@ -33,6 +33,52 @@
 //! untouched (the entrant is cheaper to re-read than anything it would displace, by definition). The memory-floor
 //! paths (`pop_lru`, upkeep, emergency) stay LRU: they free memory to survive, not to admit one entrant.
 
+/// Extra UMA cushion kept above `--mem-watchdog-gb` so prefix pools proactively evict before
+/// the host-memory watchdog kills the server.
+pub const UMA_PRESSURE_MARGIN_BYTES: u64 = 4u64 << 30;
+
+/// Configured prefix-pool byte cap from `--prefix-pool-gb` (or `default_gb` GiB when unset).
+pub fn cap_bytes_from_opts(default_gb: u64) -> u64 {
+    let gb = crate::opts::lookup("prefix-pool-gb")
+        .and_then(crate::opts::get)
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(default_gb);
+    gb.saturating_mul(1u64 << 30)
+}
+
+/// Bytes that must be reclaimed to restore `avail >= floor + margin` (`0` when healthy or `floor == 0`).
+pub fn uma_pressure_deficit(avail_bytes: Option<u64>, floor_bytes: u64, margin_bytes: u64) -> u64 {
+    if floor_bytes == 0 {
+        return 0;
+    }
+    let Some(avail) = avail_bytes else { return 0 };
+    floor_bytes.saturating_add(margin_bytes).saturating_sub(avail)
+}
+
+/// Live GB10 UMA pressure deficit using `/proc/meminfo` `MemAvailable` and `--mem-watchdog-gb`.
+pub fn uma_pressure_deficit_live() -> u64 {
+    uma_pressure_deficit(
+        crate::memwatch::mem_available_bytes(),
+        crate::memwatch::watchdog_floor_bytes(),
+        UMA_PRESSURE_MARGIN_BYTES,
+    )
+}
+
+/// Deterministic 64-bit FNV-1a digest over VL image identifiers / embedding bytes (`0` for text-only).
+pub fn hash_vl_tag(parts: &[&[u8]]) -> u64 {
+    if parts.is_empty() {
+        return 0;
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for p in parts {
+        for &b in (p.len() as u64).to_le_bytes().iter().chain(p.iter()) {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    }
+    if h == 0 { 1 } else { h }
+}
+
 /// Row lineage: ascending (end, generation) pairs covering rows 0..last end; rows [prev end, end) were written by
 /// prefill computation `generation`. Two row sets agree on 0..n exactly when their lineages clipped at n are equal.
 pub type Segs = Vec<(usize, u64)>;
@@ -362,6 +408,48 @@ impl<B> Pool<B> {
         (id, old)
     }
 
+    /// Longest-prefix lookup filtered by predicate `pred(&entry.buf)` (e.g. matching VL image digest
+    /// or drafter state). Returns `(index, matched_tokens)`.
+    pub fn lookup_matching<F>(&self, prompt: &[u32], end: usize, mut pred: F) -> Option<(usize, usize)>
+    where
+        F: FnMut(&B) -> bool,
+    {
+        let mut best: Option<(usize, usize)> = None;
+        for (i, e) in self.entries.iter().enumerate() {
+            let n = e.toks.len();
+            if n == 0 || n > end || n > prompt.len() || prompt[..n] != e.toks[..] {
+                continue;
+            }
+            if !pred(&e.buf) {
+                continue;
+            }
+            if best.map_or(true, |(_, b)| n > b) {
+                best = Some((i, n));
+            }
+        }
+        best
+    }
+
+    /// Evict oldest LRU families until at least `deficit` bytes are freed (or the pool is empty).
+    pub fn evict_for_pressure(&mut self, deficit: u64) -> Vec<Entry<B>> {
+        if deficit == 0 || self.entries.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut freed = 0u64;
+        while freed < deficit && !self.entries.is_empty() {
+            let popped = self.pop_lru();
+            if popped.is_empty() {
+                break;
+            }
+            for e in popped {
+                freed = freed.saturating_add(e.bytes);
+                out.push(e);
+            }
+        }
+        out
+    }
+
     /// Remove every entry (e.g. a fatal restore error under TP is reported by the caller; tests).
     pub fn clear(&mut self) -> Vec<Entry<B>> {
         self.bytes = 0;
@@ -578,5 +666,47 @@ mod tests {
         assert_eq!(bufs, vec![10, 20, 30]);
         assert_eq!(p.bytes(), 0);
         assert!(p.is_empty());
+    }
+
+    #[test]
+    fn uma_pressure_eviction_reclaims_deficit_and_preserves_remaining() {
+        let mut p: Pool<u32> = Pool::new(10_000);
+        p.insert(t(100, 0), 1000, 1);
+        p.insert(t(200, 1000), 2000, 2);
+        p.insert(t(300, 2000), 3000, 3);
+        // Healthy memory -> 0 deficit -> 0 evicted
+        assert_eq!(uma_pressure_deficit(Some(20 << 30), 5 << 30, UMA_PRESSURE_MARGIN_BYTES), 0);
+        assert!(p.evict_for_pressure(0).is_empty());
+        // Watchdog disabled (floor == 0) -> 0 deficit
+        assert_eq!(uma_pressure_deficit(Some(1 << 30), 0, UMA_PRESSURE_MARGIN_BYTES), 0);
+        // Low memory -> deficit = (5 + 4 - 7) GiB = 2 GiB
+        assert_eq!(uma_pressure_deficit(Some(7 << 30), 5 << 30, UMA_PRESSURE_MARGIN_BYTES), 2 << 30);
+        // Evicting 2500 B pops oldest two entries (1000 + 2000 = 3000 >= 2500) and keeps the newest
+        let evicted = p.evict_for_pressure(2500);
+        assert_eq!(evicted.iter().map(|e| e.buf).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p.bytes(), 3000);
+    }
+
+    #[test]
+    fn lookup_matching_isolates_distinct_vl_images_and_reuses_same_image() {
+        let mut p: Pool<u64> = Pool::new(10_000);
+        let img_a = hash_vl_tag(&[b"img_a_bytes"]);
+        let img_b = hash_vl_tag(&[b"img_b_bytes"]);
+        assert_ne!(img_a, 0);
+        assert_ne!(img_a, img_b);
+        assert_eq!(hash_vl_tag(&[]), 0);
+
+        let prompt_base = t(64, 10);
+        let mut follow = prompt_base.clone();
+        follow.extend_from_slice(&[999, 1000]);
+
+        p.insert(prompt_base.clone(), 500, img_a);
+        // Same tokens + different image MUST miss
+        assert_eq!(p.lookup_matching(&follow, follow.len(), |&d| d == img_b), None);
+        // Same tokens + same image MUST hit
+        assert_eq!(p.lookup_matching(&follow, follow.len(), |&d| d == img_a).map(|x| x.1), Some(64));
+        // Text-only prompt MUST miss VL entry
+        assert_eq!(p.lookup_matching(&follow, follow.len(), |&d| d == 0), None);
     }
 }

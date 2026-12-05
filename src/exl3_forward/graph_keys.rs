@@ -159,7 +159,33 @@ pub(super) fn pkeyv_of(rpad: usize, qsa: bool, qb: usize) -> usize {
 /// family (its body runs `xq_sample_rows_rq`), every other pair the PACK4 family, whose key
 /// this is bit for bit with `rq` false.
 pub(super) fn pack_key(r: usize, qsa: bool, qb: usize, rq: bool) -> usize {
-    pkeyv_of(r, qsa, qb) | rq_verify_bits(rq)
+    pack_key_ex(r, 2, qsa, qb, 0, rq)
+}
+/// Multi-segment (`k_seg` in 2..=4) and mixed-regime (`md` leading dense rows in 0..=15) packed verify key.
+/// Bits 8..10 = `k_seg - 2`, bits 11..15 = `md`; both are 0 for `(k_seg=2, md=0)`, so it matches `pack_key` bit-for-bit.
+pub(super) fn pack_key_ex(r: usize, k_seg: usize, qsa: bool, qb: usize, md: usize, rq: bool) -> usize {
+    debug_assert!((2..=4).contains(&k_seg) && md < 32);
+    pkeyv_of(r, qsa, qb)
+        | ((k_seg.saturating_sub(2) & 7) << 8)
+        | ((md & 0x1F) << 11)
+        | rq_verify_bits(rq)
+}
+/// Batched packed-draft graph key (family `5 << 30`): `n` lanes (2..=4), `k` passes, `md` leading dense lanes,
+/// `rq_mask` (bit j = lane j uses real-q `xq_rq_draft` into `scp.rq_list`), `qsa`/`qb` regime, plus both scratch gids.
+pub(super) fn pack_draft_key(n: usize, k: usize, qsa: bool, qb: usize, md: usize, rq_mask: u8,
+                             sc: &Scratch, scp: &Scratch) -> usize {
+    (5usize << 30)
+        | (if qsa { (1usize << 20) | ((qb & 0xFF) << 21) } else { 0 })
+        | (((rq_mask as usize) & 0xF) << 10)
+        | ((md & 0x7) << 7)
+        | ((n & 0x7) << 4)
+        | (k & 0xF)
+        | sk(sc)
+        | (((scp.gid as usize) & 0x7F) << 55)
+}
+/// Batched packed head re-prime graph key (family `7 << 30`): `m` total accepted rows across 2..=3 packed lanes.
+pub(super) fn pack_reprime_key(m: usize, sc: &Scratch) -> usize {
+    (7usize << 30) | (m & 0xFF) | sk(sc)
 }
 /// WP24: draft graph key bits 42-43 = the passes' rq mode (0 = today's tail: the boot precapture's
 /// keys and graphs; 1 = + the dump list; 2 = real-q old-tail sampling). Verify keys carry the

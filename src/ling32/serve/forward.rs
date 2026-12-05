@@ -9,8 +9,14 @@ pub struct Job<'a> {
     pub max_new: usize,
     pub temperature: f32,
     pub top_p: f32,
+    pub min_p: f32,
     pub top_k: usize,
+    pub repetition_penalty: f32,
+    pub frequency_penalty: f32,
+    pub presence_penalty: f32,
     pub seed: Option<u64>,
+    pub think_budget: Option<crate::think_budget::ThinkBudget>,
+    pub schema: Option<std::sync::Arc<crate::json_schema::SchemaMask>>,
 }
 
 impl<'a> Job<'a> {
@@ -21,8 +27,14 @@ impl<'a> Job<'a> {
             max_new,
             temperature,
             top_p,
+            min_p: 0.0,
             top_k,
+            repetition_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
             seed,
+            think_budget: None,
+            schema: None,
         }
     }
 }
@@ -43,6 +55,10 @@ pub struct SpecStats {
 
 pub trait Forward: Send + Sync {
     fn name(&self) -> &'static str;
+    /// True while the backing engine worker is alive (`/health` returns 503 once false).
+    fn alive(&self) -> bool {
+        true
+    }
     fn vision(&self) -> bool {
         false
     }

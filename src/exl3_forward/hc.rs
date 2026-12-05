@@ -337,10 +337,17 @@ impl FwdModel {
     pub(super) fn tp_pf_hint(&self, hc: &HcDev, m: usize) {
         let Some(tp) = self.tp.as_ref() else { return };
         if m > 16 { return; }
-        let Some(q) = hc.q8.as_ref() else { return };
-        if !self.w4hc_takes(hc, m) { return; }
         let dp = |p: &cudarc::driver::sys::CUdeviceptr| *p as u64;
-        tp.set_pf_hint([(dp(q.down_q.device_ptr()), q.down_q.len() as u32), (dp(q.up_q.device_ptr()), q.up_q.len() as u32)]);
+        if let Some(q) = hc.q8.as_ref() {
+            if !self.w4hc_takes(hc, m) { return; }
+            tp.set_pf_hint([(dp(q.down_q.device_ptr()), q.down_q.len() as u32), (dp(q.up_q.device_ptr()), q.up_q.len() as u32)]);
+        } else if hc.bf {
+            // FP4L exact BF16 HC mixer: prefetch down + up B32 weights into L2 during the TP reduce wait (prefetch-only).
+            tp.set_pf_hint([
+                (dp(hc.down.device_ptr()), (hc.down.len() * 2) as u32),
+                (dp(hc.up.device_ptr()), (hc.up.len() * 2) as u32),
+            ]);
+        }
     }
 
     /// The fuse + mix half of hc_pre. `legacy` = the exact pre-WP11 launches (--wp11-off=1,

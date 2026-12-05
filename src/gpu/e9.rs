@@ -78,7 +78,9 @@ pub(super) fn e11_raw_kernels() -> Option<&'static E11RawKernels> {
         let mut by_name = std::collections::HashMap::new();
         for name in ["gemm_moe_mma_fp4_fold_pdl", "gemm_moe_mma_fp4_fold", "gemm_moe_mma_fp4_fold_u4",
                      "gemm_moe_mma_fp4_fold_x2", "gemm_moe_mma_fp4_fold_rast",
-                     "gemm_moe_mma_fp4_fold_lb5", "gemm_moe_mma_fp4_fold_lb4"] {
+                     "gemm_moe_mma_fp4_fold_lb5", "gemm_moe_mma_fp4_fold_lb4",
+                     "tfq5_moe_build_tiles_b", "tfq5_moe_gu_part_b", "tfq5_moe_gu_epilogue_b",
+                     "tfq5_moe_down_b", "tfq5_moe_combine_bf16_b"] {
             let cname = std::ffi::CString::new(name).unwrap();
             let mut f: sys::CUfunction = std::ptr::null_mut();
             let r = unsafe { sys::cuModuleGetFunction(&mut f, module, cname.as_ptr()) };

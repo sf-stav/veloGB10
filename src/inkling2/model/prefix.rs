@@ -35,6 +35,44 @@ pub struct Snap {
 /// `img`: (first row, rows, image hash) of the images inside `toks` (a hit needs the same images at the same rows).
 pub struct Entry { pub toks: Vec<u32>, pub snap: Snap, pub mtp: Option<crate::inkling2::mtp::serve::SpecSnap>, pub img: Vec<(usize, usize, u64)> }
 
+/// Cross-lane archived full-attention KV rows `[0..p)` for slots not covered by `Snap` (full-attention visits only),
+/// enabling `crate::prefix_pool::Pool` to restore an evicted conversation onto ANY free lane.
+pub struct FullKv {
+    pub p: usize,
+    kv: Vec<Option<CudaSlice<u16>>>,
+    ks_vs: Vec<Option<CudaSlice<f32>>>,
+}
+
+impl Snap {
+    /// Total GPU device bytes owned by this sliding+conv snapshot.
+    pub fn bytes(&self) -> u64 {
+        let mut b = 0u64;
+        for s in self.kv.iter().flatten() { b += (s.len() * 2) as u64; }
+        for s in self.ks_vs.iter().flatten() { b += (s.len() * 4) as u64; }
+        for r in &self.rings { b += (r.len() * 4) as u64; }
+        b.max(1)
+    }
+}
+
+impl FullKv {
+    /// Total GPU device bytes owned by these archived full-attention KV rows.
+    pub fn bytes(&self) -> u64 {
+        let mut b = 0u64;
+        for s in self.kv.iter().flatten() { b += (s.len() * 2) as u64; }
+        for s in self.ks_vs.iter().flatten() { b += (s.len() * 4) as u64; }
+        b.max(1)
+    }
+}
+
+/// Complete cross-lane pooled entry (sliding `Snap` + full-attention `FullKv` + optional drafter `SpecSnap` + VL sig).
+pub struct PoolEntry {
+    pub id: u64,
+    pub snap: Snap,
+    pub full: FullKv,
+    pub mtp: Option<crate::inkling2::mtp::serve::SpecSnap>,
+    pub img: Vec<(usize, usize, u64)>,
+}
+
 fn d2d(dst: u64, src: u64, bytes: usize) -> Result<()> {
     if bytes == 0 { return Ok(()); }
     let r = unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, bytes, std::ptr::null_mut()) };
@@ -82,6 +120,76 @@ impl GpuModel {
     pub fn snap_restore(&self, lane: &Lane, snap: &Snap, p: usize) -> Result<()> {
         self.mirror(|| crate::inkling2::tp::Op::SnapRestore { lane: lane.id, p })?;
         self.snap_copy_at(lane, snap, false, p)
+    }
+
+    /// Local-only snapshot copy (no TP mirror; used by cross-lane `PoolRestore` which sends its own op).
+    pub(crate) fn snap_copy_local(&self, lane: &Lane, snap: &Snap, to_snap: bool, p: usize) -> Result<()> {
+        self.snap_copy_at(lane, snap, to_snap, p)
+    }
+
+    /// Copy full-attention KV rows `[0..p)` out of `lane` into a self-contained `FullKv` for cross-lane pooling.
+    pub fn save_full_kv(&self, lane: &Lane, p: usize) -> Result<FullKv> {
+        let n = lane.kc.len();
+        let mut kv = Vec::with_capacity(n);
+        let mut ks_vs = Vec::with_capacity(n);
+        for slot in 0..n {
+            let l = if slot < self.cfg.layers { slot } else { self.cfg.loop_start + (slot - self.cfg.layers) % self.cfg.loop_len() };
+            if self.cfg.is_sliding[l] || p == 0 {
+                kv.push(None);
+                ks_vs.push(None);
+                continue;
+            }
+            ensure!(p <= lane.cap[slot], "save_full_kv: p {p} > cap {}", lane.cap[slot]);
+            let rb = rowb(lane, slot);
+            let bytes = p * rb;
+            let buf = self.dev.alloc_zeros::<u16>(bytes)?; // 2 * (p * rb / 2) u16 = K[0..p] + V[0..p]
+            d2d(dp(&buf), dp(&lane.kc[slot]), bytes)?;
+            d2d(dp(&buf) + bytes as u64, dp(&lane.vc[slot]), bytes)?;
+            kv.push(Some(buf));
+            if let (Some(ks), Some(vs)) = (&lane.ks, &lane.vs) {
+                let sbytes = p * lane.nkv * 4;
+                let sbuf = self.dev.alloc_zeros::<f32>(2 * p * lane.nkv)?;
+                d2d(dp(&sbuf), dp(&ks[slot]), sbytes)?;
+                d2d(dp(&sbuf) + sbytes as u64, dp(&vs[slot]), sbytes)?;
+                ks_vs.push(Some(sbuf));
+            } else {
+                ks_vs.push(None);
+            }
+        }
+        Ok(FullKv { p, kv, ks_vs })
+    }
+
+    /// Restore full-attention KV rows `[0..full.p)` into `lane` (works on ANY free lane).
+    pub fn restore_full_kv(&self, lane: &Lane, full: &FullKv) -> Result<()> {
+        let p = full.p;
+        if p == 0 { return Ok(()); }
+        for slot in 0..lane.kc.len() {
+            if let Some(buf) = &full.kv[slot] {
+                ensure!(p <= lane.cap[slot], "restore_full_kv: p {p} > cap {}", lane.cap[slot]);
+                let rb = rowb(lane, slot);
+                let bytes = p * rb;
+                d2d(dp(&lane.kc[slot]), dp(buf), bytes)?;
+                d2d(dp(&lane.vc[slot]), dp(buf) + bytes as u64, bytes)?;
+                if let (Some(sb), Some(ks), Some(vs)) = (&full.ks_vs[slot], &lane.ks, &lane.vs) {
+                    let sbytes = p * lane.nkv * 4;
+                    d2d(dp(&ks[slot]), dp(sb), sbytes)?;
+                    d2d(dp(&vs[slot]), dp(sb) + sbytes as u64, sbytes)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Mirror cross-lane pool ops across TP ranks so every rank archives, restores, and evicts identically.
+    pub fn mirror_pool_save(&self, lane: usize, id: u64, pos: usize) -> Result<()> {
+        self.mirror(|| crate::inkling2::tp::Op::PoolSave { lane, id, pos })
+    }
+    pub fn mirror_pool_restore(&self, lane: usize, id: u64, p: usize) -> Result<()> {
+        self.mirror(|| crate::inkling2::tp::Op::PoolRestore { lane, id, p })
+    }
+    pub fn mirror_pool_drop(&self, ids: &[u64]) -> Result<()> {
+        if ids.is_empty() { return Ok(()); }
+        self.mirror(|| crate::inkling2::tp::Op::PoolDrop { ids: ids.to_vec() })
     }
 
     fn snap_copy(&self, lane: &Lane, snap: &Snap, to_snap: bool) -> Result<()> { self.snap_copy_at(lane, snap, to_snap, lane.pos) }

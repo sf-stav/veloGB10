@@ -158,10 +158,8 @@ impl G4Xport {
             let sp_bad = x.self_test_sp(dev)?;
             ensure!(sp_bad == 0, "gemma4 TP: SP reduce-scatter + multi-AG self-test: {sp_bad} wrong (rank {rank}/{world})");
         }
-        if x.a2a_ready() {
-            let a2a_bad = x.self_test_all_to_all(dev)?;
-            ensure!(a2a_bad == 0, "gemma4 TP: DeepSpeed-Ulysses all_to_all self-test: {a2a_bad} wrong (rank {rank}/{world})");
-        }
+        // Note: Gemma-4 SP prefill uses 1/W sandwich norms + NVFP4 AG + BF16 RS (tested by `self_test_sp`
+        // above), not Ulysses `all_to_all`, so skip the unused boot `self_test_all_to_all` round-trip.
         {
             let ag_bad = x.self_test_all_gather_bytes(dev)?;
             ensure!(ag_bad == 0, "gemma4 TP: 1-RTT all_gather_bytes self-test: {ag_bad} wrong (rank {rank}/{world})");

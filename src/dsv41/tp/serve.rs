@@ -57,8 +57,8 @@ pub enum Op {
     /// leg SE2 (`thinking_token_budget`): the last round's chain lost its last `drop` tokens (>= 1, the pending one included);
     /// the lane's pending token becomes `tok` (the lane rolls back `drop - 1` rows)
     Force { lane: usize, drop: usize, tok: u32 },
-    /// leg SE2: the lane's top-k / top-p for the next `Start` (sent only when the request has one)
-    Cut { lane: usize, top_k: u32, top_p: f32 },
+    /// leg SE2: the lane's top-k / top-p / min-p for the next `Start` (sent only when the request has one)
+    Cut { lane: usize, top_k: u32, top_p: f32, min_p: f32 },
     Release { lane: usize },
     Snap { lane: usize, id: u32 },
     Restore { lane: usize, id: u32 },
@@ -74,6 +74,8 @@ pub enum Op {
     PrefillBatch { count: usize, mask: u32, taps_mask: u32 },
     /// leg P7.3: batched multi-lane first-token start of `count` lanes (`mask` bits in ascending lane order; `sup_mask` masks EOS on row 0)
     StartBatch { count: usize, mask: u32, sup_mask: u32 },
+    /// JSON-schema constrained decoding bitset for `lane` (`active` = payload carries allowed u32 words; `nospec` = disable speculation on this lane)
+    SchemaMask { lane: usize, active: bool, nospec: bool },
 }
 
 fn halves(v: u32) -> [f32; 2] { [(v & 0xFFFF) as f32, (v >> 16) as f32] }
@@ -133,11 +135,17 @@ impl Op {
             Op::Truncate { lane, pos } => { let p = halves(pos); (9.0, vec![lane as f32, p[0], p[1]]) }
             Op::Score { lane } => (10.0, vec![lane as f32]),
             Op::Force { lane, drop, tok } => { let t = halves(tok); (11.0, vec![lane as f32, drop as f32, t[0], t[1]]) }
-            Op::Cut { lane, top_k, top_p } => { let k = halves(top_k); let p = halves(top_p.to_bits()); (12.0, vec![lane as f32, k[0], k[1], p[0], p[1]]) }
+            Op::Cut { lane, top_k, top_p, min_p } => {
+                let k = halves(top_k);
+                let p = halves(top_p.to_bits());
+                let mp = halves(min_p.to_bits());
+                (12.0, vec![lane as f32, k[0], k[1], p[0], p[1], mp[0], mp[1]])
+            }
             Op::Park => (13.0, vec![]),
             Op::SetVl { lane, len } => { let l = halves(len); (14.0, vec![lane as f32, l[0], l[1]]) }
             Op::PrefillBatch { count, mask, taps_mask } => (15.0, vec![count as f32, mask as f32, taps_mask as f32]),
             Op::StartBatch { count, mask, sup_mask } => (16.0, vec![count as f32, mask as f32, sup_mask as f32]),
+            Op::SchemaMask { lane, active, nospec } => (17.0, vec![lane as f32, active as u8 as f32, nospec as u8 as f32]),
         };
         h[0] = code;
         for (i, v) in a.iter().enumerate() { h[1 + i] = *v; }
@@ -167,11 +175,12 @@ impl Op {
             9 => Op::Truncate { lane: u(1), pos: join(h[2], h[3]) },
             10 => Op::Score { lane: u(1) },
             11 => Op::Force { lane: u(1), drop: u(2), tok: join(h[3], h[4]) },
-            12 => Op::Cut { lane: u(1), top_k: join(h[2], h[3]), top_p: f32::from_bits(join(h[4], h[5])) },
+            12 => Op::Cut { lane: u(1), top_k: join(h[2], h[3]), top_p: f32::from_bits(join(h[4], h[5])), min_p: f32::from_bits(join(h[6], h[7])) },
             13 => Op::Park,
             14 => Op::SetVl { lane: u(1), len: join(h[2], h[3]) },
             15 => Op::PrefillBatch { count: u(1), mask: h[2] as u32, taps_mask: h[3] as u32 },
             16 => Op::StartBatch { count: u(1), mask: h[2] as u32, sup_mask: h[3] as u32 },
+            17 => Op::SchemaMask { lane: u(1), active: h[2] != 0.0, nospec: h[3] != 0.0 },
             c => bail!("unknown op code {c} in the serve header (head and node run different builds?)"),
         })
     }
@@ -180,7 +189,8 @@ impl Op {
         match self { Op::Nop => "nop", Op::Shutdown => "shutdown", Op::Prefill { .. } => "prefill", Op::Start { .. } => "start", Op::Round { .. } => "round",
                      Op::Release { .. } => "release", Op::Snap { .. } => "snap", Op::Restore { .. } => "restore", Op::Free { .. } => "free",
                      Op::Truncate { .. } => "truncate", Op::Score { .. } => "score", Op::Force { .. } => "force", Op::Cut { .. } => "cut",
-                     Op::Park => "park", Op::SetVl { .. } => "set_vl", Op::PrefillBatch { .. } => "prefill_batch", Op::StartBatch { .. } => "start_batch" }
+                     Op::Park => "park", Op::SetVl { .. } => "set_vl", Op::PrefillBatch { .. } => "prefill_batch", Op::StartBatch { .. } => "start_batch",
+                     Op::SchemaMask { .. } => "schema_mask" }
     }
 }
 
@@ -286,6 +296,9 @@ impl<'a> TpServe<'a> {
     pub fn new(m: TpModel<'a>, mut sp: TpSpec<'a>, opts: &ServeOpts, mode: CedMode) -> TpServe<'a> {
         let world = m.world;
         let rank = m.rank;
+        if world > 1 {
+            crate::kv_vmm::note_tp_role();
+        }
         let n = m.lanes.len();
         let graphs = m.graphs.is_some();
         sp.lockstep_cs = true;
@@ -479,18 +492,19 @@ impl<'a> TpServe<'a> {
             Op::StartBatch { count, mask, sup_mask } => {
                 let words = self.m.bcast_tokens(if self.rank == 0 { Some(toks.context("the head must give start_batch params")?.to_vec()) } else { None })?;
                 let lanes_in: Vec<usize> = (0..self.m.lanes.len()).filter(|&l| ((mask >> l) & 1) != 0).collect();
-                ensure!(count >= 2 && lanes_in.len() == count && words.len() == count * 8, "start_batch: count={count} mask={mask:#x} words={}", words.len());
+                ensure!(count >= 2 && lanes_in.len() == count && words.len() == count * 9, "start_batch: count={count} mask={mask:#x} words={}", words.len());
                 let mut items = Vec::with_capacity(count);
                 for (i, &lane) in lanes_in.iter().enumerate() {
                     ensure!(self.has_start_row[lane], "start_batch: lane {lane} has no saved final prompt row");
-                    let w = &words[i * 8..(i + 1) * 8];
+                    let w = &words[i * 9..(i + 1) * 9];
                     let temp = f32::from_bits(w[0]);
                     let seed = (w[1] as u64) | ((w[2] as u64) << 32);
                     let pen = [f32::from_bits(w[3]), f32::from_bits(w[4]), f32::from_bits(w[5])];
                     let top_k = w[6] as usize;
                     let top_p = f32::from_bits(w[7]);
+                    let min_p = f32::from_bits(w[8]);
                     if let Some(p) = self.sp.pen.as_mut() { p.set(lane, Some(pen)); }
-                    self.sp.cutcfg[lane] = super::cut::CutCfg { top_k, top_p };
+                    self.sp.cutcfg[lane] = super::cut::CutCfg { top_k, top_p, min_p };
                     let (hp, pp) = self.start_row_ptrs(lane);
                     let sup = ((sup_mask >> lane) & 1) != 0;
                     items.push((lane, self.m.lanes[lane].pos, hp, pp, temp, seed, sup));
@@ -540,7 +554,16 @@ impl<'a> TpServe<'a> {
                 self.tap_owner[lane] = None;
                 self.has_start_row[lane] = false;
                 self.sp.cutcfg[lane] = super::cut::CutCfg::default();
+                self.sp.vmask.clear(lane);
                 if let Some(p) = self.sp.pen.as_mut() { p.set(lane, None); }
+            }
+            Op::SchemaMask { lane, active, nospec } => {
+                if active {
+                    let words = self.m.bcast_tokens(if self.rank == 0 { Some(toks.context("schema_mask needs bitset words")?.to_vec()) } else { None })?;
+                    self.sp.vmask.set(self.m.f.g, lane, Some(&words), nospec)?;
+                } else {
+                    self.sp.vmask.set(self.m.f.g, lane, None, nospec)?;
+                }
             }
             Op::Snap { lane, id } => {
                 let mut s = self.m.snapshot(lane)?;
@@ -575,7 +598,7 @@ impl<'a> TpServe<'a> {
                 self.sp.cpv.reset_lane(lane);
                 self.pf_origin[lane] = None;
             }
-            Op::Cut { lane, top_k, top_p } => { self.sp.cutcfg[lane] = super::cut::CutCfg { top_k: top_k as usize, top_p }; }
+            Op::Cut { lane, top_k, top_p, min_p } => { self.sp.cutcfg[lane] = super::cut::CutCfg { top_k: top_k as usize, top_p, min_p }; }
             Op::Force { lane, drop, tok } => {
                 ensure!((1..=4096).contains(&drop), "force: dropping {drop} tokens");
                 let pos = self.m.lanes[lane].pos;
@@ -685,6 +708,9 @@ pub fn boot_rank<'a>(g: &'a Gpu, cs: &'a cudarc::driver::CudaStream, cfg: &'a Ds
     let t0 = std::time::Instant::now();
     // NIGHT1: resolve the thermal governor now (its one boot line; `exec` paces every op of GPU work on this rank)
     crate::thermal::start();
+    // Parity: ensure WORKER_MASK is populated on every rank BEFORE TpModel::new spawns engram/io workers
+    // so `engram::io::pin_worker()` pins to big Cortex-X925 cores instead of inheriting core 5.
+    crate::cpu_affinity::ensure_worker_mask(&[5, 18, 19]);
     let mut m = TpModel::new(g, cs, cfg, comm, src, engram_dir, model_dir, so.chunk.max(super::fwd::HEAD_MAX) + so.tail_merge, so.max_seq, so.cache_mib, so.lanes, say)?;
     m.tail_merge = so.tail_merge;
     if opt("dsv41-tp-graphs").as_deref() != Some("off") {
@@ -1616,8 +1642,8 @@ impl Forward for TpForward<'_, '_> {
     fn start_ex(&mut self, lane: usize, s: &Sampling, seed: u64, suppress_eos: bool) -> Result<u32> {
         let temp = if s.greedy() { 0.0 } else { s.temperature };
         let pen = [s.presence_penalty, s.frequency_penalty, s.repetition_penalty];
-        if !s.greedy() && (s.top_p < 1.0 || s.top_k > 0) {
-            self.op(Op::Cut { lane, top_k: s.top_k.min(u32::MAX as usize) as u32, top_p: s.top_p }, None)?;
+        if !s.greedy() && (s.top_p < 1.0 || s.top_k > 0 || s.min_p > 0.0) {
+            self.op(Op::Cut { lane, top_k: s.top_k.min(u32::MAX as usize) as u32, top_p: s.top_p, min_p: s.min_p }, None)?;
         }
         Ok(self.op(Op::Start { lane, temp, seed, pen, suppress_eos }, None)?.tok)
     }
@@ -1633,12 +1659,12 @@ impl Forward for TpForward<'_, '_> {
         order.sort_by_key(|&i| items[i].lane);
         let mut mask = 0u32;
         let mut sup_mask = 0u32;
-        let mut words = Vec::with_capacity(items.len() * 8);
+        let mut words = Vec::with_capacity(items.len() * 9);
         for &idx in &order {
             let it = &items[idx];
             let s = it.sampling;
             let temp = if s.greedy() { 0.0 } else { s.temperature };
-            let (top_k, top_p) = if s.greedy() { (0u32, 1.0f32) } else { (s.top_k.min(u32::MAX as usize) as u32, s.top_p) };
+            let (top_k, top_p, min_p) = if s.greedy() { (0u32, 1.0f32, 0.0f32) } else { (s.top_k.min(u32::MAX as usize) as u32, s.top_p, s.min_p) };
             mask |= 1 << it.lane;
             if it.suppress_eos { sup_mask |= 1 << it.lane; }
             words.extend_from_slice(&[
@@ -1650,6 +1676,7 @@ impl Forward for TpForward<'_, '_> {
                 s.repetition_penalty.to_bits(),
                 top_k,
                 top_p.to_bits(),
+                min_p.to_bits(),
             ]);
         }
         let d = self.op(Op::StartBatch { count: items.len(), mask, sup_mask }, Some(&words))?;
@@ -1708,6 +1735,16 @@ impl Forward for TpForward<'_, '_> {
         if self.dead { return; }
         let _ = self.flush_frees();
         let _ = self.op(Op::Release { lane }, None);
+    }
+
+    fn set_schema_mask(&mut self, lane: usize, bits: Option<&[u32]>, nospec: bool) -> Result<()> {
+        if self.dead { return Ok(()); }
+        if let Some(w) = bits {
+            self.op(Op::SchemaMask { lane, active: true, nospec }, Some(w))?;
+        } else {
+            self.op(Op::SchemaMask { lane, active: false, nospec }, None)?;
+        }
+        Ok(())
     }
 
     fn score(&mut self, lane: usize, tokens: &[u32]) -> Result<Vec<f32>> {
@@ -1773,7 +1810,7 @@ mod tests {
     #[test]
     fn op_headers_round_trip_exactly() {
         let ops = [Op::Nop, Op::Shutdown, Op::Prefill { lane: 3, taps: true, total: 262_143, first: true, full_at: 261_888, ahead: 2_176 }, Op::Prefill { lane: 0, taps: false, total: 9, first: false, full_at: 0, ahead: 0 },
-                   Op::Force { lane: 2, drop: 5, tok: 128_821 }, Op::Cut { lane: 1, top_k: 40, top_p: 0.9 }, Op::Cut { lane: 3, top_k: 0, top_p: 1.0 },
+                   Op::Force { lane: 2, drop: 5, tok: 128_821 }, Op::Cut { lane: 1, top_k: 40, top_p: 0.9, min_p: 0.05 }, Op::Cut { lane: 3, top_k: 0, top_p: 1.0, min_p: 0.0 },
                    Op::Start { lane: 2, temp: 0.7, seed: 0xDEAD_BEEF_0123_4567, pen: [0.5, -0.25, 1.1], suppress_eos: true },
                    Op::Start { lane: 0, temp: 0.0, seed: u64::MAX, pen: [0.0, 0.0, 1.0], suppress_eos: false },
                    Op::Round { nl: 4, mask: 0b1011, copy: true, sup_mask: 0x6043, obs: Some((42.5f32.to_bits(), 0.25f32.to_bits())) },
@@ -1782,7 +1819,8 @@ mod tests {
                    Op::StartBatch { count: 4, mask: 0b1111, sup_mask: 0b0101 },
                    Op::Release { lane: 1 }, Op::Snap { lane: 1, id: 0xFFFF_FFFE }, Op::Restore { lane: 3, id: 70_000 },
                    Op::Free { id: 123_456_789 }, Op::Truncate { lane: 2, pos: 262_143 }, Op::Score { lane: 1 }, Op::Park,
-                   Op::SetVl { lane: 2, len: 262_143 }];
+                   Op::SetVl { lane: 2, len: 262_143 }, Op::SchemaMask { lane: 1, active: true, nospec: true },
+                   Op::SchemaMask { lane: 0, active: false, nospec: false }];
         for op in ops {
             let h = op.encode();
             assert!(h.iter().all(|v| *v >= 0.0 && *v < 16_777_216.0 && v.fract() == 0.0), "{op:?}: every word is an exact float");
@@ -1824,7 +1862,7 @@ mod tests {
             assert!(op_paces(&op), "{op:?} is GPU work");
         }
         for op in [Op::Nop, Op::Park, Op::Shutdown, Op::Release { lane: 0 }, Op::Snap { lane: 0, id: 1 }, Op::Restore { lane: 0, id: 1 }, Op::Free { id: 1 },
-                   Op::Truncate { lane: 0, pos: 3 }, Op::Cut { lane: 0, top_k: 40, top_p: 0.9 }, Op::Force { lane: 0, drop: 1, tok: 5 },
+                   Op::Truncate { lane: 0, pos: 3 }, Op::Cut { lane: 0, top_k: 40, top_p: 0.9, min_p: 0.05 }, Op::Force { lane: 0, drop: 1, tok: 5 },
                    Op::SetVl { lane: 0, len: 512 }] {
             assert!(!op_paces(&op), "{op:?} is bookkeeping: an idle server's Nop heartbeat must never sleep");
         }

@@ -4,7 +4,356 @@
 
 use super::*;
 
+/// Per-step DWarp-v1 adaptive verify action (SPMD-identical across all TP ranks).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DwarpAction {
+    /// Linear chain verify of width `M` (`1` anchor + `M - 1` drafts).
+    Chain(usize),
+    /// CUDA-graphed 2-branch Pivot-Tree verify: `[anchor, A1..A_{a_len}, B1..B_{b_len}]`
+    /// where `b_len = n - 1 - a_len` (e.g. Tree-6: `n=6, a_len=3`; Tree-8: `n=8, a_len=4`).
+    Tree2 { n: usize, a_len: usize },
+}
+
+/// Disjoint RNG domains for lossless 2-stage without-replacement Pivot-Tree sampling (`T > 0`).
+const RNG_DOM_DF2_TREE_B1: u64 = 0x4446_3254_5245_4231;
+const RNG_DOM_DF2_TREE_SELB: u64 = 0x4446_3254_5245_5342;
+const RNG_DOM_DF2_TREE_ACCB: u64 = 0x4446_3254_5245_4142;
+
+/// Deterministic SPMD-safe DWarp adaptive verify selector (`--df2-adapt on`, `--df2-tree-adapt on`).
+/// Maximizes expected `E[tau(action)] / cost_ms(profile, action, pos)` over:
+///   - Chains: `M in {3, 4, 5, 6, 8, 12, 16}` (`B=16`) or `{3, 4, 5, 6, 8}` (`B=8`)
+///   - Optional 2-Branch Pivot-Trees (`allow_tree2`): `Tree-6` (`a_len=3, b_len=2`) and `Tree-8` (`a_len=4, b_len=3`)
+/// `profile = (fixed_ms, ms_per_exp, attn_8k_ms)` is derived deterministically from `(tp_world,
+/// avg_moe_bpw, kv_cache_kind)` so all TP ranks make bit-identical action choices up to 256K ctx.
+/// `cal_scale` is the SPMD-identical online calibration multiplier (`a0_real / p0_pred` EMA clamped
+/// to `[0.85, 1.03]`), automatically aligning BF16-trained `conf_head` to quantized targets.
+pub fn dwarp_pick_action_prof_ex(
+    conf_probs: &[f32],
+    block: usize,
+    profile: (f32, f32, f32),
+    pos: usize,
+    allow_tree2: bool,
+    rem_q: f32,
+    max_alt_q: f32,
+    cal_scale: f32,
+    pass2: bool,
+) -> DwarpAction {
+    let cands: &[usize] = if block >= 16 { &[3, 4, 5, 6, 8, 12, 16] } else { &[3, 4, 5, 6, 8] };
+    let cal = cal_scale.clamp(0.85, 1.03);
+    let (fixed_ms, ms_per_exp, attn_8k_ms) = profile;
+    // Physical 256-expert top-8 MoE active-expert model + true linear KV context scaling up to 256K:
+    //   E_active(M) = 256 * (1 - (248/256)^M)
+    let cost_ms = |m: usize, tree_overhead: f32| -> f32 {
+        let e_act = 256.0f32 * (1.0f32 - (248.0f32 / 256.0f32).powi(m as i32));
+        let attn = attn_8k_ms * (pos as f32 / 8192.0f32).min(32.0f32) * (m as f32 / 8.0f32);
+        fixed_ms + e_act * ms_per_exp + attn + tree_overhead
+    };
+    let mut best_act = DwarpAction::Chain(cands[0].min(block).max(2));
+    let mut best_score = -1.0f32;
+    for &m in cands {
+        if m > block { continue; }
+        let n_d = (m - 1).min(conf_probs.len());
+        let mut surv = 1.0f32;
+        let mut e_tau = 1.0f32;
+        for &p in conf_probs.iter().take(n_d) {
+            surv *= (p * cal).clamp(0.0, 1.0);
+            e_tau += surv;
+        }
+        let score = e_tau / cost_ms(m, 0.0);
+        if score > best_score {
+            best_score = score;
+            best_act = DwarpAction::Chain(m);
+        }
+    }
+    if allow_tree2 && !conf_probs.is_empty() && rem_q >= 0.08 && max_alt_q >= 0.08 {
+        let p0 = (conf_probs[0] * cal).clamp(0.0, 1.0);
+        let r2 = (max_alt_q / rem_q.max(1e-6)).clamp(0.0, 1.0);
+        let p_b1_cond = (0.75f32 * r2).clamp(0.0, 0.75);
+        // Pass-2 runs a real tiny B=4 DWarp forward conditioned on B1+commit_embed (higher cont accuracy
+        // at small extra draft latency ~0.5-1.1 ms); Pass-1 reuses Pass-1 hp_f32/out_ids (~0.15 ms).
+        let b_cont_disc = if pass2 { 0.96f32 } else { 0.85f32 };
+        let tree_oh = if pass2 { (fixed_ms * 0.055f32).clamp(0.45, 1.40) } else { 0.15f32 };
+        for &(n, a_len) in &[(6usize, 3usize), (8usize, 4usize)] {
+            let b_len = n - 1 - a_len;
+            if a_len > conf_probs.len() || n > block { continue; }
+            let mut surv_a = 1.0f32;
+            let mut e_tau_a = 1.0f32;
+            for &p in conf_probs.iter().take(a_len) {
+                surv_a *= (p * cal).clamp(0.0, 1.0);
+                e_tau_a += surv_a;
+            }
+            let mut surv_b = 1.0f32;
+            let mut e_tau_b = 1.0f32;
+            for &p in conf_probs.iter().skip(1).take(b_len.saturating_sub(1)) {
+                surv_b *= (b_cont_disc * p * cal).clamp(0.0, 1.0);
+                e_tau_b += surv_b;
+            }
+            let e_tau = e_tau_a + (1.0f32 - p0) * p_b1_cond * e_tau_b;
+            let score = e_tau / cost_ms(n, tree_oh);
+            if score > best_score {
+                best_score = score;
+                best_act = DwarpAction::Tree2 { n, a_len };
+            }
+        }
+    }
+    best_act
+}
+
+pub fn dwarp_pick_action_prof(
+    conf_probs: &[f32],
+    block: usize,
+    profile: (f32, f32, f32),
+    pos: usize,
+    allow_tree2: bool,
+    rem_q: f32,
+    max_alt_q: f32,
+    cal_scale: f32,
+) -> DwarpAction {
+    dwarp_pick_action_prof_ex(conf_probs, block, profile, pos, allow_tree2, rem_q, max_alt_q, cal_scale, false)
+}
+
+/// SPMD-identical Dual-Block `B=8` / `B=16` burst latch update.
+/// Promotes `B=8 -> B=16` on strong acceptance (`nacc >= 5`) or high-confidence lookahead;
+/// demotes `B=16 -> B=8` immediately once the burst ends (`nacc < 5` and not `M=12/16`).
+#[inline]
+fn dwarp_next_burst_b16(
+    was_b16: bool,
+    nacc: usize,
+    conf_probs: Option<&[f32]>,
+    cal_scale: f32,
+    action: DwarpAction,
+) -> bool {
+    if crate::dflash2::block() < 16 || !crate::dflash2::dwarp_dual_block_enabled() {
+        return false;
+    }
+    if !was_b16 {
+        if nacc >= 5 {
+            return true;
+        }
+        if let Some(cp) = conf_probs {
+            let cal = cal_scale.clamp(0.85, 1.03);
+            if cp.len() >= 7 && cp[0] * cal >= 0.85 && cp[5] * cal >= 0.55 {
+                return true;
+            }
+        }
+        false
+    } else {
+        nacc >= 5 || matches!(action, DwarpAction::Chain(m) if m >= 12)
+    }
+}
+
+/// Default-profile (`Asym-TFQ5-3.00bpw` + `k8v4`) wrapper around `dwarp_pick_action_prof`.
+pub fn dwarp_pick_action_cal(
+    conf_probs: &[f32],
+    block: usize,
+    tp_world: usize,
+    pos: usize,
+    allow_tree2: bool,
+    rem_q: f32,
+    max_alt_q: f32,
+    cal_scale: f32,
+) -> DwarpAction {
+    let profile = match tp_world {
+        1 => (19.3f32, 0.265f32, 5.2f32),
+        2 => (14.0f32, 0.165f32, 3.4f32),
+        3 | 4 => (12.6f32, 0.098f32, 2.6f32),
+        _ => (10.9f32, 0.088f32, 2.1f32),
+    };
+    dwarp_pick_action_prof(conf_probs, block, profile, pos, allow_tree2, rem_q, max_alt_q, cal_scale)
+}
+
+/// Uncalibrated (`cal_scale = 1.0`) wrapper around `dwarp_pick_action_cal`.
+pub fn dwarp_pick_action(
+    conf_probs: &[f32],
+    block: usize,
+    tp_world: usize,
+    pos: usize,
+    allow_tree2: bool,
+    rem_q: f32,
+    max_alt_q: f32,
+) -> DwarpAction {
+    dwarp_pick_action_cal(conf_probs, block, tp_world, pos, allow_tree2, rem_q, max_alt_q, 1.0)
+}
+
+/// Chain-only wrapper around `dwarp_pick_action_cal` (used when Pivot-Tree is disabled).
+pub fn dwarp_pick_verify_width(conf_probs: &[f32], block: usize, tp_world: usize, pos: usize) -> usize {
+    match dwarp_pick_action_cal(conf_probs, block, tp_world, pos, false, 0.0, 0.0, 1.0) {
+        DwarpAction::Chain(m) => m,
+        DwarpAction::Tree2 { n, .. } => n,
+    }
+}
+
+/// Build the DWarp-v1 Carry-Over Draft Edit tail according to `--df2-edit off|auto|on`.
+fn dwarp_carry_tail_for_step(
+    drafts: &[u32],
+    nacc: usize,
+    bonus: u32,
+    cand_tok: Option<&[u32]>,
+    cand_q: Option<&[f32]>,
+    sel_k: usize,
+) -> Vec<u32> {
+    if nacc + 1 >= drafts.len() {
+        return Vec::new();
+    }
+    match crate::dflash2::dwarp_edit_mode() {
+        crate::dflash2::DwarpEditMode::Off => Vec::new(),
+        crate::dflash2::DwarpEditMode::On => drafts[nacc + 1..].to_vec(),
+        crate::dflash2::DwarpEditMode::Auto => {
+            if let Some(ct) = cand_tok {
+                let row0 = nacc * sel_k;
+                if row0 + sel_k <= ct.len() {
+                    let row = &ct[row0..row0 + sel_k];
+                    if let Some(pos) = row.iter().take(4).position(|&t| t == bonus) {
+                        let q_ok = cand_q.map_or(true, |cq| cq.get(row0 + pos).copied().unwrap_or(0.0) >= 0.05);
+                        if q_ok {
+                            return drafts[nacc + 1..].to_vec();
+                        }
+                    }
+                }
+            } else if drafts.get(nacc).copied() == Some(bonus) {
+                return drafts[nacc + 1..].to_vec();
+            }
+            Vec::new()
+        }
+    }
+}
+
+/// Process-wide lightweight adaptive-depth histogram + live slot-0 calibration telemetry.
+static ADAPT_HIST: [std::sync::atomic::AtomicU64; 17] = [
+    std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+static ADAPT_P0_MILLI: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ADAPT_A0_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ADAPT_T6: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ADAPT_T8: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ADAPT_B_RESCUES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ADAPT_B8: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ADAPT_B16: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ADAPT_PASS2: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ADAPT_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn record_adapt_telemetry(
+    action: DwarpAction,
+    conf_probs: Option<&[f32]>,
+    nacc: usize,
+    b_rescued: bool,
+    cal_scale: f32,
+    eff_block: usize,
+    used_pass2: bool,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    match action {
+        DwarpAction::Chain(m_ver) => {
+            if m_ver < ADAPT_HIST.len() {
+                ADAPT_HIST[m_ver].fetch_add(1, Relaxed);
+            }
+        }
+        DwarpAction::Tree2 { n: 6, .. } => { ADAPT_T6.fetch_add(1, Relaxed); }
+        DwarpAction::Tree2 { .. } => { ADAPT_T8.fetch_add(1, Relaxed); }
+    }
+    if b_rescued {
+        ADAPT_B_RESCUES.fetch_add(1, Relaxed);
+    }
+    if eff_block >= 16 {
+        ADAPT_B16.fetch_add(1, Relaxed);
+    } else {
+        ADAPT_B8.fetch_add(1, Relaxed);
+    }
+    if used_pass2 {
+        ADAPT_PASS2.fetch_add(1, Relaxed);
+    }
+    if let Some(cp) = conf_probs {
+        if let Some(&p0) = cp.first() {
+            ADAPT_P0_MILLI.fetch_add((p0.clamp(0.0, 1.0) * 1000.0) as u64, Relaxed);
+        }
+    }
+    // Track slot-0 Branch-A acceptance calibration (b_rescued implies A1 rejected).
+    if nacc > 0 && !b_rescued {
+        ADAPT_A0_HITS.fetch_add(1, Relaxed);
+    }
+    let st = ADAPT_STEPS.fetch_add(1, Relaxed) + 1;
+    if st % 50 == 0 {
+        let p0_avg = ADAPT_P0_MILLI.load(Relaxed) as f64 / (st as f64 * 1000.0);
+        let a0_avg = ADAPT_A0_HITS.load(Relaxed) as f64 / st as f64;
+        crate::reprintln!(
+            "[df2-adapt] steps={} hist[M3={} M4={} M5={} M6={} M8={} M12={} M16={} T6={} T8={}] B8={} B16={} p2={} b_rescue={} p0_pred={:.3} a0_real={:.3} cal={:.3}",
+            st,
+            ADAPT_HIST[3].load(Relaxed), ADAPT_HIST[4].load(Relaxed),
+            ADAPT_HIST[5].load(Relaxed), ADAPT_HIST[6].load(Relaxed),
+            ADAPT_HIST[8].load(Relaxed), ADAPT_HIST[12].load(Relaxed),
+            ADAPT_HIST[16].load(Relaxed),
+            ADAPT_T6.load(Relaxed), ADAPT_T8.load(Relaxed),
+            ADAPT_B8.load(Relaxed), ADAPT_B16.load(Relaxed), ADAPT_PASS2.load(Relaxed),
+            ADAPT_B_RESCUES.load(Relaxed),
+            p0_avg, a0_avg, cal_scale
+        );
+    }
+}
+
+/// Compute softmax root probabilities over level-0 selector scores (greedy lane) to extract
+/// `(q_a1, rem_q, best_alt_tok, max_alt_q)` strictly before running Branch B.
+fn greedy_root_alt_stats(a1: u32, ids: &[u32], scores: &[f32]) -> (f32, f32, Option<u32>, f32) {
+    let n = ids.len().min(scores.len());
+    if n < 2 { return (1.0, 0.0, None, 0.0); }
+    let mut mx = f32::NEG_INFINITY;
+    for &s in &scores[..n] { if s > mx { mx = s; } }
+    if !mx.is_finite() { return (1.0, 0.0, None, 0.0); }
+    let mut exps = Vec::with_capacity(n);
+    let mut sum = 0.0f32;
+    for &s in &scores[..n] {
+        let e = (s - mx).exp();
+        exps.push(e);
+        sum += e;
+    }
+    if sum <= 0.0 || !sum.is_finite() { return (1.0, 0.0, None, 0.0); }
+    let inv = 1.0f32 / sum;
+    let mut q_a1 = 0.0f32;
+    let mut rem_q = 0.0f32;
+    let mut best_alt: Option<u32> = None;
+    let mut max_alt_q = 0.0f32;
+    for k in 0..n {
+        let p = exps[k] * inv;
+        let t = ids[k];
+        if t == a1 {
+            q_a1 += p;
+        } else {
+            rem_q += p;
+            if p > max_alt_q {
+                max_alt_q = p;
+                best_alt = Some(t);
+            }
+        }
+    }
+    (q_a1, rem_q, best_alt, max_alt_q)
+}
+
 impl BatchScheduler {
+    /// SPMD-identical live `conf_head` calibration scale (`a0_real / p0_pred` slow EMA, clamped to `[0.85, 1.03]`).
+    #[inline]
+    fn dwarp_cal_scale(&self) -> f32 {
+        (self.dwarp_cal_a0 / self.dwarp_cal_p0.max(1e-3)).clamp(0.85, 1.03)
+    }
+
+    /// SPMD-identical online calibration update + telemetry after a DWarp adaptive verify step.
+    #[inline]
+    fn dwarp_note_step(&mut self, action: DwarpAction, conf_probs: Option<&[f32]>, nacc: usize,
+                       b_rescued: bool, eff_block: usize, used_pass2: bool) {
+        if let Some(&p0) = conf_probs.and_then(|cp| cp.first()) {
+            let a0_hit = if nacc > 0 && !b_rescued { 1.0f32 } else { 0.0f32 };
+            self.dwarp_cal_p0 = self.dwarp_cal_p0 * 0.996 + p0.clamp(0.0, 1.0);
+            self.dwarp_cal_a0 = self.dwarp_cal_a0 * 0.996 + a0_hit;
+        }
+        let cal = self.dwarp_cal_scale();
+        record_adapt_telemetry(action, conf_probs, nacc, b_rescued, cal, eff_block, used_pass2);
+    }
     /// One DFlash2 speculative-decoding step for lane `i` (greedy). The round is the DRAFT source
     /// (S4F: trunk taps → fc/hidden_norm → 5-layer block pass → borrowed LM head → top-16 →
     /// selector chain → 7 draft tokens); the verify is the trunk's M=8 chain verify with the
@@ -289,158 +638,275 @@ impl BatchScheduler {
             (l.rep_penalty, l.presence_penalty, l.frequency_penalty, l.has_penalty())
         };
         let history: Vec<u32> = self.lanes[i].as_ref().unwrap().history.clone();
+        let carry_tail: Vec<u32> = self.lanes[i].as_ref().unwrap().df2_carry_tail.clone();
+        let was_b16: bool = self.lanes[i].as_ref().unwrap().df2_burst_b16;
 
-        // ---- Draft: the S4F round (refresh block positions, then the lean draft). ----
+        // ---- Draft: the S4F round (Dual-Block B=8/B=16 + Conditional edit_proj graphs). ----
         let step_t0 = std::time::Instant::now();
         let dump_on = self.cov_trace;   // op-sequence gate: must match across TP ranks
-        let (drafts, full_out): (Vec<u32>, Option<crate::dflash2::round::Df2RoundOut>) = {
+        let req_eff_block = if crate::dflash2::block() >= 16
+            && crate::dflash2::dwarp_dual_block_enabled()
+            && !dump_on
+            && self.step_dump.is_none()
+            && self.df2.as_ref().is_some_and(|d| d.has_dual_b8())
+            && !was_b16
+        {
+            8
+        } else {
+            crate::dflash2::block()
+        };
+        let (drafts, full_out, conf_probs, auto_cands, l0_scores, has_pass2): (
+            Vec<u32>,
+            Option<crate::dflash2::round::Df2RoundOut>,
+            Option<Vec<f32>>,
+            Option<Vec<u32>>,
+            Option<(Vec<u32>, Vec<f32>)>,
+            bool,
+        ) = {
             let df2 = self.df2.as_mut().unwrap();
             assert_eq!(df2.nprev(), main_pos,
                 "df2 ring nprev {} != lane pos {} (ring stale or unprimed)", df2.nprev(), main_pos);
-            if dump_on {
-                // S5F3 dump: the eager FULL round (tokens + candidates/unary/scores + h_final)
-                // — behavior-neutral vs the graph/eager lean path (probe: graph == eager
-                // bit-identical); the extra readbacks are the dump's payload.
+            df2.set_dwarp_cond(0.0, 1.0, &carry_tail);
+            let (toks, fo) = if dump_on {
                 df2.refresh_block_pos().expect("df2 refresh_block_pos");
                 let o = df2.draft_round_full(committed_tok).expect("df2 draft_round_full");
                 (o.tokens.clone(), Some(o))
             } else if df2.round_graph.is_some() {
-                // S5F graph path: draft_round_graph writes the per-replay device inputs
-                // (anchor, nprev, block positions) + gathers the block RoPE itself.
-                (df2.draft_round_graph(committed_tok).expect("df2 draft_round_graph"), None)
+                (df2.draft_round_graph_ex(committed_tok, req_eff_block).expect("df2 draft_round_graph"), None)
             } else {
                 df2.refresh_block_pos().expect("df2 refresh_block_pos");
                 (df2.draft_round_dev(committed_tok).expect("df2 draft_round"), None)
-            }
+            };
+            let cp = if crate::dflash2::dwarp_adapt_enabled() && !dump_on {
+                df2.dwarp_conf_probs_n(toks.len())
+            } else {
+                None
+            };
+            let ac = if crate::dflash2::dwarp_edit_mode() == crate::dflash2::DwarpEditMode::Auto && fo.is_none() {
+                df2.candidate_table().ok()
+            } else {
+                None
+            };
+            let l0 = if crate::dflash2::dwarp_tree_adapt_enabled() && !dump_on && cp.is_some() {
+                df2.level0_scores().ok()
+            } else {
+                None
+            };
+            let hp2 = crate::dflash2::dwarp_tree_pass2_enabled() && df2.has_pass2_b4();
+            (toks, fo, cp, ac, l0, hp2)
         };
+        let eff_block = drafts.len() + 1;
         let round_ms = step_t0.elapsed().as_secs_f32() * 1e3;
 
-        // ---- Verify [committed_tok, drafts...] (M=8 buckets) on the trunk at main_pos.. ----
-        // The chain verify captures its own CUDA graph (n=8 key) — the DFlash2 "verify pair".
-        let mut verify_input = vec![committed_tok];
-        verify_input.extend(drafts.iter().copied());
+        // ---- Adaptive verify action (Chain M or CUDA-graphed 2-branch Pivot-Tree, SPMD-identical). ----
+        let (q_a1, rem_q, best_alt_tok, max_alt_q) = match (&l0_scores, drafts.first()) {
+            (Some((ids, sc)), Some(&a1)) => greedy_root_alt_stats(a1, ids, sc),
+            _ => (1.0, 0.0, None, 0.0),
+        };
+        let allow_tree2 = crate::dflash2::dwarp_tree_adapt_enabled()
+            && !dump_on
+            && self.step_dump.is_none()
+            && best_alt_tok.is_some()
+            && q_a1 <= 0.90
+            && rem_q >= 0.08
+            && max_alt_q >= 0.08
+            && drafts.len() >= 4;
+        let cal_scale = self.dwarp_cal_scale();
+        let cost_prof = self.gpu.dwarp_cost_profile();
+        let action = match &conf_probs {
+            Some(cp) => dwarp_pick_action_prof_ex(
+                cp, eff_block, cost_prof, main_pos,
+                allow_tree2, rem_q, max_alt_q, cal_scale, has_pass2,
+            ),
+            None => DwarpAction::Chain(1 + drafts.len()),
+        };
+
         let penalty = self.make_penalty(i, rep_pen, presence_pen, freq_pen, has_penalty);
         let verify_t0 = std::time::Instant::now();
-        // PLAN/25 Phase 0 (cov_on): keep the verify logits and derive preds + the per-column
-        // target top-4/p1/top1−top2 margin host-side (the bench_accept readback; the eager core
-        // is exactly what the E13 graph captures, so preds are identical to the non-dump path).
-        // Dump-only. cov_on already folds in !has_penalty (penalized steps keep the plain
-        // penalized verify and carry empty tgt fields; has_penalty is rank-identical — SPMD-safe).
         let cov_on = self.cov_trace && !has_penalty;
-        let (preds, vout, cov_tgt) = if cov_on {
-            let (logits, vout) = self.gpu.verify_forward_keep_logits(
-                &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
-                Some(snapshot));
-            let n = verify_input.len();
-            let vocab = self.gpu.cfg().vocab_size;
-            let lg_f32: Vec<f32> = match logits {
-                crate::gpu::VerifyLogits::B16(lg) => {
-                    let v: Vec<half::bf16> = self.gpu.dev().dtoh_sync_copy(&lg).unwrap();
-                    self.pool.release_bf16(lg, vocab * n);
-                    v.iter().map(|x| x.to_f32()).collect()
+
+        let (preds, verify_width, v_drafts, nacc, bonus, accepted_toks, b_rescued, cov_tgt) = match action {
+            DwarpAction::Tree2 { n, a_len } => {
+                let b_len = n - 1 - a_len;
+                let b_cont = b_len - 1;
+                let b1 = best_alt_tok.expect("tree2 b1");
+                let b_tail = if has_pass2 {
+                    self.df2.as_mut().unwrap()
+                        .pass2_branch_b_greedy(committed_tok, b1, b_cont)
+                        .expect("df2 pass2_branch_b_greedy")
+                } else {
+                    self.df2.as_mut().unwrap()
+                        .walk_branch_b_greedy(b1, b_cont)
+                        .expect("df2 walk_branch_b_greedy")
+                };
+                let mut tokens = Vec::with_capacity(n);
+                tokens.push(committed_tok);
+                tokens.extend_from_slice(&drafts[..a_len]);
+                tokens.push(b1);
+                tokens.extend_from_slice(&b_tail[..b_cont]);
+                let (preds, vout) = self.gpu.verify_forward_tree2(
+                    &mut self.pool, &tokens, &mut self.state, phys, kv_stride, main_pos,
+                    Some(snapshot), penalty, a_len);
+                // Exact tree argmax accept walk (100% lossless greedy parity).
+                let mut path: Vec<usize> = vec![0];
+                let mut emitted_t: Vec<u32> = Vec::with_capacity(a_len.max(b_len) + 1);
+                let mut b_resc = false;
+                let want0 = preds[0];
+                emitted_t.push(want0);
+                if want0 == drafts[0] {
+                    path.push(1);
+                    for j in 1..a_len {
+                        let w = preds[j];
+                        emitted_t.push(w);
+                        if w == drafts[j] { path.push(j + 1); } else { break; }
+                    }
+                    if path.len() - 1 == a_len { emitted_t.push(preds[a_len]); }
+                } else if want0 == b1 {
+                    b_resc = true;
+                    path.push(1 + a_len);
+                    for k in 0..b_cont {
+                        let col = 1 + a_len + k;
+                        let w = preds[col];
+                        emitted_t.push(w);
+                        if w == b_tail[k] { path.push(col + 1); } else { break; }
+                    }
+                    if path.len() - 1 == b_len { emitted_t.push(preds[n - 1]); }
                 }
-                crate::gpu::VerifyLogits::F32(lg) => {
-                    let v: Vec<f32> = self.gpu.dev().dtoh_sync_copy(&lg).unwrap();
-                    self.pool.release(lg, vocab * n);
-                    v
+                let nacc = path.len() - 1;
+                let leaf = *path.last().unwrap();
+                let bonus = *emitted_t.last().unwrap();
+                let accepted_toks = emitted_t[..nacc].to_vec();
+                if conf_probs.is_some() {
+                    self.dwarp_note_step(action, conf_probs.as_deref(), nacc, b_resc, eff_block, has_pass2);
                 }
-            };
-            let mut preds = Vec::with_capacity(n);
-            let (mut tids, mut tlog) = (Vec::with_capacity(n * 4), Vec::with_capacity(n * 4));
-            let (mut tp1, mut tmar) = (Vec::with_capacity(n), Vec::with_capacity(n));
-            for c in 0..n {
-                let (ids, vals, p1, margin) = crate::dflash2::stepdump::tgt_topk_host(
-                    &lg_f32[c * vocab..(c + 1) * vocab], 4);
-                preds.push(ids[0]);
-                tids.extend_from_slice(&ids); tlog.extend_from_slice(&vals);
-                tp1.push(p1); tmar.push(margin);
+                // Compact KV on Branch B rescue (identity no-op on Branch A), restore GDN/PLE, sync taps.
+                let src_pos: Vec<i32> = path.iter().map(|&p| p as i32).collect();
+                self.gpu.compact_kv(&mut self.pool, &mut self.state, phys, main_pos, &src_pos, kv_stride);
+                if leaf != n - 1 {
+                    self.gpu.copy_gdn_slot(&self.state, snapshot + leaf, phys);
+                }
+                self.record_decode_ring_ckpts_path(phys, main_pos, &path, snapshot);
+                {
+                    let sink = self.df2_sink.as_ref().expect("df2 sink");
+                    let df2 = self.df2.as_mut().unwrap();
+                    df2.sync_staging_from_wide(sink, &path).expect("df2 sync_staging_from_wide");
+                    df2.inject_dev(nacc + 1, None).expect("df2 inject_dev");
+                }
+                self.pool.release_bf16(vout, h * n);
+                (preds, n, n - 1, nacc, bonus, accepted_toks, b_resc, None)
             }
-            (preds, vout, Some((tids, tlog, tp1, tmar)))
-        } else {
-            let (preds, vout) = self.gpu.verify_forward(
-                &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
-                Some(snapshot), penalty);
-            (preds, vout, None)
+            DwarpAction::Chain(m_ver) => {
+                let v_drafts = (m_ver - 1).min(drafts.len());
+                let mut verify_input = Vec::with_capacity(1 + v_drafts);
+                verify_input.push(committed_tok);
+                verify_input.extend_from_slice(&drafts[..v_drafts]);
+                // PLAN/25 Phase 0 (cov_on): keep the verify logits and derive preds + the per-column
+                // target top-4/p1/top1−top2 margin host-side (the bench_accept readback; the eager core
+                // is exactly what the E13 graph captures, so preds are identical to the non-dump path).
+                let (preds, vout, cov_tgt) = if cov_on {
+                    let (logits, vout) = self.gpu.verify_forward_keep_logits(
+                        &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                        Some(snapshot));
+                    let n = verify_input.len();
+                    let vocab = self.gpu.cfg().vocab_size;
+                    let lg_f32: Vec<f32> = match logits {
+                        crate::gpu::VerifyLogits::B16(lg) => {
+                            let v: Vec<half::bf16> = self.gpu.dev().dtoh_sync_copy(&lg).unwrap();
+                            self.pool.release_bf16(lg, vocab * n);
+                            v.iter().map(|x| x.to_f32()).collect()
+                        }
+                        crate::gpu::VerifyLogits::F32(lg) => {
+                            let v: Vec<f32> = self.gpu.dev().dtoh_sync_copy(&lg).unwrap();
+                            self.pool.release(lg, vocab * n);
+                            v
+                        }
+                    };
+                    let mut preds = Vec::with_capacity(n);
+                    let (mut tids, mut tlog) = (Vec::with_capacity(n * 4), Vec::with_capacity(n * 4));
+                    let (mut tp1, mut tmar) = (Vec::with_capacity(n), Vec::with_capacity(n));
+                    for c in 0..n {
+                        let (ids, vals, p1, margin) = crate::dflash2::stepdump::tgt_topk_host(
+                            &lg_f32[c * vocab..(c + 1) * vocab], 4);
+                        preds.push(ids[0]);
+                        tids.extend_from_slice(&ids); tlog.extend_from_slice(&vals);
+                        tp1.push(p1); tmar.push(margin);
+                    }
+                    (preds, vout, Some((tids, tlog, tp1, tmar)))
+                } else {
+                    let (preds, vout) = self.gpu.verify_forward(
+                        &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                        Some(snapshot), penalty);
+                    (preds, vout, None)
+                };
+                // ---- Accept longest prefix (greedy: drafts[i] accepted iff preds[i]==drafts[i]). ----
+                let mut nacc = 0usize;
+                while nacc < v_drafts && preds[nacc] == drafts[nacc] { nacc += 1; }
+                let bonus = preds[nacc];
+                if conf_probs.is_some() {
+                    self.dwarp_note_step(DwarpAction::Chain(verify_input.len()), conf_probs.as_deref(), nacc, false, eff_block, false);
+                }
+                // ---- GDN rollback on partial reject (restore the state as of the last accepted column). --
+                if nacc + 1 != verify_input.len() {
+                    self.gpu.copy_gdn_slot(&self.state, snapshot + nacc, phys);
+                }
+                self.record_decode_ring_ckpts(phys, main_pos, nacc, snapshot);
+
+                // ---- PLAN/25 Phase 0: the LOGGING-ONLY MTP chain (coverage capture, dump-only). ----
+                let mut cov_mtp_sets: Option<(Vec<u32>, Vec<f32>)> = None;
+                if cov_on {
+                    let kc = *self.mtp_kc[phys].device_ptr();
+                    let vc = *self.mtp_vc[phys].device_ptr();
+                    let cur_ptr = *self.mtp_cur_hidden.as_ref().unwrap().device_ptr();
+                    self.gpu.copy_hidden_col(cur_ptr, &self.mtp_h_prev[phys], 0);
+                    let mut cur_tok = committed_tok as i32;
+                    let mut dpos = main_pos - 1;
+                    let mut mids = Vec::with_capacity(7 * 8);
+                    let mut mlog = Vec::with_capacity(7 * 8);
+                    for _ in 0..7 {
+                        let m = self.gpu.mtp_draft_step(
+                            &mut self.pool, self.mtp_cur_hidden.as_ref().unwrap(), cur_tok, dpos,
+                            kc, vc, kv_stride);
+                        self.gpu.copy_hidden_col(cur_ptr, &m, 0);
+                        self.pool.release_bf16(m, h);
+                        cur_tok = self.gpu.argmax_hidden(&mut self.pool, self.mtp_cur_hidden.as_ref().unwrap()) as i32;
+                        for (t, v) in self.gpu.topk_hidden_kv(&mut self.pool, self.mtp_cur_hidden.as_ref().unwrap(), 8) {
+                            mids.push(t); mlog.push(v);
+                        }
+                        dpos += 1;
+                    }
+                    cov_mtp_sets = Some((mids, mlog));
+                    let n_rp = nacc + 1;
+                    let rp_hidden = self.pool.get_bf16(h * n_rp);
+                    let rp_ptr = *rp_hidden.device_ptr();
+                    let mut rp_toks: Vec<u32> = Vec::with_capacity(n_rp);
+                    self.gpu.copy_hidden_col(rp_ptr, &self.mtp_h_prev[phys], 0);
+                    rp_toks.push(committed_tok);
+                    self.gpu.copy_hidden_cols(rp_ptr + (h * 2) as u64, &vout, 0, nacc);
+                    for k in 1..=nacc { rp_toks.push(drafts[k - 1]); }
+                    self.gpu.mtp_reprime(&mut self.pool, &rp_hidden, &rp_toks, main_pos - 1, kc, vc, kv_stride);
+                    self.pool.release_bf16(rp_hidden, h * n_rp);
+                    self.gpu.copy_hidden_col(*self.mtp_h_prev[phys].device_ptr(), &vout, nacc);
+                }
+                {
+                    let df2 = self.df2.as_mut().unwrap();
+                    df2.sync_staging_from_sink().expect("df2 sync staging");
+                    df2.inject_dev(nacc + 1, None).expect("df2 inject_dev");
+                }
+                self.pool.release_bf16(vout, h * verify_input.len());
+                (preds, verify_input.len(), v_drafts, nacc, bonus, drafts[..nacc].to_vec(), false, (cov_tgt, cov_mtp_sets).into())
+            }
         };
         let verify_ms = verify_t0.elapsed().as_secs_f32() * 1e3;
-
-        // ---- Accept longest prefix (greedy: drafts[i] accepted iff preds[i]==drafts[i]). ----
-        let mut nacc = 0usize;
-        while nacc < drafts.len() && preds[nacc] == drafts[nacc] { nacc += 1; }
-        let bonus = preds[nacc];
-
-        // ---- GDN rollback on partial reject (restore the state as of the last accepted column). --
-        if nacc + 1 != crate::dflash2::block() {
-            self.gpu.copy_gdn_slot(&self.state, snapshot + nacc, phys);
-        }
-        self.record_decode_ring_ckpts(phys, main_pos, nacc, snapshot);
-
-        // ---- PLAN/25 Phase 0: the LOGGING-ONLY MTP chain (coverage capture, dump-only). ----
-        // Runs the MTP head over the SAME committed prefix this step's DF2 round drafted from,
-        // recording its top-8 per position — the union instrument: both drafters' candidate sets
-        // on ONE step grid, joined by (tag, pos) offline with zero grid-alignment bias. The
-        // chain writes nothing but the record fields: the DF2 drafts above are untouched, and the
-        // head's speculative KV entries beyond the re-primed span have exactly the mtp lane's own
-        // semantics (always rewritten before they are ever attended).
-        let mut cov_mtp_sets: Option<(Vec<u32>, Vec<f32>)> = None;
-        if cov_on {
-            let kc = *self.mtp_kc[phys].device_ptr();
-            let vc = *self.mtp_vc[phys].device_ptr();
-            let cur_ptr = *self.mtp_cur_hidden.as_ref().unwrap().device_ptr();
-            self.gpu.copy_hidden_col(cur_ptr, &self.mtp_h_prev[phys], 0);
-            let mut cur_tok = committed_tok as i32;
-            let mut dpos = main_pos - 1;
-            let mut mids = Vec::with_capacity(7 * 8);
-            let mut mlog = Vec::with_capacity(7 * 8);
-            for _ in 0..7 {
-                let m = self.gpu.mtp_draft_step(
-                    &mut self.pool, self.mtp_cur_hidden.as_ref().unwrap(), cur_tok, dpos,
-                    kc, vc, kv_stride);
-                self.gpu.copy_hidden_col(cur_ptr, &m, 0);
-                self.pool.release_bf16(m, h);
-                cur_tok = self.gpu.argmax_hidden(&mut self.pool, self.mtp_cur_hidden.as_ref().unwrap()) as i32;
-                for (t, v) in self.gpu.topk_hidden_kv(&mut self.pool, self.mtp_cur_hidden.as_ref().unwrap(), 8) {
-                    mids.push(t); mlog.push(v);
-                }
-                dpos += 1;
-            }
-            cov_mtp_sets = Some((mids, mlog));
-            // Re-prime the head over the REAL accepted span (mirror of mtp_lane_step's re-prime:
-            // col 0 from the cursor hidden, then the verify's real hiddens), so the next step's
-            // chain conditions on the committed prefix exactly as an MTP lane would.
-            let n_rp = nacc + 1;
-            let rp_hidden = self.pool.get_bf16(h * n_rp);
-            let rp_ptr = *rp_hidden.device_ptr();
-            let mut rp_toks: Vec<u32> = Vec::with_capacity(n_rp);
-            self.gpu.copy_hidden_col(rp_ptr, &self.mtp_h_prev[phys], 0);
-            rp_toks.push(committed_tok);
-            self.gpu.copy_hidden_cols(rp_ptr + (h * 2) as u64, &vout, 0, nacc);
-            for k in 1..=nacc { rp_toks.push(drafts[k - 1]); }
-            self.gpu.mtp_reprime(&mut self.pool, &rp_hidden, &rp_toks, main_pos - 1, kc, vc, kv_stride);
-            self.pool.release_bf16(rp_hidden, h * n_rp);
-            // Cursor hidden ← hidden at the last accepted column (the next step's h_prev twin).
-            self.gpu.copy_hidden_col(*self.mtp_h_prev[phys].device_ptr(), &vout, nacc);
-        }
-
-        // ---- Inject the accepted span's taps into the ring (cols [0, nacc+1) of the sink
-        // ---- staging — written by the verify's capture D2Ds, stream-ordered before the
-        // ---- verify's own dtoh readback, which this call follows). nprev = main_pos+nacc+1.
-        {
-            let df2 = self.df2.as_mut().unwrap();
-            // S5F3 fix: copy the sink's LIVE staging into the round before the inject (the
-            // attach-time deep copy never saw the trunk's captures — the draft-parity root
-            // cause). The verify synced the capture before returning.
-            df2.sync_staging_from_sink().expect("df2 sync staging");
-            df2.inject_dev(nacc + 1, None).expect("df2 inject_dev");
-        }
-        self.pool.release_bf16(vout, h * 8);
-
+        let (cov_tgt, cov_mtp_sets) = match cov_tgt {
+            Some((ct, cm)) => (ct, cm),
+            None => (None, None),
+        };
 
         // ---- Emit accepted drafts + bonus, honoring EOS and max_new (the mtp_lane_step rule:
         // ---- the budget check belongs on the drafts too). ----
         let mut new_toks: Vec<u32> = Vec::with_capacity(nacc + 1);
         let mut hit_eos = false;
-        for &d in drafts.iter().take(nacc) {
+        for &d in &accepted_toks {
             if generated + new_toks.len() >= max_new { break; }
             new_toks.push(d);
             if eos.contains(&d) && !ignore_eos && generated + new_toks.len() >= min_new { hit_eos = true; break; }
@@ -455,7 +921,7 @@ impl BatchScheduler {
         {
             let cache = &mut self.slot_cache[phys];
             cache.push(committed_tok);
-            cache.extend_from_slice(&drafts[..nacc]);
+            cache.extend_from_slice(&accepted_toks);
         }
         {
             let lane = self.lanes[i].as_mut().unwrap();
@@ -468,9 +934,19 @@ impl BatchScheduler {
             if !finished {
                 lane.last_tok = bonus;
                 lane.pos = main_pos + nacc + 1;
+                let ct_ref = auto_cands.as_deref().or_else(|| full_out.as_ref().map(|o| o.candidates.as_slice()));
+                lane.df2_carry_tail = if b_rescued {
+                    Vec::new()
+                } else {
+                    dwarp_carry_tail_for_step(
+                        &drafts, nacc, bonus, ct_ref, None, crate::dflash2::selector_top_k())
+                };
+                lane.df2_burst_b16 = dwarp_next_burst_b16(was_b16, nacc, conf_probs.as_deref(), cal_scale, action);
             } else {
                 lane.last_tok = *new_toks.last().unwrap_or(&committed_tok);
                 lane.pos = main_pos + emit_count;
+                lane.df2_carry_tail.clear();
+                lane.df2_burst_b16 = false;
             }
         }
 
@@ -480,7 +956,7 @@ impl BatchScheduler {
             let staging: Vec<half::bf16> = self.df2_sink.as_ref()
                 .and_then(|s| self.gpu.dev().dtoh_sync_copy(&s.staging).ok())
                 .unwrap_or_default();
-            d.record_span(main_pos, 8, &staging);
+            d.record_span(main_pos, verify_width, &staging);
             let ck = crate::dflash2::stepdump::StepDump::tap_checksums(&staging);
             // S5F3 deep-copy-clone check: the ROUND's staging vs the SINK's staging (step 0)
             if self.df2_stat_steps == 0 {
@@ -553,7 +1029,7 @@ impl BatchScheduler {
         // `slot_dspark_len` write in `dspark_lane_step`.
         if let Some(d) = self.df2.as_mut() { d.note_ring(phys); }
         self.df2_stat_steps += 1;
-        self.df2_stat_drafts += drafts.len() as u64;
+        self.df2_stat_drafts += v_drafts as u64;
         self.df2_stat_accepted += nacc as u64;
         self.df2_stat_emitted += emit_count as u64;
         if self.df2_stat_steps % 50 == 0 {
@@ -601,11 +1077,13 @@ impl BatchScheduler {
         let temperature = self.lanes[i].as_ref().unwrap().temperature;
         let top_k = self.lanes[i].as_ref().unwrap().top_k;
         let top_p = self.lanes[i].as_ref().unwrap().top_p;
+        let min_p = self.lanes[i].as_ref().unwrap().min_p;
         let (rep_pen, presence_pen, freq_pen, has_penalty) = {
             let l = self.lanes[i].as_ref().unwrap();
             (l.rep_penalty, l.presence_penalty, l.frequency_penalty, l.has_penalty())
         };
         let history: Vec<u32> = self.lanes[i].as_ref().unwrap().history.clone();
+        let carry_tail: Vec<u32> = self.lanes[i].as_ref().unwrap().df2_carry_tail.clone();
         // All RNG for this step derives from one key (device column seeds + host accept draws,
         // domain-separated); the lane key advances exactly once per step.
         let step_key = self.lanes[i].as_ref().unwrap().seed;
@@ -613,11 +1091,12 @@ impl BatchScheduler {
         // ---- Draft: the S4F round (same as the greedy lane). ----
         let step_t0 = std::time::Instant::now();
         let dump_on = self.cov_trace;   // op-sequence gate: must match across TP ranks
-        let (drafts, full_out): (Vec<u32>, Option<crate::dflash2::round::Df2RoundOut>) = {
+        let (drafts, full_out, conf_probs, auto_cands): (Vec<u32>, Option<crate::dflash2::round::Df2RoundOut>, Option<Vec<f32>>, Option<Vec<u32>>) = {
             let df2 = self.df2.as_mut().unwrap();
             assert_eq!(df2.nprev(), main_pos,
                 "df2 ring nprev {} != lane pos {} (ring stale or unprimed)", df2.nprev(), main_pos);
-            if dump_on {
+            df2.set_dwarp_cond(temperature, top_p, &carry_tail);
+            let (toks, fo) = if dump_on {
                 df2.refresh_block_pos().expect("df2 refresh_block_pos");
                 let o = df2.draft_round_full(committed_tok).expect("df2 draft_round_full");
                 (o.tokens.clone(), Some(o))
@@ -626,16 +1105,40 @@ impl BatchScheduler {
             } else {
                 df2.refresh_block_pos().expect("df2 refresh_block_pos");
                 (df2.draft_round_dev(committed_tok).expect("df2 draft_round"), None)
-            }
+            };
+            let cp = if crate::dflash2::dwarp_adapt_enabled() && !dump_on {
+                df2.dwarp_conf_probs()
+            } else {
+                None
+            };
+            let ac = if crate::dflash2::dwarp_edit_mode() == crate::dflash2::DwarpEditMode::Auto && fo.is_none() {
+                df2.candidate_table().ok()
+            } else {
+                None
+            };
+            (toks, fo, cp, ac)
         };
         let round_ms = step_t0.elapsed().as_secs_f32() * 1e3;
 
-        // ---- Build verify input + per-column device seeds (domain-separated). ----
-        let mut verify_input = vec![committed_tok];
-        verify_input.extend(drafts.iter().copied());
+        // ---- Build verify input (adaptive via conf_head when enabled) + per-column device seeds. ----
+        let cal_scale = self.dwarp_cal_scale();
+        let m_ver = match &conf_probs {
+            Some(cp) => match dwarp_pick_action_cal(
+                cp, crate::dflash2::block(), self.gpu.tp_world() as usize, main_pos,
+                false, 0.0, 0.0, cal_scale,
+            ) {
+                DwarpAction::Chain(m) => m,
+                DwarpAction::Tree2 { n, .. } => n,
+            },
+            None => 1 + drafts.len(),
+        };
+        let v_drafts = (m_ver - 1).min(drafts.len());
+        let mut verify_input = Vec::with_capacity(1 + v_drafts);
+        verify_input.push(committed_tok);
+        verify_input.extend_from_slice(&drafts[..v_drafts]);
         let verify_seeds: Vec<u32> =
-            (0..crate::dflash2::block()).map(|j| rng_u32(step_key, RNG_DOM_VERIFY, j)).collect();
-        let qprobs: Vec<f32> = vec![1.0; crate::dflash2::levels()];   // greedy draft = point mass (S3T2 b1)
+            (0..verify_input.len()).map(|j| rng_u32(step_key, RNG_DOM_VERIFY, j)).collect();
+        let qprobs: Vec<f32> = vec![1.0; v_drafts];   // greedy draft = point mass (S3T2 b1)
 
         // ---- Verify with stochastic output (the eager spec_verify_b path). ----
         let penalty = self.make_penalty(i, rep_pen, presence_pen, freq_pen, has_penalty);
@@ -644,15 +1147,15 @@ impl BatchScheduler {
         let (vsample, vout) = self.gpu.verify_forward_sample(
             &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
             Some(snapshot), penalty,
-            &drafts, &qprobs, temperature, top_k, top_p, &verify_seeds,
+            &drafts[..v_drafts], &qprobs, temperature, top_k, top_p, min_p, &verify_seeds,
             if self.cov_trace { Some(&mut t20) } else { None });
         let verify_ms = verify_t0.elapsed().as_secs_f32() * 1e3;
 
         // ---- Speculative rejection sampling accept loop (q = 1 ⇒ ratio = p(x)). ----
         let mut nacc = 0usize;
-        let mut emitted: Vec<u32> = Vec::with_capacity(8);
+        let mut emitted: Vec<u32> = Vec::with_capacity(verify_input.len());
         let mut rejected = false;
-        for j in 0..drafts.len() {
+        for j in 0..v_drafts {
             let ru = rng_uniform(step_key, RNG_DOM_ACCEPT, j);
             if ru < vsample.p_of_draft[j] {
                 emitted.push(drafts[j]);
@@ -664,9 +1167,14 @@ impl BatchScheduler {
             }
         }
         if !rejected { emitted.push(vsample.bonus_tok); }
+        if conf_probs.is_some() {
+            self.dwarp_note_step(
+                DwarpAction::Chain(verify_input.len()), conf_probs.as_deref(), nacc, false,
+                crate::dflash2::block(), false);
+        }
 
         // ---- GDN rollback on partial reject. ----
-        if nacc + 1 != crate::dflash2::block() {
+        if nacc + 1 != verify_input.len() {
             self.gpu.copy_gdn_slot(&self.state, snapshot + nacc, phys);
         }
         self.record_decode_ring_ckpts(phys, main_pos, nacc, snapshot);
@@ -679,7 +1187,7 @@ impl BatchScheduler {
             df2.sync_staging_from_sink().expect("df2 sync staging");
             df2.inject_dev(nacc + 1, None).expect("df2 inject_dev");
         }
-        self.pool.release_bf16(vout, h * 8);
+        self.pool.release_bf16(vout, h * verify_input.len());
 
 
         // ---- Emit accepted tokens + replacement/bonus, honoring EOS and max_new. ----
@@ -709,6 +1217,10 @@ impl BatchScheduler {
             lane.seed = splitmix64(step_key);
             lane.last_tok = *to_emit.last().unwrap_or(&committed_tok);
             lane.pos = if !finished { main_pos + nacc + 1 } else { main_pos + emit_count };
+            let ct_ref = auto_cands.as_deref().or_else(|| full_out.as_ref().map(|o| o.candidates.as_slice()));
+            lane.df2_carry_tail = if !finished {
+                dwarp_carry_tail_for_step(&drafts, nacc, lane.last_tok, ct_ref, None, crate::dflash2::selector_top_k())
+            } else { Vec::new() };
         }
 
         // ---- S5F3 dump record (dump-only; the staging + t20 readbacks are stream-ordered
@@ -717,7 +1229,7 @@ impl BatchScheduler {
             let staging: Vec<half::bf16> = self.df2_sink.as_ref()
                 .and_then(|s| self.gpu.dev().dtoh_sync_copy(&s.staging).ok())
                 .unwrap_or_default();
-            d.record_span(main_pos, 8, &staging);
+            d.record_span(main_pos, verify_input.len(), &staging);
             let ck = crate::dflash2::stepdump::StepDump::tap_checksums(&staging);
             if self.df2_stat_steps == 0 {
                 if let Some(df2) = self.df2.as_mut() {
@@ -776,7 +1288,7 @@ impl BatchScheduler {
         // DF2_CARRY: bind the ring to this slot's frontier (twin of the greedy lane's write).
         if let Some(d) = self.df2.as_mut() { d.note_ring(phys); }
         self.df2_stat_steps += 1;
-        self.df2_stat_drafts += drafts.len() as u64;
+        self.df2_stat_drafts += v_drafts as u64;
         self.df2_stat_accepted += nacc as u64;
         self.df2_stat_emitted += emit_count as u64;
 
@@ -825,89 +1337,293 @@ impl BatchScheduler {
         let temperature = self.lanes[i].as_ref().unwrap().temperature;
         let top_k = self.lanes[i].as_ref().unwrap().top_k;
         let top_p = self.lanes[i].as_ref().unwrap().top_p;
+        let min_p = self.lanes[i].as_ref().unwrap().min_p;
         let (rep_pen, presence_pen, freq_pen, has_penalty) = {
             let l = self.lanes[i].as_ref().unwrap();
             (l.rep_penalty, l.presence_penalty, l.frequency_penalty, l.has_penalty())
         };
         let history: Vec<u32> = self.lanes[i].as_ref().unwrap().history.clone();
+        let carry_tail: Vec<u32> = self.lanes[i].as_ref().unwrap().df2_carry_tail.clone();
+        let was_b16: bool = self.lanes[i].as_ref().unwrap().df2_burst_b16;
         let step_key = self.lanes[i].as_ref().unwrap().seed;
 
-        // ---- Draft: the SAMPLED selector path (eager round; per-position selector seeds). ----
+        // ---- Draft: SAMPLED selector path (Dual-Block B=8/B=16 + Conditional edit_proj CUDA graphs). ----
         let step_t0 = std::time::Instant::now();
         let dump_on = self.cov_trace;   // op-sequence gate: must match across TP ranks
+        let need_full_cand = dump_on || self.step_dump.is_some();
+        let sel_k = crate::dflash2::selector_top_k();
+        let req_eff_block = if crate::dflash2::block() >= 16
+            && crate::dflash2::dwarp_dual_block_enabled()
+            && !need_full_cand
+            && self.df2.as_ref().is_some_and(|d| d.has_dual_b8())
+            && !was_b16
+        {
+            8
+        } else {
+            crate::dflash2::block()
+        };
         let sel_seeds: Vec<u32> = (0..crate::dflash2::levels()).map(|j| rng_u32(step_key, RNG_DOM_DF2_SEL, j)).collect();
-        let (drafts, q_rows, cand_tok, cand_q) = {
+        let (drafts, q_rows, l0_tok, l0_q, carry_cand_tok, carry_cand_q, carry_cand_k, full_cand, conf_probs, walk_out_ptrs, has_pass2) = {
             let df2 = self.df2.as_mut().unwrap();
             assert_eq!(df2.nprev(), main_pos,
                 "df2 ring nprev {} != lane pos {} (ring stale or unprimed)", df2.nprev(), main_pos);
-            // S5F4 fix (the rq-lane sibling of R14): refresh the block RoPE positions for THIS
-            // step. The greedy/sample lanes do this before every round; the rq lane missed it —
-            // every round ran with the STALE pos_blk/cos8/sin8 left by capture_round_graph
-            // (max_c..max_c+8), scrambling the block attention against the correctly-rotated
-            // ctx rows (step-0 top16 differed from the greedy lane's on the SAME ring/anchor),
-            // flattening the sampled chain's realized q (0.47 vs SGLang 0.80) and capping τ at
-            // ~1.23. The chi-square gate stayed green because ITS path refreshes (main.rs
-            // run_bench_df2_sample_realq) — the gate and the serving lane diverged.
-            df2.refresh_block_pos().expect("df2 refresh_block_pos");
-            let out = df2.draft_round_dev_sample(committed_tok, &sel_seeds, temperature)
-                .expect("df2 sampled draft round");
-            (out.tokens, out.q_rows, out.cand_tok, out.cand_q)
+            df2.set_dwarp_cond(temperature, top_p, &carry_tail);
+            if df2.round_graph_sample.is_none() {
+                df2.refresh_block_pos().expect("df2 refresh_block_pos");
+            }
+            let ptrs = df2.walk_out_ptrs();
+            let hp2 = crate::dflash2::dwarp_tree_pass2_enabled() && df2.has_pass2_b4();
+            if !need_full_cand {
+                let lean = df2.draft_round_dev_sample_lean_ex(
+                    committed_tok, &sel_seeds, temperature, top_k, top_p, min_p, req_eff_block)
+                    .expect("df2 sampled draft round lean");
+                let cp = if crate::dflash2::dwarp_adapt_enabled() { lean.conf_probs } else { None };
+                (lean.tokens, lean.q_rows, lean.l0_tok, lean.l0_q, lean.top4_tok, lean.top4_q, 4usize, None, cp, ptrs, hp2)
+            } else {
+                let out = df2.draft_round_dev_sample_full(committed_tok, &sel_seeds, temperature, top_k, top_p, min_p)
+                    .expect("df2 sampled draft round");
+                let cp = if crate::dflash2::dwarp_adapt_enabled() && !dump_on {
+                    df2.dwarp_conf_probs()
+                } else {
+                    None
+                };
+                let l0t = out.cand_tok[..sel_k.min(out.cand_tok.len())].to_vec();
+                let l0q = out.cand_q[..sel_k.min(out.cand_q.len())].to_vec();
+                (out.tokens, out.q_rows, l0t, l0q, out.cand_tok.clone(), out.cand_q.clone(), sel_k,
+                 Some((out.cand_tok, out.cand_q)), cp, ptrs, hp2)
+            }
         };
+        let eff_l = drafts.len();
+        let eff_block = eff_l + 1;
         let round_ms = step_t0.elapsed().as_secs_f32() * 1e3;
 
-        // ---- Build verify input + per-column device seeds. ----
-        let mut verify_input = vec![committed_tok];
-        verify_input.extend(drafts.iter().copied());
-        let verify_seeds: Vec<u32> =
-            (0..crate::dflash2::block()).map(|j| rng_u32(step_key, RNG_DOM_VERIFY, j)).collect();
+        // ---- Select verify action (Chain M or CUDA-graphed 2-branch Pivot-Tree, SPMD-identical). ----
+        // CRITICAL LOSSLESSNESS INVARIANT: `allow_tree2` and `dwarp_pick_action_prof_ex` depend ONLY on
+        // `(conf_probs, q_0, A1)` — evaluated STRICTLY BEFORE drawing `B1` from `q^(1)_{A1}` so
+        // Stage-2 without-replacement rejection sampling emits the EXACT target residual `p^(1)`!
+        let a1 = drafts[0];
+        let q_a1 = q_rows[0];
+        let mut rem_q = 0.0f32;
+        let mut max_alt_q = 0.0f32;
+        for k in 0..sel_k.min(l0_tok.len()).min(l0_q.len()) {
+            if l0_tok[k] != a1 {
+                let qk = l0_q[k];
+                rem_q += qk;
+                if qk > max_alt_q { max_alt_q = qk; }
+            }
+        }
+        let allow_tree2 = crate::dflash2::dwarp_tree_adapt_enabled()
+            && !dump_on
+            && self.step_dump.is_none()
+            && q_a1 <= 0.90
+            && rem_q >= 0.08
+            && max_alt_q >= 0.08
+            && drafts.len() >= 4;
+        let cal_scale = self.dwarp_cal_scale();
+        let cost_prof = self.gpu.dwarp_cost_profile();
+        let action = match &conf_probs {
+            Some(cp) => dwarp_pick_action_prof_ex(
+                cp, eff_block, cost_prof, main_pos,
+                allow_tree2, rem_q, max_alt_q, cal_scale, has_pass2,
+            ),
+            None => DwarpAction::Chain(1 + drafts.len()),
+        };
 
-        // ---- Verify with the real-q kernel (exact relu(p-q) residual). ----
         let penalty = self.make_penalty(i, rep_pen, presence_pen, freq_pen, has_penalty);
         let verify_t0 = std::time::Instant::now();
         let mut t20: Vec<u64> = Vec::new();
-        let (vsample, vout) = self.gpu.verify_forward_sample_rq(
-            &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
-            Some(snapshot), penalty,
-            &drafts, &cand_tok, &cand_q, temperature, top_k, top_p, &verify_seeds,
-            if self.cov_trace { Some(&mut t20) } else { None });
-        let verify_ms = verify_t0.elapsed().as_secs_f32() * 1e3;
-
-        // ---- Real-q rejection sampling: accept iff u*q < p (min(1, p/q) ratio). ----
-        let mut nacc = 0usize;
-        let mut emitted: Vec<u32> = Vec::with_capacity(8);
-        let mut rejected = false;
         let eps = 1e-12f32;
-        for j in 0..drafts.len() {
-            let q = q_rows[j];
-            let ratio = if q < eps { 1.0 } else { (vsample.p_of_draft[j] / q).min(1.0) };
-            let ru = rng_uniform(step_key, RNG_DOM_ACCEPT, j);
-            if ru < ratio {
-                emitted.push(drafts[j]);
-                nacc += 1;
-            } else {
-                emitted.push(vsample.resid_tok[j]);
-                rejected = true;
-                break;
+
+        let (verify_width, v_drafts, nacc, emitted, b_rescued, dump_vsample) = match action {
+            DwarpAction::Tree2 { n, a_len } => {
+                let b_len = n - 1 - a_len;
+                let b_cont = b_len - 1;
+                // Draw B1 WITHOUT REPLACEMENT from q^(1)_{A1}(v) = q_0(v) / rem_q (v != A1).
+                let u_b1 = rng_uniform(step_key, RNG_DOM_DF2_TREE_B1, 0) * rem_q;
+                let mut acc = 0.0f32;
+                let mut b1_tok = 0u32;
+                let mut b1_q0 = 0.0f32;
+                let mut last_valid = None;
+                for k in 0..sel_k.min(l0_tok.len()).min(l0_q.len()) {
+                    let t = l0_tok[k];
+                    let q = l0_q[k];
+                    if t == a1 || q <= 0.0 { continue; }
+                    last_valid = Some((t, q));
+                    acc += q;
+                    if u_b1 < acc { b1_tok = t; b1_q0 = q; break; }
+                }
+                if b1_q0 <= 0.0 {
+                    if let Some((t, q)) = last_valid { b1_tok = t; b1_q0 = q; }
+                }
+                let q1_b1 = (b1_q0 / rem_q.max(eps)).min(1.0);
+
+                // Branch-B continuation: Real Pass-2 tiny B=4 graph (`--df2-tree-pass2 on`) or
+                // Pass-1 reuse selector walk (`--df2-tree-pass2 off`), writing into dedicated walk_b_*.
+                let b_seeds: Vec<u32> = (0..b_cont).map(|k| rng_u32(step_key, RNG_DOM_DF2_TREE_SELB, k)).collect();
+                let (b_toks, b_q_rows, walk_b_ptrs, b_src_off) = {
+                    let df2 = self.df2.as_mut().unwrap();
+                    if has_pass2 {
+                        let (bt, bq) = df2.pass2_branch_b_sample(
+                            committed_tok, b1_tok, &b_seeds, temperature, top_k, top_p, min_p)
+                            .expect("df2 pass2_branch_b_sample");
+                        (bt, bq, df2.walk_b_ptrs(), 2usize)
+                    } else {
+                        let (bt, bq) = df2.walk_branch_b_sample_lean(
+                            b1_tok, &b_seeds, temperature, top_k, top_p, min_p)
+                            .expect("df2 walk_branch_b_sample_lean");
+                        (bt, bq, df2.walk_b_ptrs(), b_cont)
+                    }
+                };
+
+                let mut tokens = Vec::with_capacity(n);
+                tokens.push(committed_tok);
+                tokens.extend_from_slice(&drafts[..a_len]);
+                tokens.push(b1_tok);
+                tokens.extend_from_slice(&b_toks[..b_cont]);
+
+                let mut col_drafts = vec![-1i32; n];
+                for j in 0..a_len { col_drafts[j] = drafts[j] as i32; }
+                // col_drafts[a_len] == -1 (Branch-A leaf bonus)
+                for k in 0..b_cont { col_drafts[1 + a_len + k] = b_toks[k] as i32; }
+                // col_drafts[n - 1] == -1 (Branch-B leaf bonus)
+
+                // Zero-bounce GPU-direct sv_cand pack for both Branch A (0..a_len) and Branch B (1+a_len..n-1).
+                self.gpu.pack_sv_cand_from_df2(0, walk_out_ptrs.0, walk_out_ptrs.1, eff_l, a_len, sel_k);
+                self.gpu.pack_sv_cand_from_df2(1 + a_len, walk_b_ptrs.0, walk_b_ptrs.1, b_src_off, b_cont, sel_k);
+
+                let verify_seeds: Vec<u32> = (0..n).map(|j| rng_u32(step_key, RNG_DOM_VERIFY, j)).collect();
+                let (vtree, vout) = self.gpu.verify_forward_sample_rq_tree2_dev(
+                    &mut self.pool, &tokens, &mut self.state, phys, kv_stride, main_pos,
+                    Some(snapshot), penalty,
+                    a_len, &col_drafts, b1_tok, sel_k,
+                    temperature, top_k, top_p, min_p, &verify_seeds);
+
+                // ---- Exact 2-stage without-replacement root + branch Leviathan accept loop. ----
+                let mut path: Vec<usize> = vec![0];
+                let mut emitted: Vec<u32> = Vec::with_capacity(a_len.max(b_len) + 1);
+                let mut b_resc = false;
+                let r_a1 = if q_a1 < eps { 1.0 } else { (vtree.p_of_draft[0] / q_a1).min(1.0) };
+                if rng_uniform(step_key, RNG_DOM_ACCEPT, 0) < r_a1 {
+                    emitted.push(a1);
+                    path.push(1);
+                    let mut rejected = false;
+                    for j in 1..a_len {
+                        let q = q_rows[j];
+                        let ratio = if q < eps { 1.0 } else { (vtree.p_of_draft[j] / q).min(1.0) };
+                        if rng_uniform(step_key, RNG_DOM_ACCEPT, j) < ratio {
+                            emitted.push(drafts[j]);
+                            path.push(j + 1);
+                        } else {
+                            emitted.push(vtree.resid_tok[j]);
+                            rejected = true;
+                            break;
+                        }
+                    }
+                    if !rejected { emitted.push(vtree.resid_tok[a_len]); }
+                } else {
+                    let r_b1 = if q1_b1 < eps { 1.0 } else { (vtree.p_of_draft[n] / q1_b1).min(1.0) };
+                    if rng_uniform(step_key, RNG_DOM_DF2_TREE_ACCB, 0) < r_b1 {
+                        b_resc = true;
+                        emitted.push(b1_tok);
+                        path.push(1 + a_len);
+                        let mut rejected = false;
+                        for k in 0..b_cont {
+                            let col = 1 + a_len + k;
+                            let q = b_q_rows[k];
+                            let ratio = if q < eps { 1.0 } else { (vtree.p_of_draft[col] / q).min(1.0) };
+                            if rng_uniform(step_key, RNG_DOM_DF2_TREE_ACCB, 1 + k) < ratio {
+                                emitted.push(b_toks[k]);
+                                path.push(col + 1);
+                            } else {
+                                emitted.push(vtree.resid_tok[col]);
+                                rejected = true;
+                                break;
+                            }
+                        }
+                        if !rejected { emitted.push(vtree.resid_tok[n - 1]); }
+                    } else {
+                        emitted.push(vtree.resid_tok[0]);
+                    }
+                }
+                let nacc = path.len() - 1;
+                let leaf = *path.last().unwrap();
+                if conf_probs.is_some() {
+                    self.dwarp_note_step(action, conf_probs.as_deref(), nacc, b_resc, eff_block, has_pass2);
+                }
+                // Compact KV on Branch-B rescue (no-op on Branch A), restore GDN/PLE, sync taps.
+                let src_pos: Vec<i32> = path.iter().map(|&p| p as i32).collect();
+                self.gpu.compact_kv(&mut self.pool, &mut self.state, phys, main_pos, &src_pos, kv_stride);
+                if leaf != n - 1 {
+                    self.gpu.copy_gdn_slot(&self.state, snapshot + leaf, phys);
+                }
+                self.record_decode_ring_ckpts_path(phys, main_pos, &path, snapshot);
+                {
+                    let sink = self.df2_sink.as_ref().expect("df2 sink");
+                    let df2 = self.df2.as_mut().unwrap();
+                    df2.sync_staging_from_wide(sink, &path).expect("df2 sync_staging_from_wide");
+                    df2.inject_dev(nacc + 1, None).expect("df2 inject_dev");
+                }
+                self.pool.release_bf16(vout, h * n);
+                (n, n - 1, nacc, emitted, b_resc, None)
             }
-        }
-        if !rejected { emitted.push(vsample.bonus_tok); }
-
-        // ---- GDN rollback on partial reject. ----
-        if nacc + 1 != crate::dflash2::block() {
-            self.gpu.copy_gdn_slot(&self.state, snapshot + nacc, phys);
-        }
-        self.record_decode_ring_ckpts(phys, main_pos, nacc, snapshot);
-        // ---- Inject the accepted span's taps (same as the other lanes). ----
-        {
-            let df2 = self.df2.as_mut().unwrap();
-            // S5F3 fix: copy the sink's LIVE staging into the round before the inject (the
-            // attach-time deep copy never saw the trunk's captures — the draft-parity root
-            // cause). The verify synced the capture before returning.
-            df2.sync_staging_from_sink().expect("df2 sync staging");
-            df2.inject_dev(nacc + 1, None).expect("df2 inject_dev");
-        }
-        self.pool.release_bf16(vout, h * 8);
-
+            DwarpAction::Chain(m_ver) => {
+                let v_drafts = (m_ver - 1).min(drafts.len());
+                let mut verify_input = Vec::with_capacity(1 + v_drafts);
+                verify_input.push(committed_tok);
+                verify_input.extend_from_slice(&drafts[..v_drafts]);
+                let verify_seeds: Vec<u32> =
+                    (0..verify_input.len()).map(|j| rng_u32(step_key, RNG_DOM_VERIFY, j)).collect();
+                let (vsample, vout) = if !need_full_cand {
+                    self.gpu.pack_sv_cand_from_df2(0, walk_out_ptrs.0, walk_out_ptrs.1, eff_l, v_drafts, sel_k);
+                    self.gpu.verify_forward_sample_rq_dev(
+                        &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                        Some(snapshot), penalty,
+                        &drafts[..v_drafts], sel_k,
+                        temperature, top_k, top_p, min_p, &verify_seeds,
+                        if self.cov_trace { Some(&mut t20) } else { None })
+                } else {
+                    let (cand_tok, cand_q) = full_cand.as_ref().expect("full_cand");
+                    self.gpu.verify_forward_sample_rq(
+                        &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                        Some(snapshot), penalty,
+                        &drafts[..v_drafts], &cand_tok[..v_drafts * sel_k], &cand_q[..v_drafts * sel_k],
+                        temperature, top_k, top_p, min_p, &verify_seeds,
+                        if self.cov_trace { Some(&mut t20) } else { None })
+                };
+                let mut nacc = 0usize;
+                let mut emitted: Vec<u32> = Vec::with_capacity(verify_input.len());
+                let mut rejected = false;
+                for j in 0..v_drafts {
+                    let q = q_rows[j];
+                    let ratio = if q < eps { 1.0 } else { (vsample.p_of_draft[j] / q).min(1.0) };
+                    let ru = rng_uniform(step_key, RNG_DOM_ACCEPT, j);
+                    if ru < ratio {
+                        emitted.push(drafts[j]);
+                        nacc += 1;
+                    } else {
+                        emitted.push(vsample.resid_tok[j]);
+                        rejected = true;
+                        break;
+                    }
+                }
+                if !rejected { emitted.push(vsample.bonus_tok); }
+                if conf_probs.is_some() {
+                    self.dwarp_note_step(DwarpAction::Chain(verify_input.len()), conf_probs.as_deref(), nacc, false, eff_block, false);
+                }
+                if nacc + 1 != verify_input.len() {
+                    self.gpu.copy_gdn_slot(&self.state, snapshot + nacc, phys);
+                }
+                self.record_decode_ring_ckpts(phys, main_pos, nacc, snapshot);
+                {
+                    let df2 = self.df2.as_mut().unwrap();
+                    df2.sync_staging_from_sink().expect("df2 sync staging");
+                    df2.inject_dev(nacc + 1, None).expect("df2 inject_dev");
+                }
+                self.pool.release_bf16(vout, h * verify_input.len());
+                (verify_input.len(), v_drafts, nacc, emitted, false, Some(vsample))
+            }
+        };
+        let verify_ms = verify_t0.elapsed().as_secs_f32() * 1e3;
 
         // ---- Emit accepted tokens + replacement/bonus, honoring EOS and max_new. ----
         let mut hit_eos = false;
@@ -923,7 +1639,7 @@ impl BatchScheduler {
         {
             let cache = &mut self.slot_cache[phys];
             cache.push(committed_tok);
-            cache.extend_from_slice(&drafts[..nacc]);
+            cache.extend_from_slice(&emitted[..nacc]);
         }
         {
             let lane = self.lanes[i].as_mut().unwrap();
@@ -936,16 +1652,25 @@ impl BatchScheduler {
             lane.seed = splitmix64(step_key);
             lane.last_tok = *to_emit.last().unwrap_or(&committed_tok);
             lane.pos = if !finished { main_pos + nacc + 1 } else { main_pos + emit_count };
+            lane.df2_carry_tail = if !finished && !b_rescued {
+                dwarp_carry_tail_for_step(&drafts, nacc, lane.last_tok, Some(&carry_cand_tok), Some(&carry_cand_q), carry_cand_k)
+            } else { Vec::new() };
+            lane.df2_burst_b16 = if !finished {
+                dwarp_next_burst_b16(was_b16, nacc, conf_probs.as_deref(), cal_scale, action)
+            } else {
+                false
+            };
         }
 
         // ---- S5F3 dump record (dump-only; staging + t20 readbacks stream-ordered after the
         // ---- verify — it synced before returning). The SAMPLED selector's q_rows + candidate
         // ---- table are the exact SGLang `sample_path` analog. ----
-        if let Some(d) = self.step_dump.as_mut() {
+        if let (Some(d), Some(vsample)) = (self.step_dump.as_mut(), dump_vsample) {
+            let (cand_tok, cand_q) = full_cand.unwrap_or_default();
             let staging: Vec<half::bf16> = self.df2_sink.as_ref()
                 .and_then(|s| self.gpu.dev().dtoh_sync_copy(&s.staging).ok())
                 .unwrap_or_default();
-            d.record_span(main_pos, 8, &staging);
+            d.record_span(main_pos, verify_width, &staging);
             let ck = crate::dflash2::stepdump::StepDump::tap_checksums(&staging);
             let rec = crate::dflash2::stepdump::Df2StepRec {
                 step: self.df2_stat_steps, pos: main_pos, committed: committed_tok, greedy: false, realq: true,
@@ -982,7 +1707,7 @@ impl BatchScheduler {
         // DF2_CARRY: bind the ring to this slot's frontier (twin of the greedy lane's write).
         if let Some(d) = self.df2.as_mut() { d.note_ring(phys); }
         self.df2_stat_steps += 1;
-        self.df2_stat_drafts += drafts.len() as u64;
+        self.df2_stat_drafts += v_drafts as u64;
         self.df2_stat_accepted += nacc as u64;
         self.df2_stat_emitted += emit_count as u64;
 
@@ -1001,5 +1726,529 @@ impl BatchScheduler {
                       step_t0.elapsed().as_secs_f32() * 1e3);
         }
         finished
+    }
+
+    /// Wave 3 (#3): Concurrent Multi-Lane Packed DWarp (`b = 2..=4`) across TP=1..8 for BOTH
+    /// `T > 0` (exact Leviathan real-q rejection sampling) and `T == 0` (exact greedy), including
+    /// mixed-temperature batches!
+    ///
+    /// Each lane swaps in its own per-slot ring (`slot_rings[phys]`), drafts on the cheap `B=8`
+    /// graph, picks adaptive width `m_l <= MAX_VERIFY / p` (`b=2 -> <=8`, `b=3 -> <=5`, `b=4 -> <=4`),
+    /// and packs its candidate rows directly into `gpu.sv_cand` on GPU. ONE packed forest verify
+    /// (`verify_forward_forest_sample_rq_dev`) judges all `p` lanes in a single trunk pass, then
+    /// each lane rolls back GDN+PLE (`snapshot + start + nacc`), injects its accepted taps in
+    /// reverse order (halving ring swaps!), and streams tokens.
+    pub(super) fn df2_packed_step(&mut self, lane_idxs: &[usize]) -> Vec<(usize, bool)> {
+        crate::tel::note_step();
+        let step_t0 = std::time::Instant::now();
+        let p = lane_idxs.len();
+        assert!(p >= 2 && p <= 4, "df2_packed_step expects 2..=4 lanes, got {p}");
+        let m_cap = (crate::gpu::MAX_VERIFY / p).min(8);
+        let snapshot = self.mtp_snapshot_slot;
+        let kv_stride = self.kv_stride;
+        let sel_k = crate::dflash2::selector_top_k();
+        let cost_prof = self.gpu.dwarp_cost_profile();
+        let cal_scale = self.dwarp_cal_scale();
+        let (has_dual_b8, has_packed_b4, df2_stream) = {
+            let d = self.df2.as_ref().unwrap();
+            (d.has_dual_b8(), d.has_packed_b4(), d.stream_raw())
+        };
+        let req_eff_block = if m_cap <= 4 && has_packed_b4 {
+            4
+        } else if crate::dflash2::block() >= 16 && has_dual_b8 {
+            8
+        } else {
+            crate::dflash2::block()
+        };
+
+        struct PL {
+            i: usize,
+            phys: usize,
+            committed: u32,
+            main_pos: usize,
+            generated: usize,
+            max_new: usize,
+            ignore_eos: bool,
+            min_new: usize,
+            greedy: bool,
+            temperature: f32,
+            top_k: usize,
+            top_p: f32,
+            min_p: f32,
+            rep_pen: f32,
+            presence_pen: f32,
+            freq_pen: f32,
+            step_key: u64,
+            start: usize,
+            n: usize,
+            v_drafts: usize,
+            eff_block: usize,
+            drafts: Vec<u32>,
+            q_rows: Vec<f32>,
+            conf_probs: Option<Vec<f32>>,
+            carry_cand_tok: Option<Vec<u32>>,
+            carry_cand_q: Option<Vec<f32>>,
+            carry_cand_k: usize,
+        }
+
+        // ---- Stage A: per-lane B=8 DWarp draft + GPU-direct sv_cand pack ----
+        let mut ls: Vec<PL> = Vec::with_capacity(p);
+        let mut global = 0usize;
+        for &i in lane_idxs {
+            let (phys, committed, main_pos, generated, max_new, ignore_eos, min_new, greedy,
+                 temperature, top_k, top_p, min_p, rep_pen, presence_pen, freq_pen, step_key, carry_tail) = {
+                let l = self.lanes[i].as_ref().unwrap();
+                (l.phys, l.last_tok, l.pos, l.generated, l.max_new, l.ignore_eos, l.min_new, l.greedy,
+                 l.temperature, l.top_k, l.top_p, l.min_p, l.rep_penalty, l.presence_penalty,
+                 l.frequency_penalty, l.seed, l.df2_carry_tail.clone())
+            };
+            let (drafts, q_rows, conf_probs, carry_cand_tok, carry_cand_q, carry_cand_k, walk_out_ptrs) = {
+                let df2 = self.df2.as_mut().unwrap();
+                self.gpu.record_df2_pack_and_wait_on(df2.stream_raw());
+                df2.flush_pending_slot(phys).expect("df2_packed_step flush_pending_slot");
+                df2.activate_slot_ring_ex(phys, main_pos, false);
+                assert_eq!(df2.nprev(), main_pos,
+                    "df2_packed_step: ring nprev {} != lane {i} (phys {phys}) pos {main_pos}",
+                    df2.nprev());
+                df2.set_dwarp_cond(
+                    if greedy { 0.0 } else { temperature },
+                    if greedy { 1.0 } else { top_p },
+                    &carry_tail,
+                );
+                let ptrs = df2.walk_out_ptrs();
+                if greedy {
+                    let toks = if df2.round_graph.is_some() {
+                        df2.draft_round_graph_ex(committed, req_eff_block).expect("df2 packed greedy graph")
+                    } else {
+                        df2.refresh_block_pos().expect("df2 refresh_block_pos");
+                        df2.draft_round_dev(committed).expect("df2 packed greedy dev")
+                    };
+                    let cp = if crate::dflash2::dwarp_adapt_enabled() {
+                        df2.dwarp_conf_probs_n(toks.len())
+                    } else {
+                        None
+                    };
+                    let ac = if crate::dflash2::dwarp_edit_mode() == crate::dflash2::DwarpEditMode::Auto {
+                        df2.candidate_table().ok()
+                    } else {
+                        None
+                    };
+                    (toks, Vec::new(), cp, ac, None, sel_k, ptrs)
+                } else {
+                    if df2.round_graph_sample.is_none() {
+                        df2.refresh_block_pos().expect("df2 refresh_block_pos");
+                    }
+                    let sel_seeds: Vec<u32> = (0..crate::dflash2::levels())
+                        .map(|j| rng_u32(step_key, RNG_DOM_DF2_SEL, j)).collect();
+                    let lean = df2.draft_round_dev_sample_lean_ex(
+                        committed, &sel_seeds, temperature, top_k, top_p, min_p, req_eff_block)
+                        .expect("df2 packed sample lean");
+                    let cp = if crate::dflash2::dwarp_adapt_enabled() { lean.conf_probs } else { None };
+                    (lean.tokens, lean.q_rows, cp, Some(lean.top4_tok), Some(lean.top4_q), 4usize, ptrs)
+                }
+            };
+            let eff_l = drafts.len();
+            let eff_block = eff_l + 1;
+            let m_l = match &conf_probs {
+                Some(cp) => match dwarp_pick_action_prof_ex(
+                    cp, m_cap, cost_prof, main_pos, false, 0.0, 0.0, cal_scale, false,
+                ) {
+                    DwarpAction::Chain(m) => m.min(m_cap),
+                    DwarpAction::Tree2 { n, .. } => n.min(m_cap),
+                },
+                None => m_cap,
+            }.min(1 + eff_l).max(2);
+            let v_drafts = m_l - 1;
+            if !greedy {
+                self.gpu.pack_sv_cand_from_df2(global, walk_out_ptrs.0, walk_out_ptrs.1, eff_l, v_drafts, sel_k);
+                // Wave 4A: GPU-only cross-stream event dependency (zero host CPU stall!) ensures
+                // `pack_df2_cand_b` on `gpu.stream` finishes reading `df2.walk_out_*` before the
+                // next lane overwrites them on `df2.stream`.
+                self.gpu.record_df2_pack_and_wait_on(df2_stream);
+            }
+            ls.push(PL {
+                i, phys, committed, main_pos, generated, max_new, ignore_eos, min_new, greedy,
+                temperature, top_k, top_p, min_p, rep_pen, presence_pen, freq_pen, step_key,
+                start: global, n: m_l, v_drafts, eff_block, drafts, q_rows, conf_probs,
+                carry_cand_tok, carry_cand_q, carry_cand_k,
+            });
+            global += m_l;
+        }
+        let round_ms = step_t0.elapsed().as_secs_f32() * 1e3;
+        let ntot = global;
+        assert!(ntot <= crate::gpu::MAX_VERIFY, "df2_packed_step ntot {ntot} > MAX_VERIFY");
+
+        // ---- Stage B: ONE packed multi-lane forest verify (mixed T>0 + T=0, TP=1..8) ----
+        let mv = crate::gpu::MAX_VERIFY;
+        let ck = self.gpu.cfg().conv_kernel;
+        let mut tokens: Vec<u32> = Vec::with_capacity(ntot);
+        let mut parent = vec![-1i32; ntot];
+        let mut slotv = vec![0i32; ntot];
+        let mut rope = vec![0i32; ntot];
+        let mut kv_pos = vec![0i32; ntot];
+        let mut cps = vec![0i32; ntot];
+        let mut path = vec![0u8; ntot * mv];
+        let mut winsrc = vec![0i32; ntot * ck];
+        let mut col_drafts = vec![-1i32; ntot];
+        let mut temps = vec![0.0f32; ntot];
+        let mut top_ks = vec![1usize; ntot];
+        let mut top_ps = vec![1.0f32; ntot];
+        let mut min_ps = vec![0.0f32; ntot];
+        let mut seeds = vec![0u32; ntot];
+        for l in &ls {
+            tokens.push(l.committed);
+            tokens.extend_from_slice(&l.drafts[..l.v_drafts]);
+            for r in 0..l.n {
+                let c = l.start + r;
+                parent[c] = if r == 0 { -1 } else { (c - 1) as i32 };
+                slotv[c] = l.phys as i32;
+                rope[c] = (l.main_pos + r) as i32;
+                kv_pos[c] = (l.main_pos + r) as i32;
+                cps[c] = l.main_pos as i32;
+                for dd in 0..=r { path[c * mv + dd] = dd as u8; }
+                for j in 0..ck {
+                    let wd = r as i32 - (ck as i32 - 1) + j as i32;
+                    winsrc[c * ck + j] = if wd < 0 { wd } else { l.start as i32 + wd };
+                }
+                col_drafts[c] = if r < l.v_drafts { l.drafts[r] as i32 } else { -1 };
+                temps[c] = if l.greedy { 0.0 } else { l.temperature };
+                top_ks[c] = if l.greedy { 1 } else { l.top_k };
+                top_ps[c] = if l.greedy { 1.0 } else { l.top_p };
+                min_ps[c] = if l.greedy { 0.0 } else { l.min_p };
+                seeds[c] = rng_u32(l.step_key, RNG_DOM_VERIFY, r);
+            }
+        }
+        let topo = crate::gpu::TreeTopo {
+            rope, kv_pos, parent, path, winsrc,
+            slot: Some(slotv), col_pos_start: Some(cps),
+        };
+        let pos_start_max = ls.iter().map(|l| l.main_pos).max().unwrap();
+        let ls_pen: Vec<(usize, usize, f32, f32, f32, usize)> =
+            ls.iter().map(|l| (l.start, l.n, l.rep_pen, l.presence_pen, l.freq_pen, l.i)).collect();
+        let penalty = self.make_forest_penalty(&ls_pen);
+
+        let verify_t0 = std::time::Instant::now();
+        let (p_of_draft, resid_tok) = self.gpu.verify_forward_forest_sample_rq_dev(
+            &mut self.pool, &tokens, &mut self.state, kv_stride, pos_start_max, Some(snapshot),
+            penalty, &topo, &col_drafts, sel_k, &temps, &top_ks, &top_ps, &min_ps, &seeds,
+        );
+        let verify_ms = verify_t0.elapsed().as_secs_f32() * 1e3;
+
+        let wide_sink = if ntot <= crate::dflash2::block() {
+            self.df2_sink.clone().expect("df2_packed_step df2_sink")
+        } else {
+            self.df2_sink_tree.clone().expect("df2_packed_step df2_sink_tree")
+        };
+
+        // ---- Stage C: per-lane exact accept + GDN/PLE rollback + reverse-order ring inject ----
+        // Reverse order injects lane p-1 FIRST (already active in `df2` after Stage A!) and leaves
+        // lane 0 active at the end — cutting ring swaps per b=2 step in half (4 -> 2)!
+        let eos = self.eos.clone();
+        let eps = 1e-12f32;
+        let mut results: Vec<(usize, bool)> = Vec::with_capacity(p);
+        let mut total_emitted_step = 0usize;
+        for l in ls.iter().rev() {
+            let (nacc, emitted) = if l.greedy {
+                let mut nacc = 0usize;
+                while nacc < l.v_drafts && resid_tok[l.start + nacc] == l.drafts[nacc] { nacc += 1; }
+                let mut em = Vec::with_capacity(nacc + 1);
+                em.extend_from_slice(&l.drafts[..nacc]);
+                em.push(resid_tok[l.start + nacc]);
+                (nacc, em)
+            } else {
+                let mut nacc = 0usize;
+                let mut em = Vec::with_capacity(l.n);
+                let mut rejected = false;
+                for j in 0..l.v_drafts {
+                    let q = l.q_rows[j];
+                    let ratio = if q < eps { 1.0 } else { (p_of_draft[l.start + j] / q).min(1.0) };
+                    if rng_uniform(l.step_key, RNG_DOM_ACCEPT, j) < ratio {
+                        em.push(l.drafts[j]);
+                        nacc += 1;
+                    } else {
+                        em.push(resid_tok[l.start + j]);
+                        rejected = true;
+                        break;
+                    }
+                }
+                if !rejected {
+                    em.push(resid_tok[l.start + l.v_drafts]);
+                }
+                (nacc, em)
+            };
+
+            if l.conf_probs.is_some() {
+                self.dwarp_note_step(
+                    DwarpAction::Chain(l.n), l.conf_probs.as_deref(), nacc, false, l.eff_block, false,
+                );
+            }
+            // Commit/rollback BOTH GDN and PLE for EVERY lane (non-last lanes always need
+            // `snapshot + l.start + nacc` copied to `l.phys` even on full accept!).
+            if l.start + nacc != ntot - 1 {
+                self.gpu.copy_gdn_slot(&self.state, snapshot + l.start + nacc, l.phys);
+            }
+            self.record_decode_ring_ckpts(l.phys, l.main_pos, nacc, snapshot + l.start);
+
+            {
+                let tap_path: Vec<usize> = (l.start..l.start + nacc + 1).collect();
+                let df2 = self.df2.as_mut().unwrap();
+                df2.activate_slot_ring_ex(l.phys, l.main_pos, false);
+                df2.sync_staging_from_wide(&wide_sink, &tap_path)
+                    .expect("df2_packed_step sync_staging_from_wide");
+                df2.inject_dev(nacc + 1, None).expect("df2_packed_step inject_dev");
+                df2.note_ring(l.phys);
+            }
+
+            let mut hit_eos = false;
+            let mut to_emit: Vec<u32> = Vec::with_capacity(emitted.len());
+            for &t in &emitted {
+                if l.generated + to_emit.len() >= l.max_new { break; }
+                to_emit.push(t);
+                if eos.contains(&t) && !l.ignore_eos && l.generated + to_emit.len() >= l.min_new {
+                    hit_eos = true;
+                    break;
+                }
+            }
+            let emit_count = to_emit.len();
+            let finished = hit_eos || l.generated + emit_count >= l.max_new;
+            total_emitted_step += emit_count;
+
+            {
+                let cache = &mut self.slot_cache[l.phys];
+                cache.push(l.committed);
+                cache.extend_from_slice(&emitted[..nacc]);
+            }
+            {
+                let lane = self.lanes[l.i].as_mut().unwrap();
+                for &t in &to_emit {
+                    let _ = lane.tx.send(TokEvent::Tok(t));
+                    lane.hist_push(t);
+                    lane.hist_trim();
+                }
+                lane.generated += emit_count;
+                if !l.greedy { lane.seed = splitmix64(l.step_key); }
+                lane.last_tok = *to_emit.last().unwrap_or(&l.committed);
+                lane.pos = if !finished { l.main_pos + nacc + 1 } else { l.main_pos + emit_count };
+                lane.df2_carry_tail = if !finished {
+                    dwarp_carry_tail_for_step(
+                        &l.drafts, nacc, lane.last_tok,
+                        l.carry_cand_tok.as_deref(), l.carry_cand_q.as_deref(), l.carry_cand_k,
+                    )
+                } else {
+                    Vec::new()
+                };
+                lane.df2_burst_b16 = false;
+            }
+            crate::metrics::df2_round();
+            self.df2_stat_steps += 1;
+            self.df2_stat_drafts += l.v_drafts as u64;
+            self.df2_stat_accepted += nacc as u64;
+            self.df2_stat_emitted += emit_count as u64;
+            self.rec_step(SpecStepRec {
+                greedy: l.greedy, pos: l.main_pos as u32, drafts: l.v_drafts as u32,
+                nacc: nacc as u32, emitted: emit_count as u32,
+                round_ms: round_ms / p as f32, verify_ms: verify_ms / p as f32,
+                step_ms: step_t0.elapsed().as_secs_f32() * 1e3 / p as f32,
+            });
+            results.push((l.i, finished));
+        }
+
+        if self.df2_stat_steps != self.df2_stat_published {
+            self.df2_stat_published = self.df2_stat_steps;
+            crate::tel::publish_df2(
+                self.df2_stat_steps, self.df2_stat_drafts,
+                self.df2_stat_accepted, self.df2_stat_emitted,
+            );
+        }
+        static PACKED_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static PACKED_COLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static PACKED_EMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        use std::sync::atomic::Ordering::Relaxed;
+        let ps = PACKED_STEPS.fetch_add(1, Relaxed) + 1;
+        let pc = PACKED_COLS.fetch_add(ntot as u64, Relaxed) + ntot as u64;
+        let pe = PACKED_EMIT.fetch_add(total_emitted_step as u64, Relaxed) + total_emitted_step as u64;
+        if ps % 50 == 0 {
+            crate::reprintln!(
+                "[df2-packed] steps={ps} lanes={p} avg_cols={:.1} avg_tok_per_verify={:.2}",
+                pc as f64 / ps as f64, pe as f64 / ps as f64,
+            );
+        }
+        results
+    }
+}
+
+#[cfg(test)]
+mod dwarp_adapt_tests {
+    use super::*;
+
+    #[test]
+    fn dwarp_pick_action_regimes() {
+        // 1. Flat low-confidence prose: shrinks to M=3 on TP=1 (does NOT pick Tree2).
+        let low = [0.42f32; 15];
+        assert_eq!(dwarp_pick_action(&low, 16, 1, 1024, true, 0.70, 0.12), DwarpAction::Chain(3));
+        // 2. Clean 2-way fork on TP=8 (A1=0.50, B1=0.38, rem=0.50 -> r2=0.76): picks Tree2!
+        let fork = [0.50f32, 0.65, 0.60, 0.55, 0.45, 0.40, 0.35, 0.30, 0.25, 0.20, 0.20, 0.20, 0.20, 0.20, 0.20];
+        let act_tp8 = dwarp_pick_action(&fork, 16, 8, 1024, true, 0.50, 0.38);
+        assert!(matches!(act_tp8, DwarpAction::Tree2 { n: 6 | 8, .. }), "expected Tree2 on TP=8 fork, got {act_tp8:?}");
+        // 3. Moderate streak: picks M=8 on TP=1.
+        let med = [0.82f32; 15];
+        assert_eq!(dwarp_pick_action(&med, 16, 1, 1024, true, 0.10, 0.08), DwarpAction::Chain(8));
+        // 4. High-confidence code/math/copy streak: expands to M=12 or M=16.
+        let high = [0.97f32; 15];
+        let act_hi = dwarp_pick_action(&high, 16, 1, 1024, true, 0.05, 0.03);
+        assert!(matches!(act_hi, DwarpAction::Chain(12 | 16)), "expected M=12/16 on high conf, got {act_hi:?}");
+        // 5. Quantized-target online calibration (e.g. DWarp-v2 BF16 conf_head on Asym-TFQ5-3.00bpw):
+        //    cal_scale = 0.90 lowers effective p0 from 0.72 -> 0.65, unlocking Tree-6 on crisp forks!
+        let bf16_over = [0.72f32, 0.72, 0.65, 0.55, 0.45, 0.35, 0.30, 0.25, 0.20, 0.20, 0.20, 0.20, 0.20, 0.20, 0.20];
+        let act_cal = dwarp_pick_action_cal(&bf16_over, 16, 8, 1024, true, 0.40, 0.30, 0.90);
+        assert!(matches!(act_cal, DwarpAction::Tree2 { n: 6 | 8, .. }), "expected calibrated Tree2, got {act_cal:?}");
+    }
+
+    #[test]
+    fn tree2_root_leviathan_distribution_exact() {
+        // Exact mirror of GPU `spec_verify_from_sorted_cands` (is_tree2=1, j=0) + host 2-stage
+        // without-replacement accept loop across 4 challenging (p0, q0) pairs (including mismatched
+        // supports and skewed forks). Verifies emitted root token matches exact target p0 (chi^2 pass).
+        let cases: &[(&str, [f32; 6], [f32; 6])] = &[
+            ("fork_aligned",   [0.45, 0.35, 0.10, 0.05, 0.03, 0.02], [0.40, 0.38, 0.12, 0.05, 0.03, 0.02]),
+            ("fork_reversed",  [0.25, 0.55, 0.10, 0.05, 0.03, 0.02], [0.50, 0.25, 0.10, 0.08, 0.04, 0.03]),
+            ("heavy_mismatch", [0.10, 0.15, 0.40, 0.20, 0.10, 0.05], [0.55, 0.25, 0.05, 0.05, 0.05, 0.05]),
+            ("zero_q_tail",    [0.30, 0.25, 0.20, 0.15, 0.06, 0.04], [0.45, 0.35, 0.20, 0.00, 0.00, 0.00]),
+        ];
+        const TRIALS: usize = 300_000;
+        let mut rng_state = 0xD2A7_2026_1234_5678u64;
+        let mut next_u = || -> f32 {
+            rng_state = splitmix64(rng_state);
+            ((rng_state >> 40) as u32) as f32 * (1.0f32 / 16777216.0)
+        };
+        for &(name, p0, q0) in cases {
+            let mut counts = [0u64; 6];
+            let mut b_rescues = 0u64;
+            for _ in 0..TRIALS {
+                // Stage 1 draw A1 ~ q0
+                let u0 = next_u();
+                let mut acc = 0.0f32;
+                let mut a1 = 5usize;
+                for v in 0..6 { acc += q0[v]; if u0 < acc { a1 = v; break; } }
+                let q_a1 = q0[a1];
+                let rem_q: f32 = (0..6).filter(|&v| v != a1).map(|v| q0[v]).sum();
+
+                // Stage 2 draw B1 ~ q^(1)_{A1} without replacement
+                let u_b1 = next_u() * rem_q;
+                let mut acc_b = 0.0f32;
+                let mut b1 = (a1 + 1) % 6;
+                for v in 0..6 {
+                    if v == a1 || q0[v] <= 0.0 { continue; }
+                    acc_b += q0[v];
+                    if u_b1 < acc_b { b1 = v; break; }
+                }
+                let q1_b1 = q0[b1] / rem_q.max(1e-12);
+
+                // Device-side Stage-1 residual p1 = norm(max(0, p0 - q0)) & Stage-2 residual r2 = norm(max(0, p1 - q1))
+                let mut r1 = [0.0f32; 6];
+                let mut z1 = 0.0f32;
+                for v in 0..6 { r1[v] = (p0[v] - q0[v]).max(0.0); z1 += r1[v]; }
+                let mut p1_b1 = 0.0f32;
+                let mut r2 = [0.0f32; 6];
+                let mut z2 = 0.0f32;
+                if z1 > 1e-30 {
+                    let inv_z1 = 1.0 / z1;
+                    let inv_rem = 1.0 / rem_q.max(1e-12);
+                    for v in 0..6 {
+                        let p1v = r1[v] * inv_z1;
+                        if v == b1 { p1_b1 = p1v; }
+                        let q1v = if v != a1 { q0[v] * inv_rem } else { 0.0 };
+                        r2[v] = (p1v - q1v).max(0.0);
+                        z2 += r2[v];
+                    }
+                }
+                // Host 2-stage accept loop
+                let r_a1 = (p0[a1] / q_a1.max(1e-12)).min(1.0);
+                let out = if next_u() < r_a1 {
+                    a1
+                } else {
+                    let r_b1 = (p1_b1 / q1_b1.max(1e-12)).min(1.0);
+                    if next_u() < r_b1 {
+                        b_rescues += 1;
+                        b1
+                    } else {
+                        let ur = next_u() * z2;
+                        let mut ac = 0.0f32;
+                        let mut ch = 5usize;
+                        for v in 0..6 { ac += r2[v]; if ur < ac { ch = v; break; } }
+                        ch
+                    }
+                };
+                counts[out] += 1;
+            }
+            let mut chi2 = 0.0f64;
+            let mut tvd = 0.0f64;
+            for v in 0..6 {
+                let exp = TRIALS as f64 * p0[v] as f64;
+                let obs = counts[v] as f64;
+                chi2 += (obs - exp) * (obs - exp) / exp;
+                tvd += 0.5 * (obs / TRIALS as f64 - p0[v] as f64).abs();
+            }
+            // df=5: critical chi2 at p=0.001 is 20.52. Exact distribution gives chi2 ~ 5.
+            assert!(
+                chi2 < 20.5 && tvd < 0.004,
+                "Tree2 2-stage Leviathan FAILED on {name}: chi2={chi2:.2} tvd={tvd:.5} b_rescues={b_rescues} counts={counts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dwarp_pick_action_prof_supports_m5_bpw_and_long_ctx() {
+        // Confidence profile peaking around 4-5 tokens should select M=5 cleanly.
+        let mid_conf = [0.95, 0.90, 0.82, 0.72, 0.15, 0.10, 0.05];
+        let act = dwarp_pick_action_prof(&mid_conf, 8, (10.9, 0.088, 2.1), 1024, false, 0.0, 0.0, 1.0);
+        assert_eq!(act, DwarpAction::Chain(5), "expected M=5 for 4-draft plateau, got {act:?}");
+
+        // Heavier MoE quant (4.00bpw) should pick <= M of lighter quant (2.33bpw) on borderline curves.
+        let border = [0.90, 0.85, 0.75, 0.68, 0.55, 0.45, 0.35, 0.25, 0.20, 0.15, 0.10, 0.10, 0.05, 0.05, 0.05];
+        let m_light = match dwarp_pick_action_prof(&border, 16, (10.9, 0.088 * 0.777, 2.1), 4096, false, 0.0, 0.0, 1.0) {
+            DwarpAction::Chain(m) => m,
+            DwarpAction::Tree2 { n, .. } => n,
+        };
+        let m_heavy = match dwarp_pick_action_prof(&border, 16, (10.9, 0.088 * 1.333, 2.1), 4096, false, 0.0, 0.0, 1.0) {
+            DwarpAction::Chain(m) => m,
+            DwarpAction::Tree2 { n, .. } => n,
+        };
+        assert!(m_heavy <= m_light, "4.00bpw ({m_heavy}) should not exceed 2.33bpw ({m_light})");
+
+        // Long context (128K vs 8K) must tighten M rather than saturating at 32K.
+        let m_short = match dwarp_pick_action_prof(&border, 16, (10.9, 0.088, 2.1), 8192, false, 0.0, 0.0, 1.0) {
+            DwarpAction::Chain(m) => m,
+            DwarpAction::Tree2 { n, .. } => n,
+        };
+        let m_128k = match dwarp_pick_action_prof(&border, 16, (10.9, 0.088, 2.1), 131072, false, 0.0, 0.0, 1.0) {
+            DwarpAction::Chain(m) => m,
+            DwarpAction::Tree2 { n, .. } => n,
+        };
+        assert!(m_128k <= m_short, "128K ctx ({m_128k}) should tighten verify width vs 8K ({m_short})");
+    }
+
+    #[test]
+    fn dwarp_pass2_and_dual_block_latch() {
+        // Real Pass-2 (b_cont_disc=0.96, ~0.6ms overhead on TP=8) still triggers Tree2 on clean forks.
+        let fork = [0.50f32, 0.72, 0.65, 0.55, 0.45, 0.40, 0.35];
+        let act_p2 = dwarp_pick_action_prof_ex(&fork, 8, (10.9, 0.088, 2.1), 1024, true, 0.50, 0.38, 1.0, true);
+        assert!(matches!(act_p2, DwarpAction::Tree2 { n: 6 | 8, .. }),
+            "expected Tree2 with Pass-2 on TP=8 fork, got {act_p2:?}");
+        // Dual-block B=8 path never emits Chain(12) or Chain(16).
+        let hi8 = [0.97f32; 7];
+        assert_eq!(
+            dwarp_pick_action_prof_ex(&hi8, 8, (10.9, 0.088, 2.1), 1024, true, 0.03, 0.02, 1.0, true),
+            DwarpAction::Chain(8),
+        );
+        // Packed concurrent DWarp caps: b=3 -> m_cap=5, b=4 -> m_cap=4.
+        assert_eq!(
+            dwarp_pick_action_prof_ex(&hi8, 5, (10.9, 0.088, 2.1), 1024, false, 0.0, 0.0, 1.0, false),
+            DwarpAction::Chain(5),
+        );
+        assert_eq!(
+            dwarp_pick_action_prof_ex(&hi8, 4, (10.9, 0.088, 2.1), 1024, false, 0.0, 0.0, 1.0, false),
+            DwarpAction::Chain(4),
+        );
     }
 }

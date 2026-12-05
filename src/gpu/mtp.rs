@@ -502,7 +502,7 @@ impl GpuModel {
         self.dev.synchronize().unwrap();
         let smem = ((2 * 64usize + 2 * 256usize) * 4) as u32;
         blaunch!(self, "sample_prob_b", (1,1,1), (256,1,1), smem,
-            (d(&tk_dev), d(&qp_dev), d(&logits), d(&t_dev), d(&k_dev), d(&p_dev), d(&sd_dev),
+            (d(&tk_dev), d(&qp_dev), d(&logits), d(&t_dev), d(&k_dev), d(&p_dev), 0u64, d(&sd_dev),
              vocab as i32, 1));
         pool.release_bf16(logits, vocab);
         drop(k_dev); drop(sd_dev);

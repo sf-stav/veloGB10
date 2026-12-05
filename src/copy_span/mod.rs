@@ -207,6 +207,23 @@ pub struct Proposal {
     pub ext: bool,
 }
 
+impl Proposal {
+    /// Wrap a Grace-CPU `suffix_draft` proposal so callers can route it through the existing
+    /// one-hot verifier without falsely installing a `CopySpan` cursor (`ctx_len: usize::MAX`).
+    pub fn suffix(tokens: Vec<u32>) -> Self {
+        let w = tokens.len();
+        Proposal {
+            tokens,
+            src: 0,
+            source: Source::Search { match_len: crate::suffix_draft::DEFAULT_MIN_CTX_N },
+            max_w: w,
+            ctx_len: usize::MAX,
+            ramp: usize::MAX,
+            ext: false,
+        }
+    }
+}
+
 /// Why `propose` returned no proposal (set by the search; `None` when a proposal was made).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MissReason {

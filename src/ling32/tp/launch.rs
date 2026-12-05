@@ -165,6 +165,9 @@ fn node_loop(
 ) -> Result<()> {
     // Pin worker loop to Cluster 0 Cortex-X925 (core 5): fast launch latency, completely off hot Cluster 1
     // X925 (cores 15..19, zone0 thermal sensor) and off A725 RDMA proxies (cores 3, 4, 13, 14).
+    crate::kv_vmm::note_tp_role();
+    crate::thermal::start();
+    crate::cpu_affinity::ensure_worker_mask(&[5, 18, 19]);
     let _ = crate::net::pin_thread(5);
     let mut snaps: Vec<Option<crate::ling32::model::prefix::Snap>> = (0..lanes.len().max(4)).map(|_| None).collect();
     let mut prev_tokens: Vec<u32> = Vec::new();
@@ -174,6 +177,7 @@ fn node_loop(
             Ok(o) => o,
             Err(e) => return Err(e.context("control stream from head closed")),
         };
+        crate::thermal::pace();
         match op {
             Op::Forward { lane, p0, ids, pos_3d, img, need_logits, lazy_greedy } => {
                 lanes[lane].pos = p0;
@@ -182,55 +186,61 @@ fn node_loop(
                 }
                 g.forward_tokens(ws, &mut lanes[lane], &ids, &pos_3d, &img, need_logits, false, lazy_greedy)?;
             }
-            Op::ForwardBatched { lanes: lids, p0s, ids, pos_3d, temps, top_ps, top_ks, seeds, shared_prefix } => {
+            Op::ForwardBatched { lanes: lids, p0s, ids, pos_3d, temps, top_ps, min_ps, top_ks, seeds, shared_prefix, pen } => {
                 for (&lid, &p0) in lids.iter().zip(&p0s) {
                     lanes[lid].pos = p0;
                 }
-                let _ = g.forward_lanes_batched_hydragen(ws, lanes, &lids, &ids, &pos_3d, &temps, &top_ps, &top_ks, &seeds, shared_prefix)?;
+                let _ = g.forward_lanes_batched_hydragen(ws, lanes, &lids, &ids, &pos_3d, &temps, &top_ps, &min_ps, &top_ks, &seeds, shared_prefix, pen.as_ref())?;
             }
-            Op::Verify { lane, p0, ids, pos_3d, temperature, top_p, top_k, seed, pos0 } => {
+            Op::Verify { lane, p0, ids, pos_3d, temperature, top_p, min_p, top_k, seed, pos0 } => {
                 lanes[lane].pos = p0;
                 g.forward_tokens(ws, &mut lanes[lane], &ids, &pos_3d, &[], true, true, temperature <= 1e-5)?;
-                let _ = g.sample_rows_filtered(ws, ids.len(), temperature, top_p, top_k, seed, pos0)?;
+                let _ = g.sample_rows_filtered(ws, ids.len(), temperature, top_p, min_p, top_k, seed, pos0)?;
             }
             Op::SpecCommit { lane, p0, accepted, kept_ids, kept_pos_3d } => {
                 g.commit_spec_rollback(ws, &mut lanes[lane], p0, accepted, &kept_ids, &kept_pos_3d)?;
             }
-            Op::CopyPfVerify { lane, p0, ids, pos_3d, temperature, top_p, top_k, seed, pos0 } => {
+            Op::CopyPfVerify { lane, p0, ids, pos_3d, temperature, top_p, min_p, top_k, seed, pos0 } => {
                 lanes[lane].pos = p0;
-                let _ = g.forward_copypf_verify(ws, &mut lanes[lane], &ids, &pos_3d, temperature, top_p, top_k, seed, pos0)?;
+                let _ = g.forward_copypf_verify(ws, &mut lanes[lane], &ids, &pos_3d, temperature, top_p, min_p, top_k, seed, pos0)?;
             }
             Op::CopyPfCommit { lane, p0, m, accepted, last_pos_3d, rem_ids, rem_pos_3d } => {
                 g.commit_copypf_rollback(ws, &mut lanes[lane], p0, m, accepted, last_pos_3d, &rem_ids, &rem_pos_3d)?;
             }
-            Op::MtpDraft { lane, p0, anchor, steps, pos_3d, temperature, top_p, top_k, seed } => {
-                let _ = g.mtp_draft_steps(ws, &mut lanes[lane], p0, anchor, steps, pos_3d, temperature, top_p, top_k, seed)?;
+            Op::MtpDraft { lane, p0, anchor, steps, pos_3d, temperature, top_p, min_p, top_k, seed } => {
+                let _ = g.mtp_draft_steps(ws, &mut lanes[lane], p0, anchor, steps, pos_3d, temperature, top_p, min_p, top_k, seed)?;
             }
-            Op::MtpRound { lane, p0, anchor, max_steps, pos_3d, temperature, top_p, top_k, seed, rem_new } => {
+            Op::MtpRound { lane, p0, anchor, max_steps, pos_3d, temperature, top_p, min_p, top_k, seed, rem_new } => {
                 let _ = g.mtp_round_fused(
                     ws, &mut lanes[lane], p0, anchor, max_steps, pos_3d,
-                    temperature, top_p, top_k, seed, rem_new,
+                    temperature, top_p, min_p, top_k, seed, rem_new,
                 )?;
             }
-            Op::MtpDraftDds { lane, p0, anchor, max_steps, pos_3d, temperature, top_p, top_k, seed } => {
+            Op::MtpDraftDds { lane, p0, anchor, max_steps, pos_3d, temperature, top_p, min_p, top_k, seed } => {
                 let _ = g.mtp_draft_dds(
                     ws, &mut lanes[lane], p0, anchor, max_steps, pos_3d,
-                    temperature, top_p, top_k, seed,
+                    temperature, top_p, min_p, top_k, seed,
                 )?;
             }
-            Op::VerifyAndCommit { lane, p0, ids, pos_3d, temperature, top_p, top_k, seed, pos0, rem_new, mtp_confs } => {
+            Op::VerifyAndCommit { lane, p0, ids, pos_3d, temperature, top_p, min_p, top_k, seed, pos0, rem_new, mtp_confs, pen } => {
                 let _ = g.verify_and_commit(
                     ws, &mut lanes[lane], p0, &ids, &pos_3d,
-                    temperature, top_p, top_k, seed, pos0, rem_new, &mtp_confs,
+                    temperature, top_p, min_p, top_k, seed, pos0, rem_new, &mtp_confs, pen.as_ref(),
                 )?;
             }
-            Op::Sample { temperature, top_p, top_k, seed, pos0, prev_check } => {
+            Op::ApplyPenalties(sp) => {
+                g.apply_penalties_sparse(ws, &sp)?;
+            }
+            Op::ApplySchemaMask { rows, words, nw, flags } => {
+                g.apply_schema_mask(ws, rows, &words, nw, &flags)?;
+            }
+            Op::Sample { temperature, top_p, min_p, top_k, seed, pos0, prev_check } => {
                 ensure!(
                     prev_check == prev_tokens,
                     "LING32 TP LOCKSTEP BROKEN: head={prev_check:?} vs rank {}={prev_tokens:?}",
                     g.rank.rank
                 );
-                let tok = g.sample_last_row(ws, temperature, top_p, top_k, seed, pos0)?;
+                let tok = g.sample_last_row(ws, temperature, top_p, min_p, top_k, seed, pos0)?;
                 prev_tokens = vec![tok];
             }
             Op::SnapSave { lane, slot, pos } => {
@@ -246,6 +256,19 @@ fn node_loop(
             Op::SnapRestore { lane, slot, pos } => {
                 let s = snaps.get(slot).and_then(|x| x.as_ref()).context("prefix restore before save on node")?;
                 g.snap_restore(&mut lanes[lane], s, pos)?;
+            }
+            Op::SnapEvict { slots } => {
+                let mut dropped = false;
+                for slot in slots {
+                    if let Some(entry) = snaps.get_mut(slot) {
+                        if entry.take().is_some() {
+                            dropped = true;
+                        }
+                    }
+                }
+                if dropped {
+                    crate::uma_mem::trim(&g.dev);
+                }
             }
             Op::LogitsFromLastHidden { lane } => {
                 g.logits_from_last_hidden(ws, &lanes[lane])?;

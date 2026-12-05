@@ -329,21 +329,29 @@ impl Exl3Scheduler {
             let arm = if crate::metrics::lane_pack_rounds(2) != h0 { ARM_SHARED } else { ARM_SERIAL };
             let tok = (crate::lane_wide::tokens_emitted() - k0) as f64;
             let mut ms = t0.elapsed().as_secs_f64() * 1e3;
-            // ULTRA (TP): the arm pick is a function of these rates, so every rank must fold the SAME step time: one
-            // lockstep point per metered step agrees the arm, the token count and the busy count, and takes the HEAD's
-            // step ms (the local wall clock differs per rank; folding it would let the ranks pick different arms).
-            // Rank-identical gate: meter / n / the lane census / the arm are lockstep state. world 2: drain the step's
-            // device collectives first (the ring-aliasing rule of the wide-policy point).
-            if self.tp.is_some() { self.model.tp_drain_before_exchange()?; }
-            if let Some(t) = self.tp.as_mut() {
-                // issue #45: the step's last round ended in fence B and nothing with a collective ran since: without
-                // the rendezvous the first rank here overwrites its B token before the peer has read it
-                t.rendezvous("arm-meter")?;
-                let w = [arm as u32, tok as u32, n as u32];
-                ms = Self::tp_round_with(t, &self.model, None, "arm-meter", 0, 0, &w, ms, 0.0, false)?.0;
-                crate::metrics::spec_meter_tp_sync();
+            // Amortized TP arm-meter sync: because `meter`, `arm`, `n`, `tok`, and `spec_win_acc[arm]`
+            // are rank-identical lockstep state, ranks only exchange the HEAD's accumulated window wall
+            // time on the fold boundary (1 in 4/12 steps instead of a full dsync+drain+rendezvous every step).
+            if ms > 0.0 && tok > 0.0 {
+                let will_reset = self.spec_win_acc[arm] > 0 && self.spec_win_n[arm] as usize != n;
+                let next_acc = if will_reset { 1 } else { self.spec_win_acc[arm] + 1 };
+                let folding = next_acc >= spec_v2_fold(arm);
+                if folding {
+                    let prev_ms = if will_reset { 0.0 } else { self.spec_win_ms[arm] };
+                    let win_tok = if will_reset { tok } else { self.spec_win_tok[arm] + tok };
+                    ms += prev_ms;
+                    if self.tp.is_some() { self.model.tp_drain_before_exchange()?; }
+                    if let Some(t) = self.tp.as_mut() {
+                        t.rendezvous("arm-meter")?;
+                        let w = [arm as u32, win_tok as u32, n as u32];
+                        ms = Self::tp_round_with(t, &self.model, None, "arm-meter", 0, 0, &w, ms, 0.0, false)?.0;
+                        crate::metrics::spec_meter_tp_sync();
+                    }
+                    // Zero the local window ms so arm_meter_v2 adds `ms` to land on exact head window ms.
+                    if !will_reset { self.spec_win_ms[arm] = 0.0; }
+                }
+                self.arm_meter_v2(arm, n, tok, ms);
             }
-            self.arm_meter_v2(arm, n, tok, ms);
         }
         r
     }

@@ -664,7 +664,7 @@ pub(crate) fn run_df2_bake(args: &[String], fp8: bool) {
             quant_outs.push(Out { name: format!("{name}.weight_row_scale"), dtype: Dtype::F32,
                                   shape: vec![*m], data: rs });
         } else {
-            let q = gb10_inference::quant::quantize_nvfp4(w, *m, *k);
+            let q = gb10_inference::quant::quantize_nvfp4_46mse_bf16(w, *m, *k);
             bytes_q += (q.qweight.len() + q.scales.len() + 4) as u64;
             quant_outs.push(Out { name: format!("{name}.weight_packed"), dtype: Dtype::U8,
                                   shape: vec![*m, k / 2], data: q.qweight });
@@ -704,7 +704,7 @@ pub(crate) fn run_df2_bake(args: &[String], fp8: bool) {
         .unwrap_or_else(|e| panic!("parse src config.json: {e}"));
     cfg["df2_quant"] = serde_json::json!(if fp8 { "fp8" } else { "nvfp4" });
     cfg["df2_quant_source_sha256"] = serde_json::json!(src_sha);
-    cfg["df2_quant_recipe"] = serde_json::json!(if fp8 { "fp8-weight-only-rtw" } else { "nvfp4-weight-only-rtw" });
+    cfg["df2_quant_recipe"] = serde_json::json!(if fp8 { "fp8-weight-only-rtw" } else { "nvfp4-46mse-weight-only" });
     std::fs::write(outd.join("config.json"), serde_json::to_string_pretty(&cfg)
         .expect("serialize config")).expect("write config");
 

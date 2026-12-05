@@ -43,6 +43,11 @@ pub(super) fn tp_serve(model_dir: &str, ctx: anyhow::Result<gb10_inference::tp::
     if gb10_inference::tp::tp_config().map(|c| c.kv_k8v4).unwrap_or(false) {
         gb10_inference::opts::set(gb10_inference::opt!("kv-k8v4"), "1");
     }
+    match gb10_inference::tp::tp_config().map(|c| c.kv_sealkv).unwrap_or(0) {
+        1 => gb10_inference::opts::set(gb10_inference::opt!("kv-sealkv"), "k4v2"),
+        2 => gb10_inference::opts::set(gb10_inference::opt!("kv-sealkv"), "k2v2"),
+        _ => {}
+    }
     // Same class for the verify-graph escape (eager verify on BOTH ranks — the serving install at
     // node_serve_tp covers that path; the bench path (tp_serve) needs its own here).
     if gb10_inference::tp::tp_config().map(|c| c.no_verify_graph).unwrap_or(false) {
@@ -290,6 +295,10 @@ pub(super) fn tp_serve(model_dir: &str, ctx: anyhow::Result<gb10_inference::tp::
         TpBranch::Inkling2 => anyhow::bail!("the Inkling-2 TP program runs through inkling2::tp, never tp_serve"),
         TpBranch::Gemma4 => anyhow::bail!("the Gemma 4 TP program runs through gemma4::tp, never tp_serve"),
         TpBranch::Ling32 => anyhow::bail!("the Ling-3.2 TP program runs through ling32::tp, never tp_serve"),
+        TpBranch::Ergo => anyhow::bail!("the Amazon Ergo TP program runs through ergo::tp, never tp_serve"),
+        TpBranch::MiniCpm5 => anyhow::bail!("the MiniCPM5 TP program runs through minicpm5::tp, never tp_serve"),
+        TpBranch::Flint => anyhow::bail!("the Flint TP program runs through flint::tp, never tp_serve"),
+        TpBranch::Kimi31 => anyhow::bail!("the Kimi-K3.1 TP program runs through kimi31::tp, never tp_serve"),
     }
     let t0 = std::time::Instant::now();
     // E29-B2: the capture sink accumulates MTP-calibration steps at load (batch==1 too) — reset

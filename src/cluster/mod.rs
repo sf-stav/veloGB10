@@ -490,6 +490,10 @@ pub fn generate_shard_hashes(model_dir: &Path, worlds: &[usize], out_path: Optio
             ShardFormat::Gemma4 => "tp".to_string(),
             ShardFormat::Inkling2 => crate::shard_plan::inkling2_deal(&canon_dir)?,
             ShardFormat::Ling32 => crate::ling32::tp::ship::DEFAULT_DEAL.to_string(),
+            ShardFormat::Ergo => crate::ergo::tp::ship::deal_from_opts(),
+            ShardFormat::MiniCpm5 => crate::minicpm5::tp::ship::deal_from_opts(),
+            ShardFormat::Flint => crate::flint::tp::ship::DEFAULT_DEAL.to_string(),
+            ShardFormat::Kimi31 => crate::kimi31::tp::ship::DEFAULT_DEAL.to_string(),
         };
         for rank in 0..world {
             let plan = shard_plan(&canon_dir, fmt, world, rank, &deal)?;
@@ -606,7 +610,11 @@ pub fn ship_plans_for(model_dir: &Path, world: u32, ranks: &[usize]) -> Result<V
                            ShardFormat::Naive => crate::naive::shipplan::deal(world), ShardFormat::Dsv41 => crate::dsv41::load::ship::deal(),
                            ShardFormat::Gemma4 => "tp".to_string(),
                            ShardFormat::Inkling2 => crate::shard_plan::inkling2_deal(model_dir)?,
-                           ShardFormat::Ling32 => crate::ling32::tp::ship::DEFAULT_DEAL.to_string() };
+                           ShardFormat::Ling32 => crate::ling32::tp::ship::DEFAULT_DEAL.to_string(),
+                           ShardFormat::Ergo => crate::ergo::tp::ship::deal_from_opts(),
+                           ShardFormat::MiniCpm5 => crate::minicpm5::tp::ship::deal_from_opts(),
+                           ShardFormat::Flint => crate::flint::tp::ship::DEFAULT_DEAL.to_string(),
+                           ShardFormat::Kimi31 => crate::kimi31::tp::ship::DEFAULT_DEAL.to_string() };
     let base = model_dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "model".into());
     let mut plans = Vec::new();
     for &r in ranks { plans.push(shard_plan(model_dir, fmt, world, r, &deal)?); }

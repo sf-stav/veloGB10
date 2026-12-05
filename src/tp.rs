@@ -32,6 +32,10 @@ const DEFAULT_RDMA_DEV: &str = "rocep1s0f1";
 fn df2_block_default() -> usize { crate::dflash2::BLOCK }
 /// Wire default for `df2_mask_override` when an older peer omits the field: ON (the default).
 fn df2_mask_override_default() -> bool { true }
+/// Wire default for `df2_edit` (DWarp-v1 Carry-Over Draft Edit): OFF (default; opt in via `--df2-edit on`).
+fn df2_edit_default() -> bool { false }
+/// Generic serde default `true` for newly added boolean TpConfig fields.
+fn default_true() -> bool { true }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct TpConfig {
@@ -114,6 +118,9 @@ pub struct TpConfig {
     /// int8 K+V per-16-block cache (20 B/16 both channels) — the direct-read substrate for the
     /// p8b verify kernel. VALUE-based like kv_k8v4: only [kv-k8v8]=1 enables it.
     pub kv_k8v8: bool,                // head's [kv-k8v8] (k8v8 KV cache; node installs as env)
+    /// SealKV trellis-compressed KV cache: 0 = off, 1 = sealkv-k4v2 (3.69 bpw), 2 = sealkv-k2v2 (2.69 bpw).
+    #[serde(default)]
+    pub kv_sealkv: u8,
     pub fuse_residual: Option<bool>,  // head's --fuse-residual (None = default ON; node installs as env)
     pub device_loop: bool,            // head's --device-loop (device-resident token loop; node installs as env)
     pub gpu_recv: Option<bool>,       // v2 GPU-direct all-reduce receive (--tp-gpu-recv; node installs as env)
@@ -243,6 +250,24 @@ pub struct TpConfig {
     /// peer omitting the field gets ON (the default behavior).
     #[serde(default = "df2_mask_override_default")]
     pub df2_mask_override: bool,
+    /// DWarp-v1 Carry-Over Draft Edit toggle (`--df2-edit off|auto|on`, default OFF). SPMD-critical.
+    #[serde(default = "df2_edit_default")]
+    pub df2_edit: bool,
+    /// DWarp-v1 Carry-Over Draft Edit mode (0=off, 1=auto shortlist-gated, 2=on). SPMD-critical.
+    #[serde(default)]
+    pub df2_edit_mode: u8,
+    /// DWarp-v1 per-step `conf_head` Adaptive Verify Depth (`--df2-adapt on|off`). SPMD-critical.
+    #[serde(default)]
+    pub df2_adapt: bool,
+    /// DWarp-v1 Adaptive 2-Branch Pivot-Tree (`--df2-tree-adapt on|off`). SPMD-critical.
+    #[serde(default)]
+    pub df2_tree_adapt: bool,
+    /// DWarp Pass-2 tiny `B=4` Pivot-Tree Branch B (`--df2-tree-pass2 on|off`). SPMD-critical.
+    #[serde(default)]
+    pub df2_tree_pass2: bool,
+    /// Dual-Block Dynamic `B=8`/`B=16` draft graphs when `--df2-block 16` (`--df2-dual-block on|off`). SPMD-critical.
+    #[serde(default = "default_true")]
+    pub df2_dual_block: bool,
     /// DF2_CARRY: keep DFlash2 in the draft seat across a prefix-cache hit (default OFF until
     /// `PLAN/DF2_CARRY_SPEC.md` §7 is green). SPMD — every rank must make the SAME admit
     /// decision, or the carried lane would desync the verify all-reduce. Absent (an old head)
@@ -390,6 +415,11 @@ impl TpConfig {
             // VALUE-based like kv_tq: only [kv-k8v4]=1 enables the k8v4 mode.
             kv_k8v4: crate::opts::var(crate::opt!("kv-k8v4")).ok().as_deref() == Some("1"),
             kv_k8v8: crate::opts::var(crate::opt!("kv-k8v8")).ok().as_deref() == Some("1"),
+            kv_sealkv: match crate::opts::var(crate::opt!("kv-sealkv")).ok().as_deref() {
+                Some("k4v2") | Some("1") => 1,
+                Some("k2v2") | Some("2") => 2,
+                _ => 0,
+            },
             fuse_residual: crate::opts::var(crate::opt!("fuse-residual")).ok().map(|v| v != "0"),
             device_loop: crate::opts::var(crate::opt!("device-loop")).map_or(false, |v| matches!(v.as_str(), "1" | "on" | "true")),
             gpu_recv: crate::opts::var(crate::opt!("tp-gpu-recv")).ok().map(|v| v != "0"),
@@ -434,6 +464,12 @@ impl TpConfig {
             df2_round_shard: false,
             df2_block: crate::dflash2::BLOCK,
             df2_mask_override: true,
+            df2_edit: false,
+            df2_edit_mode: 0,
+            df2_adapt: false,
+            df2_tree_adapt: false,
+            df2_tree_pass2: false,
+            df2_dual_block: true,
             df2_carry: false,
             df2_step_dump: false,
             df2_prose_lane_greedy: false,
@@ -481,6 +517,17 @@ pub fn set_tp_config(c: TpConfig) {
     // DFLASH2-GEN: SPMD-apply the mask-row override switch (node: from the head's shipped
     // config; head: re-stores its own already-installed CLI value — a no-op).
     crate::dflash2::set_mask_override(c.df2_mask_override);
+    let em = match c.df2_edit_mode {
+        1 => crate::dflash2::DwarpEditMode::Auto,
+        2 => crate::dflash2::DwarpEditMode::On,
+        _ if c.df2_edit => crate::dflash2::DwarpEditMode::On,
+        _ => crate::dflash2::DwarpEditMode::Off,
+    };
+    crate::dflash2::set_dwarp_edit_mode(em);
+    crate::dflash2::set_dwarp_adapt(c.df2_adapt);
+    crate::dflash2::set_dwarp_tree_adapt(c.df2_tree_adapt);
+    crate::dflash2::set_dwarp_tree_pass2(c.df2_tree_pass2);
+    crate::dflash2::set_dwarp_dual_block(c.df2_dual_block);
     if TP_CONFIG.set(c).is_err() {
         eprintln!("[tp] WARNING: TP config already installed — keeping the first");
     }
@@ -923,6 +970,14 @@ pub enum TpBranch {
     Gemma4,
     /// Ling-3.2-air: the BailingMoE-V3-VL TP serve program (`ling32::tp`).
     Ling32,
+    /// Amazon-FMR/Ergo: the Ergo 1.1T MXFP4 MoE + Ergo-dspark Velo-Fabric TP serve program (`ergo::tp`).
+    Ergo,
+    /// openbmb/MiniCPM5-15B-A2.5B + DotH-DWarp-v1 Velo-Fabric TP serve program (`minicpm5::tp`).
+    MiniCpm5,
+    /// RecursiveSI Flint 1.1: the FlintForCausalLM TP serve program (`flint::tp`).
+    Flint,
+    /// Kimi-K3.1-Pro: the Kimi-K3.1 Velo-Fabric TP serve program (`kimi31::tp`).
+    Kimi31,
 }
 
 impl TpBranch {
@@ -945,6 +1000,10 @@ impl TpBranch {
             TpBranch::Inkling2 => 0xB0,
             TpBranch::Gemma4 => 0xC0,
             TpBranch::Ling32 => 0xD0,
+            TpBranch::Ergo => 0xE0,
+            TpBranch::MiniCpm5 => 0xC5,
+            TpBranch::Flint => 0xF0,
+            TpBranch::Kimi31 => 0xD1,
         }
     }
 }

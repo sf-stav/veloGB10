@@ -65,7 +65,7 @@ pub(crate) fn dhs_build(dev: &Arc<CudaDevice>, fp: &Fp4lPack, n2: usize) -> Resu
     });
     Ok(FxDhs {
         q: dev.htod_sync_copy(&q)?, s: dev.htod_sync_copy(&sc)?,
-        bmax: dev.alloc_zeros::<f32>(n2 / 128)?, cand: dev.htod_sync_copy(&vec![0i32; DHS_T])?, n2, k,
+        bmax: dev.alloc_zeros::<f32>(4 * (n2 / 128))?, cand: dev.htod_sync_copy(&vec![0i32; 4 * DHS_T])?, n2, k,
     })
 }
 
@@ -78,6 +78,24 @@ pub(crate) fn dhs_logits(l: &Launcher, dhs: &FxDhs, head: &Quad, x: u64, logits:
     xflaunch!(l, "xf_dhs_screen", (nblk as u32, 1, 1), (256, 1, 1), 0, (&dhs.q, &dhs.s, x, &dhs.bmax, logits, dhs.k as i32))?;
     xflaunch!(l, "xf_dhs_select", (1, 1, 1), (512, 1, 1), 0, (&dhs.bmax, &dhs.cand, nblk as i32))?;
     xflaunch!(l, "xf_dhs_rescore", (DHS_T as u32, 1, 1), (256, 1, 1), 0, (w, x, logits, &dhs.cand, dhs.k as i32))
+}
+
+/// Batched screened draft-head pass for m in 1..=4 (graph-capturable): reads 84 MB int4 Q ONCE across all m rows,
+/// bit-identical per row to `dhs_logits`.
+pub(crate) fn dhs_logits_m(l: &Launcher, dhs: &FxDhs, head: &Quad, x: u64, logits: u64, m: usize) -> Result<()> {
+    if m == 1 { return dhs_logits(l, dhs, head, x, logits); }
+    let Some(FxW::Bf16 { w }) = head.fx.as_deref() else { bail!("FP4L draft-head screen: the draft head is not stored bf16") };
+    let nblk = dhs.n2 / 128;
+    let cs = (dhs.k >> 5) + 1;
+    let smem = m * 32 * cs * 4;
+    anyhow::ensure!((2..=4).contains(&m) && smem <= 48 * 1024,
+                    "FP4L draft-head screen_m: m={m}, smem={smem} B outside contract");
+    crate::metrics::fp4l_gemm("bf16", m);
+    xflaunch!(l, "xf_dhs_screen_m", (nblk as u32, 1, 1), (256, 1, 1), smem as u32,
+              (&dhs.q, &dhs.s, x, &dhs.bmax, logits, dhs.k as i32, dhs.n2 as i32, m as i32))?;
+    xflaunch!(l, "xf_dhs_select_m", (m as u32, 1, 1), (512, 1, 1), 0, (&dhs.bmax, &dhs.cand, nblk as i32))?;
+    xflaunch!(l, "xf_dhs_rescore_m", (DHS_T as u32, m as u32, 1), (256, 1, 1), 0,
+              (w, x, logits, &dhs.cand, dhs.k as i32, dhs.n2 as i32))
 }
 
 /// OCP MX RTN of one 32-value group: shared exponent = floor(log2(amax)) - 8 (E4M3 emax), codes RNE.

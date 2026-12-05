@@ -567,7 +567,7 @@ and the NVFP4 server do)", m.summary()));
                     // one longer than the window is still honoured post-hoc below, just not early).
                     if !req.stop.is_empty() && tokens.len() % 4 == 0 {
                         let tail = &tokens[tokens.len().saturating_sub(96)..];
-                        let s = state.tokenizer.decode(tail, true).unwrap_or_default();
+                        let s = state.tokenizer.decode_chat(tail);
                         if req.stop.iter().any(|x| !x.is_empty() && s.contains(x.as_str())) {
                             finish = "stop".to_string();
                             stop_string_hit = true;
@@ -582,7 +582,7 @@ and the NVFP4 server do)", m.summary()));
         }
         drop(rx); // WP02: release the lane now
         let dt = t0.elapsed().as_secs_f32();
-        let mut text = state.tokenizer.decode(&tokens, true).unwrap_or_default();
+        let mut text = state.tokenizer.decode_chat(&tokens);
         if !req.stop.is_empty() {
             if let Some(p) = req.stop.iter().filter(|s| !s.is_empty()).filter_map(|s| text.find(s.as_str())).min() {
                 text.truncate(p); finish = "stop".to_string();

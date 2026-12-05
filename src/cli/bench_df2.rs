@@ -123,11 +123,17 @@ pub(crate) fn run_bench_df2_sample_realq(args: &[String]) {
     let mut pool = gb10_inference::gpu::Pool::new(gpu.dev().clone());
     let mut state = gpu.new_batch_state(3, 3, max_seq_len);
     let plen = prompt.len();
+    let mw = gpu.mtp_hidden_width();
+    // Prefill once with prime sink armed so `prime.taps` holds real trunk taps before priming the ring.
+    gpu.zero_slot_state(&mut state, 0, max_seq_len);
+    let (_a_init, h_init) = gpu.prefill_batch(&mut pool, &prompt, &mut state, 0, max_seq_len, 0);
+    pool.release_bf16(h_init, mw * plen);
     round.reset();
     round.prime_window(&prime.taps, plen, 0).expect("df2 prime");
     gpu.set_df2_prime_off();
 
     const ZBAR: f32 = 4.0;
+    let sel_k = gb10_inference::dflash2::selector_top_k();
     let mut all_pass = true;
     for (ti, &temp) in temps.iter().enumerate() {
         for si in 0..n_seeds {
@@ -139,16 +145,17 @@ pub(crate) fn run_bench_df2_sample_realq(args: &[String]) {
             // condition (self-consistent but wrong logits — the gate's cross-condition bug).
             gpu.zero_slot_state(&mut state, 0, max_seq_len);
             let (a0, hout) = gpu.prefill_batch(&mut pool, &prompt, &mut state, 0, max_seq_len, 0);
-            pool.release_bf16(hout, 5120 * plen);
+            pool.release_bf16(hout, mw * plen);
             round.refresh_block_pos().expect("df2 refresh");
+            round.set_dwarp_cond(temp, top_p, &[]);
             // A FRESH sampled draft per condition: the proposal distribution is part of the
             // condition under test (varied RNG streams across conditions).
             let sel_seeds: Vec<u32> = (0..gb10_inference::dflash2::levels()).map(|j| rng_u32(base, RNG_DOM_DF2_SEL, j)).collect();
-            let dout = round.draft_round_dev_sample(a0, &sel_seeds, temp).expect("df2 sampled draft");
+            let dout = round.draft_round_dev_sample_full(a0, &sel_seeds, temp, top_k, top_p, 0.0).expect("df2 sampled draft");
             let x_draft = dout.tokens[0];
             let q_draft = dout.q_rows[0];
-            let cand_tok = &dout.cand_tok[..16];
-            let cand_q = &dout.cand_q[..16];
+            let cand_tok = &dout.cand_tok[..sel_k];
+            let cand_q = &dout.cand_q[..sel_k];
             let s = gpu.bench_rejection_gate_rq(&mut pool, &mut state, &prompt, max_seq_len,
                                                 a0, x_draft, q_draft, cand_tok, cand_q,
                                                 temp, top_k, top_p, trials, base);
@@ -329,10 +336,9 @@ pub(crate) fn run_bench_df2_matrix(args: &[String]) {
     // (tau 5.5393 both arms). The blanket flip regressed chat_t1_off @T1.0 (37.4 -> 32.1 tok/s,
     // 1.010x -> 0.865x vs MTP) — the conditional keeps that cell on rq. `--df2-prose-lane rq`
     // restores the unconditional walk for every temp.
-    // DF2_CARRY: keep DFlash2 in the draft seat across a prefix-cache hit (default OFF until
-    // PLAN/DF2_CARRY_SPEC.md §7 is green). CLI flag per AGENTS §7; rides TpConfig (no side channel).
-    let df2_carry = matches!(parse_arg(args, "--df2-carry").unwrap_or("off"),
-                             "on" | "true" | "1" | "yes");
+    // DF2_CARRY: keep DFlash2/DWarp in the draft seat across a prefix-cache hit (default ON
+    // for DWarp artifacts, OFF for legacy stock DFlash2).
+    let df2_carry = super::serve::resolve_df2_carry(args);
     let prose_lane_greedy = matches!(parse_arg(args, "--df2-prose-lane").unwrap_or("greedy-drafts"),
                                      "greedy-drafts" | "greedy" | "argmax");
     let mut scheduler = build_spec_scheduler(gpu, max_seq_len, eos, spec_source, mtp_depth,

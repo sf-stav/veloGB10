@@ -6,9 +6,9 @@ use super::*;
 impl QwenTokenizer {
     pub fn from_file(path: &str) -> Result<Self> {
         let tokenizer = load_tokenizer(path)?;
-        let (chat_env, template_meta, raw_tool_args_history) = match load_chat_env(path)? {
-            Some((env, meta, raw)) => (Some(env), Some(meta), raw),
-            None => (None, None, false),
+        let (chat_env, template_meta, raw_tool_args_history, qwen4_effort_vocab) = match load_chat_env(path)? {
+            Some((env, meta, raw, q4e)) => (Some(env), Some(meta), raw, q4e),
+            None => (None, None, false, false),
         };
         let model_dir = Path::new(path).parent().map(|p| p.to_path_buf());
         let cache = if wp01_env(crate::opt!("wp01-off")) {
@@ -19,7 +19,7 @@ impl QwenTokenizer {
         };
         let me = Self {
             tokenizer, chat_env, model_dir, tool_call_format: None, auto_disable_think_tools: false,
-            template_meta, raw_tool_args_history, cache,
+            template_meta, raw_tool_args_history, qwen4_effort_vocab, cache,
         };
         if me.cache.is_some() && wp01_env(crate::opt!("wp01-xcheck")) { me.wp01_xcheck(); }
         Ok(me)
@@ -70,6 +70,20 @@ impl QwenTokenizer {
         let ids_u32: Vec<u32> = ids.iter().copied().collect();
         self.tokenizer.decode(&ids_u32, skip_special_tokens)
             .map_err(|e| anyhow::anyhow!("Decoding failed: {}", e))
+    }
+
+    /// Decode a chat completion token slice using the exact same byte-level stream decoder as
+    /// SSE streaming: skips control specials (`<|im_end|>`, `<|endoftext|>`) while preserving
+    /// structural chat tags (`<think>`, `</think>`, `<tool_call>`, `</tool_call>`) even when a
+    /// checkpoint marks them `special: true` (Qwen4).
+    pub fn decode_chat(&self, ids: &[u32]) -> String {
+        let mut dec = self.stream_decoder();
+        let mut out = String::new();
+        for &id in ids {
+            out.push_str(&dec.push(id));
+        }
+        out.push_str(&dec.finish());
+        out
     }
 
     /// An incremental byte-level stream decoder for THIS tokenizer (all qwen byte-level BPE
@@ -213,12 +227,18 @@ impl QwenTokenizer {
         }
 
         // 2. tokenizer_config.json — names the CHAT terminator. This is the one we were missing.
-        if let Ok(raw) = std::fs::read_to_string(dir.join("tokenizer_config.json")) {
-            if let Ok(tc) = serde_json::from_str::<serde_json::Value>(&raw) {
-                let name = tc["eos_token"].as_str()
-                    .or_else(|| tc["eos_token"]["content"].as_str());
-                if let Some(n) = name {
-                    if let Some(&id) = vocab.get(n) { push(&mut ids, id as u32); }
+        //    (Qwen4 ships tokenizer_config.json under tokenizer-compat/ when root omits it.)
+        for tc_path in [
+            dir.join("tokenizer_config.json"),
+            dir.join("tokenizer-compat").join("tokenizer_config.json"),
+        ] {
+            if let Ok(raw) = std::fs::read_to_string(&tc_path) {
+                if let Ok(tc) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    let name = tc["eos_token"].as_str()
+                        .or_else(|| tc["eos_token"]["content"].as_str());
+                    if let Some(n) = name {
+                        if let Some(&id) = vocab.get(n) { push(&mut ids, id as u32); }
+                    }
                 }
             }
         }
@@ -333,17 +353,13 @@ impl QwenTokenizer {
             // must take the enable_thinking=false branch ("off"'s sibling). hy_v3's own serving
             // path (dsv4_chat) handles its "no_think" knob separately; this branch only ever
             // sees the Qwen "chat" template.
+            let et_opt = resolve_enable_thinking(kw_enable, reasoning_effort, thinking);
             if let Some(e) = reasoning_effort {
-                if e != "off" && e != "no_think" {
+                if e != "off" && e != "no_think" && et_opt != Some(false) {
                     ctx["reasoning_effort"] = serde_json::Value::String(e.to_string());
                 }
             }
-            // W1 fix: `enable_thinking` is passed ONLY when somebody actually asked for a
-            // direction (request kwarg > no-think effort > --thinking on/off). In Auto with no
-            // request directive we pass NOTHING, so the model's own template decides — a
-            // user-edited template with thinking defaulted OFF now renders its own default
-            // instead of being overridden by a hardcoded engine value.
-            if let Some(et) = resolve_enable_thinking(kw_enable, reasoning_effort, thinking) {
+            if let Some(et) = et_opt {
                 ctx["enable_thinking"] = serde_json::Value::Bool(et);
             }
             if let Some(f) = &self.tool_call_format {
@@ -385,11 +401,29 @@ impl QwenTokenizer {
 /// expects (`merges: Vec<String>` in its BPE visitor). hy_v3's tokenizer.json ships the
 /// pair-array form (HF's newer serialization default); qwen's ships strings. Detection is by
 /// shape, not family — the fast path (no upgrade needed) costs nothing extra.
+fn resolve_tokenizer_file(path: &str) -> std::path::PathBuf {
+    let p = Path::new(path);
+    if p.exists() {
+        return p.to_path_buf();
+    }
+    if p.file_name().and_then(|n| n.to_str()) == Some("tokenizer.json") {
+        if let Some(dir) = p.parent() {
+            let compat = dir.join("tokenizer-compat").join("tokenizer.json");
+            if compat.exists() {
+                return compat;
+            }
+        }
+    }
+    p.to_path_buf()
+}
+
 fn load_tokenizer(path: &str) -> Result<Tokenizer> {
-    let mut tok = match Tokenizer::from_file(path) {
+    let resolved = resolve_tokenizer_file(path);
+    let rstr = resolved.to_string_lossy();
+    let mut tok = match Tokenizer::from_file(&*rstr) {
         Ok(t) => t,
         Err(e0) => {
-            let raw = std::fs::read(path)?;
+            let raw = std::fs::read(&resolved)?;
             let mut v: serde_json::Value = serde_json::from_slice(&raw)
                 .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {e0} (file is not valid JSON either: {e})"))?;
             let ok = v.get_mut("model").and_then(|m| m.get_mut("merges")).and_then(|m| m.as_array_mut())

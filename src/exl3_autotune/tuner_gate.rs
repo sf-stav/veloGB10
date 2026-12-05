@@ -85,7 +85,7 @@ impl<'a> Tuner<'a> {
 
     /// Run `f` with arm B in force (the table overlay + B's graph set swapped into the served map)
     /// or arm A (defaults, the served map as is).
-    fn with_arm<T>(&mut self, b_arm: bool, map_b: &mut HashMap<usize, crate::gpu::CudaGraph>,
+    fn with_arm<T>(&mut self, b_arm: bool, map_b: &mut crate::cuda_graph::BoundedGraphMap<usize, crate::gpu::CudaGraph>,
                    assign: &[(&'static tune::TunableDef, Option<tune::Key>, i32)],
                    f: &mut dyn FnMut(&mut Self) -> Result<T>) -> Result<T> {
         if !b_arm || assign.is_empty() { return f(self); }
@@ -135,7 +135,8 @@ impl<'a> Tuner<'a> {
         // graph sets: A = the served defaults, B = the table (both captured capture-only, slot 0)
         let t_cap = std::time::Instant::now();
         self.model.precapture_decode_graphs(&mut self.sc, 1, self.k, self.draft_conf > 0.0)?;
-        let mut map_b: HashMap<usize, crate::gpu::CudaGraph> = HashMap::new();
+        let mut map_b: crate::cuda_graph::BoundedGraphMap<usize, crate::gpu::CudaGraph> =
+            crate::cuda_graph::BoundedGraphMap::new(crate::cuda_graph::EXL3_GRAPH_CAP);
         {
             let a = assign.clone();
             let dds = self.draft_conf > 0.0;

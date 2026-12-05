@@ -8,7 +8,7 @@ use super::*;
 /// to the `chat_template` string inside `tokenizer_config.json`. Returns `None`
 /// (so the legacy template is used) only if neither exists or the template fails
 /// to compile.
-pub(super) fn load_chat_env(tokenizer_path: &str) -> Result<Option<(minijinja::Environment<'static>, (String, String, u64), bool)>> {
+pub(super) fn load_chat_env(tokenizer_path: &str) -> Result<Option<(minijinja::Environment<'static>, (String, String, u64), bool, bool)>> {
     let dir = match Path::new(tokenizer_path).parent() { Some(d) => d, None => return Ok(None) };
     // Issue #34: --chat-template <PATH> wins over everything; a named-but-broken file must
     // fail LOUDLY at boot (bail), never silently fall back to the pack's own template —
@@ -21,15 +21,30 @@ pub(super) fn load_chat_env(tokenizer_path: &str) -> Result<Option<(minijinja::E
             Err(e) => anyhow::bail!("--chat-template {}: cannot read the file ({e}); refusing to fall back to the model's own template - name a readable file or drop the flag", op),
         }
     } else {
-        let jinja_path = dir.join("chat_template.jinja");
-        if jinja_path.exists() {
-            (match std::fs::read_to_string(&jinja_path) { Ok(t) => t, Err(_) => return Ok(None) }, jinja_path.display().to_string())
+        let jinja_candidates = [
+            dir.join("chat_template.jinja"),
+            dir.join("tokenizer-compat").join("chat_template.jinja"),
+        ];
+        if let Some(jp) = jinja_candidates.iter().find(|p| p.exists()) {
+            (match std::fs::read_to_string(jp) { Ok(t) => t, Err(_) => return Ok(None) }, jp.display().to_string())
         } else {
-            let tc_path = dir.join("tokenizer_config.json");
-            let raw = match std::fs::read_to_string(&tc_path) { Ok(r) => r, Err(_) => return Ok(None) };
-            let tc: serde_json::Value = match serde_json::from_str(&raw) { Ok(v) => v, Err(_) => return Ok(None) };
-            let s = match tc.get("chat_template").and_then(|v| v.as_str()) { Some(v) => v.to_string(), None => return Ok(None) };
-            (s, tc_path.display().to_string())
+            let tc_candidates = [
+                dir.join("tokenizer_config.json"),
+                dir.join("tokenizer-compat").join("tokenizer_config.json"),
+            ];
+            let mut found = None;
+            for tc_path in &tc_candidates {
+                let Ok(raw) = std::fs::read_to_string(tc_path) else { continue };
+                let Ok(tc) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
+                if let Some(s) = tc.get("chat_template").and_then(|v| v.as_str()) {
+                    found = Some((s.to_string(), tc_path.display().to_string()));
+                    break;
+                }
+            }
+            match found {
+                Some(pair) => pair,
+                None => return Ok(None),
+            }
         }
     };
     // Provenance for the boot line (Phase-2 A3): hash the template TEXT that is compiled, so a
@@ -44,6 +59,8 @@ pub(super) fn load_chat_env(tokenizer_path: &str) -> Result<Option<(minijinja::E
     // Froggeric-class templates have a string-arguments branch. Valid JSON-object arguments are still parsed
     // into an object (issue #6); the flag only keeps the raw string for arguments that are not an object.
     let raw_tool_args = source.contains("arguments is string");
+    let qwen4_effort_vocab = source.contains("('xhigh', 'high', 'low', 'off')")
+        || source.contains("Supported efforts are xhigh, high, low and off");
     // HF TRAINING TAGS (v0.7.10 prep): the Qwen3.6 family templates carry `{% generation %}` /
     // `{% endgeneration %}` statements (loss-mask spans for TRAINING only). minijinja has no such
     // statement, so the template fails to compile and the model silently falls back to the legacy
@@ -62,7 +79,7 @@ pub(super) fn load_chat_env(tokenizer_path: &str) -> Result<Option<(minijinja::E
                 crate::deprintln!("[tokenizer] loaded chat template from {} (sha256 {} {} bytes, raw_tool_args_history={})",
                           origin, &digest[..12], nbytes, raw_tool_args);
             }
-            Ok(Some((env, (origin, digest, nbytes), raw_tool_args)))
+            Ok(Some((env, (origin, digest, nbytes), raw_tool_args, qwen4_effort_vocab)))
         }
         Err(e) => {
             if let Some(op) = override_path.as_deref() {

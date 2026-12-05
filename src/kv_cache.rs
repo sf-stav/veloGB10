@@ -110,11 +110,11 @@ fn verdict_of(kv: &str, mb: usize, tp: usize) -> bool {
 mod kv_lane_tests {
     use super::*;
 
-    /// Every NVFP4 KV mode accepts every lane width at every topology (k8v8 included since its multi-lane readers).
+    /// Every NVFP4 KV mode accepts every lane width at every topology (k8v8 & sealkv included).
     #[test]
     fn kv_lane_table() {
-        for tp in [1usize, 2, 4] {
-            for kv in ["bf16", "q4", "tq", "tq3", "k8v4", "k8v8"] {
+        for tp in [1usize, 2, 4, 8] {
+            for kv in ["bf16", "q4", "tq", "tq3", "k8v4", "k8v8", "sealkv", "sealkv-k4v2", "sealkv-k2v2"] {
                 for mb in [1usize, 2, 4, 8, 16] {
                     assert!(verdict_of(kv, mb, tp), "{kv} mb{mb} tp{tp}");
                 }

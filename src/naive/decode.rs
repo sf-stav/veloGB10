@@ -180,6 +180,10 @@ pub struct DecodeStep {
     commit_d: CudaSlice<i32>,
     pin_ptr: *mut u8,
     pin_slot: std::cell::Cell<usize>,
+    /// JSON-schema constrained decoding bitsets per row (`m * vmask_nw` u32s); zero overhead when all false.
+    vmask: CudaSlice<u32>,
+    vmask_nw: usize,
+    vmask_active: Vec<bool>,
 }
 
 const STEP_PIN_SLOTS: usize = 16;
@@ -278,6 +282,9 @@ impl DecodeStep {
             commit_d: dev.alloc_zeros::<i32>(MAX_ROWS)?,
             pin_ptr: pin_raw as *mut u8,
             pin_slot: std::cell::Cell::new(0),
+            vmask: dev.alloc_zeros::<u32>(m.max(1) * crate::json_schema::vocab_words(v).max(1))?,
+            vmask_nw: crate::json_schema::vocab_words(v).max(1),
+            vmask_active: vec![false; m.max(1)],
         };
         // §2.2: `alloc_zeros` does NOT zero (async alloc). `smp_on` gates the accept kernel and
         // `smp_draft` feeds it, so both must be truthful before the first round: otherwise the device
@@ -295,6 +302,48 @@ impl DecodeStep {
         Ok(d)
     }
 
+    /// Stage (or clear) the JSON-schema allowed-token bitset for row `row_idx`.
+    /// Fast 1-ns no-op when already clear and `bits` is `None`.
+    pub fn set_vmask_row(&mut self, model: &GpuModel, row_idx: usize, bits: Option<&[u32]>) -> Result<()> {
+        ensure!(row_idx < self.vmask_active.len(), "set_vmask_row: row {row_idx} >= {}", self.vmask_active.len());
+        match bits {
+            None => {
+                self.vmask_active[row_idx] = false;
+                Ok(())
+            }
+            Some(words) => {
+                let mut pad = vec![0u32; self.vmask_nw];
+                let take = words.len().min(self.vmask_nw);
+                pad[..take].copy_from_slice(&words[..take]);
+                let dst = dptr(&self.vmask) + (row_idx * self.vmask_nw * 4) as u64;
+                model.sync()?;
+                let r = unsafe {
+                    sys::cuMemcpyHtoD_v2(dst, pad.as_ptr() as *const std::ffi::c_void, self.vmask_nw * 4)
+                };
+                ensure!(r == sys::CUresult::CUDA_SUCCESS, "naive set_vmask_row HtoD: {r:?}");
+                self.vmask_active[row_idx] = true;
+                Ok(())
+            }
+        }
+    }
+
+    fn any_vmask_active(&self) -> bool {
+        self.vmask_active.iter().any(|&a| a)
+    }
+
+    fn apply_vmask_row(&self, model: &GpuModel, row_idx: usize, logits_f16: u64) -> Result<()> {
+        if !self.vmask_active.get(row_idx).copied().unwrap_or(false) {
+            return Ok(());
+        }
+        let words_ptr = dptr(&self.vmask) + (row_idx * self.vmask_nw * 4) as u64;
+        let cfg = LaunchConfig {
+            grid_dim: ((model.vl as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        model.l("nv_vmask_f16", cfg, (logits_f16, words_ptr, self.vmask_nw as i32, model.vl as i32, model.v0 as i32))
+    }
+
     /// The step's kernels (eager or under capture): the forward, then the sampler on the LAST row's
     /// logits (every rank: the head is vocabulary-parallel and the sampler exchanges its slot values).
     fn kernels(&mut self, model: &GpuModel) -> Result<()> {
@@ -304,6 +353,7 @@ impl DecodeStep {
         self.logits = lg;
         if self.m == 1 {
             // plain decode: the one row's token, counted into the penalty table inside the graph
+            self.apply_vmask_row(model, 0, lg)?;
             let lane = self.cur_lane;
             return self.sampler_kernels_lane(model, lg, dptr(&self.tok), true, lane);
         }
@@ -314,6 +364,9 @@ impl DecodeStep {
         // because each row's sampler completes before the next begins.
         let m = self.m;
         if self.multilane {
+            for j in 0..m {
+                self.apply_vmask_row(model, j, lg + (j * vl * 2) as u64)?;
+            }
             // Wave 4A: batch all m lanes phase-major into 3 RDMA exchanges instead of 8*m (32 -> 3 on concurrent_c4!),
             // reading each lane's own knobs/penalties/RNG and counting each lane's own token (100% bit-exact).
             return self.sampler_multilane_batched(model, lg);
@@ -638,11 +691,11 @@ impl DecodeStep {
         self.htod_async(model, dptr(&self.ids_d), &ids_i)?;
         self.htod_async(model, dptr(&self.pos_d), &pos_i)?;
         match self.exec {
-            Some(exec) => {
+            Some(exec) if !self.any_vmask_active() => {
                 let r = unsafe { sys::cuGraphLaunch(exec, model.stream.stream) };
                 ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuGraphLaunch: {r:?}");
             }
-            None => self.kernels(model)?,
+            _ => self.kernels(model)?,
         }
         model.sync()?;
         let t = dev.dtoh_sync_copy(&self.tok)?[0];
@@ -660,8 +713,8 @@ impl DecodeStep {
         self.htod_async(model, dptr(&self.ids_d), &ids_i)?;
         self.htod_async(model, dptr(&self.pos_d), &pos_i)?;
         match self.exec {
-            Some(exec) => { let r = unsafe { sys::cuGraphLaunch(exec, model.stream.stream) }; ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuGraphLaunch: {r:?}"); }
-            None => self.kernels(model)?,
+            Some(exec) if !self.any_vmask_active() => { let r = unsafe { sys::cuGraphLaunch(exec, model.stream.stream) }; ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuGraphLaunch: {r:?}"); }
+            _ => self.kernels(model)?,
         }
         model.sync()?;
         Ok(dev.dtoh_sync_copy(&self.toks)?.iter().map(|x| *x as u32).collect())
@@ -750,6 +803,7 @@ impl DecodeStep {
     /// G1: as `sample_row`, but off lane `l`'s knobs/RNG/penalty tables.
     pub fn sample_row_lane(&mut self, model: &GpuModel, row: u64, l: usize) -> Result<(u32, bool)> {
         model.sync()?;
+        self.apply_vmask_row(model, 0, row)?;
         self.sampler_kernels_lane(model, row, dptr(&self.tok), true, l)?;
         model.sync()?;
         let t = model.dev.dtoh_sync_copy(&self.tok)?[0] as u32;

@@ -50,18 +50,21 @@
 
     #[test]
     fn factors_replicate_when_not_divisible() {
-        // kv_heads=2 with 32Q → KV-head replication shards at world=4/8/16; world=3 (neither divisible nor nkv>=w) replicates.
+        // kv_heads=2 with 32Q → shards across 2/3/4/8/16 (KV-head replication + uneven Q-per-KV at world=3);
+        // non-divisible nh % nkv (e.g. 5Q/2KV) or world > nh replicates.
         let c = cfg(17408, 32, 2, 16, 48, 248320, 256, 1536);
-        for world in [2usize, 4, 8, 16] {
+        for world in [2usize, 3, 4, 8, 16] {
             assert_eq!(attn_shard_factor_for(&c, world, true), world, "attn world {world}");
         }
-        assert_eq!(attn_shard_factor_for(&c, 3, true), 1, "attn kv=2 world 3 replicates");
+        let c_small_q = cfg(17408, 2, 2, 16, 48, 248320, 256, 1536);
+        assert_eq!(attn_shard_factor_for(&c_small_q, 3, true), 1, "attn 2Q/2KV world 3 replicates");
 
-        // kv_heads=4 with 32Q → shards at world=4 and world=8 (KV replication); world=6 replicates.
+        // kv_heads=4 with 32Q → shards at world=4, 6 (uneven Q-per-KV), and 8 (KV replication); world > nh replicates.
         let c4 = cfg(17408, 32, 4, 16, 48, 248320, 256, 1536);
         assert_eq!(attn_shard_factor_for(&c4, 4, true), 4, "attn kv=4 world 4");
+        assert_eq!(attn_shard_factor_for(&c4, 6, true), 6, "attn kv=4 world 6 (uneven Q-per-KV)");
         assert_eq!(attn_shard_factor_for(&c4, 8, true), 8, "attn kv=4 world 8 (KV replication)");
-        assert_eq!(attn_shard_factor_for(&c4, 6, true), 1, "attn kv=4 world 6 replicates");
+        assert_eq!(attn_shard_factor_for(&c4, 64, true), 1, "attn 32Q world 64 replicates");
 
         // GDN heads 16/48 → divide up to 16; non-multiple nv/nk replicates.
         assert_eq!(gdn_shard_factor_for(&c, 16, true), 16, "gdn world 16");
@@ -145,4 +148,62 @@
         assert_eq!(attn_span_for(&c, 7, 8, true), ((21, 3), (3, 1)));
         assert_eq!(attn_span_for(&c, 0, 3, true), ((0, 12), (0, 2)));
         assert_eq!(attn_span_for(&c, 2, 3, true), ((18, 6), (3, 1)));
+    }
+
+    #[test]
+    fn qwen4_35b_2d_and_uneven_spans_cover_all_six_worlds() {
+        // Qwen4-35B-A3B geometry: 16Q/2KV (hd=256), 16K/32V GDN, 256E (ni=512), si=512, V=248320.
+        let mut c = cfg(0, 16, 2, 16, 32, 248320, 256, 512);
+        c.head_dim = 256;
+        c.moe_intermediate_size = 512;
+        for w in [2usize, 3, 4, 6, 8] {
+            // Full attention: Q heads partitioned across all w ranks, every rank owns 1 KV head.
+            assert_eq!(attn_shard_factor_for(&c, w, true), w, "qwen4 attn world {w}");
+            let mut qoff = 0;
+            for r in 0..w {
+                let ((q0, qc), (kv0, kvc)) = attn_span_for(&c, r, w, true);
+                assert_eq!(q0, qoff, "qwen4 attn q0 w={w} r={r}");
+                assert!(qc >= 1 && kvc == 1 && kv0 < 2, "qwen4 attn kv w={w} r={r}");
+                qoff += qc;
+            }
+            assert_eq!(qoff, 16, "qwen4 attn total Q w={w}");
+
+            // Shared expert: si=512 partitioned in 32-aligned chunks across all w ranks.
+            assert_eq!(shared_expert_shard_factor_for(&c, w, true), w, "qwen4 shared world {w}");
+            let mut soff = 0;
+            for r in 0..w {
+                let (s0, sc) = shared_expert_span_for(&c, r, w, true);
+                assert_eq!(s0, soff, "qwen4 shared s0 w={w} r={r}");
+                assert_eq!(sc % 32, 0, "qwen4 shared 32-align w={w} r={r}");
+                assert!(sc >= 32);
+                soff += sc;
+            }
+            assert_eq!(soff, 512, "qwen4 shared total si w={w}");
+
+            // 2D MoE (Inner-TP × EP): every (expert, ni_tile) pair covered EXACTLY ONCE across ranks!
+            let mut covered = vec![vec![0u8; 4]; 256]; // 512 / 128 = 4 tiles of 128
+            for r in 0..w {
+                let (ep_w, it_w, (e0, e1), (ni0, ni1)) = moe_2d_span_for(256, 512, 128, r, w, true);
+                assert_eq!(ep_w * it_w, w, "qwen4 moe 2d product w={w}");
+                assert_eq!(ni0 % 128, 0);
+                assert_eq!((ni1 - ni0) % 128, 0);
+                assert!(ni1 > ni0 && e1 > e0);
+                for e in e0..e1 {
+                    for t in (ni0 / 128)..(ni1 / 128) {
+                        covered[e][t] += 1;
+                    }
+                }
+            }
+            for e in 0..256 {
+                for t in 0..4 {
+                    assert_eq!(covered[e][t], 1, "qwen4 moe 2d cover w={w} e={e} t={t}");
+                }
+            }
+        }
+        // Pin exact expected Qwen4-35B 2D decompositions:
+        assert_eq!(moe_2d_span_for(256, 512, 128, 0, 2, true), (1, 2, (0, 256), (0, 256)));
+        assert_eq!(moe_2d_span_for(256, 512, 128, 1, 3, true), (3, 1, (86, 171), (0, 512)));
+        assert_eq!(moe_2d_span_for(256, 512, 128, 3, 4, true), (1, 4, (0, 256), (384, 512)));
+        assert_eq!(moe_2d_span_for(256, 512, 128, 5, 6, true), (3, 2, (171, 256), (256, 512)));
+        assert_eq!(moe_2d_span_for(256, 512, 128, 7, 8, true), (2, 4, (128, 256), (384, 512)));
     }

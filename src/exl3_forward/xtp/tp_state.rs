@@ -299,19 +299,21 @@ impl TpState {
         self.dec_reduce_finish(l, d, out, local, n, false, true)
     }
 
-    /// TP-G: folded K1 + f16 collect + --tp-k2-prefetch on world 2 (legacy rail 1); world >= 3 uses `vf_dec_plan`.
+    /// TP-G: folded K1 + f16 collect + --tp-k2-prefetch on world 2 (legacy rail 1 for small <16 KiB single-row payloads;
+    /// payloads >= 16 KiB with dual-rail active route to `vf_dec_plan` for 2x wire bandwidth).
     pub(super) fn dec_ok(&self, n: usize) -> Option<&DecXport> {
         if self.world != 2 { return None; }
+        if self.vf_dec_plan(n).is_some() { return None; }
         self.dec.as_ref().filter(|_| n % 4 == 0 && n * 4 <= XPORT_MIN_BYTES)
     }
 
     /// Phase 1b + 1c: Velo-Fabric producer-folded K1 + FP16 collect + `--tp-k2-prefetch` L2 run-ahead
-    /// on ALL worlds >= 3 (TP3 / TP4 / TP6 / TP8, single- or dual-rail).
+    /// on world >= 3 (single- or dual-rail) AND world == 2 when dual-rail splits the payload (`c2 != 0`, >= 16 KiB).
     /// Returns `(ctx1, ctx2_or_0, arrive_ptr, nb1_bytes, nb2_bytes)`.
     pub(super) fn vf_dec_plan(&self, n: usize) -> Option<(u64, u64, u64, u32, u32)> {
-        if self.world < 3 { return None; }
         let d = self.dec.as_ref()?;
         let (c1, c2, ha, hb) = self.velo.exl3_folded_plan(n)?;
+        if self.world == 2 && c2 == 0 { return None; }
         Some((c1, c2, *d.arrive.device_ptr() as u64, (ha * 4) as u32, (hb * 4) as u32))
     }
 

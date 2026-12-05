@@ -197,7 +197,14 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
 
 pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     let su = setup(args, model_dir)?;
+    crate::dispatch_assert::init_from_opts();
+    debug_assert!(crate::elastic_pool::supports_family("ling32"));
     let (sched_pol, chunk_mode) = crate::kelly_sched::set_from_args(args)?;
+    crate::family_defaults::record_family("ling32", su.tp, vec![
+        crate::family_defaults::resolved("max-batch", su.lanes.to_string()),
+        crate::family_defaults::resolved("kv-cache", su.kv_mode.label()),
+        crate::family_defaults::resolved("prefix-cache", if su.prefix_on { "on" } else { "off" }),
+    ]);
     crate::boot_report::notice(&format!(
         "--scheduler {sched_pol:?} --chunked-prefill {chunk_mode:?}: Wave 7 Kelly-Stall admission/prefill + Sarathi-Serve chunking active (100% lossless)"
     ));
@@ -247,6 +254,7 @@ pub fn serve_with(args: &[String], model_dir: &str, forward: Arc<dyn Forward>) -
     metrics::set(&metrics::SERVING, 1);
     metrics::set(&metrics::LANES, su.lanes as u64);
     metrics::set(&metrics::PREFIX_ON, su.prefix_on as u64);
+    crate::tool_scrub::boot_notice();
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
@@ -260,9 +268,15 @@ pub fn serve_with(args: &[String], model_dir: &str, forward: Arc<dyn Forward>) -
         su.mtp_depth,
         su.tp,
     );
-    let app = Arc::new(http::App { settings: su.settings, tok, forward, created });
+    let otel_sink = crate::otel::sink_from_args(args, &model, Some(tp.max(1) as u32))?;
+    let app = Arc::new(http::App { settings: su.settings, tok, forward, created, otel: otel_sink.clone() });
+    crate::thermal::start();
+    let _ = crate::cpu_affinity::apply_for_serve(args, &[5, 18, 19], "ling32")?;
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().context("tokio runtime")?;
     rt.block_on(async move {
+        if let Some(sink) = otel_sink {
+            tokio::spawn(crate::otel::run_sender(sink));
+        }
         let listener = crate::server::http_listen(port).await;
         let url = listener.local_addr().map_or_else(|_| format!("http://0.0.0.0:{port}"), |a| format!("http://{a}"));
         crate::boot_report::serving(&crate::boot_report::ServingLine {
@@ -278,6 +292,7 @@ pub fn serve_with(args: &[String], model_dir: &str, forward: Arc<dyn Forward>) -
             port,
             url,
         });
+        crate::kv_vmm::bind_notice();
         axum::serve(listener, http::router(app)).tcp_nodelay(true).await.context("axum serve")
     })
 }

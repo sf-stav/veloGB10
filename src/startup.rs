@@ -162,6 +162,10 @@ enum Family { Exl3, Trunk, Other }
 fn family(dir: &str) -> Family {
     if crate::dsv41::config::is_dsv41_dir(dir) { return Family::Other; } // DSV41: any format, its own defaults
     if crate::gemma4::config::Gemma4Config::is_gemma4_dir(std::path::Path::new(dir)) { return Family::Other; } // GEMMA4: any format, its own defaults
+    if crate::ergo::config::is_ergo_dir(std::path::Path::new(dir)) { return Family::Other; } // ERGO: Amazon-FMR/Ergo 1.1T MXFP4 MoE
+    if crate::minicpm5::config::is_minicpm5_dir(std::path::Path::new(dir)) { return Family::Other; } // MINICPM5: openbmb/MiniCPM5-15B-A2.5B
+    if crate::flint::config::FlintConfig::is_flint_dir(std::path::Path::new(dir)) { return Family::Other; } // FLINT: nvfp4 + lossless stock bf12/bf16
+    if crate::kimi31::config::Kimi31Config::is_kimi31_dir(std::path::Path::new(dir)) { return Family::Other; } // KIMI31: EXL3 MCG/MUL1 + KDA + DSA + Latent MoE
     if crate::exl3_serve::is_exl3_pack(dir) { return Family::Exl3; }
     // a single-file EXL3 pack has no index until the boot synthesizes one (cli_opts_bridge, after this block)
     let qc = read_json(&std::path::Path::new(dir).join("quantization_config.json"));
@@ -205,6 +209,8 @@ pub fn config_lines(args: &[String]) -> Vec<String> {
                         let tpw = tp_world(args).and_then(|w| w.parse().ok());
                         for (k, v) in crate::dsv41::boot::config_rows(p, tpw).unwrap_or_default() { row(&k, v); }
                         for (k, v) in crate::gemma4::boot::config_rows(p, tpw).unwrap_or_default() { row(&k, v); }
+                        for (k, v) in crate::flint::boot::config_rows(p, tpw).unwrap_or_default() { row(&k, v); }
+                        for (k, v) in crate::kimi31::boot::config_rows(p, tpw).unwrap_or_default() { row(&k, v); }
                     }
                     None => row("model params", "no readable config.json".into()),
                 }
@@ -229,25 +235,43 @@ pub fn config_lines(args: &[String]) -> Vec<String> {
     let def = |trunk: &str, exl3_v: &str| if other { "per model family".to_string() } else if exl3 { exl3_v.into() } else { trunk.into() };
     let host = crate::opts::get(crate::opt!("host"));
     let max_seq = crate::opts::get(crate::opt!("max-seq-len"));
-    let kv = crate::opts::get(crate::opt!("kv-cache"));
+    let kv = crate::opts::get(crate::opt!("kv-cache"))
+        .or_else(|| val(args, "--kv-cache").map(str::to_string));
     let is41 = dir.as_deref().map_or(false, |d| crate::dsv41::config::is_dsv41_dir(d));
     let isg4 = dir.as_deref().map_or(false, |d| crate::gemma4::config::Gemma4Config::is_gemma4_dir(std::path::Path::new(d)));
-    let def_port = if isg4 { "9000" } else { "8000" };
-    let def_batch = if isg4 {
+    let isk31 = dir.as_deref().map_or(false, |d| crate::kimi31::config::Kimi31Config::is_kimi31_dir(std::path::Path::new(d)));
+    let def_port = if isg4 || isk31 { "9000" } else { "8000" };
+    let def_batch = if isk31 {
+        "1"
+    } else if isg4 {
         if tp_world(args).and_then(|s| s.parse::<usize>().ok()).unwrap_or(1) >= 2 { "8" } else { "4" }
     } else {
         "8"
     };
-    let def_ctx = if isg4 { "auto (up to 262144, fits VRAM)" } else { "4096" };
+    let def_ctx = if isg4 {
+        "auto (up to 262144, fits VRAM)"
+    } else if isk31 {
+        "131072"
+    } else {
+        "4096"
+    };
     row("serving", format!("{}:{}, max-batch {}, max-seq-len {}, max-tokens {}, KV cache {}",
         host.as_deref().unwrap_or("0.0.0.0"), or_default(val(args, "--port"), def_port),
         or_default(val(args, "--max-batch"), def_batch), or_default(max_seq.as_deref(), def_ctx),
         or_default(val(args, "--max-tokens"), &def("8192", "no cap, bounded by the context")),
-        or_default(kv.as_deref(), if isg4 { "bf12 (lossless dual sliding+global)" } else { "per model" })));
+        or_default(kv.as_deref(), if isg4 {
+            "bf12 (lossless dual sliding+global)"
+        } else if isk31 {
+            "bf12 (lossless compressed NoPE MLA)"
+        } else {
+            "per model"
+        })));
     row("prefix cache", or_default(val(args, "--prefix-cache"), &if is41 {
         "on (default for DeepSeek-V4.1)".to_string()
     } else if isg4 {
         "on (default for Gemma 4)".to_string()
+    } else if isk31 {
+        "on (default for Kimi-K3.1)".to_string()
     } else {
         def("off", "on")
     }));
@@ -256,7 +280,9 @@ pub fn config_lines(args: &[String]) -> Vec<String> {
     let spec41 = dir.as_deref().and_then(|d| crate::dsv41::boot::speculation_row(std::path::Path::new(d), mtp.as_deref(),
         crate::opts::get(crate::opt!("dsv41-draft-len")).as_deref()));
     let specg4 = dir.as_deref().and_then(|d| crate::gemma4::boot::speculation_row(std::path::Path::new(d), mtp.as_deref(), draft.as_deref()));
-    row("speculation", if let Some(t) = spec41.or(specg4) { t } else { format!("mtp {}, depth {}, source {}, draft dir {}",
+    let specfl = dir.as_deref().and_then(|d| crate::flint::boot::speculation_row(std::path::Path::new(d), mtp.as_deref(), draft.as_deref()));
+    let speck3 = dir.as_deref().and_then(|d| crate::kimi31::boot::speculation_row(std::path::Path::new(d), mtp.as_deref(), draft.as_deref()));
+    row("speculation", if let Some(t) = spec41.or(specg4).or(specfl).or(speck3) { t } else { format!("mtp {}, depth {}, source {}, draft dir {}",
         or_default(mtp.as_deref(), "auto"), or_default(val(args, "--mtp-depth"), "auto"),
         or_default(val(args, "--spec-source"), "auto: a DFlash2 drafter when --draft-dir names one, else the model's MTP head"),
         draft.as_deref().unwrap_or("none")) });

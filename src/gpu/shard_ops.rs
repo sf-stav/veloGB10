@@ -70,7 +70,9 @@ pub(super) fn ffn_shard_factor_for(cfg: &Config, world: usize, _mixers: bool) ->
 /// Supports:
 /// 1. Equal whole-head split (`nh % w == 0 && nkv % w == 0`, e.g. TP=2/4 on 27B/9B);
 /// 2. KV-head replication (`nh % w == 0 && w > nkv && w % nkv == 0`, unlocking TP=8 `3Q/1KV` on 27B and TP=4/8 on 35B);
-/// 3. Uneven KV-group split (`nkv >= w && nh % nkv == 0`, unlocking TP=3 `[12,6,6]Q / [2,1,1]KV` on 27B/9B).
+/// 3. Uneven KV-group split (`nkv >= w && nh % nkv == 0`, unlocking TP=3 `[12,6,6]Q / [2,1,1]KV` on 27B/9B);
+/// 4. Uneven Q-per-KV split with KV replication (`w > nkv && nh % nkv == 0 && nh >= w`, unlocking TP=3 `[4,4,8]Q / 1KV`
+///    and TP=6 `[3,3,2,3,3,2]Q / 1KV` on Qwen4-35B `16Q/2KV`).
 pub(super) fn attn_span_for(cfg: &Config, rank: usize, world: usize, mixers: bool) -> ((usize, usize), (usize, usize)) {
     let (nh, nkv) = (cfg.num_heads, cfg.num_kv_heads);
     if world > 1 && mixers && nkv > 0 && nh > 0 {
@@ -88,6 +90,27 @@ pub(super) fn attn_span_for(cfg: &Config, rank: usize, world: usize, mixers: boo
             let gqa = nh / nkv;
             return ((kv0 * gqa, kvc * gqa), (kv0, kvc));
         }
+        if world > nkv && nh % nkv == 0 && nh >= world {
+            let gqa = nh / nkv;
+            let max_rpk = world.div_ceil(nkv);
+            if gqa >= max_rpk {
+                // Partition `world` ranks across `nkv` KV heads: first `world % nkv` KV heads get
+                // `base + 1` ranks, remaining KV heads get `base` ranks; within each KV head split
+                // its `gqa` Q heads via `tile_span`. Every rank owns 1 contiguous KV head and
+                // `>= 1` contiguous Q heads (`q_cnt * head_dim` stays 16/64/128-aligned for hd >= 128).
+                let base_r = world / nkv;
+                let rem_r = world % nkv;
+                let big_ranks = rem_r * (base_r + 1);
+                let (kv_idx, sub_r, rpk) = if rank < big_ranks {
+                    (rank / (base_r + 1), rank % (base_r + 1), base_r + 1)
+                } else {
+                    let tail = rank - big_ranks;
+                    (rem_r + tail / base_r, tail % base_r, base_r)
+                };
+                let (sub_q0, q_cnt) = tile_span(gqa, 1, sub_r, rpk);
+                return ((kv_idx * gqa + sub_q0, q_cnt), (kv_idx, 1));
+            }
+        }
     }
     ((0, nh), (0, nkv))
 }
@@ -98,7 +121,8 @@ pub(super) fn attn_shard_factor_for(cfg: &Config, world: usize, mixers: bool) ->
     if world > 1 && mixers && nkv > 0 && nh > 0
         && ((nh % world == 0 && nkv % world == 0)
             || (nh % world == 0 && world > nkv && world % nkv == 0)
-            || (nkv >= world && nh % nkv == 0))
+            || (nkv >= world && nh % nkv == 0)
+            || (world > nkv && nh % nkv == 0 && nh >= world && (nh / nkv) >= world.div_ceil(nkv)))
     {
         world
     } else {
@@ -177,11 +201,75 @@ pub(super) fn experts_shard_factor_for(cfg: &Config, world: usize, mixers: bool)
     if world > 1 && mixers && cfg.num_experts % world == 0 { world } else { 1 }
 }
 
-/// E8 shared-expert factor (the fused [2·si, h] gate+up col + [h, si] down row). Uses
-/// `shared_expert_intermediate_size` — NOT `intermediate_size` (the routed expert width). Col check
-/// `si % (16*world) == 0` subsumes the row check `(si/16) % world == 0`.
+/// 2D Inner-TP × EP MoE partition `(ep_world, it_world, (e0, e1), (ni0, ni1))` for formats that
+/// support independent `ni_align`-aligned inner-channel slicing (`Asym-TFQ5` and per-expert
+/// ModelOpt `NVFP4`, both `ni_align = 128`).
+///
+/// Prefers Inner-TP over EP to eliminate routed-expert straggler imbalance:
+///   - `TP=2` (`ne=256, ni=512`): `it=2 × ep=1` (`e=[0..256), ni=256` — 0 stragglers)
+///   - `TP=3` (`ne=256, ni=512`): `it=1 × ep=3` (`e=[86,85,85], ni=512` — 3× sharded)
+///   - `TP=4` (`ne=256, ni=512`): `it=4 × ep=1` (`e=[0..256), ni=128` — 0 stragglers)
+///   - `TP=6` (`ne=256, ni=512`): `it=2 × ep=3` (`e=[86,85,85], ni=256` — 6× sharded)
+///   - `TP=8` (`ne=256, ni=512`): `it=4 × ep=2` (`e=[128,128], ni=128` — 8× sharded, 2-way EP)
+pub(crate) fn moe_2d_span_for(
+    num_experts: usize,
+    moe_ni: usize,
+    ni_align: usize,
+    rank: usize,
+    world: usize,
+    mixers: bool,
+) -> (usize, usize, (usize, usize), (usize, usize)) {
+    if world <= 1 || !mixers || num_experts == 0 {
+        return (1, 1, (0, num_experts), (0, moe_ni));
+    }
+    let mut best_it = 1usize;
+    if ni_align > 0 && moe_ni >= ni_align && moe_ni % ni_align == 0 {
+        for it in 1..=world {
+            if world % it == 0
+                && moe_ni % (ni_align * it) == 0
+                && num_experts >= world / it
+            {
+                best_it = it;
+            }
+        }
+    }
+    let ep_world = world / best_it;
+    if num_experts < ep_world {
+        return (1, 1, (0, num_experts), (0, moe_ni));
+    }
+    let ep_rank = rank / best_it;
+    let it_rank = rank % best_it;
+    let (e0, e_cnt) = tile_span(num_experts, 1, ep_rank, ep_world);
+    let ni_cnt = moe_ni / best_it;
+    let ni0 = it_rank * ni_cnt;
+    (ep_world, best_it, (e0, e0 + e_cnt), (ni0, ni0 + ni_cnt))
+}
+
+/// Per-rank shared-expert intermediate span `(s0, s_cnt)`. Equal 16-aligned split when
+/// `si % (16*world) == 0` (TP=2/4/8 byte-identical), otherwise 32-aligned `tile_span`
+/// (unlocks TP=3 `[192,160,160]` and TP=6 `[96×4,64×2]` on `si=512`).
+pub(super) fn shared_expert_span_for(cfg: &Config, rank: usize, world: usize, mixers: bool) -> (usize, usize) {
+    let si = cfg.shared_expert_intermediate_size;
+    if world > 1 && mixers && si > 0 {
+        if si % (16 * world) == 0 {
+            let take = si / world;
+            return (rank * take, take);
+        }
+        if si % 32 == 0 && si / 32 >= world {
+            return tile_span(si, 32, rank, world);
+        }
+    }
+    (0, si)
+}
+
+/// E8 shared-expert factor (the fused [2·si, h] gate+up col + [h, si] down row).
 pub(super) fn shared_expert_shard_factor_for(cfg: &Config, world: usize, mixers: bool) -> usize {
-    if world > 1 && mixers && cfg.shared_expert_intermediate_size % (16 * world) == 0 { world } else { 1 }
+    let si = cfg.shared_expert_intermediate_size;
+    if world > 1 && mixers && si > 0 && (si % (16 * world) == 0 || (si % 32 == 0 && si / 32 >= world)) {
+        world
+    } else {
+        1
+    }
 }
 
 /// Key for the parallel-assembly results map: the `gwn` name-group joined by a control char that
@@ -295,6 +383,10 @@ pub(crate) fn qwen_load_shard_op_rank(names: &[String], cfg: &Config, quantized:
 }
 
 fn qwen_load_shard_op_inner(names: &[String], cfg: &Config, quantized: bool, rank: usize, world: usize) -> LoadShardOp {
+    // Load-time slicing only operates on quantized tensors; BF16 (`--dense-dtype bf16` / raw BF16)
+    // stays replicated at load rather than panicking in the bf16 assembly arm.
+    if !quantized { return LoadShardOp::None; }
+    let e8_on = crate::opts::var(crate::opt!("e8-no-shard")).map_or(true, |v| v != "1");
     let (nh, nkv, hd) = (cfg.num_heads, cfg.num_kv_heads, cfg.head_dim);
     let n = &names[0];
     // The MTP head is REPLICATED under TP (barrier-free drafting needs full-width weights).
@@ -311,6 +403,13 @@ fn qwen_load_shard_op_inner(names: &[String], cfg: &Config, quantized: bool, ran
             (q_full + kv0 * hd, kvcnt * hd),
             (q_full + kv_full + kv0 * hd, kvcnt * hd),
         ]);
+    }
+    // E8: fused Qwen shared_expert gate+up ([gate (si) | up (si)] -> paired local slices).
+    if e8_on && names.len() == 2 && n.ends_with(".mlp.shared_expert.gate_proj.weight") {
+        if shared_expert_shard_factor_for(cfg, world, true) <= 1 { return LoadShardOp::None; }
+        let si = cfg.shared_expert_intermediate_size;
+        let (s0, scnt) = shared_expert_span_for(cfg, rank, world, true);
+        return LoadShardOp::ColSlices(vec![(s0, scnt), (si + s0, scnt)]);
     }
     // Fused GDN in_proj: [qkv | z | b | a] — per-head col-slices via `gdn_k_span_for`/`gdn_v_span_for`; b/a whole.
     if names.len() == 4 && n.ends_with("linear_attn.in_proj_qkv.weight") {
@@ -329,7 +428,7 @@ fn qwen_load_shard_op_inner(names: &[String], cfg: &Config, quantized: bool, ran
             (cdim + vdim + lin_nv, lin_nv),
         ]);
     }
-    if n.ends_with("linear_attn.in_proj_qkv.weight") && quantized {
+    if n.ends_with("linear_attn.in_proj_qkv.weight") {
         if gdn_shard_factor_for(cfg, world, true) <= 1 { return LoadShardOp::None; }
         let (kd, vd) = (cfg.lin_k_dim, cfg.lin_v_dim);
         let kdim = cfg.key_dim();
@@ -341,14 +440,36 @@ fn qwen_load_shard_op_inner(names: &[String], cfg: &Config, quantized: bool, ran
             (2 * kdim + v0 * vd, vcnt * vd),
         ]);
     }
-    if n.ends_with("linear_attn.in_proj_z.weight") && quantized {
+    if n.ends_with("linear_attn.in_proj_z.weight") {
         if gdn_shard_factor_for(cfg, world, true) <= 1 { return LoadShardOp::None; }
         let (v0, vcnt) = gdn_v_span_for(cfg, rank, world, true);
         return LoadShardOp::ColSlices(vec![(v0 * cfg.lin_v_dim, vcnt * cfg.lin_v_dim)]);
     }
+    // ModelOpt per-expert NVFP4 fused gate_up (`names = [e0.gate, e0.up, e1.gate, e1.up, ...]`)
+    // and down (`names = [e0.down, e1.down, ...]`): 2D Inner-TP slices `[ni0..ni1)` inside each expert.
+    if names.len() >= 2 && n.contains(".mlp.experts.") && n.ends_with(".gate_proj.weight") {
+        let (_ep_w, it_w, _es, (ni0, ni1)) = moe_2d_span_for(cfg.num_experts, cfg.moe_intermediate_size, 128, rank, world, true);
+        if it_w > 1 {
+            let mi = cfg.moe_intermediate_size;
+            let ni_cnt = ni1 - ni0;
+            let mut slices = Vec::with_capacity(names.len());
+            for idx in 0..names.len() {
+                slices.push((idx * mi + ni0, ni_cnt));
+            }
+            return LoadShardOp::ColSlices(slices);
+        }
+        return LoadShardOp::None;
+    }
+    if names.len() >= 1 && n.contains(".mlp.experts.") && n.ends_with(".down_proj.weight") {
+        let (_ep_w, it_w, _es, (ni0, ni1)) = moe_2d_span_for(cfg.num_experts, cfg.moe_intermediate_size, 128, rank, world, true);
+        if it_w > 1 {
+            return LoadShardOp::RowSlice(ni0, ni1 - ni0);
+        }
+        return LoadShardOp::None;
+    }
     if names.len() != 1 { return LoadShardOp::None; }
     if n == "lm_head.weight" {
-        if quantized && vocab_shard_factor_for(cfg, world, true) > 1 {
+        if vocab_shard_factor_for(cfg, world, true) > 1 {
             let (v0, vcnt) = vocab_span_for(cfg, rank, world, true);
             return LoadShardOp::ColSlices(vec![(v0, vcnt)]);
         }
@@ -372,6 +493,13 @@ fn qwen_load_shard_op_inner(names: &[String], cfg: &Config, quantized: bool, ran
     if n.contains(".mlp.experts.gate_up_proj.weight") || n.contains(".mlp.experts.down_proj.weight") {
         return if experts_shard_factor_for(cfg, world, true) > 1 { LoadShardOp::Col } else { LoadShardOp::None };
     }
+    if e8_on && n.ends_with(".mlp.shared_expert.down_proj.weight") {
+        if shared_expert_shard_factor_for(cfg, world, true) > 1 {
+            let (s0, scnt) = shared_expert_span_for(cfg, rank, world, true);
+            return LoadShardOp::RowSlice(s0, scnt);
+        }
+        return LoadShardOp::None;
+    }
     if n.ends_with(".mlp.gate_proj.weight") || n.ends_with(".mlp.up_proj.weight") {
         if ffn_shard_factor_for(cfg, world, false) > 1 {
             let (f0, fcnt) = ffn_span_for(cfg, rank, world);
@@ -386,7 +514,7 @@ fn qwen_load_shard_op_inner(names: &[String], cfg: &Config, quantized: bool, ran
         }
         return LoadShardOp::None;
     }
-    // router, shared expert, norms, conv1d, a_log, dt_bias, expert_bias: replicated.
+    // router, norms, conv1d, a_log, dt_bias, expert_bias: replicated.
     LoadShardOp::None
 }
 

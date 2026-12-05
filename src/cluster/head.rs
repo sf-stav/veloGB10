@@ -292,7 +292,11 @@ pub fn run_head_retain(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, disc
     // speculation is on (`naive::serve::head_draft_dir`). Every other session that comes here ships no drafter.
     let ship_family_draft = cfg.exl3_mode.starts_with("naive-serve:")
         || cfg.exl3_mode.starts_with("gemma4-serve:")
-        || cfg.exl3_mode.starts_with("inkling2-serve:");
+        || cfg.exl3_mode.starts_with("inkling2-serve:")
+        || cfg.exl3_mode.starts_with("ergo-serve:")
+        || cfg.exl3_mode.starts_with("minicpm5-serve:")
+        || cfg.exl3_mode.starts_with("flint-serve:")
+        || cfg.exl3_mode.starts_with("kimi31-serve:");
     let draft: Option<(String, Vec<Artifact>)> = if ship_family_draft && !cfg.df2_draft_dir.is_empty() {
         match draft_manifest(Path::new(&cfg.df2_draft_dir)) {
             Ok((id, arts)) => {
@@ -525,7 +529,11 @@ pub fn ship_subhead(
     node_addr: SocketAddr,
     cfg: &crate::tp::TpConfig,
 ) -> Result<TcpStream> {
-    let draft = draft_for_cfg(cfg);
+    let draft = if !cfg.df2_draft_dir.is_empty() {
+        Some(draft_manifest(Path::new(&cfg.df2_draft_dir))?)
+    } else {
+        draft_for_cfg(cfg)
+    };
     let node = NodeInfo { hostname: node_addr.ip().to_string(), addr: node_addr };
     let offer = head_sync_one(&node, model_id, arts, draft.as_ref())?;
     let mut offers = vec![offer];

@@ -33,11 +33,24 @@ impl GpuModel {
 
     /// The KV cache format this GpuModel uses.
     pub fn kv_mode(&self) -> KVCacheMode {
-        if self.kv_tq { KVCacheMode::Tq }
+        if self.kv_sealkv {
+            if self.kv_sealkv_k2v2 { KVCacheMode::SealKvK2v2 } else { KVCacheMode::SealKvK4v2 }
+        }
+        else if self.kv_tq { KVCacheMode::Tq }
         else if self.kv_k8v8 { KVCacheMode::K8v8 }
         else if self.kv_k8v4 { KVCacheMode::K8v4 }
         else if self.kv_quant { KVCacheMode::Q4 }
         else { KVCacheMode::Bf16 }
+    }
+
+    /// Whether SealKV KV compression is active (`--kv-cache sealkv|sealkv-k4v2|sealkv-k2v2`).
+    #[inline]
+    pub fn kv_sealkv(&self) -> bool { self.kv_sealkv }
+    #[inline]
+    pub fn kv_sealkv_k2v2(&self) -> bool { self.kv_sealkv_k2v2 }
+    #[inline]
+    pub fn sealkv_blk_bytes(&self) -> usize {
+        if self.kv_sealkv_k2v2 { SEALKV_K2V2_BLK_BYTES } else { SEALKV_K4V2_BLK_BYTES }
     }
 
     /// bf16 elements per K-cache position (one KV head): hd normally, or the packed byte count / 2
@@ -68,25 +81,60 @@ impl GpuModel {
         let stride = max_seq_len;
         let mut k_cache = vec![];
         let mut v_cache = vec![];
+        let mut sealkv_layers = vec![];
         let mut conv_state = vec![];
         let mut s_state = vec![];
         let mut kv_mirror = vec![];
+        let (sealkv_seal_end_dev, sealkv_seal_end_host) = if self.kv_sealkv {
+            let init = vec![SEALKV_SINK_CAP as i32; kv_slots];
+            let dev_end = self.dev.htod_sync_copy(&init).expect("sealkv seal_end_dev upload");
+            (Some(dev_end), vec![SEALKV_SINK_CAP; kv_slots])
+        } else {
+            (None, Vec::new())
+        };
         for lt in &cfg.layer_types {
             match lt {
                 LayerType::FullAttention => {
-                    // TP=2: each box caches only its half of the KV heads (2 of 4).
-                    // 4-bit KV (kv_quant): the cache holds packed per-16 blocks (9 B/16 elems
-                    // = 3.56x fewer bytes), addressed as bf16-element pairs.
-                    // TurboQuant (kv_tq): 52-B rows (3.2 bpw, the E4 context enabler).
-                    // k8v4 (kv_k8v4): K rows diverge from V for the first time — K is 20 B/16
-                    // (int8 + fp16 scale), V reuses the q4 12 B/16 — so the two caches are sized
-                    // per channel.
-                    let k_per_pos = self.kv_k_elems_per_pos();
-                    let v_per_pos = self.kv_v_elems_per_pos();
-                    let k_bytes = kv_slots * self.eff_num_kv_heads() * stride * k_per_pos;
-                    let v_bytes = kv_slots * self.eff_num_kv_heads() * stride * v_per_pos;
-                    k_cache.push(Some(self.dev.alloc_zeros::<half::bf16>(k_bytes).unwrap()));
-                    v_cache.push(Some(self.dev.alloc_zeros::<half::bf16>(v_bytes).unwrap()));
+                    if self.kv_sealkv {
+                        let nkv = self.eff_num_kv_heads();
+                        let hd = cfg.head_dim;
+                        assert!(hd % 128 == 0 && hd <= 512, "SealKV needs head_dim % 128 == 0 and <= 512 (got {hd})");
+                        let nsub = hd / 128;
+                        let max_blocks = sealkv_max_blocks(stride);
+                        let blk_bytes = self.sealkv_blk_bytes();
+                        let sink_elems = kv_slots * nkv * SEALKV_SINK_CAP * hd;
+                        let tail_elems = kv_slots * nkv * SEALKV_TAIL_CAP * hd;
+                        let sealed_bytes = kv_slots * nkv * max_blocks * nsub * blk_bytes;
+                        let k_sink = self.dev.alloc_zeros::<half::bf16>(sink_elems).unwrap();
+                        let v_sink = self.dev.alloc_zeros::<half::bf16>(sink_elems).unwrap();
+                        let k_tail = self.dev.alloc_zeros::<half::bf16>(tail_elems).unwrap();
+                        let v_tail = self.dev.alloc_zeros::<half::bf16>(tail_elems).unwrap();
+                        let sealed_buf = self.dev.alloc_zeros::<u8>(sealed_bytes).unwrap();
+                        let desc_host: [u64; 8] = [
+                            *k_sink.device_ptr() as u64,
+                            *v_sink.device_ptr() as u64,
+                            *k_tail.device_ptr() as u64,
+                            *v_tail.device_ptr() as u64,
+                            *sealed_buf.device_ptr() as u64,
+                            *sealkv_seal_end_dev.as_ref().unwrap().device_ptr() as u64,
+                            *self.sealkv_lut_f16.as_ref().unwrap().device_ptr() as u64,
+                            max_blocks as u64,
+                        ];
+                        let desc_dev = self.dev.htod_sync_copy(&desc_host).expect("sealkv desc upload");
+                        sealkv_layers.push(Some(SealKvLayer {
+                            k_sink, v_sink, k_tail, v_tail, sealed_buf, desc_dev, max_blocks, blk_bytes,
+                        }));
+                        k_cache.push(None);
+                        v_cache.push(None);
+                    } else {
+                        let k_per_pos = self.kv_k_elems_per_pos();
+                        let v_per_pos = self.kv_v_elems_per_pos();
+                        let k_bytes = kv_slots * self.eff_num_kv_heads() * stride * k_per_pos;
+                        let v_bytes = kv_slots * self.eff_num_kv_heads() * stride * v_per_pos;
+                        k_cache.push(Some(self.dev.alloc_zeros::<half::bf16>(k_bytes).unwrap()));
+                        v_cache.push(Some(self.dev.alloc_zeros::<half::bf16>(v_bytes).unwrap()));
+                        sealkv_layers.push(None);
+                    }
                     conv_state.push(None); s_state.push(None);
                     kv_mirror.push((0..kv_slots).map(|_| None).collect());   // E2 Fix 2: allocated per slot, lazily
                 }
@@ -115,6 +163,7 @@ impl GpuModel {
                     s_state.push(Some(self.dev.alloc_zeros::<f32>(s_n).unwrap()));
                     }
                     k_cache.push(None); v_cache.push(None);
+                    sealkv_layers.push(None);
                     kv_mirror.push(vec![]);
                 }
             }
@@ -138,7 +187,8 @@ impl GpuModel {
             } else { None }
         }).collect();
         BatchGpuState {
-            k_cache, v_cache, conv_state, s_state, kv_mirror,
+            k_cache, v_cache, sealkv_layers, sealkv_seal_end_dev, sealkv_seal_end_host, kv_slots,
+            conv_state, s_state, kv_mirror,
             graph_epoch: GRAPH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             vision_embeds: None,
             vision_spans: Vec::new(),
@@ -162,6 +212,20 @@ impl GpuModel {
         }
         for opt in state.v_cache.iter_mut() {
             if let Some(s) = opt { self.dev.memset_zeros(s).unwrap(); }
+        }
+        for opt in state.sealkv_layers.iter_mut() {
+            if let Some(sl) = opt {
+                self.dev.memset_zeros(&mut sl.k_sink).unwrap();
+                self.dev.memset_zeros(&mut sl.v_sink).unwrap();
+                self.dev.memset_zeros(&mut sl.k_tail).unwrap();
+                self.dev.memset_zeros(&mut sl.v_tail).unwrap();
+                self.dev.memset_zeros(&mut sl.sealed_buf).unwrap();
+            }
+        }
+        if let Some(end_dev) = state.sealkv_seal_end_dev.as_mut() {
+            let n = state.sealkv_seal_end_host.len();
+            state.sealkv_seal_end_host.fill(SEALKV_SINK_CAP);
+            self.dev.htod_sync_copy_into(&vec![SEALKV_SINK_CAP as i32; n], end_dev).unwrap();
         }
         // E2 Fix 2: zeroed caches invalidate every dequant mirror (defensive — today zero_state
         // runs at startup before any prefill, so there is never a mirror yet).
@@ -187,6 +251,9 @@ impl GpuModel {
         let hd = cfg.head_dim;
         let stream = self.stream.stream;
         self.ple_zero_slot(state, slot);
+        if self.kv_sealkv && slot < state.sealkv_seal_end_host.len() {
+            self.sealkv_set_seal_end(state, slot, SEALKV_SINK_CAP);
+        }
         for (li, lt) in cfg.layer_types.iter().enumerate() {
             match lt {
                 LayerType::LinearAttention => {
@@ -225,6 +292,23 @@ impl GpuModel {
                     // --zero-kv=1 restores it (A/B escape hatch). The GDN conv/recurrent
                     // state above DOES need zeroing — the recurrence reads it every step.
                     if zero_kv_enabled() {
+                        if self.kv_sealkv {
+                            if let Some(sl) = state.sealkv_layers[li].as_ref() {
+                                if slot < state.kv_slots {
+                                    let nsub = hd / 128;
+                                    let sink_b = nkv * SEALKV_SINK_CAP * hd * 2;
+                                    let tail_b = nkv * SEALKV_TAIL_CAP * hd * 2;
+                                    let seal_b = nkv * sl.max_blocks * nsub * sl.blk_bytes;
+                                    unsafe {
+                                        cudarc::driver::sys::cuMemsetD8Async((*sl.k_sink.device_ptr() as u64 + (slot * sink_b) as u64) as cudarc::driver::sys::CUdeviceptr, 0, sink_b, stream);
+                                        cudarc::driver::sys::cuMemsetD8Async((*sl.v_sink.device_ptr() as u64 + (slot * sink_b) as u64) as cudarc::driver::sys::CUdeviceptr, 0, sink_b, stream);
+                                        cudarc::driver::sys::cuMemsetD8Async((*sl.k_tail.device_ptr() as u64 + (slot * tail_b) as u64) as cudarc::driver::sys::CUdeviceptr, 0, tail_b, stream);
+                                        cudarc::driver::sys::cuMemsetD8Async((*sl.v_tail.device_ptr() as u64 + (slot * tail_b) as u64) as cudarc::driver::sys::CUdeviceptr, 0, tail_b, stream);
+                                        cudarc::driver::sys::cuMemsetD8Async((*sl.sealed_buf.device_ptr() as u64 + (slot * seal_b) as u64) as cudarc::driver::sys::CUdeviceptr, 0, seal_b, stream);
+                                    }
+                                }
+                            }
+                        } else {
                         let k_bytes = if self.kv_tq { nkv * kv_stride * self.tq_row_bytes() }
                                       else if self.kv_k8v4 { nkv * kv_stride * self.kv_k_row_bytes(hd) }
                                       else if self.kv_quant { nkv * kv_stride * self.kvq_row_bytes(hd) }
@@ -244,6 +328,7 @@ impl GpuModel {
                                     ptr as cudarc::driver::sys::CUdeviceptr, 0, v_bytes, stream);
                             }
                         }
+                        }
                     }
                 }
             }
@@ -258,6 +343,28 @@ impl GpuModel {
         let nkv = self.eff_num_kv_heads();
         let hd = self.cfg.head_dim;
         let stream = self.stream.stream;
+        if self.kv_sealkv {
+            if slot < state.kv_slots {
+                self.sealkv_set_seal_end(state, slot, SEALKV_SINK_CAP);
+                let nsub = hd / 128;
+                let sink_b = nkv * SEALKV_SINK_CAP * hd * 2;
+                let tail_b = nkv * SEALKV_TAIL_CAP * hd * 2;
+                for (li, lt) in self.cfg.layer_types.iter().enumerate() {
+                    if !matches!(lt, LayerType::FullAttention) { continue; }
+                    if let Some(sl) = state.sealkv_layers[li].as_ref() {
+                        let seal_b = nkv * sl.max_blocks * nsub * sl.blk_bytes;
+                        unsafe {
+                            cudarc::driver::sys::cuMemsetD8Async((*sl.k_sink.device_ptr() as u64 + (slot * sink_b) as u64) as cudarc::driver::sys::CUdeviceptr, 0, sink_b, stream);
+                            cudarc::driver::sys::cuMemsetD8Async((*sl.v_sink.device_ptr() as u64 + (slot * sink_b) as u64) as cudarc::driver::sys::CUdeviceptr, 0, sink_b, stream);
+                            cudarc::driver::sys::cuMemsetD8Async((*sl.k_tail.device_ptr() as u64 + (slot * tail_b) as u64) as cudarc::driver::sys::CUdeviceptr, 0, tail_b, stream);
+                            cudarc::driver::sys::cuMemsetD8Async((*sl.v_tail.device_ptr() as u64 + (slot * tail_b) as u64) as cudarc::driver::sys::CUdeviceptr, 0, tail_b, stream);
+                            cudarc::driver::sys::cuMemsetD8Async((*sl.sealed_buf.device_ptr() as u64 + (slot * seal_b) as u64) as cudarc::driver::sys::CUdeviceptr, 0, seal_b, stream);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         for (li, lt) in self.cfg.layer_types.iter().enumerate() {
             if !matches!(lt, LayerType::FullAttention) { continue; }
             let k_bytes = if self.kv_tq { nkv * kv_stride * self.tq_row_bytes() }
@@ -296,10 +403,83 @@ impl GpuModel {
     /// are stale (prefix-cache reuse, KV compaction), rows [0, pos) stay valid. The next prefill
     /// window re-dequants only the tail past the clamp. No-op when the slot has no mirrors.
     pub fn clamp_kv_mirrors(&self, state: &mut BatchGpuState, slot: usize, pos: usize) {
+        if self.kv_sealkv {
+            self.sealkv_rewind_slot(state, slot, pos);
+        }
         for (li, lt) in self.cfg.layer_types.iter().enumerate() {
             if !matches!(lt, LayerType::FullAttention) { continue; }
             if let Some(m) = state.kv_mirror[li][slot].as_mut() { m.up_to = m.up_to.min(pos); }
         }
+    }
+
+    /// Update `seal_end[slot]` on host and asynchronously on the compute stream (zero host-sync,
+    /// zero CUDA-graph invalidation because attention reads `seal_end_dev[slot]` dynamically).
+    pub fn sealkv_set_seal_end(&self, state: &mut BatchGpuState, slot: usize, new_end: usize) {
+        if !self.kv_sealkv || slot >= state.sealkv_seal_end_host.len() { return; }
+        state.sealkv_seal_end_host[slot] = new_end;
+        if let Some(end_dev) = state.sealkv_seal_end_dev.as_ref() {
+            let ptr = *end_dev.device_ptr() as u64 + (slot * 4) as u64;
+            self.memset_compute_stream_u32(ptr, new_end as u32, 1);
+        }
+    }
+
+    /// Launch the parallel 32-CTA Viterbi block sealer for ONE layer (`desc_ptr`) over blocks
+    /// `[first_blk .. first_blk + num_new_blks)`.
+    pub(crate) fn sealkv_seal_layer_range(&self, desc_ptr: u64, slot: usize, first_blk: usize, num_new_blks: usize) {
+        if num_new_blks == 0 { return; }
+        let nkv = self.eff_num_kv_heads();
+        let hd = self.cfg.head_dim;
+        let nsub = hd / 128;
+        let kname = if self.kv_sealkv_k2v2 { "sealkv_seal_blocks_k2v2_b" } else { "sealkv_seal_blocks_k4v2_b" };
+        blaunch!(self, kname, (num_new_blks as u32, (nkv * nsub) as u32, 32u32), (64, 1, 1), 0,
+            (desc_ptr, slot as i32, nkv as i32, hd as i32, first_blk as i32, num_new_blks as i32));
+    }
+
+    /// Seal any newly sealable 16-token blocks for `slot` across all FullAttention layers after
+    /// `committed_len` tokens have been committed (`seal_end = sealkv_target_end(committed_len)`).
+    /// Fast no-op (0 GPU launches) on 15 out of 16 decode steps.
+    pub fn sealkv_advance_slot(&self, state: &mut BatchGpuState, slot: usize, committed_len: usize) {
+        if !self.kv_sealkv || slot >= state.sealkv_seal_end_host.len() { return; }
+        let target = sealkv_target_end(committed_len);
+        let old = state.sealkv_seal_end_host[slot];
+        if target <= old { return; }
+        let first_blk = (old - SEALKV_SINK_CAP) / SEALKV_BLK_TOKENS;
+        let num_new = (target - old) / SEALKV_BLK_TOKENS;
+        for opt in &state.sealkv_layers {
+            if let Some(sl) = opt {
+                self.sealkv_seal_layer_range(*sl.desc_dev.device_ptr() as u64, slot, first_blk, num_new);
+            }
+        }
+        self.sealkv_set_seal_end(state, slot, target);
+    }
+
+    /// Rewind SealKV state on a prefix-cache hit (`reuse > 0`): keeps all 16-aligned sealed blocks
+    /// strictly below `reuse` intact and restores any partial-block remainder `[new_end .. reuse)`
+    /// (`0..15` tokens) from `sealed_buf` back into `k_tail`/`v_tail` so subsequent sealing is exact.
+    pub fn sealkv_rewind_slot(&self, state: &mut BatchGpuState, slot: usize, reuse: usize) {
+        if !self.kv_sealkv || slot >= state.sealkv_seal_end_host.len() { return; }
+        let old = state.sealkv_seal_end_host[slot];
+        if reuse >= old { return; }
+        let new_end = if reuse <= SEALKV_SINK_CAP {
+            SEALKV_SINK_CAP
+        } else {
+            SEALKV_SINK_CAP + ((reuse - SEALKV_SINK_CAP) & !(SEALKV_BLK_TOKENS - 1))
+        };
+        if new_end >= old { return; }
+        let rem = reuse.saturating_sub(new_end);
+        if rem > 0 {
+            let nkv = self.eff_num_kv_heads();
+            let hd = self.cfg.head_dim;
+            let nsub = hd / 128;
+            let kname = if self.kv_sealkv_k2v2 { "sealkv_restore_tail_k2v2_b" } else { "sealkv_restore_tail_k4v2_b" };
+            for opt in &state.sealkv_layers {
+                if let Some(sl) = opt {
+                    blaunch!(self, kname, ((rem * nkv * nsub) as u32, 1, 1), (32, 1, 1), 0,
+                        (*sl.desc_dev.device_ptr() as u64, slot as i32, nkv as i32, hd as i32, new_end as i32, rem as i32));
+                }
+            }
+        }
+        self.sealkv_set_seal_end(state, slot, new_end);
     }
 }
 
@@ -413,6 +593,26 @@ impl GpuModel {
             }
             pool.release_bf16(scratch, len * hdx);
         }
+        if self.kv_sealkv {
+            assert!(pos_start < SEALKV_SINK_CAP || pos_start >= state.sealkv_seal_end_host[slot],
+                    "compact_kv under SealKV touched sealed range (pos_start={pos_start}, seal_end={})",
+                    state.sealkv_seal_end_host[slot]);
+            let ks = pool.get_bf16(len * nkv * hd);
+            let vs = pool.get_bf16(len * nkv * hd);
+            let total = len * nkv * hd;
+            for (li, lt) in self.cfg.layer_types.iter().enumerate() {
+                if !matches!(lt, LayerType::FullAttention) { continue; }
+                let (desc_ptr, _) = state.kv_ptrs(li);
+                for dir in 0..2i32 {
+                    blaunch!(self, "compact_kv_sealkv_b", grid(total), (256, 1, 1), 0,
+                        (desc_ptr, d(&ks), d(&vs), sp_ptr, len as i32, pos_start as i32,
+                         slot as i32, nkv as i32, hd as i32, dir));
+                }
+            }
+            pool.release_bf16(ks, len * nkv * hd);
+            pool.release_bf16(vs, len * nkv * hd);
+            return;
+        }
         if self.kv_quant || self.kv_tq || self.kv_k8v4 || self.kv_k8v8 {
             // Per-channel row sizes: k8v4 is the first mode where K and V diverge (K 20 B/16,
             // V 12 B/16) — the scratch buffers are sized per channel and the k8v4 kernel's grid
@@ -521,4 +721,425 @@ impl GpuModel {
 
 impl GpuModel {
     pub fn kv_stride(&self) -> usize { self.cfg.max_position_embeddings }
+}
+
+/// Archived per-layer SealKV buffers for one `PrefixPool` entry (`[0..pos_len)`).
+pub struct SealKvLayerSnap {
+    pub k_sink: B,
+    pub v_sink: B,
+    pub k_tail: B,
+    pub v_tail: B,
+    pub sealed_buf: cudarc::driver::CudaSlice<u8>,
+    pub nblk: usize,
+}
+
+/// Wave 4C: Self-contained GPU snapshot of one conversation's prefix `[0..pos_len)` across all
+/// FullAttention KV caches (BF16/k8v4/k8v8/q4/tq/SealKV), QSA raw-key caches, GDN recurrent states,
+/// and Qwen4 PLE recurrent state — enabling `crate::prefix_pool::Pool` to restore any evicted
+/// conversation onto ANY free physical slot in `BatchScheduler`.
+pub struct SlotPrefixSnap {
+    pub pos_len: usize,
+    pub kv_k: Vec<B>,
+    pub kv_v: Vec<B>,
+    pub sealkv: Vec<SealKvLayerSnap>,
+    pub sealkv_seal_end: usize,
+    pub qsa_keys: Vec<B>,
+    pub gdn_conv: Option<S>,
+    pub gdn_s: Option<S>,
+    pub ple_conv: Option<S>,
+    pub ple_ring: Option<cudarc::driver::CudaSlice<i32>>,
+    pub bytes: u64,
+}
+
+impl SlotPrefixSnap {
+    #[inline]
+    pub fn bytes(&self) -> u64 { self.bytes }
+}
+
+impl GpuModel {
+    /// Deterministic per-rank GPU byte footprint of archiving `[0..pos_len)` from `kv_slot` into
+    /// `PrefixPool` (identical across all TP ranks for SPMD-lockstep eviction/cap checks).
+    pub fn estimate_prefix_snap_bytes(&self, state: &BatchGpuState, kv_slot: usize, pos_len: usize) -> u64 {
+        let cfg = &self.cfg;
+        let nkv = self.eff_num_kv_heads();
+        let hd = cfg.head_dim;
+        let mut total = 0u64;
+        for (li, lt) in cfg.layer_types.iter().enumerate() {
+            match lt {
+                LayerType::FullAttention => {
+                    if self.kv_sealkv {
+                        let sl = state.sealkv_layers[li].as_ref().expect("sealkv layer");
+                        let seal_end = state.sealkv_seal_end_host.get(kv_slot).copied().unwrap_or(SEALKV_SINK_CAP);
+                        let nblk = seal_end.saturating_sub(SEALKV_SINK_CAP) / SEALKV_BLK_TOKENS;
+                        let nsub = hd / 128;
+                        total += (2 * nkv * SEALKV_SINK_CAP * hd * 2) as u64;
+                        total += (2 * nkv * SEALKV_TAIL_CAP * hd * 2) as u64;
+                        total += (nkv * nblk * nsub * sl.blk_bytes).max(1) as u64;
+                    } else {
+                        total += (nkv * pos_len * self.kv_k_elems_per_pos() * 2) as u64;
+                        total += (nkv * pos_len * self.kv_v_elems_per_pos() * 2) as u64;
+                    }
+                    if state.qsa_keys.get(li).and_then(|o| o.as_ref()).is_some() {
+                        total += (pos_len * cfg.indexer_head_dim * 2) as u64;
+                    }
+                }
+                LayerType::LinearAttention => {
+                    total += (self.eff_conv_dim() * cfg.conv_kernel * 4) as u64;
+                    total += (self.eff_lin_v_heads() * cfg.lin_k_dim * cfg.lin_v_dim * 4) as u64;
+                }
+            }
+        }
+        if state.ple_conv_state.is_some() {
+            total += (cfg.ple_conv_state_len() * cfg.resid_width() * 4) as u64;
+            total += (cfg.ple_ngram_size.saturating_sub(1) * 4) as u64;
+        }
+        total.max(1)
+    }
+
+    /// Wave 4C: Capture a compact GPU prefix snapshot `[0..pos_len)` from `(kv_slot, state_slot)`.
+    /// Syncs `self.stream` before returning so the caller may immediately reuse/overwrite the slot.
+    pub fn capture_slot_prefix_snap(
+        &self,
+        state: &BatchGpuState,
+        kv_slot: usize,
+        state_slot: usize,
+        kv_stride: usize,
+        pos_len: usize,
+    ) -> anyhow::Result<SlotPrefixSnap> {
+        anyhow::ensure!(pos_len > 0 && pos_len <= kv_stride,
+            "capture_slot_prefix_snap: pos_len {pos_len} out of 1..={kv_stride}");
+        let cfg = &self.cfg;
+        let nkv = self.eff_num_kv_heads();
+        let hd = cfg.head_dim;
+        let stream = self.stream.stream;
+        let mut kv_k = Vec::new();
+        let mut kv_v = Vec::new();
+        let mut sealkv = Vec::new();
+        let mut qsa_keys = Vec::new();
+        let mut bytes = 0u64;
+        let seal_end = if self.kv_sealkv {
+            state.sealkv_seal_end_host.get(kv_slot).copied().unwrap_or(SEALKV_SINK_CAP)
+        } else {
+            0
+        };
+        let n_gdn = cfg.layer_types.iter().filter(|lt| matches!(lt, LayerType::LinearAttention)).count();
+        let conv_elems = self.eff_conv_dim() * cfg.conv_kernel;
+        let s_elems = self.eff_lin_v_heads() * cfg.lin_k_dim * cfg.lin_v_dim;
+        let gdn_conv = if n_gdn > 0 {
+            let b = self.dev.alloc_zeros::<f32>(n_gdn * conv_elems)?;
+            bytes += (n_gdn * conv_elems * 4) as u64;
+            Some(b)
+        } else { None };
+        let gdn_s = if n_gdn > 0 {
+            let b = self.dev.alloc_zeros::<f32>(n_gdn * s_elems)?;
+            bytes += (n_gdn * s_elems * 4) as u64;
+            Some(b)
+        } else { None };
+        let mut gdn_idx = 0usize;
+
+        for (li, lt) in cfg.layer_types.iter().enumerate() {
+            match lt {
+                LayerType::FullAttention => {
+                    if self.kv_sealkv {
+                        let sl = state.sealkv_layers[li].as_ref().expect("sealkv layer");
+                        let nsub = hd / 128;
+                        let nblk = seal_end.saturating_sub(SEALKV_SINK_CAP) / SEALKV_BLK_TOKENS;
+                        let sink_elems = nkv * SEALKV_SINK_CAP * hd;
+                        let tail_elems = nkv * SEALKV_TAIL_CAP * hd;
+                        let sealed_len = (nkv * nblk * nsub * sl.blk_bytes).max(1);
+                        let ks = self.dev.alloc_zeros::<half::bf16>(sink_elems)?;
+                        let vs = self.dev.alloc_zeros::<half::bf16>(sink_elems)?;
+                        let kt = self.dev.alloc_zeros::<half::bf16>(tail_elems)?;
+                        let vt = self.dev.alloc_zeros::<half::bf16>(tail_elems)?;
+                        let sb = self.dev.alloc_zeros::<u8>(sealed_len)?;
+                        let sink_b = sink_elems * 2;
+                        let tail_b = tail_elems * 2;
+                        unsafe {
+                            cudarc::driver::result::memcpy_dtod_async(
+                                *ks.device_ptr(), *sl.k_sink.device_ptr() + (kv_slot * sink_b) as u64, sink_b, stream)?;
+                            cudarc::driver::result::memcpy_dtod_async(
+                                *vs.device_ptr(), *sl.v_sink.device_ptr() + (kv_slot * sink_b) as u64, sink_b, stream)?;
+                            cudarc::driver::result::memcpy_dtod_async(
+                                *kt.device_ptr(), *sl.k_tail.device_ptr() + (kv_slot * tail_b) as u64, tail_b, stream)?;
+                            cudarc::driver::result::memcpy_dtod_async(
+                                *vt.device_ptr(), *sl.v_tail.device_ptr() + (kv_slot * tail_b) as u64, tail_b, stream)?;
+                            if nblk > 0 {
+                                let head_stride_b = sl.max_blocks * nsub * sl.blk_bytes;
+                                let copy_b = nblk * nsub * sl.blk_bytes;
+                                for h in 0..nkv {
+                                    let src = *sl.sealed_buf.device_ptr() + ((kv_slot * nkv + h) * head_stride_b) as u64;
+                                    let dst = *sb.device_ptr() + (h * copy_b) as u64;
+                                    cudarc::driver::result::memcpy_dtod_async(dst, src, copy_b, stream)?;
+                                }
+                            }
+                        }
+                        bytes += (2 * sink_b + 2 * tail_b + sealed_len) as u64;
+                        sealkv.push(SealKvLayerSnap { k_sink: ks, v_sink: vs, k_tail: kt, v_tail: vt, sealed_buf: sb, nblk });
+                    } else {
+                        let kp = self.kv_k_elems_per_pos();
+                        let vp = self.kv_v_elems_per_pos();
+                        let kb = self.dev.alloc_zeros::<half::bf16>(nkv * pos_len * kp)?;
+                        let vb = self.dev.alloc_zeros::<half::bf16>(nkv * pos_len * vp)?;
+                        let kc_src = *state.k_cache[li].as_ref().unwrap().device_ptr();
+                        let vc_src = *state.v_cache[li].as_ref().unwrap().device_ptr();
+                        let k_copy_b = pos_len * kp * 2;
+                        let v_copy_b = pos_len * vp * 2;
+                        unsafe {
+                            for h in 0..nkv {
+                                let ks_off = ((kv_slot * nkv + h) * kv_stride * kp * 2) as u64;
+                                let vs_off = ((kv_slot * nkv + h) * kv_stride * vp * 2) as u64;
+                                cudarc::driver::result::memcpy_dtod_async(
+                                    *kb.device_ptr() + (h * k_copy_b) as u64, kc_src + ks_off, k_copy_b, stream)?;
+                                cudarc::driver::result::memcpy_dtod_async(
+                                    *vb.device_ptr() + (h * v_copy_b) as u64, vc_src + vs_off, v_copy_b, stream)?;
+                            }
+                        }
+                        bytes += (nkv * (k_copy_b + v_copy_b)) as u64;
+                        kv_k.push(kb);
+                        kv_v.push(vb);
+                    }
+                    if let Some(qk_src) = state.qsa_keys.get(li).and_then(|o| o.as_ref()) {
+                        let hdx = cfg.indexer_head_dim;
+                        let qb = self.dev.alloc_zeros::<half::bf16>(pos_len * hdx)?;
+                        let q_copy_b = pos_len * hdx * 2;
+                        let q_off = (kv_slot * kv_stride * hdx * 2) as u64;
+                        unsafe {
+                            cudarc::driver::result::memcpy_dtod_async(
+                                *qb.device_ptr(), *qk_src.device_ptr() + q_off, q_copy_b, stream)?;
+                        }
+                        bytes += q_copy_b as u64;
+                        qsa_keys.push(qb);
+                    }
+                }
+                LayerType::LinearAttention => {
+                    let cb = conv_elems * 4;
+                    let sb = s_elems * 4;
+                    let cs_src = *state.conv_state[li].as_ref().unwrap().device_ptr() + (state_slot * cb) as u64;
+                    let ss_src = *state.s_state[li].as_ref().unwrap().device_ptr() + (state_slot * sb) as u64;
+                    unsafe {
+                        cudarc::driver::result::memcpy_dtod_async(
+                            *gdn_conv.as_ref().unwrap().device_ptr() + (gdn_idx * cb) as u64, cs_src, cb, stream)?;
+                        cudarc::driver::result::memcpy_dtod_async(
+                            *gdn_s.as_ref().unwrap().device_ptr() + (gdn_idx * sb) as u64, ss_src, sb, stream)?;
+                    }
+                    gdn_idx += 1;
+                }
+            }
+        }
+
+        let (ple_conv, ple_ring) = if let (Some(pcs), Some(pring)) = (&state.ple_conv_state, &state.ple_ring) {
+            let sf = cfg.ple_conv_state_len() * cfg.resid_width();
+            let ri = cfg.ple_ngram_size - 1;
+            let pc = self.dev.alloc_zeros::<f32>(sf)?;
+            let pr = self.dev.alloc_zeros::<i32>(ri)?;
+            unsafe {
+                cudarc::driver::result::memcpy_dtod_async(
+                    *pc.device_ptr(), *pcs.device_ptr() + (state_slot * sf * 4) as u64, sf * 4, stream)?;
+                cudarc::driver::result::memcpy_dtod_async(
+                    *pr.device_ptr(), *pring.device_ptr() + (state_slot * ri * 4) as u64, ri * 4, stream)?;
+            }
+            bytes += (sf * 4 + ri * 4) as u64;
+            (Some(pc), Some(pr))
+        } else {
+            (None, None)
+        };
+
+        self.sync_stream();
+        Ok(SlotPrefixSnap {
+            pos_len, kv_k, kv_v, sealkv, sealkv_seal_end: seal_end, qsa_keys,
+            gdn_conv, gdn_s, ple_conv, ple_ring, bytes: bytes.max(1),
+        })
+    }
+
+    /// Wave 4C: Restore an archived `PrefixPool` snapshot onto `(dst_kv_slot, dst_state_slot)`.
+    /// Stream-ordered async D2D on `self.stream` (no extra host sync needed before suffix prefill).
+    pub fn restore_slot_prefix_snap(
+        &self,
+        state: &mut BatchGpuState,
+        dst_kv_slot: usize,
+        dst_state_slot: usize,
+        kv_stride: usize,
+        snap: &SlotPrefixSnap,
+    ) -> anyhow::Result<()> {
+        let pos_len = snap.pos_len;
+        anyhow::ensure!(pos_len > 0 && pos_len <= kv_stride,
+            "restore_slot_prefix_snap: pos_len {pos_len} out of 1..={kv_stride}");
+        self.clamp_kv_mirrors(state, dst_kv_slot, 0);
+        let cfg = &self.cfg;
+        let nkv = self.eff_num_kv_heads();
+        let hd = cfg.head_dim;
+        let stream = self.stream.stream;
+        let conv_elems = self.eff_conv_dim() * cfg.conv_kernel;
+        let s_elems = self.eff_lin_v_heads() * cfg.lin_k_dim * cfg.lin_v_dim;
+        let (mut fa_idx, mut qsa_idx, mut gdn_idx) = (0usize, 0usize, 0usize);
+
+        for (li, lt) in cfg.layer_types.iter().enumerate() {
+            match lt {
+                LayerType::FullAttention => {
+                    if self.kv_sealkv {
+                        let sl = state.sealkv_layers[li].as_ref().expect("sealkv layer");
+                        let s_snap = &snap.sealkv[fa_idx];
+                        let nsub = hd / 128;
+                        let sink_b = nkv * SEALKV_SINK_CAP * hd * 2;
+                        let tail_b = nkv * SEALKV_TAIL_CAP * hd * 2;
+                        unsafe {
+                            cudarc::driver::result::memcpy_dtod_async(
+                                *sl.k_sink.device_ptr() + (dst_kv_slot * sink_b) as u64, *s_snap.k_sink.device_ptr(), sink_b, stream)?;
+                            cudarc::driver::result::memcpy_dtod_async(
+                                *sl.v_sink.device_ptr() + (dst_kv_slot * sink_b) as u64, *s_snap.v_sink.device_ptr(), sink_b, stream)?;
+                            cudarc::driver::result::memcpy_dtod_async(
+                                *sl.k_tail.device_ptr() + (dst_kv_slot * tail_b) as u64, *s_snap.k_tail.device_ptr(), tail_b, stream)?;
+                            cudarc::driver::result::memcpy_dtod_async(
+                                *sl.v_tail.device_ptr() + (dst_kv_slot * tail_b) as u64, *s_snap.v_tail.device_ptr(), tail_b, stream)?;
+                            if s_snap.nblk > 0 {
+                                let head_stride_b = sl.max_blocks * nsub * sl.blk_bytes;
+                                let copy_b = s_snap.nblk * nsub * sl.blk_bytes;
+                                for h in 0..nkv {
+                                    let dst = *sl.sealed_buf.device_ptr() + ((dst_kv_slot * nkv + h) * head_stride_b) as u64;
+                                    let src = *s_snap.sealed_buf.device_ptr() + (h * copy_b) as u64;
+                                    cudarc::driver::result::memcpy_dtod_async(dst, src, copy_b, stream)?;
+                                }
+                            }
+                        }
+                    } else {
+                        let kp = self.kv_k_elems_per_pos();
+                        let vp = self.kv_v_elems_per_pos();
+                        let kb = &snap.kv_k[fa_idx];
+                        let vb = &snap.kv_v[fa_idx];
+                        let kc_dst = *state.k_cache[li].as_ref().unwrap().device_ptr();
+                        let vc_dst = *state.v_cache[li].as_ref().unwrap().device_ptr();
+                        let k_copy_b = pos_len * kp * 2;
+                        let v_copy_b = pos_len * vp * 2;
+                        unsafe {
+                            for h in 0..nkv {
+                                let kd_off = ((dst_kv_slot * nkv + h) * kv_stride * kp * 2) as u64;
+                                let vd_off = ((dst_kv_slot * nkv + h) * kv_stride * vp * 2) as u64;
+                                cudarc::driver::result::memcpy_dtod_async(
+                                    kc_dst + kd_off, *kb.device_ptr() + (h * k_copy_b) as u64, k_copy_b, stream)?;
+                                cudarc::driver::result::memcpy_dtod_async(
+                                    vc_dst + vd_off, *vb.device_ptr() + (h * v_copy_b) as u64, v_copy_b, stream)?;
+                            }
+                        }
+                    }
+                    fa_idx += 1;
+                    if let Some(qk_dst) = state.qsa_keys.get(li).and_then(|o| o.as_ref()) {
+                        let hdx = cfg.indexer_head_dim;
+                        let qb = &snap.qsa_keys[qsa_idx];
+                        let q_copy_b = pos_len * hdx * 2;
+                        let q_off = (dst_kv_slot * kv_stride * hdx * 2) as u64;
+                        unsafe {
+                            cudarc::driver::result::memcpy_dtod_async(
+                                *qk_dst.device_ptr() + q_off, *qb.device_ptr(), q_copy_b, stream)?;
+                        }
+                        qsa_idx += 1;
+                    }
+                }
+                LayerType::LinearAttention => {
+                    let cb = conv_elems * 4;
+                    let sb = s_elems * 4;
+                    let cs_dst = *state.conv_state[li].as_ref().unwrap().device_ptr() + (dst_state_slot * cb) as u64;
+                    let ss_dst = *state.s_state[li].as_ref().unwrap().device_ptr() + (dst_state_slot * sb) as u64;
+                    unsafe {
+                        cudarc::driver::result::memcpy_dtod_async(
+                            cs_dst, *snap.gdn_conv.as_ref().unwrap().device_ptr() + (gdn_idx * cb) as u64, cb, stream)?;
+                        cudarc::driver::result::memcpy_dtod_async(
+                            ss_dst, *snap.gdn_s.as_ref().unwrap().device_ptr() + (gdn_idx * sb) as u64, sb, stream)?;
+                    }
+                    gdn_idx += 1;
+                }
+            }
+        }
+        if let (Some(pcs), Some(pring), Some(pc), Some(pr)) =
+            (&state.ple_conv_state, &state.ple_ring, &snap.ple_conv, &snap.ple_ring)
+        {
+            let sf = cfg.ple_conv_state_len() * cfg.resid_width();
+            let ri = cfg.ple_ngram_size - 1;
+            unsafe {
+                cudarc::driver::result::memcpy_dtod_async(
+                    *pcs.device_ptr() + (dst_state_slot * sf * 4) as u64, *pc.device_ptr(), sf * 4, stream)?;
+                cudarc::driver::result::memcpy_dtod_async(
+                    *pring.device_ptr() + (dst_state_slot * ri * 4) as u64, *pr.device_ptr(), ri * 4, stream)?;
+            }
+        }
+        if self.kv_sealkv {
+            self.sealkv_set_seal_end(state, dst_kv_slot, snap.sealkv_seal_end);
+            if snap.sealkv_seal_end > pos_len {
+                self.sealkv_rewind_slot(state, dst_kv_slot, pos_len);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod sealkv_unit_tests {
+    use super::*;
+
+    fn state_before_ref(w: u64, bits: u32, j0: usize) -> u32 {
+        let mask = (1u32 << bits) - 1;
+        let mut s = 0x155u32;
+        for j in 0..j0 {
+            let sym = ((w >> (bits * j as u32)) as u32) & mask;
+            s = ((s << bits) | sym) & 0x3FF;
+        }
+        s
+    }
+
+    fn state_before_fast(w: u64, bits: u32, j0: usize) -> u32 {
+        if j0 == 0 { return 0x155; }
+        let mask = (1u32 << bits) - 1;
+        if bits == 4 {
+            let a = ((w >> (4 * (j0 - 3))) & 0xF) as u32;
+            let b = ((w >> (4 * (j0 - 2))) & 0xF) as u32;
+            let c = ((w >> (4 * (j0 - 1))) & 0xF) as u32;
+            ((a << 8) | (b << 4) | c) & 0x3FF
+        } else {
+            let mut s = 0x155u32;
+            let start = if j0 > 5 { j0 - 5 } else { 0 };
+            for k in 0..5 {
+                let j = start + k;
+                if j < j0 {
+                    let sym = ((w >> (2 * j)) as u32) & mask;
+                    s = ((s << 2) | sym) & 0x3FF;
+                }
+            }
+            s
+        }
+    }
+
+    #[test]
+    fn sealkv_target_end_and_blocks_progression() {
+        assert_eq!(sealkv_target_end(0), 128);
+        assert_eq!(sealkv_target_end(399), 128);
+        assert_eq!(sealkv_target_end(400), 144);
+        assert_eq!(sealkv_target_end(415), 144);
+        assert_eq!(sealkv_target_end(416), 160);
+        assert_eq!(sealkv_target_end(8192), 7936);
+        assert_eq!(sealkv_max_blocks(128), 1);
+        assert_eq!(sealkv_max_blocks(131_072), 8184);
+        assert_eq!(sealkv_max_blocks(262_144), 16376);
+    }
+
+    #[test]
+    fn sealkv_state_before_matches_sequential_shift_register() {
+        let mut x = 0x1234_5678_9ABC_DEF0u64;
+        for _ in 0..512 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            for &j0 in &[0usize, 4, 8, 12] {
+                assert_eq!(state_before_fast(x, 4, j0), state_before_ref(x, 4, j0), "4-bit j0={j0}");
+                assert_eq!(state_before_fast(x, 2, j0), state_before_ref(x, 2, j0), "2-bit j0={j0}");
+            }
+        }
+    }
+
+    #[test]
+    fn sealkv_mode_flags_and_subchunk_ring_safety() {
+        assert!(KVCacheMode::SealKvK4v2.is_sealkv());
+        assert!(!KVCacheMode::SealKvK4v2.is_sealkv_k2v2());
+        assert!(KVCacheMode::SealKvK2v2.is_sealkv());
+        assert!(KVCacheMode::SealKvK2v2.is_sealkv_k2v2());
+        assert!(!KVCacheMode::Bf16.is_sealkv());
+        // Sub-chunk 1024 + lag 256 + alignment 15 = 1295 < SEALKV_TAIL_CAP (2048): impossible to wrap!
+        assert!(1024 + SEALKV_SEAL_LAG + (SEALKV_BLK_TOKENS - 1) < SEALKV_TAIL_CAP);
+    }
 }

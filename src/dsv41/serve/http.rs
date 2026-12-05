@@ -44,21 +44,22 @@ pub struct App {
     pub http: HttpOpts,
     pub max_model_len: usize,
     pub created: i64,
+    pub otel: Option<Arc<crate::otel::OtelSink>>,
 }
 
 pub fn router(app: Arc<App>) -> Router {
-    Router::new()
-        .route("/v1/chat/completions", post(chat))
-        .route("/v1/completions", post(completions))
-        .route("/v1/models", get(models))
-        .route("/v1/models/*id", get(model_one))
-        .route("/v1/tokenize", post(tokenize))
-        .route("/v1/detokenize", post(detokenize))
-        .route("/health", get(health))
-        .route("/metrics", get(metrics))
-        .layer(tower_http::cors::CorsLayer::new().allow_origin(tower_http::cors::Any).allow_methods(tower_http::cors::Any).allow_headers(tower_http::cors::Any))
-        .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
-        .with_state(app)
+    crate::server::apply_common_shell(
+        Router::new()
+            .route("/v1/chat/completions", post(chat))
+            .route("/v1/completions", post(completions))
+            .route("/v1/models", get(models))
+            .route("/v1/models/*id", get(model_one))
+            .route("/v1/tokenize", post(tokenize))
+            .route("/v1/detokenize", post(detokenize))
+            .route("/health", get(health))
+            .route("/metrics", get(metrics)),
+    )
+    .with_state(app)
 }
 
 fn log_bad_request(route: &str, code: &str, message: &str) {
@@ -67,28 +68,22 @@ fn log_bad_request(route: &str, code: &str, message: &str) {
 }
 
 fn json_response(status: u16, body: String) -> Response {
-    let mut r = Response::new(Body::from(body));
-    *r.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    r
+    crate::server::json_response(status, body)
 }
 
 fn api_error(e: &ApiError) -> Response { json_response(e.status, e.json()) }
 
 fn model_json(app: &App) -> serde_json::Value {
-    serde_json::json!({"id": app.settings.model_name, "object": "model", "created": app.created, "owned_by": "velogb10", "max_model_len": app.max_model_len})
+    crate::server::model_card(&app.settings.model_name, app.created, "velogb10", app.max_model_len)
 }
 
 async fn models(State(app): State<Arc<App>>) -> Response {
-    json_response(200, serde_json::json!({"object": "list", "data": [model_json(&app)]}).to_string())
+    crate::server::models_list_response(model_json(&app))
 }
 
 /// `GET /v1/models/{id}` (the id may hold slashes, as a hub id does): the served model, else 404 naming it.
 async fn model_one(State(app): State<Arc<App>>, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
-    if id == app.settings.model_name { return json_response(200, model_json(&app).to_string()); }
-    let mut r = Response::new(Body::from(format!("Model '{}' not found. Available: {}", id, app.settings.model_name)));
-    *r.status_mut() = StatusCode::NOT_FOUND;
-    r
+    crate::server::model_one_response(&id, &app.settings.model_name, model_json(&app))
 }
 
 /// The shared server's error body for the tokenizer routes.
@@ -178,24 +173,27 @@ async fn detokenize(State(app): State<Arc<App>>, body: String) -> Response {
 }
 
 async fn health(State(app): State<Arc<App>>) -> Response {
-    if app.engine.alive() { json_response(200, "{\"status\":\"ok\"}".into()) }
-    else { json_response(503, "{\"status\":\"engine_dead\"}".into()) }
+    crate::server::health_response(app.engine.alive())
 }
 
 async fn metrics(State(app): State<Arc<App>>) -> Response {
-    let mut r = Response::new(Body::from(m::render_all(app.engine.alive())));
-    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; version=0.0.4"));
-    r
+    crate::server::metrics_response(m::render_all(app.engine.alive()))
 }
 
 /// Cancels the request's lane when the handler's future is dropped (the client went away).
 struct CancelGuard(Arc<AtomicBool>, bool);
 impl Drop for CancelGuard { fn drop(&mut self) { if self.1 { self.0.store(true, Ordering::SeqCst); } } }
 
-async fn chat(State(app): State<Arc<App>>, body: String) -> Response {
+async fn chat(State(app): State<Arc<App>>, headers: axum::http::HeaderMap, body: String) -> Response {
     // leg HT1: a parked TP server starts waking its nodes now, under this request's parsing and tokenization (no-op otherwise)
     crate::dsv41::tp::idle::prewake();
     let prep_guard = app.engine.prep_guard();
+    let otel_raw = if app.otel.is_some() {
+        let sid = headers.get("x-session-id").and_then(|v| v.to_str().ok()).map(str::to_string);
+        serde_json::from_str::<serde_json::Value>(&body).ok().map(|v| (sid, v))
+    } else {
+        None
+    };
     // ---- parse + render + tokenize off the async threads (a long prompt tokenizes for a while) ----
     let a2 = app.clone();
     let prepared = tokio::task::spawn_blocking(move || prepare(&body, &a2.settings, &a2.tok)).await;
@@ -208,11 +206,11 @@ async fn chat(State(app): State<Arc<App>>, body: String) -> Response {
         }
         Err(_) => return api_error(&ApiError { status: 500, kind: "server_error", code: None, message: "request preparation panicked".into() }),
     };
-    serve_prepared(app, p, prep_guard).await
+    serve_prepared(app, p, prep_guard, otel_raw).await
 }
 
 /// Admit a prepared request (chat or completion) and answer it, streamed or whole.
-async fn serve_prepared(app: Arc<App>, p: Prepared, prep_guard: super::engine::PrepGuard) -> Response {
+async fn serve_prepared(app: Arc<App>, p: Prepared, prep_guard: super::engine::PrepGuard, otel_raw: Option<(Option<String>, serde_json::Value)>) -> Response {
     if !app.engine.alive() {
         return api_error(&ApiError { status: 503, kind: "server_error", code: Some("engine_dead"), message: "the engine is not running".into() });
     }
@@ -237,7 +235,7 @@ async fn serve_prepared(app: Arc<App>, p: Prepared, prep_guard: super::engine::P
     let (tx, rx) = mpsc::unbounded_channel::<Out>();
     let job = Job {
         prompt: p.prompt_ids.clone(), max_new: p.max_new, min_tokens: p.min_tokens, sampling: p.sampling.clone(), seed: p.seed, ignore_eos: p.ignore_eos,
-        starts_in_think: p.thinking, think_budget: p.think_budget, cancel: cancel.clone(), tx, score: false,
+        starts_in_think: p.thinking, think_budget: p.think_budget, schema: p.schema.clone(), cancel: cancel.clone(), tx, score: false,
         vl_types: p.vl_types.clone(), vl_images: p.vl_images.clone(), image_spans: p.image_spans.clone(),
     };
     drop(prep_guard);
@@ -245,7 +243,7 @@ async fn serve_prepared(app: Arc<App>, p: Prepared, prep_guard: super::engine::P
         return api_error(&ApiError { status: 503, kind: "server_error", code: Some("engine_dead"), message: "the engine is not running".into() });
     }
     let t0 = Instant::now();
-    if p.stream { stream_reply(app, p, rx, cancel, t0) } else { full_reply(app, p, rx, cancel, t0).await }
+    if p.stream { stream_reply(app, p, rx, cancel, t0, otel_raw) } else { full_reply(app, p, rx, cancel, t0).await }
 }
 
 /// `POST /v1/completions`. Generation (the default): raw text or token ids in, `text_completion` out, streamed or not, `max_tokens`
@@ -268,7 +266,7 @@ async fn completions(State(app): State<Arc<App>>, body: String) -> Response {
         let a2 = app.clone();
         let prepared = tokio::task::spawn_blocking(move || prepare_completion(&body, &a2.settings, &a2.tok)).await;
         return match prepared {
-            Ok(Ok(p)) => serve_prepared(app, p, prep_guard).await,
+            Ok(Ok(p)) => serve_prepared(app, p, prep_guard, None).await,
             Ok(Err(e)) => {
                 m::inc(&m::REQ_BAD);
                 log_bad_request("/v1/completions", e.code.unwrap_or(e.kind), &e.message);
@@ -293,7 +291,7 @@ async fn completions(State(app): State<Arc<App>>, body: String) -> Response {
     let _guard = CancelGuard(cancel.clone(), true);
     let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
     let job = Job { prompt: ids.clone(), max_new: 0, min_tokens: 0, sampling: Default::default(), seed: 0, ignore_eos: true, starts_in_think: false, think_budget: None,
-                    cancel: cancel.clone(), tx, score: true, vl_types: Vec::new(), vl_images: Vec::new(), image_spans: Vec::new() };
+                    schema: None, cancel: cancel.clone(), tx, score: true, vl_types: Vec::new(), vl_images: Vec::new(), image_spans: Vec::new() };
     if app.engine.submit(job).is_err() { return api_error(&ApiError { status: 503, kind: "server_error", code: Some("engine_dead"), message: "the engine is not running".into() }); }
     let mut lps = None;
     while let Some(ev) = rx.recv().await {
@@ -507,7 +505,9 @@ async fn full_reply(app: Arc<App>, p: Prepared, mut rx: mpsc::UnboundedReceiver<
     }
     let cid = o::new_id("chatcmpl-");
     let body = o::completion_json_sr(&cid, app.created_now(), &p.model, &r.asm, &r.call_ids, r.finish_reason(), r.stop_reason(), &r.usage(&p));
-    json_response(200, body)
+    let mut resp = json_response(200, body);
+    crate::json_schema::attach_schema_header(&mut resp, p.schema_enforced, p.unenforced_format);
+    resp
 }
 
 impl App {
@@ -516,7 +516,9 @@ impl App {
 
 fn sse(frame: &str) -> Bytes { Bytes::from(format!("data: {frame}\n\n")) }
 
-fn stream_reply(app: Arc<App>, p: Prepared, mut rx: mpsc::UnboundedReceiver<Out>, cancel: Arc<AtomicBool>, t0: Instant) -> Response {
+fn stream_reply(app: Arc<App>, p: Prepared, mut rx: mpsc::UnboundedReceiver<Out>, cancel: Arc<AtomicBool>, t0: Instant, otel_raw: Option<(Option<String>, serde_json::Value)>) -> Response {
+    let schema_enforced = p.schema_enforced;
+    let unenforced_format = p.unenforced_format;
     let cap = if app.http.backlog == 0 { 1 << 20 } else { app.http.backlog.min(1 << 20) };
     let (btx, brx) = mpsc::channel::<Result<Bytes, Infallible>>(cap);
     tokio::spawn(async move {
@@ -524,6 +526,15 @@ fn stream_reply(app: Arc<App>, p: Prepared, mut rx: mpsc::UnboundedReceiver<Out>
         let cid = o::new_id(if text { "cmpl-" } else { "chatcmpl-" });
         let created = app.created_now();
         let model = p.model.clone();
+        let otel_req = if !text {
+            app.otel.as_ref().zip(otel_raw.as_ref()).map(|(sink, (sid, v))| {
+                let (_, req) = sink.open_from_json(sid.as_deref(), v, &cid);
+                req.start(&o::role_chunk(&cid, created, &model));
+                req
+            })
+        } else {
+            None
+        };
         let mut r = Reply::new(&p, app.http.loop_detect);
         // a completion has no role chunk: it counts as sent, and its first frame follows the first token all the same
         let mut role_sent = text;
@@ -576,14 +587,16 @@ fn stream_reply(app: Arc<App>, p: Prepared, mut rx: mpsc::UnboundedReceiver<Out>
                     }
                     continue;
                 }
-                match d {
-                    Delta::Reasoning(t) => send!(sse(&o::reasoning_chunk(&cid, created, &model, &t))),
-                    Delta::Content(t) => send!(sse(&o::content_chunk(&cid, created, &model, &t))),
+                let frame = match d {
+                    Delta::Reasoning(t) => o::reasoning_chunk(&cid, created, &model, &t),
+                    Delta::Content(t) => o::content_chunk(&cid, created, &model, &t),
                     Delta::Call { index, call } => {
                         let id = r.call_ids.get(index).cloned().unwrap_or_else(|| o::new_id("call_"));
-                        send!(sse(&o::call_chunk(&cid, created, &model, index, &id, &call)));
+                        o::call_chunk(&cid, created, &model, index, &id, &call)
                     }
-                }
+                };
+                if let Some(ot) = otel_req.as_ref() { ot.delta(&frame); }
+                send!(sse(&frame));
             }
             if (r.asm.stopped() || r.looped) && !done {
                 // a stop string or WP08 loop detector matched: end the reply here and free the lane
@@ -604,8 +617,16 @@ fn stream_reply(app: Arc<App>, p: Prepared, mut rx: mpsc::UnboundedReceiver<Out>
         for d in r.served_tail() {
             match d {
                 Delta::Reasoning(t) | Delta::Content(t) if text => send!(sse(&o::text_delta_chunk(&cid, created, &model, &t))),
-                Delta::Reasoning(t) => send!(sse(&o::reasoning_chunk(&cid, created, &model, &t))),
-                Delta::Content(t) => send!(sse(&o::content_chunk(&cid, created, &model, &t))),
+                Delta::Reasoning(t) => {
+                    let frame = o::reasoning_chunk(&cid, created, &model, &t);
+                    if let Some(ot) = otel_req.as_ref() { ot.delta(&frame); }
+                    send!(sse(&frame));
+                }
+                Delta::Content(t) => {
+                    let frame = o::content_chunk(&cid, created, &model, &t);
+                    if let Some(ot) = otel_req.as_ref() { ot.delta(&frame); }
+                    send!(sse(&frame));
+                }
                 Delta::Call { .. } => {}
             }
         }
@@ -615,7 +636,9 @@ fn stream_reply(app: Arc<App>, p: Prepared, mut rx: mpsc::UnboundedReceiver<Out>
             send!(sse(&o::text_final_chunk_sr(&cid, created, &model, fr, sr)));
             if p.include_usage { send!(sse(&o::text_usage_chunk(&cid, created, &model, &r.usage(&p)))); }
         } else {
-            send!(sse(&o::final_chunk_sr(&cid, created, &model, fr, sr)));
+            let fin = o::final_chunk_sr(&cid, created, &model, fr, sr);
+            if let Some(ot) = otel_req.as_ref() { ot.end(&fin); }
+            send!(sse(&fin));
             if p.include_usage { send!(sse(&o::usage_chunk(&cid, created, &model, &r.usage(&p)))); }
         }
         send!(Bytes::from_static(b"data: [DONE]\n\n"));
@@ -625,6 +648,7 @@ fn stream_reply(app: Arc<App>, p: Prepared, mut rx: mpsc::UnboundedReceiver<Out>
     let mut resp = Response::new(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(brx)));
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    crate::json_schema::attach_schema_header(&mut resp, schema_enforced, unenforced_format);
     resp
 }
 

@@ -6,6 +6,7 @@
     #[test]
     fn issue34_chat_template_flag_wins_and_missing_file_fails_loud() {
         use std::fs;
+        use std::path::PathBuf;
         let d = std::env::temp_dir().join(format!("tpl34_{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
@@ -603,4 +604,59 @@
         assert_eq!(t("{%-generation-%}x{%-endgeneration-%}"), "x");
         // a block that merely mentions the word is untouched
         assert_eq!(t("{% set generation = 1 %}{{ generation }}"), "1");
+    }
+
+    #[test]
+    fn qwen4_35b_a3b_tokenizer_compat_and_template() {
+        let model_dir = std::path::PathBuf::from("Qwen4-35B-A3B");
+        if !model_dir.join("tokenizer-compat/tokenizer.json").is_file() {
+            return;
+        }
+        // Auto-discovers tokenizer-compat/tokenizer.json + tokenizer-compat/chat_template.jinja from root path!
+        let tok = QwenTokenizer::from_file(&model_dir.join("tokenizer.json").to_string_lossy())
+            .expect("Qwen4 tokenizer-compat auto-discovery");
+        assert!(tok.qwen4_effort_vocab, "Qwen4 template effort vocab should be detected");
+        let stops = tok.stop_token_ids(248044);
+        assert!(stops.contains(&248046) && stops.contains(&248044), "stops={stops:?}");
+
+        let msgs = vec![ChatMessage::user("What is 2+2?")];
+        // Default: high effort, open <think>
+        let p_def = tok.apply_chat_template(&msgs, None, None, None, ThinkingMode::Auto).expect("render default");
+        assert!(p_def.contains("Reasoning effort is set to high."), "default={p_def:?}");
+        assert!(p_def.ends_with("<|im_start|>assistant\n<think>"), "default={p_def:?}");
+
+        // Thinking off: effort off, closed <think></think>
+        let kw_off = serde_json::json!({"enable_thinking": false});
+        let p_off = tok.apply_chat_template(&msgs, None, Some("high"), Some(&kw_off), ThinkingMode::Auto).expect("render off");
+        assert!(p_off.contains("Reasoning effort is set to off."), "off={p_off:?}");
+        assert!(p_off.ends_with("<|im_start|>assistant\n<think></think>"), "off={p_off:?}");
+
+        // Low and xhigh effort
+        let p_low = tok.apply_chat_template(&msgs, None, Some("low"), None, ThinkingMode::Auto).expect("render low");
+        assert!(p_low.contains("Reasoning effort is set to low."), "low={p_low:?}");
+        let p_xh = tok.apply_chat_template(&msgs, None, Some("xhigh"), None, ThinkingMode::Auto).expect("render xhigh");
+        assert!(p_xh.contains("Reasoning effort is set to xhigh."), "xhigh={p_xh:?}");
+
+        // XML tools rendering
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+            }
+        })];
+        let p_tools = tok.apply_chat_template(&msgs, Some(&tools), None, None, ThinkingMode::Auto).expect("render tools");
+        assert!(p_tools.contains("<tools>") && p_tools.contains("<function={function-name}>"), "tools={p_tools:?}");
+
+        // Qwen4 marks <think>, </think>, <tool_call>, </tool_call> as special:true in tokenizer.json;
+        // StreamByteDecoder + decode_chat must preserve them while still hiding <|im_end|> / <|im_start|>.
+        let mut dec = tok.stream_decoder();
+        assert_eq!(dec.push(248068), "<think>");
+        assert_eq!(dec.push(248069), "</think>");
+        assert_eq!(dec.push(248058), "<tool_call>");
+        assert_eq!(dec.push(248059), "</tool_call>");
+        assert_eq!(dec.push(248046), ""); // <|im_end|> stays hidden
+        assert_eq!(dec.push(248045), ""); // <|im_start|> stays hidden
+        assert_eq!(tok.decode_chat(&[248068, 248069, 248058, 248059, 248046]), "<think></think><tool_call></tool_call>");
     }

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 pub const MODULE: &str = "gpu_dsv41_tpf";
 pub const FNS: &[&str] = &["d41_kernel_build_id", "d41tpf_bf16_f32", "d41tpf_expand_hc", "d41tpf_fill_pre", "d41tpf_ring_lin", "d41fw_tap", "d41fw_xenc", "d41fw_xdec",
-                           "d41fw_swa_rows", "d41fw_compress_seg", "d41fw_stash_seg", "d41fw_index_k_seg", "d41se_pen",
+                           "d41fw_swa_rows", "d41fw_compress_seg", "d41fw_stash_seg", "d41fw_index_k_seg", "d41se_pen", "d41se_schema_mask",
                            "d41fw_compress_tab", "d41fw_stash_tab", "d41fw_index_k_tab"];
 
 #[repr(C)] #[derive(Clone, Copy, Debug, Default)]
@@ -42,9 +42,14 @@ unsafe impl DeviceRepr for SwaRowsArgs {}
 pub struct PenArgs { pub logits: u64, pub counts: u64, pub v0: i64, pub vlocal: i32, pub n_extra: i32, pub e: [i32; 5], pub pad0: i32, pub pres: f32, pub freq: f32, pub rep: f32, pub pad1: f32 }
 unsafe impl DeviceRepr for PenArgs {}
 
+/// JSON-schema constrained decoding: `d41se_vmask_args`
+#[repr(C)] #[derive(Clone, Copy, Debug, Default)]
+pub struct VmaskArgs { pub logits: u64, pub words: u64, pub v0: i64, pub vlocal: i32, pub nw: i32 }
+unsafe impl DeviceRepr for VmaskArgs {}
+
 #[allow(dead_code)]
 pub struct TpfKernels { cvt: CudaFunction, expand: CudaFunction, pre: CudaFunction, ring: CudaFunction, tap: CudaFunction, xenc: CudaFunction, xdec: CudaFunction,
-                        swa: CudaFunction, comp: CudaFunction, stash: CudaFunction, idxk: CudaFunction, pen: CudaFunction }
+                        swa: CudaFunction, comp: CudaFunction, stash: CudaFunction, idxk: CudaFunction, pen: CudaFunction, vmask: CudaFunction }
 
 fn cfg(grid: (u32, u32), threads: u32) -> LaunchConfig { LaunchConfig { grid_dim: (grid.0.max(1), grid.1.max(1), 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 } }
 
@@ -72,7 +77,7 @@ impl TpfKernels {
         ensure!(got == want, "gpu_dsv41 (TP forward glue) kernel build id {got:016x} != binary {want:016x} (stale PTX)");
         Ok(TpfKernels { cvt: f("d41tpf_bf16_f32")?, expand: f("d41tpf_expand_hc")?, pre: f("d41tpf_fill_pre")?, ring: f("d41tpf_ring_lin")?,
                         tap: f("d41fw_tap")?, xenc: f("d41fw_xenc")?, xdec: f("d41fw_xdec")?,
-                        swa: f("d41fw_swa_rows")?, comp: f("d41fw_compress_seg")?, stash: f("d41fw_stash_seg")?, idxk: f("d41fw_index_k_seg")?, pen: f("d41se_pen")? })
+                        swa: f("d41fw_swa_rows")?, comp: f("d41fw_compress_seg")?, stash: f("d41fw_stash_seg")?, idxk: f("d41fw_index_k_seg")?, pen: f("d41se_pen")?, vmask: f("d41se_schema_mask")? })
     }
     /// bf16 [n] -> f32 [n]
     pub fn bf16_f32(&self, s: &CudaStream, inp: u64, out: u64, n: usize) -> Result<()> {
@@ -106,6 +111,10 @@ impl TpfKernels {
     /// leg SE: penalties on one row of this rank's logits (see `d41se_pen`)
     pub fn penalty(&self, s: &CudaStream, a: &PenArgs) -> Result<()> {
         go(s, "d41se_pen", cfg(((a.vlocal as u32).div_ceil(256), 1), 256), a)
+    }
+    /// JSON-schema constrained decoding: mask one row of this rank's logits (see `d41se_schema_mask`)
+    pub fn schema_mask(&self, s: &CudaStream, a: &VmaskArgs) -> Result<()> {
+        go(s, "d41se_schema_mask", cfg(((a.vlocal as u32).div_ceil(256), 1), 256), a)
     }
     /// leg FW: `nwords` 32-bit words -> this rank's slot of the [world][2 * nwords] f32 gather frame (others zero)
     pub fn xenc(&self, s: &CudaStream, inp: u64, out: u64, nwords: usize, rank: usize, world: usize) -> Result<()> {

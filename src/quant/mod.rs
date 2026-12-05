@@ -51,6 +51,8 @@ pub use self::stq::*;
 pub use self::recipe::*;
 pub use self::repack::*;
 pub use self::draft_vocab::*;
+/// Neutral re-export of the 4/6-MSE NVFP4 weight quantizer (shared across drafters & load-time transcoders).
+pub use crate::inkling2::mtp::dwarp::quantize_nvfp4_46mse;
 
 
 /// E2M1 decode table, indexed by the 3 magnitude bits. Sign is bit 3.
@@ -213,6 +215,35 @@ pub fn quantize_nvfp4(w: &[bf16], m: usize, k: usize) -> Nvfp4Tensor {
     Nvfp4Tensor { qweight, scales, global_scale, m, k }
 }
 
+/// 4/6-MSE NVFP4 quantizer on a row-major `[M, K]` BF16 weight matrix, returning the standard
+/// [`Nvfp4Tensor`] reciprocal-`global_scale` representation (`w ≈ e2m1(q) * e4m3(s) / global_scale`).
+///
+/// For every 16-element block, evaluates both `max=6` and `max=4` E4M3 scales (`gs = amax / 1536`)
+/// and picks whichever minimizes block L2 error, strictly reducing quantization MSE on Gaussian and
+/// heavy-tailed drafter / LM-head weights compared to plain RTN. Falls back to [`quantize_nvfp4`]
+/// only when `k % 32 != 0`.
+pub fn quantize_nvfp4_46mse_bf16(w: &[bf16], m: usize, k: usize) -> Nvfp4Tensor {
+    assert_eq!(w.len(), m * k, "shape mismatch");
+    if k % 32 != 0 {
+        return quantize_nvfp4(w, m, k);
+    }
+    let th = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).clamp(1, 16);
+    let mut wf = vec![0.0f32; w.len()];
+    let per = w.len().div_ceil(th).max(1);
+    std::thread::scope(|sco| {
+        for (src, dst) in w.chunks(per).zip(wf.chunks_mut(per)) {
+            sco.spawn(move || {
+                for (d, x) in dst.iter_mut().zip(src.iter()) {
+                    *d = x.to_f32();
+                }
+            });
+        }
+    });
+    let (qweight, scales, gs) = quantize_nvfp4_46mse(&wf, m, k, th);
+    let global_scale = if gs > 0.0 { 1.0 / gs } else { 1.0 };
+    Nvfp4Tensor { qweight, scales, global_scale, m, k }
+}
+
 /// Dequantize to FP32 (no bf16 intermediate) — the device kernels' exact semantics:
 /// `e2m1(code) * e4m3(scale) / global_scale`. Used by the vision-tower loader, which keeps its
 /// weights in FP32 end-to-end (the CPU/GPU vision path is a plain BF16→FP32 class, AGENTS §2.4).
@@ -272,23 +303,40 @@ pub const PLE_DIM: usize = 160;
 pub const PLE_QW_BYTES: usize = PLE_DIM / 2;          // 80
 pub const PLE_SC_BYTES: usize = PLE_DIM / BLOCK;      // 10
 
-/// Quantize a [rows, PLE_DIM] bf16 table shard into 96-B row records. Returns (records, global_scale).
-pub fn quantize_ple_rows(w: &[bf16], rows: usize) -> (Vec<u8>, f32) {
-    assert_eq!(w.len(), rows * PLE_DIM, "PLE shard shape");
-    let q = quantize_nvfp4(w, rows, PLE_DIM);
-    let mut rec = vec![0u8; rows * PLE_REC_BYTES];
+/// On-disk NVFP4 record bytes for a PLE table row of width `dim` (multiple of 16):
+///   - `dim == 160` (Flash-Next): 80 B nibbles + 10 B scales + 6 B pad = 96 B (32-B aligned)
+///   - `dim == 128` (Qwen4-35B-A3B): 64 B nibbles + 8 B scales = 72 B (8-B / 18-u32 aligned)
+///   - general `dim`: `dim / 2 + dim / BLOCK` rounded up to a 4-byte (`u32`) boundary.
+pub const fn ple_nvfp4_rec_bytes(dim: usize) -> usize {
+    if dim == 160 {
+        96
+    } else {
+        let raw = dim / 2 + dim / BLOCK;
+        (raw + 3) & !3
+    }
+}
+
+/// Quantize a [rows, dim] bf16 PLE table shard into fixed-size NVFP4 row records.
+pub fn quantize_ple_rows_dim(w: &[bf16], rows: usize, dim: usize) -> (Vec<u8>, f32) {
+    assert!(dim > 0 && dim % BLOCK == 0, "PLE dim {dim} must be a positive multiple of {BLOCK}");
+    assert_eq!(w.len(), rows * dim, "PLE shard shape");
+    let rec_bytes = ple_nvfp4_rec_bytes(dim);
+    let qw_bytes = dim / 2;
+    let sc_bytes = dim / BLOCK;
+    let q = quantize_nvfp4(w, rows, dim);
+    let mut rec = vec![0u8; rows * rec_bytes];
     let nthreads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).max(1);
     let rows_per = rows.div_ceil(nthreads).max(1);
     std::thread::scope(|sc| {
-        for (t, chunk) in rec.chunks_mut(rows_per * PLE_REC_BYTES).enumerate() {
+        for (t, chunk) in rec.chunks_mut(rows_per * rec_bytes).enumerate() {
             let q = &q;
             sc.spawn(move || {
                 let r0 = t * rows_per;
-                for (i, r) in chunk.chunks_mut(PLE_REC_BYTES).enumerate() {
+                for (i, r) in chunk.chunks_mut(rec_bytes).enumerate() {
                     let row = r0 + i;
-                    r[..PLE_QW_BYTES].copy_from_slice(&q.qweight[row * PLE_QW_BYTES..][..PLE_QW_BYTES]);
-                    r[PLE_QW_BYTES..PLE_QW_BYTES + PLE_SC_BYTES]
-                        .copy_from_slice(&q.scales[row * PLE_SC_BYTES..][..PLE_SC_BYTES]);
+                    r[..qw_bytes].copy_from_slice(&q.qweight[row * qw_bytes..][..qw_bytes]);
+                    r[qw_bytes..qw_bytes + sc_bytes]
+                        .copy_from_slice(&q.scales[row * sc_bytes..][..sc_bytes]);
                 }
             });
         }
@@ -296,12 +344,19 @@ pub fn quantize_ple_rows(w: &[bf16], rows: usize) -> (Vec<u8>, f32) {
     (rec, q.global_scale)
 }
 
-/// Host reference decode of one 96-B record (the device kernel must match this bit-for-bit).
-pub fn dequant_ple_row(rec: &[u8], global_scale: f32) -> [f32; PLE_DIM] {
+/// Quantize a [rows, PLE_DIM] bf16 table shard into 96-B row records. Returns (records, global_scale).
+pub fn quantize_ple_rows(w: &[bf16], rows: usize) -> (Vec<u8>, f32) {
+    quantize_ple_rows_dim(w, rows, PLE_DIM)
+}
+
+/// Host reference decode of one generalized NVFP4 PLE record (`dim` multiple of 16).
+pub fn dequant_ple_row_dim(rec: &[u8], global_scale: f32, dim: usize) -> Vec<f32> {
+    let qw_bytes = dim / 2;
+    let sc_bytes = dim / BLOCK;
     let s_tensor = 1.0 / global_scale;
-    let mut out = [0f32; PLE_DIM];
-    for b in 0..PLE_SC_BYTES {
-        let s = e4m3_to_f32(rec[PLE_QW_BYTES + b]) * s_tensor;
+    let mut out = vec![0f32; dim];
+    for b in 0..sc_bytes {
+        let s = e4m3_to_f32(rec[qw_bytes + b]) * s_tensor;
         for i in 0..BLOCK {
             let idx = b * BLOCK + i;
             let byte = rec[idx / 2];
@@ -309,6 +364,14 @@ pub fn dequant_ple_row(rec: &[u8], global_scale: f32) -> [f32; PLE_DIM] {
             out[idx] = e2m1_to_f32(code) * s;
         }
     }
+    out
+}
+
+/// Host reference decode of one 96-B record (the device kernel must match this bit-for-bit).
+pub fn dequant_ple_row(rec: &[u8], global_scale: f32) -> [f32; PLE_DIM] {
+    let v = dequant_ple_row_dim(rec, global_scale, PLE_DIM);
+    let mut out = [0f32; PLE_DIM];
+    out.copy_from_slice(&v);
     out
 }
 

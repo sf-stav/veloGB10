@@ -883,7 +883,20 @@ impl Exl3Scheduler {
                     rec: Option<&mut crate::copy_record::CopyRecord>) -> Option<crate::copy_span::Proposal> {
         let max_w = arm?.max_w;
         let lane = lane?;
-        Self::copy_propose_parts(max_w, &mut lane.copy, &mut lane.copy_new, k_eff, rec)
+        let mut rec = rec;
+        if let Some(p) = Self::copy_propose_parts(max_w, &mut lane.copy, &mut lane.copy_new, k_eff, rec.as_deref_mut()) {
+            return Some(p);
+        }
+        if crate::suffix_draft::enabled() {
+            if let Some(cs) = lane.copy.as_ref() {
+                let w = copy_width(k_eff, max_w).min(8);
+                let ext = crate::suffix_draft::propose_from_ctx(cs.ctx(), w, rec.as_deref());
+                if ext.len() >= 2 {
+                    return Some(crate::copy_span::Proposal::suffix(ext));
+                }
+            }
+        }
+        None
     }
 
     /// WIDEVERIFY1 yield gate: one neural speculative round of the lane emitted `emitted` tokens (no-op

@@ -31,6 +31,10 @@ pub fn add(c: &AtomicU64, v: u64) {
     c.fetch_add(v, Ordering::Relaxed);
 }
 
+fn row(o: &mut String, name: &str, help: &str, kind: &str, v: u64) {
+    o.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {v}\n"));
+}
+
 pub fn render() -> String {
     let up = START.get().map_or(0.0, |t| t.elapsed().as_secs_f64());
     let mtp_r = MTP_ROUNDS.load(Ordering::Relaxed);
@@ -47,42 +51,31 @@ pub fn render() -> String {
     let tot_a = mtp_a + cs_a + cp_a;
     let accept_rate = if tot_d > 0 { tot_a as f64 / tot_d as f64 } else { 0.0 };
     let mean_depth = if tot_r > 0 { tot_d as f64 / tot_r as f64 } else { 0.0 };
-    format!(
-        "velogb10_ling32_serving {}\n\
-         velogb10_ling32_uptime_seconds {:.1}\n\
-         velogb10_ling32_lanes {}\n\
-         velogb10_ling32_prefix_on {}\n\
-         velogb10_ling32_prefix_hits_total {}\n\
-         velogb10_ling32_requests_total {}\n\
-         velogb10_ling32_tokens_out_total {}\n\
-         velogb10_ling32_mtp_rounds_total {}\n\
-         velogb10_ling32_mtp_drafted_total {}\n\
-         velogb10_ling32_mtp_accepted_total {}\n\
-         velogb10_ling32_copyspan_rounds_total {}\n\
-         velogb10_ling32_copyspan_drafted_total {}\n\
-         velogb10_ling32_copyspan_accepted_total {}\n\
-         velogb10_ling32_copypf_rounds_total {}\n\
-         velogb10_ling32_copypf_drafted_total {}\n\
-         velogb10_ling32_copypf_accepted_total {}\n\
-         velogb10_ling32_mtp_accept_rate {:.4}\n\
-         velogb10_ling32_mtp_mean_depth {:.2}\n",
-        SERVING.load(Ordering::Relaxed),
-        up,
-        LANES.load(Ordering::Relaxed),
-        PREFIX_ON.load(Ordering::Relaxed),
-        PREFIX_HITS.load(Ordering::Relaxed),
-        REQUESTS.load(Ordering::Relaxed),
-        TOKENS_OUT.load(Ordering::Relaxed),
-        mtp_r,
-        mtp_d,
-        mtp_a,
-        cs_r,
-        cs_d,
-        cs_a,
-        cp_r,
-        cp_d,
-        cp_a,
-        accept_rate,
-        mean_depth,
-    )
+    let mut o = String::with_capacity(2048);
+    row(&mut o, "velogb10_ling32_serving", "1 when this server is the Ling-3.2 serve shell.", "gauge", SERVING.load(Ordering::Relaxed));
+    o.push_str(&format!("# HELP velogb10_ling32_uptime_seconds Seconds since the Ling-3.2 server came up.\n# TYPE velogb10_ling32_uptime_seconds gauge\nvelogb10_ling32_uptime_seconds {up:.1}\n"));
+    row(&mut o, "velogb10_ling32_lanes", "Concurrent decode lanes configured.", "gauge", LANES.load(Ordering::Relaxed));
+    row(&mut o, "velogb10_ling32_prefix_on", "1 when prefix caching is active.", "gauge", PREFIX_ON.load(Ordering::Relaxed));
+    row(&mut o, "velogb10_ling32_prefix_hits_total", "Total Ling-3.2 prefix cache hits.", "counter", PREFIX_HITS.load(Ordering::Relaxed));
+    row(&mut o, "velogb10_ling32_requests_total", "Total Ling-3.2 HTTP inference requests.", "counter", REQUESTS.load(Ordering::Relaxed));
+    row(&mut o, "velogb10_ling32_tokens_out_total", "Total generated tokens on Ling-3.2.", "counter", TOKENS_OUT.load(Ordering::Relaxed));
+    row(&mut o, "velogb10_ling32_mtp_rounds_total", "Total Layer-42 MTP speculation rounds.", "counter", mtp_r);
+    row(&mut o, "velogb10_ling32_mtp_drafted_total", "Total Layer-42 MTP drafted tokens.", "counter", mtp_d);
+    row(&mut o, "velogb10_ling32_mtp_accepted_total", "Total Layer-42 MTP accepted tokens.", "counter", mtp_a);
+    row(&mut o, "velogb10_ling32_copyspan_rounds_total", "Total Copy-Span Tier 1 rounds.", "counter", cs_r);
+    row(&mut o, "velogb10_ling32_copyspan_drafted_total", "Total Copy-Span Tier 1 drafted tokens.", "counter", cs_d);
+    row(&mut o, "velogb10_ling32_copyspan_accepted_total", "Total Copy-Span Tier 1 accepted tokens.", "counter", cs_a);
+    row(&mut o, "velogb10_ling32_copypf_rounds_total", "Total Copy-Span Tier 2 prefill-verify rounds.", "counter", cp_r);
+    row(&mut o, "velogb10_ling32_copypf_drafted_total", "Total Copy-Span Tier 2 drafted tokens.", "counter", cp_d);
+    row(&mut o, "velogb10_ling32_copypf_accepted_total", "Total Copy-Span Tier 2 accepted tokens.", "counter", cp_a);
+    o.push_str(&format!("# HELP velogb10_ling32_mtp_accept_rate Cumulative speculation acceptance rate.\n# TYPE velogb10_ling32_mtp_accept_rate gauge\nvelogb10_ling32_mtp_accept_rate {accept_rate:.4}\n"));
+    o.push_str(&format!("# HELP velogb10_ling32_mtp_mean_depth Mean drafted tokens per speculation round.\n# TYPE velogb10_ling32_mtp_mean_depth gauge\nvelogb10_ling32_mtp_mean_depth {mean_depth:.2}\n"));
+    o
+}
+
+/// Full `/metrics` body: shared engine/thermal/host_wait/fabric metrics + Ling-3.2 counters.
+pub fn render_all(alive: bool) -> String {
+    let mut o = crate::metrics::render(alive);
+    o.push_str(&render());
+    o
 }

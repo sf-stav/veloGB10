@@ -316,34 +316,39 @@ impl GpuModel {
         let w = match w { W::Bf16(b) => b, _ => unreachable!() };
 
         if batch <= BINV_BATCH {
-            let smem = (batch * 256 * 4) as u32;
-            blaunch!(self, "gemm_binv_b", (outn as u32,1,1), (256,1,1), smem,
-                (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
+            if outn >= 16 && outn <= 1024 && inn % 8 == 0 {
+                blaunch!(self, "gemm_bf16_vec_b", (outn.div_ceil(4) as u32, batch.div_ceil(8) as u32, 1), (128,1,1), 0,
+                    (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
+            } else if inn % 16 == 0 {
+                blaunch!(self, "gemm_bf16_mma_det_b", (outn.div_ceil(16) as u32, batch.div_ceil(16) as u32, 1), (256,1,1), 0,
+                    (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
+            } else {
+                let smem = (batch * 256 * 4) as u32;
+                blaunch!(self, "gemm_binv_b", (outn as u32,1,1), (256,1,1), smem,
+                    (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
+            }
             crate::dispatch_assert::record(crate::dispatch_assert::FMT_BF16, batch,
                 crate::dispatch_assert::ARM_BF16_BINV, MAX_VERIFY, "gemm_act/bf16-binv");
             return;
         }
-        // Phase-8 (F9 root cause): wide bf16 GEMMs run the deterministic per-16-column slices of
-        // gemm_binv_b BY DEFAULT. The old cuBLASLt call here fed the MoE ROUTER logits at prefill
-        // widths: cuBLASLt's algo heuristic takes the operand ADDRESSES into account, so the same
-        // (M,N,K) rounded differently depending on which pool buffer the window landed in — and the
-        // router is REPLICATED under TP, computed independently per rank with no all-reduce, so a
-        // near-tie top-k flip on one rank only made the expert-parallel combine sum MIXED experts
-        // (observed: warm prefix-reuse requests diverged from cold AND from each other,
-        // deterministically per request ordinal, while cold requests were bit-identical; layer-0
-        // post-mixer residual identical but post-FFN residual wildly different — the router flip
-        // signature). The sliced path is address-invariant, rank-invariant (same kernel + same
-        // replicated weights + same all-reduced bf16 input), and numerically equal to the decode
-        // contract. --prefill-bf16-binv=0 restores the old cuBLASLt behavior (diagnostics A/B).
+        // Phase-8 (F9 root cause): wide bf16 GEMMs run deterministic Tensor-Core BF16 MMA
+        // (`gemm_bf16_mma_det_b`, 1 launch for arbitrary batch) or per-16-col `gemm_binv_b`
+        // fallback when K % 16 != 0. Address-invariant, rank-invariant across TP=1..8, and
+        // 0.000000e0 batch-invariant with decode/verify. --prefill-bf16-binv=0 restores cuBLASLt.
         if crate::opts::var(crate::opt!("prefill-bf16-binv")).map_or(true, |v| v != "0") {
             static SLICE_MARK: std::sync::Once = std::sync::Once::new();
-            SLICE_MARK.call_once(|| eprintln!("[bf16-slice] deterministic sliced gemm_binv_b ENGAGED for wide bf16 GEMMs (batch>{BINV_BATCH})"));
-            for c0 in (0..batch).step_by(BINV_BATCH) {
-                let cb = BINV_BATCH.min(batch - c0);
-                let smem = (cb * 256 * 4) as u32;
-                blaunch!(self, "gemm_binv_b", (outn as u32,1,1), (256,1,1), smem,
-                    (d(out) + (c0 * outn) as u64 * 2, d(w),
-                     d(x) + (c0 * inn) as u64 * 2, outn as i32, inn as i32, cb as i32));
+            SLICE_MARK.call_once(|| eprintln!("[bf16-slice] deterministic BF16 MMA (gemm_bf16_mma_det_b) ENGAGED for wide bf16 GEMMs (batch>{BINV_BATCH})"));
+            if inn % 16 == 0 {
+                blaunch!(self, "gemm_bf16_mma_det_b", (outn.div_ceil(16) as u32, batch.div_ceil(16) as u32, 1), (256,1,1), 0,
+                    (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
+            } else {
+                for c0 in (0..batch).step_by(BINV_BATCH) {
+                    let cb = BINV_BATCH.min(batch - c0);
+                    let smem = (cb * 256 * 4) as u32;
+                    blaunch!(self, "gemm_binv_b", (outn as u32,1,1), (256,1,1), smem,
+                        (d(out) + (c0 * outn) as u64 * 2, d(w),
+                         d(x) + (c0 * inn) as u64 * 2, outn as i32, inn as i32, cb as i32));
+                }
             }
             crate::dispatch_assert::record(crate::dispatch_assert::FMT_BF16, batch,
                 crate::dispatch_assert::ARM_BF16_SLICE, MAX_VERIFY, "gemm_act/bf16-slice");
@@ -391,8 +396,16 @@ impl GpuModel {
             // there; quantized weights are already batch-invariant via the mma path.
             _ => { self.gemm_act(w, x, out, inn, outn, batch); return; }
         };
-        let smem = (batch * 256 * 4) as u32;
-        blaunch!(self, "gemm_binv_b", (outn as u32,1,1), (256,1,1), smem,
-            (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
+        if outn >= 16 && outn <= 1024 && inn % 8 == 0 {
+            blaunch!(self, "gemm_bf16_vec_b", (outn.div_ceil(4) as u32, batch.div_ceil(8) as u32, 1), (128,1,1), 0,
+                (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
+        } else if inn % 16 == 0 {
+            blaunch!(self, "gemm_bf16_mma_det_b", (outn.div_ceil(16) as u32, batch.div_ceil(16) as u32, 1), (256,1,1), 0,
+                (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
+        } else {
+            let smem = (batch * 256 * 4) as u32;
+            blaunch!(self, "gemm_binv_b", (outn as u32,1,1), (256,1,1), smem,
+                (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
+        }
     }
 }

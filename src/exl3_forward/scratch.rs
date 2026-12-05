@@ -284,6 +284,9 @@ impl Scratch {
             rq_live: false,
             rq_dctr: 0,
             rq_draft_i: None,
+            pack_dsamp: dev.htod_sync_copy(&[0u32; 4 * 8])?,
+            pack_dmeta: dev.htod_sync_copy(&[0i32; 4 * 4])?,
+            pack_d_all: dev.alloc_zeros::<i32>(MTP_MAX_K * 4)?,
             fxs: if fp4l_fwd::fx_scratch_on() { Some(fp4l_fwd::FxScratch::new(dev, cfg, w)?) } else { None },
         })
     }

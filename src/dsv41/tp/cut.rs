@@ -28,11 +28,11 @@ pub const C2: usize = 2048;
 /// The most rows a call cuts (up to MAX_LANES lanes x WIDE_RPL rows).
 pub const MAX_CUT_ROWS: usize = super::fwd::MAX_LANES * WIDE_RPL;
 
-/// A lane's cut parameters (`top_p` 1.0 and `top_k` 0 = none).
+/// A lane's cut parameters (`top_p` 1.0, `top_k` 0, `min_p` 0.0 = none).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CutCfg { pub top_k: usize, pub top_p: f32 }
-impl Default for CutCfg { fn default() -> Self { CutCfg { top_k: 0, top_p: 1.0 } } }
-impl CutCfg { pub fn active(&self) -> bool { self.top_k > 0 || self.top_p < 1.0 } }
+pub struct CutCfg { pub top_k: usize, pub top_p: f32, pub min_p: f32 }
+impl Default for CutCfg { fn default() -> Self { CutCfg { top_k: 0, top_p: 1.0, min_p: 0.0 } } }
+impl CutCfg { pub fn active(&self) -> bool { self.top_k > 0 || self.top_p < 1.0 || self.min_p > 0.0 } }
 
 pub const NO_CAND: (f32, i32) = (f32::NEG_INFINITY, i32::MAX);
 
@@ -84,7 +84,7 @@ pub enum RowCut {
 
 /// The cut of one row from the global top candidates `cand` (valid entries only, in the cut order). `truncated` = the list
 /// was cut at its capacity (more finite entries exist); `lse` = the row's log-sum-exp of `a * inv_t` over the WHOLE vocabulary.
-/// The rule is `serve::sampler::kept_set`'s: top-k, then top-p over the renormalised top-k mass.
+/// The rule is `serve::sampler::kept_set`'s: top-k, then min-p, then top-p over the renormalised surviving mass.
 pub fn row_cut(cand: &[(f32, i32)], truncated: bool, lse: f32, inv_t: f32, cfg: &CutCfg) -> RowCut {
     if cand.is_empty() || !cfg.active() { return RowCut::None; }
     let n = cand.len();
@@ -92,16 +92,41 @@ pub fn row_cut(cand: &[(f32, i32)], truncated: bool, lse: f32, inv_t: f32, cfg: 
         if cfg.top_k > n && truncated { return RowCut::NeedMore; }
         cfg.top_k.min(n)
     } else { n };
-    if cfg.top_p >= 1.0 { return if cfg.top_k > 0 && (k < n || truncated) { RowCut::Cut(cand[k - 1]) } else { RowCut::None }; }
+    if cfg.min_p <= 0.0 && cfg.top_p >= 1.0 {
+        return if cfg.top_k > 0 && (k < n || truncated) { RowCut::Cut(cand[k - 1]) } else { RowCut::None };
+    }
     let a0 = cand[0].0 as f64;
     let w: Vec<f64> = cand[..k].iter().map(|c| ((c.0 as f64 - a0) * inv_t as f64).exp()).collect();
-    let z = if cfg.top_k > 0 { w.iter().sum::<f64>() } else { (lse as f64 - a0 * inv_t as f64).exp() };
-    let mut cum = 0.0;
-    for (i, wi) in w.iter().enumerate() {
-        cum += wi / z;
-        if cum >= cfg.top_p as f64 { return RowCut::Cut(cand[i]); }
+    let mut m = k;
+    if cfg.min_p > 0.0 {
+        let floor = cfg.min_p as f64;
+        m = 1;
+        for (i, &wi) in w.iter().enumerate().skip(1) {
+            if wi >= floor { m = i + 1; } else { break; }
+        }
+        // If every candidate in a truncated list still cleared min_p (and top_k didn't cap it), ask for more.
+        if m == k && cfg.top_k == 0 && truncated {
+            return RowCut::NeedMore;
+        }
+        if cfg.top_p >= 1.0 {
+            return if m < n || truncated { RowCut::Cut(cand[m - 1]) } else { RowCut::None };
+        }
     }
-    if cfg.top_k > 0 || !truncated { return RowCut::Cut(cand[k - 1]); }
+    let z = if cfg.top_k > 0 || cfg.min_p > 0.0 {
+        w[..m].iter().sum::<f64>()
+    } else {
+        (lse as f64 - a0 * inv_t as f64).exp()
+    };
+    let mut cum = 0.0;
+    for (i, wi) in w[..m].iter().enumerate() {
+        cum += wi / z;
+        if cum >= cfg.top_p as f64 {
+            return if i + 1 < n || truncated { RowCut::Cut(cand[i]) } else { RowCut::None };
+        }
+    }
+    if cfg.top_k > 0 || cfg.min_p > 0.0 || !truncated {
+        return if m < n || truncated { RowCut::Cut(cand[m - 1]) } else { RowCut::None };
+    }
     RowCut::NeedMore
 }
 
@@ -218,7 +243,7 @@ mod tests {
         let lists: Vec<Vec<(f32, i32)>> = (0..ranks).map(|r| shard_candidates(&row[r * per..(r + 1) * per], r * per, c)).collect();
         let merged = merge_lists(&lists, c);
         let inv_t = 1.0 / s.temperature;
-        row_cut(&merged, merged.len() == c, lse_of(row, inv_t), inv_t, &CutCfg { top_k: s.top_k, top_p: s.top_p })
+        row_cut(&merged, merged.len() == c && c < row.len(), lse_of(row, inv_t), inv_t, &CutCfg { top_k: s.top_k, top_p: s.top_p, min_p: s.min_p })
     }
 
     #[test]
@@ -226,28 +251,35 @@ mod tests {
         let mut checked = 0;
         for (seed, flat) in [(1u64, false), (2, false), (3, true), (4, true), (5, false)] {
             let r = row(seed, 4096, flat);
-            for (top_k, top_p, t) in [(40usize, 1.0f32, 1.0f32), (0, 0.9, 1.0), (0, 0.5, 0.7), (50, 0.9, 1.0), (1, 1.0, 1.0), (7, 0.2, 1.3), (0, 0.99, 1.0)] {
-                let s = Sampling { temperature: t, top_p, top_k, ..Default::default() };
+            for (top_k, top_p, min_p, t) in [
+                (40usize, 1.0f32, 0.0f32, 1.0f32), (0, 0.9, 0.0, 1.0), (0, 0.5, 0.0, 0.7), (50, 0.9, 0.0, 1.0),
+                (1, 1.0, 0.0, 1.0), (7, 0.2, 0.0, 1.3), (0, 0.99, 0.0, 1.0),
+                (0, 1.0, 0.05, 0.8), (0, 0.9, 0.1, 0.7), (50, 0.95, 0.05, 1.0),
+            ] {
+                let s = Sampling { temperature: t, top_p, top_k, min_p, ..Default::default() };
                 for ranks in [1usize, 2, 4] {
                     let want = oracle(&r, &s);
                     match pipeline(&r, ranks, 4096, &s) {
-                        RowCut::Cut(c) => { assert_eq!(Some(c), want, "seed {seed} flat {flat} k {top_k} p {top_p} T {t} ranks {ranks}"); checked += 1; }
-                        RowCut::None => assert_eq!(want, None, "seed {seed} k {top_k} p {top_p}"),
+                        RowCut::Cut(c) => { assert_eq!(Some(c), want, "seed {seed} flat {flat} k {top_k} p {top_p} min_p {min_p} T {t} ranks {ranks}"); checked += 1; }
+                        RowCut::None => assert_eq!(want, None, "seed {seed} k {top_k} p {top_p} min_p {min_p}"),
                         RowCut::NeedMore => panic!("4096 candidates of a 4096 row must reach top_p {top_p} (seed {seed})"),
                     }
                 }
             }
         }
-        assert!(checked > 60);
+        assert!(checked > 90);
     }
 
     #[test]
     fn a_nucleus_beyond_the_candidates_asks_for_more() {
-        // 4096 equal logits: top_p 0.9 needs 3687 tokens
+        // 4096 equal logits: top_p 0.9 needs 3687 tokens; min_p 0.05 keeps all 4096.
         let r = vec![1.0f32; 4096];
         let s = Sampling { top_p: 0.9, ..Default::default() };
         assert_eq!(pipeline(&r, 2, 256, &s), RowCut::NeedMore);
         match pipeline(&r, 2, 4096, &s) { RowCut::Cut(c) => assert_eq!(Some(c), oracle(&r, &s)), x => panic!("{x:?}") }
+        let s_min = Sampling { min_p: 0.05, ..Default::default() };
+        assert_eq!(pipeline(&r, 2, 256, &s_min), RowCut::NeedMore);
+        assert_eq!(pipeline(&r, 2, 4096, &s_min), RowCut::None);
     }
 
     #[test]

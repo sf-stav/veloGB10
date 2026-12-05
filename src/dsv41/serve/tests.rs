@@ -93,6 +93,7 @@ async fn start(tok: &Arc<QwenTokenizer>, script: Script, k: Knobs) -> Srv {
     let app = Arc::new(App {
         settings, tok: tok.clone(), engine: handle, max_model_len: 8192, created: 1,
         http: HttpOpts { max_waiting: 256, backlog: 65_536, keepalive_secs: k.keepalive, keepalive_data: k.keepalive_data, loop_detect: k.loop_detect },
+        otel: None,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

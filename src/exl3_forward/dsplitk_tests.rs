@@ -45,7 +45,7 @@
         let code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
         let code = &code[..code.find("mod dsplitk_tests").unwrap_or(code.len())]; // not this test's own literals
         let n = code.matches("} else if self.dense_splitk_ok(cfg.num_heads, cfg.num_kv_heads, cfg.head_dim) {").count();
-        assert_eq!(n, 2, "decode step + verify");
+        assert_eq!(n, 3, "decode step + verify + mixed-regime verify");
         let step = &code[code.find("fn dense_attn_step(").unwrap()..];
         let (g, old) = (step.find("dense_splitk_ok").unwrap(), step.find("\"xq_attn_decode\"").unwrap());
         assert!(g < old, "decode: gate before xq_attn_decode");

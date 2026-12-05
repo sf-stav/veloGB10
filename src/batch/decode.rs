@@ -48,6 +48,31 @@ impl BatchScheduler {
         sm.is_complete(lane.schema_state)
     }
 
+    /// Wave 3 (#3): Ensure `df2`'s active ring holds lane `i`'s committed prefix at `lane.pos`.
+    /// Zero-cost no-op when already active; performs one ~0.08 ms async D2D swap from `slot_rings`
+    /// when returning from concurrent `b = 2..=4` packed DWarp back to single-lane `b == 1`.
+    fn ensure_df2_ring_for_lane(&mut self, i: usize) -> bool {
+        let Some(l) = self.lanes[i].as_ref() else { return false; };
+        if !l.df2_primed || l.df2_stale { return false; }
+        let (phys, pos) = (l.phys, l.pos);
+        let Some(df2) = self.df2.as_mut() else { return false; };
+        // Wave 4D: Flush any deferred Phase-B (`c >= 5`) tap rows in one batched `prime_window`
+        // so lanes returning from high-concurrency bursts immediately resume full-speed DWarp!
+        self.gpu.record_df2_pack_and_wait_on(df2.stream_raw());
+        if let Err(e) = df2.flush_pending_slot(phys) {
+            crate::reprintln!("[df2] flush_pending_slot(phys={phys}) failed ({e:#}) — marking lane stale");
+            return false;
+        }
+        if df2.ring_slot() == Some(phys) && df2.nprev() == pos {
+            return true;
+        }
+        if df2.has_ring_at(phys, pos) {
+            df2.activate_slot_ring_ex(phys, pos, false);
+            return df2.nprev() == pos;
+        }
+        false
+    }
+
     /// One scheduler decode step over the `b` active (front-packed) lanes. Two phases:
     ///   A. MTP-eligible lanes (greedy → mtp_lane_step; sampling → mtp_lane_step_sample when
     ///      stochastic MTP is on) are served one at a time — each emits 1+ tokens.
@@ -115,8 +140,35 @@ impl BatchScheduler {
         let df2_live = policy_active && is_df2_src(src) && self.df2.is_some() && b == 1
             && !self.lanes.get(0).and_then(|l| l.as_ref())
                    .map_or(false, |l| l.schema.is_some());
+        // Wave 3 (#3): Concurrent multi-lane packed DWarp (`b = 2..=4`) using per-slot rings +
+        // ONE packed multi-lane forest verify (supports T > 0 real-q, T == 0 greedy, and mixed!).
+        let df2_packed_lanes: Vec<usize> = if policy_active
+            && is_df2_src(src)
+            && self.df2.is_some()
+            && self.df2_sink_tree.is_some()
+            && b >= 2 && b <= 4
+            && !self.cov_trace
+            && self.step_dump.is_none()
+            && self.df2.as_ref().is_some_and(|d| d.slot_ring_bank_enabled())
+        {
+            (0..b).filter(|&i| {
+                let Some(l) = self.lanes[i].as_ref() else { return false; };
+                if !l.df2_primed || l.df2_stale || l.schema.is_some() || finished[i] {
+                    return false;
+                }
+                let eff = df2_effective_src(src, l.domain, self.prose_lane_greedy, l.greedy);
+                let src_ok = l.greedy || eff == SpecSource::DFlash2Rq;
+                src_ok && self.df2.as_ref().is_some_and(|d| d.has_ring_or_pending_at(l.phys, l.pos))
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        let df2_packed_live = df2_packed_lanes.len() >= 2;
+        if df2_live {
+            let _ = self.ensure_df2_ring_for_lane(0);
+        }
         // WI1: the DSpark lane owns the step exactly like df2_live (b==1, primed, not stale).
-        let dspark_live = policy_active && !df2_live && src == SpecSource::Dspark
+        let dspark_live = policy_active && !df2_live && !df2_packed_live && src == SpecSource::Dspark
             && self.dspark.is_some() && b == 1
             && !self.lanes.get(0).and_then(|l| l.as_ref())
                    .map_or(false, |l| l.schema.is_some());
@@ -129,9 +181,9 @@ impl BatchScheduler {
         // live, else by the masked Phase-B decode — never silently by an unmasked lane.
         let schema_lane = self.lanes.get(0).and_then(|l| l.as_ref())
             .map_or(false, |l| l.schema.is_some() && b == 1);
-        let dflash_live = policy_active && !df2_live && !dspark_live && src == SpecSource::DFlash
+        let dflash_live = policy_active && !df2_live && !df2_packed_live && !dspark_live && src == SpecSource::DFlash
             && self.dflash.is_some() && b == 1 && !schema_lane;
-        let mtp_live = policy_active && !df2_live && !dspark_live && !dflash_live && src != SpecSource::Plain;
+        let mtp_live = policy_active && !df2_live && !df2_packed_live && !dspark_live && !dflash_live && src != SpecSource::Plain;
         // `served[i]` = lane i was served by Phase A (speculation) this step — Phase B decodes
         // exactly the lanes Phase A did NOT serve (a lane is never double-served, never stranded).
         let mut served = vec![false; b];
@@ -188,8 +240,12 @@ impl BatchScheduler {
         }
         if copy_served {
             // the copy round served the lone lane (the drafter's round did not run this step)
+        } else if df2_packed_live {
+            for &i in &df2_packed_lanes { served[i] = true; }
+            for (i, fin) in self.df2_packed_step(&df2_packed_lanes) {
+                if fin { finished[i] = true; }
+            }
         } else if df2_live {
-            crate::metrics::df2_round();
             let lane = self.lanes[0].as_ref().unwrap();
             // Second line of defence for the shared-ring class (see admission): a lane whose ring
             // frontier is not its own position never enters the round (its asserts would kill the
@@ -200,6 +256,7 @@ impl BatchScheduler {
                           self.df2.as_ref().map_or(0, |d| d.nprev()), lane.pos);
             }
             if lane.df2_primed && !lane.df2_stale && ring_ok {
+                crate::metrics::df2_round();
                 served[0] = true;
                 // S8F (S6F adjudication): `DFlash2Auto` resolves to the per-request lane (greedy
                 // on code, real-q on math/chat/prose); explicit sources stay explicit. The rq
@@ -370,14 +427,46 @@ impl BatchScheduler {
             // The mask kernel is armed for exactly this step: disarm it immediately after, so a
             // later non-schema caller can never inherit a stale mask.
             if armed { self.gpu.upload_decode_masks(&mut self.bufs, &[], &[], false); }
+            // Wave 4D: Capture causal tap rows from Phase-B `batched_decode` (~20 KiB/lane async
+            // D2D into per-slot `pending_taps`) so `c >= 5` bursts NEVER permanently degrade DWarp!
+            let df2_pb_sink = if !armed && crate::dflash2::is_causal() && self.df2.is_some() {
+                if batch_idx.len() <= crate::dflash2::block() {
+                    self.df2_sink.clone()
+                } else if batch_idx.len() <= crate::gpu::MAX_VERIFY {
+                    self.df2_sink_tree.clone()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             for (k, &i) in batch_idx.iter().enumerate() {
                 let t = next_toks[k];
+                let (phys, pre_pos, want_df2_keep) = {
+                    let lane = self.lanes[i].as_ref().unwrap();
+                    (lane.phys, lane.pos, lane.df2_primed && !lane.df2_stale && lane.schema.is_none())
+                };
+                let kept_df2 = if want_df2_keep {
+                    let gstream = self.gpu.stream_raw();
+                    if let (Some(df2), Some(sink)) = (self.df2.as_mut(), df2_pb_sink.as_ref()) {
+                        df2.append_pending_tap_from_sink(phys, pre_pos, sink, k, gstream).unwrap_or(false)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
                 let lane = self.lanes[i].as_mut().unwrap();
                 // This lane just advanced WITHOUT writing MTP KV: the head now has a hole at this
                 // position and can never be trusted again for this request. See Lane::mtp_stale.
                 lane.mtp_stale = true;
-                // S5F: same for the DFlash2 ring — a batched step did not advance the round's nprev.
-                lane.df2_stale = true;
+                // Wave 4D: keep DWarp live when Phase-B lazily staged this step's causal tap row!
+                if !kept_df2 {
+                    lane.df2_stale = true;
+                } else {
+                    lane.df2_carry_tail.clear();
+                    lane.df2_burst_b16 = false;
+                }
                 let _ = lane.tx.send(TokEvent::Tok(t));
                 // THE CACHE RECORDS WHAT THE STATE HAS CONSUMED, NOT WHAT WE EMITTED. This step fed the
                 // PREVIOUS token (`last_tok`) through the model at position `pos`; `t` is the model's
@@ -407,6 +496,15 @@ impl BatchScheduler {
                 if self.lanes[i].as_ref().unwrap().schema.is_some() {
                     let done = self.schema_advance(i, &[t]);
                     if done { finished[i] = true; }
+                }
+            }
+        }
+
+        // SealKV: seal any newly sealable 16-token blocks for committed tokens (fast no-op 15/16 steps).
+        if self.gpu.kv_sealkv() {
+            for i in 0..b {
+                if let Some(l) = self.lanes[i].as_ref() {
+                    self.gpu.sealkv_advance_slot(&mut self.state, l.phys, l.pos);
                 }
             }
         }
@@ -443,6 +541,12 @@ impl BatchScheduler {
                     };
                     crate::reprintln!("[copy-acct] req={n} gen={} reasoning: {} | answer: {}", lane.generated,
                                       f(&lane.acct[0], &lane.acct_depth[0]), f(&lane.acct[1], &lane.acct_depth[1]));
+                }
+                if lane.df2_primed && !lane.df2_stale {
+                    if let Some(df2) = self.df2.as_mut() {
+                        self.gpu.record_df2_pack_and_wait_on(df2.stream_raw());
+                        let _ = df2.flush_pending_slot(lane.phys);
+                    }
                 }
                 self.free_slots.push(lane.phys);
                 let reason = if lane.generated >= lane.max_new { "length" } else { "stop" };
@@ -656,9 +760,13 @@ impl BatchScheduler {
                     let mut p: Vec<f32> = batch_idx.iter()
                         .map(|&i| self.lanes[i].as_ref().unwrap().top_p).collect();
                     p.resize(mb, 1.0);
+                    let mut mp: Vec<f32> = batch_idx.iter()
+                        .map(|&i| self.lanes[i].as_ref().unwrap().min_p).collect();
+                    mp.resize(mb, 0.0);
                     self.gpu.dev().htod_sync_copy_into(&t, &mut self.bufs.temps_dev).unwrap();
                     self.gpu.dev().htod_sync_copy_into(&ki, &mut self.bufs.topk_dev).unwrap();
                     self.gpu.dev().htod_sync_copy_into(&p, &mut self.bufs.topp_dev).unwrap();
+                    self.gpu.dev().htod_sync_copy_into(&mp, &mut self.bufs.minp_dev).unwrap();
                     self.gpu.dev().htod_sync_copy_into(&keys, &mut self.bufs.seeds_key_dev).unwrap();
                 }
                 self.resident_dirty = false;
@@ -676,6 +784,7 @@ impl BatchScheduler {
                 let temps: Vec<f32> = batch_idx.iter().map(|&i| self.lanes[i].as_ref().unwrap().temperature).collect();
                 let tks: Vec<usize> = batch_idx.iter().map(|&i| self.lanes[i].as_ref().unwrap().top_k).collect();
                 let tps: Vec<f32> = batch_idx.iter().map(|&i| self.lanes[i].as_ref().unwrap().top_p).collect();
+                let mps: Vec<f32> = batch_idx.iter().map(|&i| self.lanes[i].as_ref().unwrap().min_p).collect();
                 if self.gpu_sample {
                     match self.sample_graphs.get(&s) {
                         Some(g) => self.gpu.replay_decode_sample(&self.bufs, g, s),
@@ -689,8 +798,9 @@ impl BatchScheduler {
                     // next step to re-upload (the pos_dev/tokens_dev left behind are in
                     // non-resident semantics).
                     let mut t = temps.clone(); t.resize(mb, 1.0);
-                    let mut ki: Vec<i32> = tks.iter().map(|&x| x as i32).collect(); ki.resize(mb, 1);
+                    let mut ki: Vec<i32> = tks.iter().map(|&x| crate::sampler::gpu_top_k(x)).collect(); ki.resize(mb, 1);
                     let mut p = tps.clone(); p.resize(mb, 1.0);
+                    let mut mp = mps.clone(); mp.resize(mb, 0.0);
                     let mut toks_v = vec![0i32; mb];
                     let mut pos_v = vec![0i32; mb];
                     for (k, &i) in batch_idx.iter().enumerate() {
@@ -701,12 +811,13 @@ impl BatchScheduler {
                     self.gpu.dev().htod_sync_copy_into(&t, &mut self.bufs.temps_dev).unwrap();
                     self.gpu.dev().htod_sync_copy_into(&ki, &mut self.bufs.topk_dev).unwrap();
                     self.gpu.dev().htod_sync_copy_into(&p, &mut self.bufs.topp_dev).unwrap();
+                    self.gpu.dev().htod_sync_copy_into(&mp, &mut self.bufs.minp_dev).unwrap();
                     self.gpu.dev().htod_sync_copy_into(&toks_v, &mut self.bufs.tokens_dev).unwrap();
                     self.gpu.dev().htod_sync_copy_into(&pos_v, &mut self.bufs.pos_dev).unwrap();
                     self.resident_dirty = true;
                     self.gpu.forward_decode_sample(
                         &mut self.pool, &mut self.bufs, &mut self.state, self.kv_stride, max_pc, s,
-                        &temps, &tks, &tps)
+                        &temps, &tks, &tps, &mps)
                 }
             } else {
                 self.gpu.forward_decode(
@@ -769,12 +880,14 @@ impl BatchScheduler {
                 let temps: Vec<f32> = batch_idx.iter().map(|&i| self.lanes[i].as_ref().unwrap().temperature).collect();
                 let tks: Vec<usize> = batch_idx.iter().map(|&i| self.lanes[i].as_ref().unwrap().top_k).collect();
                 let tps: Vec<f32> = batch_idx.iter().map(|&i| self.lanes[i].as_ref().unwrap().top_p).collect();
+                let mps: Vec<f32> = batch_idx.iter().map(|&i| self.lanes[i].as_ref().unwrap().min_p).collect();
                 if self.gpu_sample {
                     // htod sampling params + fresh seeds into bufs (NULL stream), then dispatch to the
                     // captured decode+sample graph when available, else the non-graph core.
                     let mut t = temps.clone(); t.resize(mb, 1.0);
-                    let mut ki: Vec<i32> = tks.iter().map(|&x| x as i32).collect(); ki.resize(mb, 1);
+                    let mut ki: Vec<i32> = tks.iter().map(|&x| crate::sampler::gpu_top_k(x)).collect(); ki.resize(mb, 1);
                     let mut p = tps.clone(); p.resize(mb, 1.0);
+                    let mut mp = mps.clone(); mp.resize(mb, 0.0);
                     // Seed sample_b from each lane's own PRNG, not rand::random(). The lane already
                     // carries a seed (from the request's `seed` field), and the MTP path honours it —
                     // drawing a fresh OS-random seed here meant an explicit `"seed": 42` was silently
@@ -790,11 +903,19 @@ impl BatchScheduler {
                     self.gpu.dev().htod_sync_copy_into(&t, &mut self.bufs.temps_dev).unwrap();
                     self.gpu.dev().htod_sync_copy_into(&ki, &mut self.bufs.topk_dev).unwrap();
                     self.gpu.dev().htod_sync_copy_into(&p, &mut self.bufs.topp_dev).unwrap();
+                    self.gpu.dev().htod_sync_copy_into(&mp, &mut self.bufs.minp_dev).unwrap();
                     self.gpu.dev().htod_sync_copy_into(&sd, &mut self.bufs.seeds_dev).unwrap();
                     // No dev().synchronize(): host-blocking NULL-stream copies + the blocking compute
                     // stream already order these before the sample kernels/replay (invariant I1).
-                    if let Some(g) = self.sample_graphs.get(&s) {
-                        self.gpu.replay_decode_sample(&self.bufs, g, s)
+                    // W2: never replay a captured sample graph when a schema mask is armed — the
+                    // captured graph was recorded with `mask_any == false` and skips `logit_mask_b`.
+                    if !any_schema {
+                        if let Some(g) = self.sample_graphs.get(&s) {
+                            self.gpu.replay_decode_sample(&self.bufs, g, s)
+                        } else {
+                            self.gpu.forward_decode_sample_gpu(
+                                &mut self.pool, &mut self.bufs, &mut self.state, self.kv_stride, max_pc, s)
+                        }
                     } else {
                         self.gpu.forward_decode_sample_gpu(
                             &mut self.pool, &mut self.bufs, &mut self.state, self.kv_stride, max_pc, s)
@@ -802,7 +923,7 @@ impl BatchScheduler {
                 } else {
                     self.gpu.forward_decode_sample(
                         &mut self.pool, &mut self.bufs, &mut self.state, self.kv_stride, max_pc, s,
-                        &temps, &tks, &tps)
+                        &temps, &tks, &tps, &mps)
                 }
             } else {
                 self.gpu.forward_decode(

@@ -85,6 +85,7 @@ pub fn default_sampling(dir: &Path) -> Sampling {
     if let Some(v) = std::fs::read_to_string(dir.join("generation_config.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
         if let Some(t) = v.get("temperature").and_then(|x| x.as_f64()) { s.temperature = t as f32; }
         if let Some(p) = v.get("top_p").and_then(|x| x.as_f64()) { s.top_p = p as f32; }
+        if let Some(m) = v.get("min_p").and_then(|x| x.as_f64()) { s.min_p = (m as f32).clamp(0.0, 1.0); }
         if let Some(k) = v.get("top_k").and_then(|x| x.as_u64()) { s.top_k = k as usize; }
     }
     s
@@ -169,6 +170,7 @@ pub fn canned_reply(tok: Arc<QwenTokenizer>) -> forward::ReplyFn {
 
 /// Serve `app` on `listener` until the server stops. (Tests call this with their own listener.)
 pub async fn serve_on(listener: tokio::net::TcpListener, app: Arc<http::App>) -> Result<()> {
+    crate::kv_vmm::bind_notice();
     axum::serve(listener, http::router(app)).tcp_nodelay(true).await.context("axum serve")
 }
 
@@ -259,9 +261,13 @@ fn run_tp(args: &[String], model_dir: &str, cfg: Dsv41Config, tok: Arc<QwenToken
     scrub_notice();
     crate::metrics::set_max_batch_requested(su.lanes_requested);
     let mut slot = Some(su);
+    let args_owned = args.to_vec();
     let (vocab, dsv) = (cfg.vocab, Path::new(model_dir).to_path_buf());
     let mut head = |s: &mut crate::dsv41::tp::serve::TpServe, say: &mut dyn FnMut(String)| -> Result<()> {
         let su = slot.take().context("the head program ran twice")?;
+        // Pin HTTP + spawned host worker threads to big Cortex-X925 cores (excluding core 5 launch
+        // & cores 18..19 RDMA proxies) AFTER weight load completes.
+        let _ = crate::cpu_affinity::apply_for_serve(&args_owned, &[5, 18, 19], "dsv41")?;
         let (handle, parts) = engine::channel();
         let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         let (prefix_on, lanes, ctx, model, port) = (su.engine.prefix.is_some(), su.lanes, su.settings.max_seq_len, su.settings.model_name.clone(), su.port);
@@ -273,12 +279,16 @@ fn run_tp(args: &[String], model_dir: &str, cfg: Dsv41Config, tok: Arc<QwenToken
         }
         let pack = pack_name(&dsv);
         let spec_desc = if spec.contains("off") { "off".to_string() } else { format!("DSpark, draft length {spec}") };
-        let app = Arc::new(http::App { max_model_len: ctx, settings: su.settings, tok: tok.clone(), engine: handle, http: su.http, created });
+        let otel_sink = crate::otel::sink_from_args(&args_owned, &model, Some(world as u32))?;
+        let app = Arc::new(http::App { max_model_len: ctx, settings: su.settings, tok: tok.clone(), engine: handle, http: su.http, created, otel: otel_sink.clone() });
         let (tx_up, rx_up) = std::sync::mpsc::channel::<Result<()>>();
         std::thread::Builder::new().name("dsv41-http".into()).spawn(move || {
             let r = (|| -> Result<()> {
                 let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().context("tokio runtime")?;
                 rt.block_on(async move {
+                    if let Some(sink) = otel_sink {
+                        tokio::spawn(crate::otel::run_sender(sink));
+                    }
                     let listener = crate::server::http_listen(port).await;
                     let url = listener.local_addr().map_or_else(|_| format!("http://0.0.0.0:{port}"), |a| format!("http://{a}"));
                     // the SERVING line's shape is frozen (scripts grep it): its model= is the served id; the pack it was read from is one line before it
@@ -324,6 +334,15 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     let cfg = Dsv41Config::load(dir)?;
     let tok = Arc::new(QwenTokenizer::from_file(&dir.join("tokenizer.json").to_string_lossy()).context("tokenizer.json")?);
     let mut su = setup(args, model_dir, &tok, &cfg)?;
+    let _ = crate::kelly_sched::set_from_args(args)?;
+    crate::dispatch_assert::init_from_opts();
+    debug_assert!(crate::elastic_pool::supports_family("dsv41"));
+    let world_eff = tp_world(args).unwrap_or(1);
+    crate::family_defaults::record_family("dsv41", world_eff, vec![
+        crate::family_defaults::resolved("max-batch", su.lanes.to_string()),
+        crate::family_defaults::resolved("prefix-cache", if su.engine.prefix.is_some() { "on" } else { "off" }),
+        crate::family_defaults::Resolved { flag: "kv-cache", value: "fp4+fp8".into(), auto: true },
+    ]);
     if crate::arg_value(args, "--chat-template").is_some() {
         crate::boot_report::notice("--chat-template does not apply to DeepSeek-V4.1: its chat format is DeepSeek's own encoder (encoding/encoding.py, ported as the dsv41 chat encoder), not a Jinja template; serving with the encoder");
     }
@@ -362,9 +381,14 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     let handle = engine::spawn(fwd, su.engine.clone());
     let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let (prefix_on, lanes, ctx, model, port) = (su.engine.prefix.is_some(), su.lanes, su.settings.max_seq_len, su.settings.model_name.clone(), su.port);
-    let app = Arc::new(http::App { max_model_len: ctx, settings: su.settings, tok, engine: handle, http: su.http, created });
+    let otel_sink = crate::otel::sink_from_args(args, &model, Some(1))?;
+    let app = Arc::new(http::App { max_model_len: ctx, settings: su.settings, tok, engine: handle, http: su.http, created, otel: otel_sink.clone() });
+    let _ = crate::cpu_affinity::apply_for_serve(args, &[5, 18, 19], "dsv41")?;
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().context("tokio runtime")?;
     rt.block_on(async move {
+        if let Some(sink) = otel_sink {
+            tokio::spawn(crate::otel::run_sender(sink));
+        }
         let listener = crate::server::http_listen(port).await;
         let url = listener.local_addr().map_or_else(|_| format!("http://0.0.0.0:{port}"), |a| format!("http://{a}"));
         crate::boot_report::serving(&crate::boot_report::ServingLine {

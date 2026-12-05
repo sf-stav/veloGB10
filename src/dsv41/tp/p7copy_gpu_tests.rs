@@ -706,13 +706,13 @@ fn dsv41_p7copy_gpu_slice_wideverify1_and_copypf1_exactness_and_speed() {
                 // round, verifying `TpForward::truncate` returns cleanly without setting `fwd.dead = true`!):
                 assert!(handle.submit(Job {
                     prompt: pa, max_new: 25, sampling: samp.clone(), seed: 1, min_tokens: 0, ignore_eos: true,
-                    starts_in_think: false, think_budget: None,
+                    starts_in_think: false, think_budget: None, schema: None,
                     cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)), tx: tx_a, score: false,
                     vl_types: Vec::new(), vl_images: Vec::new(), image_spans: Vec::new(),
                 }).is_ok());
                 assert!(handle.submit(Job {
                     prompt: pb, max_new: 24, sampling: samp, seed: 1, min_tokens: 0, ignore_eos: true,
-                    starts_in_think: false, think_budget: None,
+                    starts_in_think: false, think_budget: None, schema: None,
                     cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)), tx: tx_b, score: false,
                     vl_types: Vec::new(), vl_images: Vec::new(), image_spans: Vec::new(),
                 }).is_ok());

@@ -660,7 +660,7 @@ pub(super) fn load_df2_round_dir(gpu: &mut gb10_inference::gpu::GpuModel, max_c:
     // drafter artifact ships via --draft-dir / the shipped config, and every rank drafts the
     // SAME tokens (bit-identical taps from the all-reduced hiddens) so the verify all-reduces
     // stay in lockstep. The residency decision rides the post-load CalibTable message.
-    let (head, embed) = match gpu.df2_borrow() {
+    let (head, embed, vocab_tp) = match gpu.df2_borrow_for_round() {
         Some(p) => p,
         None => {
             eprintln!("[df2] WARN: trunk lm_head/embed are not NVFP4/BF16 (or absent) — the DFlash2 \
@@ -668,12 +668,6 @@ pub(super) fn load_df2_round_dir(gpu: &mut gb10_inference::gpu::GpuModel, max_c:
             return None;
         }
     };
-    // P2 (round sharding): `--df2-round-shard on` rides TpConfig (SPMD — the head ships it,
-    // the zero-config node resolves the identical flag from the shipped config). The AR
-    // context exists only at world > 2 post-attach (gpu.df2_ar_ctx); at world <= 2 or
-    // single-box the flag is a NO-OP with a log line (the quad is the campaign target).
-    // A sharded-load failure is a load failure — the standing MTP fallback applies on every
-    // rank in lockstep (the CalibTable df2_round outcome ships the head's result).
     let ar = {
         let want = gb10_inference::tp::tp_config().map(|c| c.df2_round_shard).unwrap_or(false);
         let ctx = gpu.df2_ar_ctx();
@@ -683,15 +677,15 @@ pub(super) fn load_df2_round_dir(gpu: &mut gb10_inference::gpu::GpuModel, max_c:
                 Some(a)
             }
             (true, None) => {
-                println!("[df2] round-shard: requested but NOT engaged (no TP attach or world <= 2) \
+                println!("[df2] round-shard: requested but NOT engaged (no TP attach or unsupported geometry) \
                           — loading the REPLICATED round (flag is a no-op here)");
                 None
             }
             (false, _) => None,
         }
     };
-    let mut round = match gb10_inference::dflash2::round::Df2Round::load_tp_pinned(
-        draft_dir, Some(head), Some(embed), max_c, ar, sha_pin) {
+    let mut round = match gb10_inference::dflash2::round::Df2Round::load_tp_pinned_v(
+        draft_dir, Some(head), Some(embed), max_c, ar, sha_pin, vocab_tp) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("[df2] WARN: DFlash2 round load FAILED ({e:#}) — absent/failed artifact is \

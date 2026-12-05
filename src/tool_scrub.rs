@@ -102,6 +102,49 @@ impl Mode {
     pub fn pattern(self) -> bool { matches!(self, Mode::Pattern | Mode::All) }
 }
 
+/// Emit the once-per-boot `--scrub-tool-secrets` notice line (debug when off, notice when armed).
+pub fn boot_notice() {
+    let m = Mode::from_opt();
+    let l = boot_line(m);
+    if m == Mode::Off {
+        crate::drprintln!("{l}");
+    } else {
+        crate::boot_report::notice(&l);
+    }
+}
+
+/// Extract tool/function result messages from an OpenAI `messages` JSON array for provenance scrubbing.
+pub fn messages_from_json(messages: Option<&serde_json::Value>) -> Vec<ChatMessage> {
+    let Some(arr) = messages.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for m in arr {
+        let Some(role) = m.get("role").and_then(|v| v.as_str()) else { continue };
+        let content = match m.get("content") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Array(parts)) => parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        out.push(ChatMessage {
+            role: role.to_string(),
+            content: Some(content),
+            images: Vec::new(),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+            layout: Vec::new(),
+            unsupported_parts: Vec::new(),
+        });
+    }
+    out
+}
+
 /// One redactable span of a text (byte offsets, end exclusive).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Span {

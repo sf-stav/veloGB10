@@ -103,7 +103,7 @@ pub fn prepare_request(body: &Value, default_thinking: bool) -> Result<PreparedC
     };
 
     // Resolve enable_thinking from chat_template_kwargs / enable_thinking / thinking (bool or
-    // OpenAI object {"type": "disabled"|"enabled"}) / reasoning_effort.
+    // Anthropic/OpenAI object {"type": "disabled"|"enabled"}) / reasoning_effort.
     // VeloBench sends top-level `"thinking": false` when reasoning is disabled.
     let thinking_obj_bool = body
         .get("thinking")
@@ -193,9 +193,35 @@ pub fn render_template(template_src: &str, prep: &PreparedChat, add_generation_p
     });
     env.add_template("chat", template_src).context("compile gemma4 chat_template.jinja")?;
     let tmpl = env.get_template("chat")?;
+    // Official Google Gemma-4 `chat_template.jinja` checks `item['type'] == 'image'` rather than
+    // OpenAI's `'image_url'`. Normalize `image_url` -> `image` on a temporary view when the
+    // template does not reference `image_url` directly so OpenAI Vision clients always emit `<|image|>`.
+    let norm_messages;
+    let render_messages: &[Value] = if !prep.images.is_empty() && !template_src.contains("image_url") {
+        norm_messages = prep
+            .messages
+            .iter()
+            .map(|m| {
+                let mut cloned = m.clone();
+                if let Some(parts) = cloned.get_mut("content").and_then(Value::as_array_mut) {
+                    for part in parts.iter_mut() {
+                        if let Some(obj) = part.as_object_mut() {
+                            if obj.get("type").and_then(Value::as_str) == Some("image_url") {
+                                obj.insert("type".to_string(), Value::String("image".to_string()));
+                            }
+                        }
+                    }
+                }
+                cloned
+            })
+            .collect::<Vec<_>>();
+        &norm_messages
+    } else {
+        &prep.messages
+    };
     let rendered = tmpl
         .render(minijinja::context! {
-            messages => prep.messages,
+            messages => render_messages,
             tools => prep.tools,
             add_generation_prompt => add_generation_prompt,
             enable_thinking => prep.enable_thinking,
@@ -384,5 +410,23 @@ mod tests {
             "tool_choice": "auto"
         });
         assert_eq!(prepare_request(&b_tool_auto, true).unwrap().tools.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn openai_image_url_renders_with_hf_image_template() {
+        let hf_tmpl = r#"{%- for m in messages -%}{%- for it in m['content'] -%}{%- if it['type'] == 'image' -%}{{- '<|image|>' -}}{%- elif it['type'] == 'text' -%}{{- it['text'] -}}{%- endif -%}{%- endfor -%}{%- endfor -%}"#;
+        let body = serde_json::json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}},
+                    {"type": "text", "text": "What color?"}
+                ]
+            }]
+        });
+        let prep = prepare_request(&body, false).unwrap();
+        assert_eq!(prep.images.len(), 1);
+        let out = render_template(hf_tmpl, &prep, false).unwrap();
+        assert_eq!(out, "<|image|>What color?");
     }
 }

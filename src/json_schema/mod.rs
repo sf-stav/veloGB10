@@ -164,7 +164,9 @@ pub fn compile_response_format(rf: &serde_json::Value) -> Result<Option<SchemaMa
             }
             // `{"type":"json_object"}` means "any JSON object": compile a real permissive object
             // schema, so arrays/scalars are rejected instead of any value being accepted.
-            Ok(Some(build_mask(&serde_json::json!({"type": "object"}), 1, "type")?))
+            let mut m = build_mask(&serde_json::json!({"type": "object"}), 1, "type")?;
+            m.source_rf = Some(rf.clone());
+            Ok(Some(m))
         }
         "json_schema" => {
             for k in obj.keys() {
@@ -212,7 +214,8 @@ pub fn compile_response_format(rf: &serde_json::Value) -> Result<Option<SchemaMa
                 ));
             };
             let what = name.map(|n| format!("json_schema '{n}'")).unwrap_or_else(|| "json_schema".to_string());
-            let mask = build_mask(sv, 1, "schema")?;
+            let mut mask = build_mask(sv, 1, "schema")?;
+            mask.source_rf = Some(rf.clone());
             // Loud success line: a wrong-but-accepted schema must be visible in the server log.
             crate::deprintln!("[json_schema] enforcing {what}: {}", mask.summary());
             Ok(Some(mask))
@@ -240,6 +243,7 @@ fn build_mask(schema: &Value, depth: usize, via: &str) -> Result<SchemaMask, Str
         vocab_size: 0,
         words: 0,
         defer_until: None,
+        source_rf: None,
     };
     let start = m.intern(Machine { stack: vec![Frame::DocEnd, Frame::Value { si: root }], ws: 0 });
     m.start = start;

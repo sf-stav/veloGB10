@@ -396,7 +396,13 @@ impl Exl3Scheduler {
                     if self.pf_hold(&waiting) { break; }
                     if waiting.len() >= 2 || !self.pf_jobs.is_empty() { self.pack_prefill_waiting(&waiting); }
                 }
-                let Some(req) = waiting.pop_front() else { break };
+                let pick = crate::kelly_sched::pick_admission_idx(
+                    waiting.len(),
+                    crate::kelly_sched::sched_policy(),
+                    std::time::Instant::now(),
+                    |i| (waiting[i].prompt.len(), waiting[i].received_at),
+                );
+                let Some(req) = pick.and_then(|idx| waiting.remove(idx)) else { break };
                 if req.tx.is_closed() {
                     continue;
                 }

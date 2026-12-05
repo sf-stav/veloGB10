@@ -5,28 +5,155 @@ use super::*;
 
 impl GpuModel {
     /// Decode-row penalties (vLLM semantics) over `batch` lanes: row k uses slot `slot_ids_dev[k]`'s
-    /// committed output + prompt; no extra tokens. The per-row VALUES (rep_pen/presence/frequency_dev)
-    /// are neutral for a lane without a penalty, and the kernel returns at once for a neutral row.
+    /// committed output + prompt; no extra tokens. 2D grid `(batch, gy, 1)` saturates all 48 SMs.
     pub fn pen_apply_decode(&self, bufs: &DecodeBuffers, logits: u64, f32_logits: bool, batch: usize) {
         let v = self.cfg.vocab_size;
         let name = if f32_logits { "pen_apply_f32_b" } else { "pen_apply_b" };
-        blaunch!(self, name, (batch as u32,1,1), (256,1,1), 0,
+        let gy = (GB10_SMS / batch.max(1)).clamp(1, 12) as u32;
+        blaunch!(self, name, (batch as u32, gy, 1), (256,1,1), 0,
             (logits, *bufs.slot_ids_dev.device_ptr() as u64, 0u64, 0i32,
              *bufs.pen_cnt_dev.device_ptr() as u64, *bufs.pen_pbits_dev.device_ptr() as u64,
              *bufs.rep_pen_dev.device_ptr() as u64, *bufs.presence_dev.device_ptr() as u64,
              *bufs.frequency_dev.device_ptr() as u64, v as i32, pen_words_for(v) as i32, batch as i32));
     }
 
-    /// Verify-column penalties (vLLM semantics): column c uses `p.slots[c]`'s committed output +
-    /// prompt plus its `PEN_EXTRA` extra tokens (the drafts before it). Same per-token formula as
-    /// the decode rows, so a verify column and a plain decode step at the same point penalize
-    /// identically (spec on/off byte identity for greedy penalized requests).
+    /// Verify-column penalties (vLLM semantics): 2D grid `(n, gy, 1)` saturates all 48 SMs.
     pub fn pen_apply_verify(&self, p: &VerifyPenalty, logits: u64, f32_logits: bool, n: usize) {
         let v = self.cfg.vocab_size;
         let name = if f32_logits { "pen_apply_f32_b" } else { "pen_apply_b" };
-        blaunch!(self, name, (n as u32,1,1), (256,1,1), 0,
+        let gy = (GB10_SMS / n.max(1)).clamp(1, 12) as u32;
+        blaunch!(self, name, (n as u32, gy, 1), (256,1,1), 0,
             (logits, p.slots_ptr, p.extra_ptr, PEN_EXTRA as i32, p.cnt_ptr, p.pbits_ptr,
              p.rep_pen_ptr, p.presence_ptr, p.freq_ptr, v as i32, pen_words_for(v) as i32, n as i32));
+    }
+
+    /// Wave 2: true when this forward can execute the distributed vocab-parallel tail (rank-local
+    /// `lm_head` + `pen_apply_local_b` + `topk64/argmax_local_pack_b` + 1-RTT 4 KB gather + merge)
+    /// without materializing the 4 MB full-vocab logits buffer.
+    #[inline]
+    pub(super) fn can_dist_vocab_tail(&self, batch: usize, f32_logits: bool, blocked: bool) -> bool {
+        !blocked
+            && !f32_logits
+            && batch >= 1
+            && batch <= 32
+            && self.tp_world > 1
+            && self.tp_world <= 8
+            && self.lm_head_sharded
+            && self.vocab_shard_factor() > 1
+            && self.lm_head.is_some()
+            && self.tp_fabric.is_some()
+            && !xchain_active()
+    }
+
+    /// Compute rank-local BF16 logits `[v_local, batch]` (no all-gather!).
+    pub(super) fn logits_batch_local_bf16(&self, pool: &mut Pool, hidden: &B, batch: usize) -> (B, usize, usize) {
+        let h = self.cfg.hidden_size;
+        let rank = self.tp_rank.max(0) as usize;
+        let (v_off, v_local) = self.vocab_span_for_rank(rank);
+        let w = self.lm_head.as_ref().expect("dist vocab tail requires sharded lm_head");
+        let mut local = pool.get_bf16(v_local * batch);
+        self.gemm_act(w, hidden, &mut local, h, v_local, batch);
+        (local, v_off, v_local)
+    }
+
+    /// Rank-local decode penalties over `[v_off .. v_off + v_local)`.
+    pub(super) fn pen_apply_local_decode(&self, bufs: &DecodeBuffers, logits: u64, v_off: usize, v_local: usize, batch: usize) {
+        let v = self.cfg.vocab_size;
+        let gy = (GB10_SMS / batch.max(1)).clamp(1, 8) as u32;
+        let voff_vloc = ((v_off as u64) << 32) | (v_local as u64);
+        let vfull_words = ((v as u64) << 32) | (pen_words_for(v) as u64);
+        let b_ex = (batch as u64) << 32;
+        blaunch!(self, "pen_apply_local_b", (batch as u32, gy, 1), (256,1,1), 0,
+            (logits, *bufs.slot_ids_dev.device_ptr() as u64, 0u64,
+             *bufs.pen_cnt_dev.device_ptr() as u64, *bufs.pen_pbits_dev.device_ptr() as u64,
+             *bufs.rep_pen_dev.device_ptr() as u64, *bufs.presence_dev.device_ptr() as u64,
+             *bufs.frequency_dev.device_ptr() as u64, voff_vloc, vfull_words, b_ex));
+    }
+
+    /// Rank-local verify penalties over `[v_off .. v_off + v_local)`.
+    pub(super) fn pen_apply_local_verify(&self, p: &VerifyPenalty, logits: u64, v_off: usize, v_local: usize, n: usize) {
+        let v = self.cfg.vocab_size;
+        let gy = (GB10_SMS / n.max(1)).clamp(1, 8) as u32;
+        let voff_vloc = ((v_off as u64) << 32) | (v_local as u64);
+        let vfull_words = ((v as u64) << 32) | (pen_words_for(v) as u64);
+        let b_ex = ((n as u64) << 32) | (PEN_EXTRA as u64);
+        blaunch!(self, "pen_apply_local_b", (n as u32, gy, 1), (256,1,1), 0,
+            (logits, p.slots_ptr, p.extra_ptr, p.cnt_ptr, p.pbits_ptr,
+             p.rep_pen_ptr, p.presence_ptr, p.freq_ptr, voff_vloc, vfull_words, b_ex));
+    }
+
+    /// Distributed vocab-parallel greedy argmax (1-RTT 16–64 B gather + `argmax_merge_b`, bit-exact).
+    pub(super) fn dist_argmax_bf16(&self, dst_tokens_ptr: u64, local_logits: u64, v_off: usize, v_local: usize, batch: usize) {
+        let fab = self.tp_fabric.as_ref().expect("dist_argmax_bf16 requires tp_fabric");
+        let rank = self.tp_rank.max(0) as usize;
+        let world = self.tp_world as usize;
+        // Pad per-rank stride to even u64 count so byte span is 16-B aligned for all_gather_bytes_raw!
+        let stride_u64 = (batch + 1) & !1;
+        let per_rank_bytes = stride_u64 * 8;
+        let stage_ptr = *self.tp_topk_stage.device_ptr() as u64;
+        let own_ptr = stage_ptr + (rank * per_rank_bytes) as u64;
+        let voff_vloc = ((v_off as u64) << 32) | (v_local as u64);
+        blaunch!(self, "argmax_local_pack_b", (batch as u32, 1, 1), (256, 1, 1), 0,
+            (own_ptr, local_logits, voff_vloc, batch as i32));
+        let spans: Vec<(usize, usize)> = (0..world).map(|r| (r * per_rank_bytes, per_rank_bytes)).collect();
+        fab.all_gather_bytes_raw(self.stream.stream, &self.stream, stage_ptr, &spans)
+            .expect("velo-fabric dist argmax all-gather");
+        blaunch!(self, "argmax_merge_b", (batch as u32, 1, 1), (32, 1, 1), 0,
+            (dst_tokens_ptr, stage_ptr, world as i32, stride_u64 as i32, batch as i32));
+    }
+
+    /// Distributed vocab-parallel top-64 gather helper (shared by `sample_merge_b`, `spec_verify_merge_b`, `spec_verify_realq_merge_b`).
+    pub(super) fn dist_gather_topk64_bf16(&self, local_logits: u64, temps_ptr: u64, topk_ptr: u64,
+                                          v_off: usize, v_local: usize, batch: usize) -> u64 {
+        let fab = self.tp_fabric.as_ref().expect("dist_gather_topk64_bf16 requires tp_fabric");
+        let rank = self.tp_rank.max(0) as usize;
+        let world = self.tp_world as usize;
+        let per_rank_bytes = batch * 64 * 8; // 512 B/row, always 16-B aligned
+        let stage_ptr = *self.tp_topk_stage.device_ptr() as u64;
+        let own_ptr = stage_ptr + (rank * per_rank_bytes) as u64;
+        let voff_vloc = ((v_off as u64) << 32) | (v_local as u64);
+        blaunch!(self, "topk64_local_pack_b", (batch as u32, 1, 1), (256, 1, 1), 0,
+            (own_ptr, local_logits, temps_ptr, topk_ptr, voff_vloc, batch as i32));
+        let spans: Vec<(usize, usize)> = (0..world).map(|r| (r * per_rank_bytes, per_rank_bytes)).collect();
+        fab.all_gather_bytes_raw(self.stream.stream, &self.stream, stage_ptr, &spans)
+            .expect("velo-fabric dist topk64 all-gather");
+        stage_ptr
+    }
+
+    /// Distributed vocab-parallel decode sampling (`topk64_local_pack_b` + 1-RTT gather + `sample_merge_b`).
+    pub(super) fn dist_sample_bf16(&self, bufs: &DecodeBuffers, local_logits: u64, v_off: usize, v_local: usize, batch: usize) {
+        let stage_ptr = self.dist_gather_topk64_bf16(
+            local_logits, *bufs.temps_dev.device_ptr() as u64, *bufs.topk_dev.device_ptr() as u64,
+            v_off, v_local, batch);
+        blaunch!(self, "sample_merge_b", (batch as u32, 1, 1), (256, 1, 1), 0,
+            (*bufs.token_ids_dev.device_ptr() as u64, stage_ptr,
+             *bufs.temps_dev.device_ptr() as u64, *bufs.topk_dev.device_ptr() as u64,
+             *bufs.topp_dev.device_ptr() as u64, *bufs.minp_dev.device_ptr() as u64,
+             *bufs.seeds_dev.device_ptr() as u64, self.tp_world, batch as i32));
+    }
+
+    /// Distributed vocab-parallel spec verify (both pragmatic `rq_cand_k=0` and exact real-q `rq_cand_k=16|64`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dist_spec_verify_bf16(&self, local_logits: u64, v_off: usize, v_local: usize,
+                                        dtok_ptr: u64, minp_ptr: u64, cand_ptr: u64,
+                                        temps_ptr: u64, topk_ptr: u64, topp_ptr: u64,
+                                        n: usize, rq_cand_k: usize, is_tree2: bool) {
+        let stage_ptr = self.dist_gather_topk64_bf16(local_logits, temps_ptr, topk_ptr, v_off, v_local, n);
+        if rq_cand_k > 0 {
+            let mut depth_packed = if rq_cand_k == 16 { n as i32 } else { ((rq_cand_k as i32) << 16) | (n as i32) };
+            if is_tree2 { depth_packed |= 1 << 30; }
+            blaunch!(self, "spec_verify_realq_merge_b", (n as u32, 1, 1), (256, 1, 1), 0,
+                (*self.sv_p.device_ptr() as u64, *self.sv_r.device_ptr() as u64,
+                 stage_ptr, dtok_ptr, minp_ptr, cand_ptr,
+                 temps_ptr, topk_ptr, topp_ptr, *self.sv_sd.device_ptr() as u64,
+                 self.tp_world, depth_packed));
+        } else {
+            blaunch!(self, "spec_verify_merge_b", (n as u32, 1, 1), (256, 1, 1), 0,
+                (*self.sv_p.device_ptr() as u64, *self.sv_r.device_ptr() as u64,
+                 stage_ptr, dtok_ptr, minp_ptr,
+                 temps_ptr, topk_ptr, topp_ptr, *self.sv_sd.device_ptr() as u64,
+                 self.tp_world, n as i32));
+        }
     }
 
     /// A lane takes over `slot`: zero its output counts; mark its prompt tokens when the lane's
@@ -86,6 +213,7 @@ impl GpuModel {
             temps_dev: self.dev.htod_sync_copy(&vec![1.0f32; max_batch]).unwrap(),
             topk_dev: self.dev.htod_sync_copy(&vec![1i32; max_batch]).unwrap(),
             topp_dev: self.dev.htod_sync_copy(&vec![1.0f32; max_batch]).unwrap(),
+            minp_dev: self.dev.htod_sync_copy(&vec![0.0f32; max_batch]).unwrap(),
             seeds_dev: self.dev.htod_sync_copy(&vec![0u32; max_batch]).unwrap(),
             rep_pen_dev: self.dev.htod_sync_copy(&vec![1.0f32; max_batch]).unwrap(),
             // Resident-loop keys: htod-initialized (0). alloc_zeros does NOT zero (AGENTS.md
@@ -107,8 +235,20 @@ impl GpuModel {
     pub fn upload_decode_masks(&self, bufs: &mut DecodeBuffers,
                                words: &[u32], flags: &[i32], active: bool) {
         if !active { bufs.mask_any = false; return; }
-        self.dev.htod_sync_copy_into(words, &mut bufs.mask_words_dev).unwrap();
-        self.dev.htod_sync_copy_into(flags, &mut bufs.mask_flags_dev).unwrap();
+        // Active sub-batch `batch_idx.len()` may be `< max_batch` (the capacity of `mask_*_dev`),
+        // so copy only the active prefix instead of asserting exact equality with `max_batch`.
+        assert!(words.len() <= bufs.mask_words_dev.len(),
+                "decode mask words overflow: {} > {}", words.len(), bufs.mask_words_dev.len());
+        assert!(flags.len() <= bufs.mask_flags_dev.len(),
+                "decode mask flags overflow: {} > {}", flags.len(), bufs.mask_flags_dev.len());
+        unsafe {
+            let words_dst = *bufs.mask_words_dev.device_ptr() as cudarc::driver::sys::CUdeviceptr;
+            cudarc::driver::result::memcpy_htod_sync(words_dst, words)
+                .expect("htod decode mask words");
+            let flags_dst = *bufs.mask_flags_dev.device_ptr() as cudarc::driver::sys::CUdeviceptr;
+            cudarc::driver::result::memcpy_htod_sync(flags_dst, flags)
+                .expect("htod decode mask flags");
+        }
         bufs.mask_any = true;
         // W2 diagnostic (one-shot): how restrictive is the first armed decode mask?
         if !MASK_DIAG_ON.load(std::sync::atomic::Ordering::Relaxed) {
@@ -196,8 +336,41 @@ impl GpuModel {
     /// GPU-only decode step — writes to bufs.token_ids_dev. Fully graph-capturable (no host sync).
     pub fn forward_decode_gpu(&self, pool: &mut Pool, bufs: &mut DecodeBuffers,
                           state: &mut BatchGpuState, kv_stride: usize, max_pc: usize, batch: usize) {
+        self.forward_decode_logits_and_select(pool, bufs, state, kv_stride, max_pc, batch, false);
+    }
+
+    /// Combined decode forward + penalty + selection using distributed vocab-parallel tail when eligible
+    /// (skips full-vocab all-gather on TP=2..8; 100% CUDA-graph capturable, bit-exact).
+    pub(super) fn forward_decode_logits_and_select(&self, pool: &mut Pool, bufs: &mut DecodeBuffers,
+                                                   state: &mut BatchGpuState, kv_stride: usize,
+                                                   max_pc: usize, batch: usize, sampling: bool) {
+        if self.can_dist_vocab_tail(batch, self.cfg.lm_head_fp32, bufs.mask_any || f9_xhash_active()) {
+            let cfg = &self.cfg;
+            let h = cfg.hidden_size;
+            let rdim = cfg.rotary_dim;
+            let hidden = pool.get_bf16(cfg.resid_width() * batch);
+            self.embed_gather_resid(pool, *hidden.device_ptr() as u64,
+                                    *bufs.tokens_dev.device_ptr() as u64, batch);
+            blaunch!(self, "gather_rope_b", grid(batch*rdim), (256,1,1), 0,
+                (d(&bufs.cos_dev), d(&bufs.sin_dev),
+                 d(&self.cos_table), d(&self.sin_table),
+                 *bufs.pos_dev.device_ptr() as u64, rdim as i32, batch as i32));
+            let out = self.forward_batch_dev(pool, hidden, &bufs.pos_dev, &bufs.cos_dev, &bufs.sin_dev,
+                                             max_pc, state, *bufs.slot_ids_dev.device_ptr(), kv_stride, batch,
+                                             *bufs.tokens_dev.device_ptr() as u64);
+            let (local, v_off, v_local) = self.logits_batch_local_bf16(pool, &out, batch);
+            pool.release_bf16(out, h * batch);
+            self.pen_apply_local_decode(bufs, d(&local), v_off, v_local, batch);
+            if sampling {
+                self.dist_sample_bf16(bufs, d(&local), v_off, v_local, batch);
+            } else {
+                self.dist_argmax_bf16(*bufs.token_ids_dev.device_ptr() as u64, d(&local), v_off, v_local, batch);
+            }
+            pool.release_bf16(local, v_local * batch);
+            return;
+        }
         let logits = self.forward_decode_logits(pool, bufs, state, kv_stride, max_pc, batch);
-        self.forward_decode_select(pool, bufs, logits, batch, false);
+        self.forward_decode_select(pool, bufs, logits, batch, sampling);
     }
 
     /// Device-resident token loop (EXPERT_DEVICE_ARGMAX_LOOP_RESPONSE): is it enabled?
@@ -229,12 +402,8 @@ impl GpuModel {
         blaunch!(self, "ids_advance_b", (1,1,1), (batch as u32,1,1), 0,
             (*bufs.tokens_dev.device_ptr() as u64, *bufs.token_ids_dev.device_ptr() as u64,
              *bufs.pos_dev.device_ptr() as u64, batch as i32));
-        // 2. embed .. logits (TP all-reduces inside; unchanged).
-        let logits = self.forward_decode_logits(pool, bufs, state, kv_stride, max_pc, batch);
-        // 3. penalty application + selection. LOOPFIX: the whole-output penalty state
-        //    (pen_cnt_dev) is brought up to date by the host before the step (`pen_count_add`), so
-        //    the resident core no longer rebuilds a window ring nor pushes into one.
-        self.forward_decode_select(pool, bufs, logits, batch, sampling);
+        // 2 & 3. embed .. logits + penalty + selection (distributed vocab-parallel tail when eligible).
+        self.forward_decode_logits_and_select(pool, bufs, state, kv_stride, max_pc, batch, sampling);
         // 4. epilogue: advance the sample seed keys once.
         if sampling {
             blaunch!(self, "seed_advance_b", (1,1,1), (batch as u32,1,1), 0,
@@ -320,7 +489,8 @@ impl GpuModel {
                     blaunch!(self, "sample_f32_b", (batch as u32,1,1), (nthr,1,1), smem,
                         (*bufs.token_ids_dev.device_ptr() as u64, d(&logits),
                          *bufs.temps_dev.device_ptr() as u64, *bufs.topk_dev.device_ptr() as u64,
-                         *bufs.topp_dev.device_ptr() as u64, *bufs.seeds_dev.device_ptr() as u64,
+                         *bufs.topp_dev.device_ptr() as u64, *bufs.minp_dev.device_ptr() as u64,
+                         *bufs.seeds_dev.device_ptr() as u64,
                          v as i32, batch as i32));
                 } else {
                     let block = 1024u32;
@@ -344,7 +514,8 @@ impl GpuModel {
                     blaunch!(self, "sample_b", (batch as u32,1,1), (nthr,1,1), smem,
                         (*bufs.token_ids_dev.device_ptr() as u64, d(&logits),
                          *bufs.temps_dev.device_ptr() as u64, *bufs.topk_dev.device_ptr() as u64,
-                         *bufs.topp_dev.device_ptr() as u64, *bufs.seeds_dev.device_ptr() as u64,
+                         *bufs.topp_dev.device_ptr() as u64, *bufs.minp_dev.device_ptr() as u64,
+                         *bufs.seeds_dev.device_ptr() as u64,
                          v as i32, batch as i32));
                 } else {
                     let block = 1024u32;
@@ -370,10 +541,10 @@ impl GpuModel {
     }
 
     /// Decode with CPU sampling (for non-greedy requests). Reads logits to host,
-    /// applies temperature + top_k + top_p, samples per-lane.
+    /// applies temperature + top_k + min_p + top_p, samples per-lane.
     pub fn forward_decode_sample(&self, pool: &mut Pool, bufs: &mut DecodeBuffers,
                                  state: &mut BatchGpuState, kv_stride: usize, max_pc: usize, batch: usize,
-                                 temps: &[f32], top_ks: &[usize], top_ps: &[f32]) -> Vec<u32> {
+                                 temps: &[f32], top_ks: &[usize], top_ps: &[f32], min_ps: &[f32]) -> Vec<u32> {
         let cfg = &self.cfg;
         let h = cfg.hidden_size;
         let rdim = cfg.rotary_dim;
@@ -399,7 +570,7 @@ impl GpuModel {
             let lh: Vec<f32> = self.dev.dtoh_sync_copy(&logits).unwrap();
             pool.release(logits, v * batch);
             return (0..batch).map(|i| {
-                crate::sampler::sample(&lh[i*v..(i+1)*v], temps[i], top_ks[i], top_ps[i])
+                crate::sampler::sample_with_min_p(&lh[i*v..(i+1)*v], temps[i], top_ks[i], top_ps[i], min_ps[i])
             }).collect();
         }
         let logits = self.logits_batch(pool, &out, batch);
@@ -413,7 +584,7 @@ impl GpuModel {
 
         (0..batch).map(|i| {
             let col: Vec<f32> = lh[i*v..(i+1)*v].iter().map(|x| half::bf16::to_f32(*x)).collect();
-            crate::sampler::sample(&col, temps[i], top_ks[i], top_ps[i])
+            crate::sampler::sample_with_min_p(&col, temps[i], top_ks[i], top_ps[i], min_ps[i])
         }).collect()
     }
 
@@ -438,10 +609,6 @@ impl GpuModel {
     /// sync, so it is CUDA-graph capturable. Caller must htod all inputs first.
     pub(super) fn decode_sample_gpu_core(&self, pool: &mut Pool, bufs: &mut DecodeBuffers,
                               state: &mut BatchGpuState, kv_stride: usize, max_pc: usize, batch: usize) {
-        // Shared halves with the greedy path: identical kernel sequence to the old inline body
-        // (the sample_*_b block size 256 and smem are unchanged — block size is part of the
-        // sample/argmax tie-break, do not touch).
-        let logits = self.forward_decode_logits(pool, bufs, state, kv_stride, max_pc, batch);
-        self.forward_decode_select(pool, bufs, logits, batch, true);
+        self.forward_decode_logits_and_select(pool, bufs, state, kv_stride, max_pc, batch, true);
     }
 }

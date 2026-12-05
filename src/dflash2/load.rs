@@ -93,6 +93,7 @@ pub fn load(dir: &str, sha256_pin: Option<&str>) -> Result<LoadedArtifact, anyho
         hidden_projection: Vec::new(),
         predecessor_codebook: Vec::new(),
         successor_codebook: Vec::new(),
+        dwarp: None,
     };
 
     let bf16_to_f32 = |name: &str, shape: &[usize]| -> Result<Vec<f32>, anyhow::Error> {
@@ -136,13 +137,39 @@ pub fn load(dir: &str, sha256_pin: Option<&str>) -> Result<LoadedArtifact, anyho
 
 /// Assign one f32 tensor into the weight struct by name (fixed-order, deterministic).
 fn assign(w: &mut Dflash2Weights, name: &str, v: Vec<f32>) -> Result<(), anyhow::Error> {
+    fn dw(w: &mut Dflash2Weights) -> &mut crate::dflash2::oracle::DwarpV1Weights {
+        w.dwarp.get_or_insert_with(crate::dflash2::oracle::DwarpV1Weights::default)
+    }
     match name {
         "fc.weight" => w.fc = v,
         "hidden_norm.weight" => w.hidden_norm = v,
         "norm.weight" => w.norm = v,
-        "candidate_selector.hidden_projection.weight" => w.hidden_projection = v,
-        "candidate_selector.predecessor_codebook" => w.predecessor_codebook = v,
-        "candidate_selector.successor_codebook" => w.successor_codebook = v,
+        "candidate_selector.hidden_projection.weight" | "head.hidden_projection.weight" => {
+            w.hidden_projection = v
+        }
+        "candidate_selector.predecessor_codebook" | "head.predecessor_codebook.weight" => {
+            w.predecessor_codebook = v
+        }
+        "candidate_selector.successor_codebook" | "head.successor_codebook.weight" => {
+            w.successor_codebook = v
+        }
+        // DWarp-v1 extension tensors (16)
+        "slot_pos_embed" => dw(w).slot_pos_embed = v,
+        "commit_embed" => dw(w).commit_embed = v,
+        "edit_gate" => dw(w).edit_gate = v,
+        "edit_proj.weight" => dw(w).edit_proj = v,
+        "samp_fc1.weight" => dw(w).samp_fc1_w = v,
+        "samp_fc1.bias" => dw(w).samp_fc1_b = v,
+        "samp_fc2.weight" => dw(w).samp_fc2_w = v,
+        "samp_fc2.bias" => dw(w).samp_fc2_b = v,
+        "samp_to_h.weight" => dw(w).samp_to_h = v,
+        "head.delta_down.weight" => dw(w).delta_down = v,
+        "head.pair_gate.weight" => dw(w).pair_gate_w = v,
+        "head.pair_gate.bias" => dw(w).pair_gate_b = v,
+        "head.conf_fc1.weight" => dw(w).conf_fc1_w = v,
+        "head.conf_fc1.bias" => dw(w).conf_fc1_b = v,
+        "head.conf_fc2.weight" => dw(w).conf_fc2_w = v,
+        "head.conf_fc2.bias" => dw(w).conf_fc2_b = v,
         _ => {
             // layer tensors: `layers.{i}.{suffix}`
             let rest = name.strip_prefix("layers.").ok_or_else(|| anyhow::anyhow!("bad name {name}"))?;
@@ -153,17 +180,17 @@ fn assign(w: &mut Dflash2Weights, name: &str, v: Vec<f32>) -> Result<(), anyhow:
             }
             let l = &mut w.layers[i];
             match suffix {
-                "self_attn.q_proj.weight" => l.q_proj = v,
-                "self_attn.k_proj.weight" => l.k_proj = v,
-                "self_attn.v_proj.weight" => l.v_proj = v,
-                "self_attn.o_proj.weight" => l.o_proj = v,
-                "self_attn.q_norm.weight" => l.q_norm = v,
-                "self_attn.k_norm.weight" => l.k_norm = v,
+                "self_attn.q_proj.weight" | "q_proj.weight" => l.q_proj = v,
+                "self_attn.k_proj.weight" | "k_proj.weight" => l.k_proj = v,
+                "self_attn.v_proj.weight" | "v_proj.weight" => l.v_proj = v,
+                "self_attn.o_proj.weight" | "o_proj.weight" => l.o_proj = v,
+                "self_attn.q_norm.weight" | "q_norm.weight" => l.q_norm = v,
+                "self_attn.k_norm.weight" | "k_norm.weight" => l.k_norm = v,
                 "input_layernorm.weight" => l.input_ln = v,
                 "post_attention_layernorm.weight" => l.post_ln = v,
-                "mlp.gate_proj.weight" => l.gate_proj = v,
-                "mlp.up_proj.weight" => l.up_proj = v,
-                "mlp.down_proj.weight" => l.down_proj = v,
+                "mlp.gate_proj.weight" | "gate_proj.weight" => l.gate_proj = v,
+                "mlp.up_proj.weight" | "up_proj.weight" => l.up_proj = v,
+                "mlp.down_proj.weight" | "down_proj.weight" => l.down_proj = v,
                 "attention_conv.base_kernel" => l.attention_conv.base_kernel = v,
                 "attention_conv.kernel_projection.weight" => l.attention_conv.kernel_projection = v,
                 "mlp_conv.base_kernel" => l.mlp_conv.base_kernel = v,
@@ -348,17 +375,19 @@ pub fn quantized_inventory_geom(g: &crate::dflash2::Geom) -> Vec<(String, usize,
     let q = g.num_heads * g.head_dim;
     let kv = g.num_kv_heads * g.head_dim;
     let conv = 2 * g.conv_kernel * g.conv_groups();
+    let attn_pfx = if g.is_dwarp_v1 { "" } else { "self_attn." };
+    let mlp_pfx = if g.is_dwarp_v1 { "" } else { "mlp." };
     let mut v = Vec::new();
     v.push(("fc.weight".to_string(), g.hidden, g.tap_concat_dim()));
     for i in 0..g.n_layers {
         let p = move |s: &str| format!("layers.{i}.{s}");
-        v.push((p("self_attn.q_proj.weight"), q, g.hidden));
-        v.push((p("self_attn.k_proj.weight"), kv, g.hidden));
-        v.push((p("self_attn.v_proj.weight"), kv, g.hidden));
-        v.push((p("self_attn.o_proj.weight"), g.hidden, q));
-        v.push((p("mlp.gate_proj.weight"), g.inter, g.hidden));
-        v.push((p("mlp.up_proj.weight"), g.inter, g.hidden));
-        v.push((p("mlp.down_proj.weight"), g.hidden, g.inter));
+        v.push((p(&format!("{attn_pfx}q_proj.weight")), q, g.hidden));
+        v.push((p(&format!("{attn_pfx}k_proj.weight")), kv, g.hidden));
+        v.push((p(&format!("{attn_pfx}v_proj.weight")), kv, g.hidden));
+        v.push((p(&format!("{attn_pfx}o_proj.weight")), g.hidden, q));
+        v.push((p(&format!("{mlp_pfx}gate_proj.weight")), g.inter, g.hidden));
+        v.push((p(&format!("{mlp_pfx}up_proj.weight")), g.inter, g.hidden));
+        v.push((p(&format!("{mlp_pfx}down_proj.weight")), g.hidden, g.inter));
         v.push((p("attention_conv.kernel_projection.weight"), conv, g.hidden));
         v.push((p("mlp_conv.kernel_projection.weight"), conv, g.hidden));
     }
@@ -373,10 +402,11 @@ pub fn bf16_twin_inventory() -> Vec<(String, usize, usize)> {
 /// [`bf16_twin_inventory`] for an explicit geometry.
 pub fn bf16_twin_inventory_geom(g: &crate::dflash2::Geom) -> Vec<(String, usize, usize)> {
     let kv = g.num_kv_heads * g.head_dim;
+    let attn_pfx = if g.is_dwarp_v1 { "" } else { "self_attn." };
     let mut v = vec![("fc.weight".to_string(), g.hidden, g.tap_concat_dim())];
     for i in 0..g.n_layers {
-        v.push((format!("layers.{i}.self_attn.k_proj.weight"), kv, g.hidden));
-        v.push((format!("layers.{i}.self_attn.v_proj.weight"), kv, g.hidden));
+        v.push((format!("layers.{i}.{attn_pfx}k_proj.weight"), kv, g.hidden));
+        v.push((format!("layers.{i}.{attn_pfx}v_proj.weight"), kv, g.hidden));
     }
     v
 }
@@ -549,6 +579,7 @@ fn load_kept(dir: &str) -> Result<LoadedArtifact, anyhow::Error> {
         hidden_projection: Vec::new(),
         predecessor_codebook: Vec::new(),
         successor_codebook: Vec::new(),
+        dwarp: None,
     };
     let bf16_to_f32 = |name: &str, shape: &[usize]| -> Result<Vec<f32>, anyhow::Error> {
         let view = st.tensor(name).map_err(|e| anyhow::anyhow!("tensor {name}: {e}"))?;

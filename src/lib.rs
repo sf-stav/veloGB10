@@ -52,6 +52,8 @@ pub mod mxfp4;
 pub mod exl3;
 pub mod inkling2; // INKLING2: looped Inkling-2 family (PLAN/INKLING2_MINI_PORT.md) — own tree, one-line dispatches
 pub mod ling32; // LING32: inclusionAI/Ling-3.2-air (bailing_moe_v3_vl) — own tree src/ling32/, kernels/gpu_ling32*
+pub mod flint; // FLINT: RecursiveSI/flint-v1.1 & flint-v1.1-nvfp4 — own tree src/flint/, kernels/gpu_flint*
+pub mod kimi31; // KIMI31: moonshotai/Kimi-K3.1-Pro (kimi_k31, EXL3 MCG/MUL1 + AttnRes + KDA + DSA + Latent MoE)
 pub mod naive; // NAIVE: Naive-N0.5-Flash family (PLAN/NAIVE_N05_PORT.md) — own tree, copies + one-line dispatches
 pub mod dsv41; // DSV41: DeepSeek-V4.1-Flash family (PLAN/DSV41_PLAN_2026-11-18.md) — own tree src/dsv41/, kernels/gpu_dsv41*
 pub mod gemma4; // GEMMA4: Google Gemma 4 family (EXL3 2-8b + Velo-Fabric TP1/2/3/4/6/8 + DFlash + 550M ViT)
@@ -61,6 +63,7 @@ pub mod kelly_sched;  // Wave 7 (C32a/C42): Unified Kelly-Stall admission/prefil
 pub mod bf12;
 pub mod suffix_draft;  // Wave 2 (C26/C27/C28/C40): B32-native lossless bf12 packing + Grace NEON byte-plane LZ4 codec
 pub mod l2_pin; // Frontier 7 #1: GB10 18 MiB persisting L2 cache window pinning
+pub mod stage_cache; // Cross-family O_DIRECT post-repack flat binary NVMe stage cache (--stage-cache)
 pub mod shard_plan;
 pub mod exl3_bench;
 pub mod exl3_forward;
@@ -118,6 +121,8 @@ pub mod tp_vpgather;
 pub mod dsv4_load;
 pub mod dsv4_cpu;
 pub mod dsv4_moe;
+pub mod ergo; // ERGO: Amazon-FMR/Ergo (1.1T / 55B MXFP4 MoE) + Amazon-FMR/Ergo-dspark (3.24B block-8 DSpark)
+pub mod minicpm5; // MINICPM5: openbmb/MiniCPM5-15B-A2.5B (Asym-TFQ5 + Raw BF16) + DotH-DWarp-v1 (block-16 DWarp)
 pub mod dsv4_gpu;
 pub mod dsv4_attn;
 pub mod dsv4_comp;
@@ -134,8 +139,25 @@ pub mod json_schema;
 // PR veloGB10#4 (qwen4_exp): new modules. gptq is DEFERRED — it needs the
 // gpu.rs GptqTap/GptqHess/IGS surface that only exists after the gpu.rs merge.
 pub mod ple;
+pub mod tfq5;
 pub mod memwatch;
 pub mod w4a4;
+/// Neutral bounded LRU CUDA Graph execution cache (`GraphCache<K, M>`).
+pub mod cuda_graph;
+/// Neutral GB10 Unified Memory hygiene (`trim`, `avail`, `floor`, `pool_mem`).
+pub mod uma_mem;
+/// Machine-checked Cross-Family Capability Matrix & Anti-Drift Governance Registry.
+pub mod family_caps;
+/// Neutral I/O re-export facade so families import `crate::io::ShardReader` rather than `crate::exl3::*`.
+pub mod io {
+    pub use crate::exl3::{ShardReader, PREFETCH_WINDOW_UMA};
+}
+/// Neutral Velo-Fabric transport facade so families import `crate::fabric::RdmaXport` rather than `crate::dsv41::*`.
+pub mod fabric {
+    pub use crate::dsv41::tp::rdma::RdmaXport;
+}
+#[cfg(test)]
+mod parity_guards;
 
 use serde::Serialize;
 

@@ -89,6 +89,14 @@ impl GpuModel {
         // keep them zero (the last CTA of every tile resets its counter)
         let fuse_cnt = dev.htod_sync_copy(&vec![0i32; super::gpu::FUSE_COUNTERS])?;
         dev.synchronize()?;
+        if crate::l2_pin::init_persisting_l2(&dev) > 0 {
+            let _ = crate::l2_pin::pin_stream_window(
+                stream.stream,
+                dptr(&norm),
+                crate::l2_pin::target_bytes(),
+                1.0,
+            );
+        }
         Ok(GpuModel { dev, stream, cfg: c, zero_sink, shard, tp: None, local_of, layers, embed, norm, lm_head, v0, vl, max_pos, ring, n_slots, sids, sids_buf, fuse_cnt })
     }
 

@@ -4,6 +4,18 @@
 
 use super::*;
 
+/// Resolve `--df2-carry`: explicit flag wins; otherwise defaults ON for Qwen4 DWarp artifacts
+/// (`is_dwarp_v1_dir`, covering DWarp-v1/v2 where DWarp is ~2x faster than MTP fallback on
+/// prefix-cache hits) and OFF for legacy stock DFlash2 (27B dense).
+pub(super) fn resolve_df2_carry(args: &[String]) -> bool {
+    let explicit = parse_arg(args, "--df2-carry");
+    if let Some(v) = explicit {
+        return matches!(v, "on" | "true" | "1" | "yes");
+    }
+    resolve_draft_dir(args, Some(resolve_spec_source(args)))
+        .is_some_and(|d| gb10_inference::dflash2::is_dwarp_v1_dir(&d))
+}
+
 pub(crate) fn run_server(args: &[String]) {
     // Wave 5 (C4): Elastic Sub-Cluster Pool (`--exec-mode elastic-pool`) intercepts BEFORE family dispatch
     // so DP2xTP4 / DP2xTP3 / DP8xTP1 + prefix-aware streaming HTTP routing works universally across all 6 families!
@@ -61,6 +73,22 @@ pub(crate) fn run_server(args: &[String]) {
         eprintln!("error: --model-dir {model_path} does not exist on this box (TP nodes do not need it; the head does)");
         std::process::exit(2);
     }
+    // MINICPM5: openbmb/MiniCPM5-15B-A2.5B (Asym-TFQ5 + Raw BF16) + DotH-DWarp-v1 (block-16 speculator).
+    if gb10_inference::minicpm5::cli::is_minicpm5_pack(&model_path) {
+        if let Err(e) = gb10_inference::minicpm5::cli::run_serve(args, &model_path) {
+            gb10_inference::boot_report::error(&format!("minicpm5 serve: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
+    // ERGO: Amazon-FMR/Ergo (1.1T / 55B MXFP4 MoE) + Ergo-dspark (3.24B block-8 speculator).
+    if gb10_inference::ergo::cli::is_ergo_pack(&model_path) {
+        if let Err(e) = gb10_inference::ergo::cli::run_serve(args, &model_path) {
+            gb10_inference::boot_report::error(&format!("ergo serve: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
     // GEMMA4: a Gemma 4 pack of ANY weight format (EXL3 SC 2-7b, NVFP4, or BF16) serves through its own shell,
     // checked BEFORE `is_exl3_pack` can claim an EXL3 Gemma 4 pack for the Qwen EXL3 trunk.
     if gb10_inference::gemma4::serve::is_gemma4_pack(&model_path) {
@@ -78,6 +106,22 @@ pub(crate) fn run_server(args: &[String]) {
         }
         return;
     }
+    // FLINT: RecursiveSI/flint-v1.1 & flint-v1.1-nvfp4 (`model_type: "flint"`).
+    if gb10_inference::flint::serve::is_flint_pack(&model_path) {
+        if let Err(e) = gb10_inference::flint::serve::run(args, &model_path) {
+            gb10_inference::boot_report::error(&format!("flint serve: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
+    // KIMI31: moonshotai/Kimi-K3.1-Pro (kimi_k31; EXL3 MCG/MUL1 or MXFP4; checked BEFORE is_exl3_pack).
+    if gb10_inference::kimi31::serve::is_kimi31_pack(&model_path) {
+        if let Err(e) = gb10_inference::kimi31::serve::run(args, &model_path) {
+            gb10_inference::boot_report::error(&format!("kimi31 serve: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
     // INKLING2 (leg T1): an Inkling-2 pack of ANY weight format serves through its own shell, asked BEFORE `is_exl3_pack` can claim an
     // EXL3 Inkling-2 pack for the Flash-Next trunk. Every other family's path below is untouched.
     if gb10_inference::inkling2::serve::is_inkling2_pack(&model_path) {
@@ -88,8 +132,12 @@ pub(crate) fn run_server(args: &[String]) {
         return;
     }
     if resolve_spec_source(args) == gb10_inference::batch::SpecSource::Dwarp {
-        eprintln!("error: --spec-source dwarp is supported on Inkling-2 models only");
-        std::process::exit(2);
+        let draft_ok = resolve_draft_dir(args, Some(gb10_inference::batch::SpecSource::Dwarp))
+            .is_some_and(|d| gb10_inference::dflash2::is_dwarp_v1_dir(&d));
+        if !draft_ok {
+            eprintln!("error: --spec-source dwarp requires an Inkling-2 model or a Qwen4 DWarp-v1 --draft-dir");
+            std::process::exit(2);
+        }
     }
     // DSV41 (leg SV): a DeepSeek-V4.1 pack of ANY weight format serves through its own shell, asked BEFORE `is_exl3_pack` can claim
     // an EXL3 dsv41 pack for the Flash-Next trunk. Every other family's path below is untouched.
@@ -339,10 +387,15 @@ pub(crate) fn run_server(args: &[String]) {
             tpc.df2_block = gb10_inference::dflash2::block();
             // DFLASH2-GEN: ship the resolved mask-row override (SPMD, same resolution as block).
             tpc.df2_mask_override = gb10_inference::dflash2::mask_override();
+            tpc.df2_edit = gb10_inference::dflash2::dwarp_edit_enabled();
+            tpc.df2_edit_mode = gb10_inference::dflash2::dwarp_edit_mode() as u8;
+            tpc.df2_adapt = gb10_inference::dflash2::dwarp_adapt_enabled();
+            tpc.df2_tree_adapt = gb10_inference::dflash2::dwarp_tree_adapt_enabled();
+            tpc.df2_tree_pass2 = gb10_inference::dflash2::dwarp_tree_pass2_enabled();
+            tpc.df2_dual_block = gb10_inference::dflash2::dwarp_dual_block_enabled();
             // DF2_CARRY: ship the prefix-cache carry toggle (SPMD-critical — a one-sided carry
             // would desync the verify all-reduce; every rank must make the same admit decision).
-            tpc.df2_carry = matches!(parse_arg(args, "--df2-carry").unwrap_or("off"),
-                                     "on" | "true" | "1" | "yes");
+            tpc.df2_carry = resolve_df2_carry(args);
             // P3(b) L1: prose-lane routing (SPMD-critical — the node runs the identical decode_step).
             tpc.df2_prose_lane_greedy = matches!(parse_arg(args, "--df2-prose-lane").unwrap_or("greedy-drafts"),
                                                  "greedy-drafts" | "greedy" | "argmax");
@@ -414,11 +467,15 @@ pub(crate) fn run_server(args: &[String]) {
                     std::process::exit(1);
                 }
             };
-            let km = if matches!(gb10_inference::opts::var(gb10_inference::opt!("kv-tq")).ok().as_deref(), Some("1") | Some("3")) { gb10_inference::gpu::KVCacheMode::Tq }
-                     else if gb10_inference::opts::var(gb10_inference::opt!("kv-k8v8")).ok().as_deref() == Some("1") { gb10_inference::gpu::KVCacheMode::K8v8 }
-                     else if gb10_inference::opts::var(gb10_inference::opt!("kv-k8v4")).ok().as_deref() == Some("1") { gb10_inference::gpu::KVCacheMode::K8v4 }
-                     else if gb10_inference::opts::var(gb10_inference::opt!("kv-quant")).is_ok() { gb10_inference::gpu::KVCacheMode::Q4 }
-                     else { gb10_inference::gpu::KVCacheMode::Bf16 };
+            let km = match gb10_inference::opts::var(gb10_inference::opt!("kv-sealkv")).ok().as_deref() {
+                Some("k4v2") | Some("1") => gb10_inference::gpu::KVCacheMode::SealKvK4v2,
+                Some("k2v2") | Some("2") => gb10_inference::gpu::KVCacheMode::SealKvK2v2,
+                _ if matches!(gb10_inference::opts::var(gb10_inference::opt!("kv-tq")).ok().as_deref(), Some("1") | Some("3")) => gb10_inference::gpu::KVCacheMode::Tq,
+                _ if gb10_inference::opts::var(gb10_inference::opt!("kv-k8v8")).ok().as_deref() == Some("1") => gb10_inference::gpu::KVCacheMode::K8v8,
+                _ if gb10_inference::opts::var(gb10_inference::opt!("kv-k8v4")).ok().as_deref() == Some("1") => gb10_inference::gpu::KVCacheMode::K8v4,
+                _ if gb10_inference::opts::var(gb10_inference::opt!("kv-quant")).is_ok() => gb10_inference::gpu::KVCacheMode::Q4,
+                _ => gb10_inference::gpu::KVCacheMode::Bf16,
+            };
             mem_budget_report(&model_path, &cfg_pre, tp, max_seq_len, max_batch, km);
             st_config.ok();
         }
@@ -624,9 +681,14 @@ pub(crate) fn run_server(args: &[String]) {
                     tpc.df2_block = gb10_inference::dflash2::block();
                     // DFLASH2-GEN: same as the pre-TP fill above (SPMD).
                     tpc.df2_mask_override = gb10_inference::dflash2::mask_override();
+                    tpc.df2_edit = gb10_inference::dflash2::dwarp_edit_enabled();
+            tpc.df2_edit_mode = gb10_inference::dflash2::dwarp_edit_mode() as u8;
+            tpc.df2_adapt = gb10_inference::dflash2::dwarp_adapt_enabled();
+            tpc.df2_tree_adapt = gb10_inference::dflash2::dwarp_tree_adapt_enabled();
+            tpc.df2_tree_pass2 = gb10_inference::dflash2::dwarp_tree_pass2_enabled();
+            tpc.df2_dual_block = gb10_inference::dflash2::dwarp_dual_block_enabled();
                     // DF2_CARRY: same as the pre-TP fill above (SPMD).
-                    tpc.df2_carry = matches!(parse_arg(args, "--df2-carry").unwrap_or("off"),
-                                             "on" | "true" | "1" | "yes");
+                    tpc.df2_carry = resolve_df2_carry(args);
                     // P3(b) L1: prose-lane routing (SPMD-critical — the node runs the identical decode_step).
                     tpc.df2_prose_lane_greedy = matches!(parse_arg(args, "--df2-prose-lane").unwrap_or("greedy-drafts"),
                                                          "greedy-drafts" | "greedy" | "argmax");
@@ -861,11 +923,9 @@ pub(crate) fn run_server(args: &[String]) {
         scheduler.set_prose_lane_greedy(
             matches!(parse_arg(args, "--df2-prose-lane").unwrap_or("greedy-drafts"),
                      "greedy-drafts" | "greedy" | "argmax"));
-        // DF2_CARRY: keep DFlash2 in the draft seat across a prefix-cache hit (default off).
-        // NOTE this must be set on the SERVING scheduler — the bench path builds its own.
-        scheduler.set_df2_carry(
-            matches!(parse_arg(args, "--df2-carry").unwrap_or("off"),
-                     "on" | "true" | "1" | "yes"));
+        // DF2_CARRY: keep DFlash2/DWarp in the draft seat across prefix-cache hits (default ON
+        // for DWarp artifacts, OFF for legacy stock DFlash2).
+        scheduler.set_df2_carry(resolve_df2_carry(args));
         // S-B9-REL-VISIONFIX2 V2d: the vision tower is built HERE, before the scheduler is spawned, not
         // after. `GpuVisualTower::new_with_drill` uploads its weights through the legacy (NULL) stream
         // (332 `htod_sync_copy(..).unwrap()`, a cuBLAS handle, a module load): a call that is refused,
@@ -1108,7 +1168,9 @@ pub(crate) fn run_server(args: &[String]) {
             let df2_block_boot = parse_arg(args, "--df2-block")
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| format!("<default:{}>", gb10_inference::dflash2::block()));
-            let df2_carry_boot = parse_arg(args, "--df2-carry").unwrap_or("<default:off>");
+            let df2_carry_boot = parse_arg(args, "--df2-carry")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| if resolve_df2_carry(args) { "<default:on>".into() } else { "<default:off>".into() });
             let df2_shard_boot = parse_arg(args, "--df2-round-shard").unwrap_or("<default:on>");
             let mtp_lanes_boot = matches!(gb10_inference::opt_or_arg(args, "--mtp-lanes").as_deref().unwrap_or("off"),
                                           "on" | "true" | "1" | "yes");

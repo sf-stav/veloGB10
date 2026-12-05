@@ -16,10 +16,73 @@ pub enum Delta {
     Call { index: usize, id: String, name: String, arguments: String },
 }
 
+/// Longest suffix of `s` (in bytes, UTF-8 char-boundary safe) that is a proper prefix of `marker`.
+pub fn partial_overlap(s: &str, marker: &str) -> usize {
+    let mut best = 0;
+    for (k, _) in marker.char_indices().skip(1) {
+        if s.ends_with(&marker[..k]) {
+            best = k;
+        }
+    }
+    best
+}
+
+/// UTF-8-safe streaming stop-sequence filter shared by Ling-3.2 chat content and `/v1/completions`.
+pub struct StopMatcher {
+    stops: Vec<String>,
+    held: String,
+    pub stopped: bool,
+}
+
+impl StopMatcher {
+    pub fn new(stops: Vec<String>) -> Self {
+        Self { stops, held: String::new(), stopped: false }
+    }
+    pub fn push(&mut self, s: &str) -> String {
+        if self.stopped || s.is_empty() {
+            return String::new();
+        }
+        if self.stops.is_empty() {
+            return s.to_string();
+        }
+        self.held.push_str(s);
+        self.settle(false)
+    }
+    pub fn finish(&mut self) -> String {
+        if self.stopped {
+            return String::new();
+        }
+        self.settle(true)
+    }
+    fn settle(&mut self, all: bool) -> String {
+        if self.stops.is_empty() || self.held.is_empty() {
+            return String::new();
+        }
+        if let Some(i) = self.stops.iter().filter_map(|st| self.held.find(st.as_str())).min() {
+            let keep = self.held[..i].to_string();
+            self.held.clear();
+            self.stopped = true;
+            return keep;
+        }
+        let hold = if all {
+            0
+        } else {
+            self.stops.iter().map(|st| partial_overlap(&self.held, st)).max().unwrap_or(0)
+        };
+        let cut = self.held.len().saturating_sub(hold);
+        if cut > 0 {
+            self.held.drain(..cut).collect()
+        } else {
+            String::new()
+        }
+    }
+}
+
 pub struct Assembler {
     parser: StreamParser,
     dec: StreamByteDecoder,
     eos_ids: Vec<u32>,
+    stops: StopMatcher,
     calls: usize,
     pub tokens: usize,
 }
@@ -33,37 +96,72 @@ impl Assembler {
         max_calls: Option<usize>,
         eos_ids: Vec<u32>,
     ) -> Self {
+        Self::with_stops(tok, in_thinking, tools_enabled, cat, max_calls, eos_ids, Vec::new())
+    }
+
+    pub fn with_stops(
+        tok: &QwenTokenizer,
+        in_thinking: bool,
+        tools_enabled: bool,
+        cat: ToolCatalogue,
+        max_calls: Option<usize>,
+        eos_ids: Vec<u32>,
+        stops: Vec<String>,
+    ) -> Self {
         Self {
             parser: StreamParser::new(in_thinking, tools_enabled, cat, max_calls),
             dec: tok.stream_decoder(),
             eos_ids,
+            stops: StopMatcher::new(stops),
             calls: 0,
             tokens: 0,
         }
     }
 
+    pub fn stopped(&self) -> bool {
+        self.stops.stopped
+    }
+
     fn lift(&mut self, evs: Vec<Event>) -> Vec<Delta> {
-        evs.into_iter()
-            .map(|e| match e {
-                Event::Reasoning(s) => Delta::Reasoning(s),
-                Event::Content(s) => Delta::Content(s),
+        let mut out = Vec::with_capacity(evs.len());
+        for e in evs {
+            if self.stops.stopped {
+                break;
+            }
+            match e {
+                Event::Reasoning(s) => {
+                    if !s.is_empty() {
+                        out.push(Delta::Reasoning(s));
+                    }
+                }
+                Event::Content(s) => {
+                    let emit = self.stops.push(&s);
+                    if !emit.is_empty() {
+                        out.push(Delta::Content(emit));
+                    }
+                }
                 Event::Call(c) => {
+                    let tail = self.stops.finish();
+                    if !tail.is_empty() {
+                        out.push(Delta::Content(tail));
+                    }
                     let index = self.calls;
                     self.calls += 1;
-                    Delta::Call {
+                    out.push(Delta::Call {
                         index,
                         id: format!("call_{}", CALL_SEQ.fetch_add(1, Ordering::Relaxed)),
                         name: c.name,
                         arguments: c.arguments,
-                    }
+                    });
                 }
-            })
-            .collect()
+            }
+        }
+        out
     }
 
     pub fn push(&mut self, id: u32) -> Vec<Delta> {
         self.tokens += 1;
-        if self.eos_ids.contains(&id) {
+        if self.stops.stopped || self.eos_ids.contains(&id) {
             return Vec::new();
         }
         let piece = self.dec.push(id);
@@ -76,7 +174,12 @@ impl Assembler {
 
     pub fn finish(&mut self) -> Vec<Delta> {
         let evs = self.parser.finish();
-        self.lift(evs)
+        let mut out = self.lift(evs);
+        let tail = self.stops.finish();
+        if !tail.is_empty() {
+            out.push(Delta::Content(tail));
+        }
+        out
     }
 
     pub fn calls(&self) -> usize {
@@ -238,6 +341,75 @@ pub fn usage_chunk_with_spec(id: &str, created: i64, model: &str, prompt: usize,
 }
 pub const DONE: &str = "data: [DONE]\n\n";
 
+// `/v1/completions` (`text_completion`) builders (parity with Inkling-2 / DSV4.1 / shared server).
+pub fn text_delta_chunk(id: &str, created: i64, model: &str, text: &str) -> String {
+    format!(
+        "data: {}\n\n",
+        json!({
+            "id": id,
+            "object": "text_completion",
+            "created": created,
+            "model": model,
+            "choices": [{"text": text, "index": 0, "logprobs": null, "finish_reason": null}]
+        })
+    )
+}
+
+pub fn text_finish_chunk(id: &str, created: i64, model: &str, end: End) -> String {
+    let mut choice = json!({"text": "", "index": 0, "logprobs": null, "finish_reason": finish_reason(end, 0)});
+    if let Some(sr) = stop_reason(end) {
+        choice["stop_reason"] = json!(sr);
+    }
+    format!(
+        "data: {}\n\n",
+        json!({
+            "id": id,
+            "object": "text_completion",
+            "created": created,
+            "model": model,
+            "choices": [choice]
+        })
+    )
+}
+
+pub fn text_usage_chunk(id: &str, created: i64, model: &str, prompt: usize, completion: usize, spec: SpecStats) -> String {
+    format!(
+        "data: {}\n\n",
+        json!({
+            "id": id,
+            "object": "text_completion",
+            "created": created,
+            "model": model,
+            "choices": [],
+            "usage": usage_value(prompt, completion, spec)
+        })
+    )
+}
+
+pub fn text_completion_json(
+    id: &str,
+    created: i64,
+    model: &str,
+    text: &str,
+    end: End,
+    prompt: usize,
+    completion: usize,
+    spec: SpecStats,
+) -> Value {
+    let mut choice = json!({"text": text, "index": 0, "logprobs": null, "finish_reason": finish_reason(end, 0)});
+    if let Some(sr) = stop_reason(end) {
+        choice["stop_reason"] = json!(sr);
+    }
+    json!({
+        "id": id,
+        "object": "text_completion",
+        "created": created,
+        "model": model,
+        "choices": [choice],
+        "usage": usage_value(prompt, completion, spec)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,5 +491,40 @@ mod tests {
         assert_eq!(emitted_toks, 3 + 300);
         assert_eq!(det.fundamental_period(), Some(1));
         assert_eq!(content, "Checking env.");
+    }
+
+    #[test]
+    fn stop_matcher_handles_split_utf8_and_partial_overlap() {
+        let mut sm = StopMatcher::new(vec!["END🎉".into(), "STOP".into()]);
+        let mut out = String::new();
+        for piece in ["hello ", "EN", "D", "🎉", " trailing"] {
+            out.push_str(&sm.push(piece));
+            if sm.stopped {
+                break;
+            }
+        }
+        out.push_str(&sm.finish());
+        assert!(sm.stopped);
+        assert_eq!(out, "hello ");
+
+        // Partial prefix that never completes flushes on finish().
+        let mut sm2 = StopMatcher::new(vec!["STOP".into()]);
+        let mut out2 = String::new();
+        out2.push_str(&sm2.push("abc ST"));
+        assert_eq!(out2, "abc ");
+        assert!(!sm2.stopped);
+        out2.push_str(&sm2.finish());
+        assert_eq!(out2, "abc ST");
+    }
+
+    #[test]
+    fn text_completion_json_and_sse_shapes() {
+        let j = text_completion_json("cmpl-1", 42, "Ling-3.2-Air", "echo: hi", End::Stop, 5, 2, SpecStats::default());
+        assert_eq!(j["object"], "text_completion");
+        assert_eq!(j["choices"][0]["text"], "echo: hi");
+        assert_eq!(j["choices"][0]["finish_reason"], "stop");
+        assert_eq!(j["usage"]["total_tokens"], 7);
+        assert!(text_delta_chunk("cmpl-1", 42, "Ling-3.2-Air", "hi").contains("\"object\":\"text_completion\""));
+        assert!(text_finish_chunk("cmpl-1", 42, "Ling-3.2-Air", End::Length).contains("\"finish_reason\":\"length\""));
     }
 }

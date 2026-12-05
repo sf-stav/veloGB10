@@ -71,6 +71,15 @@ impl LinearWeight {
     ) -> Result<()> {
         let (n, k) = self.dims();
         let m_tiles = m.div_ceil(16) as u32;
+        let (dfmt, darm) = (
+            match self {
+                Self::Mx8 { .. } => crate::dispatch_assert::FMT_FP8,
+                Self::Fp8B128 { .. } => crate::dispatch_assert::FMT_FP8_BLK,
+                Self::Bf16 { .. } => crate::dispatch_assert::FMT_BF16,
+            },
+            if m <= 32 { crate::dispatch_assert::ARM_MMA } else { crate::dispatch_assert::ARM_PREFILL },
+        );
+        crate::dispatch_assert::record(dfmt, m, darm, 32, "ling32_lin_gemm");
         match self {
             Self::Mx8 { w, s, .. } => {
                 let mut a = KArgs::new();
@@ -1087,6 +1096,10 @@ impl ModelWeights {
     pub fn load_rank(dir: &Path, dev: &Arc<CudaDevice>, rank: Rank) -> Result<(Ling32Config, Self)> {
         let pack = Ling32Pack::open(dir)?;
         let cfg = pack.cfg.clone();
+        if let Ok(Some(mw)) = super::stage::try_load(dev, dir, &cfg, &rank, pack.has_mtp()) {
+            crate::dsv41::tp::mem::trim(dev);
+            return Ok((cfg, mw));
+        }
         let presliced: HashSet<String> = if dir.join(SHARD_FILE).is_file() {
             let raw = std::fs::read(dir.join(SHARD_FILE)).context("read gb10_shard.json")?;
             let info: ShardInfo = serde_json::from_slice(&raw)?;
@@ -1183,6 +1196,8 @@ impl ModelWeights {
         let device_bytes = ld.bytes;
         pack.st.evict_page_cache();
         crate::dsv41::tp::mem::trim(dev);
-        Ok((cfg, Self { embed, norm, lm_head, lm_head_mx8, lm_head_err, lm_head_nv4, layers, mtp, device_bytes }))
+        let mw = Self { embed, norm, lm_head, lm_head_mx8, lm_head_err, lm_head_nv4, layers, mtp, device_bytes };
+        let _ = super::stage::try_save(dev, dir, &cfg, &rank, &mw);
+        Ok((cfg, mw))
     }
 }

@@ -71,11 +71,15 @@ pub enum Op {
         pos_3d: Vec<[i32; 3]>,
         temps: Vec<f32>,
         top_ps: Vec<f32>,
+        #[serde(default)]
+        min_ps: Vec<f32>,
         top_ks: Vec<usize>,
         seeds: Vec<u64>,
         /// Wave 6 (C3): 16-aligned common prefix length across all active lanes (`>= 256` activates Hydragen).
         #[serde(default)]
         shared_prefix: usize,
+        #[serde(default)]
+        pen: Option<crate::sampler::SparsePenalties>,
     },
     /// Speculative verify pass (`M <= MAX_VERIFY`) with KDA state + conv rollback checkpoints saved at each step.
     Verify {
@@ -85,6 +89,8 @@ pub enum Op {
         pos_3d: Vec<[i32; 3]>,
         temperature: f32,
         top_p: f32,
+        #[serde(default)]
+        min_p: f32,
         top_k: usize,
         seed: u64,
         pos0: usize,
@@ -105,6 +111,8 @@ pub enum Op {
         pos_3d: Vec<[i32; 3]>,
         temperature: f32,
         top_p: f32,
+        #[serde(default)]
+        min_p: f32,
         top_k: usize,
         seed: u64,
         pos0: usize,
@@ -128,6 +136,8 @@ pub enum Op {
         pos_3d: [i32; 3],
         temperature: f32,
         top_p: f32,
+        #[serde(default)]
+        min_p: f32,
         top_k: usize,
         seed: u64,
     },
@@ -140,6 +150,8 @@ pub enum Op {
         pos_3d: [i32; 3],
         temperature: f32,
         top_p: f32,
+        #[serde(default)]
+        min_p: f32,
         top_k: usize,
         seed: u64,
         rem_new: usize,
@@ -153,6 +165,8 @@ pub enum Op {
         pos_3d: [i32; 3],
         temperature: f32,
         top_p: f32,
+        #[serde(default)]
+        min_p: f32,
         top_k: usize,
         seed: u64,
     },
@@ -164,25 +178,42 @@ pub enum Op {
         pos_3d: Vec<[i32; 3]>,
         temperature: f32,
         top_p: f32,
+        #[serde(default)]
+        min_p: f32,
         top_k: usize,
         seed: u64,
         pos0: usize,
         rem_new: usize,
         mtp_confs: Vec<f32>,
+        #[serde(default)]
+        pen: Option<crate::sampler::SparsePenalties>,
+    },
+    /// Sparse in-place OpenAI penalties on `ws.logits` before `Op::Sample`.
+    ApplyPenalties(crate::sampler::SparsePenalties),
+    /// JSON-schema constrained decoding bitsets on `ws.logits` before `Op::Sample`.
+    ApplySchemaMask {
+        rows: usize,
+        words: Vec<u32>,
+        nw: usize,
+        flags: Vec<i32>,
     },
     /// Vocab-parallel sampling across all ranks with lockstep check against previous token.
     Sample {
         temperature: f32,
         top_p: f32,
+        #[serde(default)]
+        min_p: f32,
         top_k: usize,
         seed: u64,
         pos0: usize,
         prev_check: Vec<u32>,
     },
-    /// Save hybrid prefix-cache snapshot into LRU `slot` for `lane`.
+    /// Save hybrid prefix-cache snapshot into cost-weighted `slot` for `lane`.
     SnapSave { lane: usize, slot: usize, pos: usize },
-    /// Restore hybrid prefix-cache snapshot from LRU `slot` into `lane` at `pos`.
+    /// Restore hybrid prefix-cache snapshot from `slot` into `lane` at `pos`.
     SnapRestore { lane: usize, slot: usize, pos: usize },
+    /// Evict prefix-cache `slots` under UMA memory pressure and trim allocator.
+    SnapEvict { slots: Vec<usize> },
     /// Compute final RMSNorm + vocab-parallel LM head from `lane.last_hidden` (exact-prompt prefix hit, 0 layers!).
     LogitsFromLastHidden { lane: usize },
     Shutdown,

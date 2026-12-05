@@ -59,6 +59,8 @@ pub struct Job {
     pub starts_in_think: bool,
     /// `thinking_token_budget`: reasoning tokens allowed before the engine closes the block
     pub think_budget: Option<u64>,
+    /// JSON-schema constrained decoding mask (`--json-schema-enforce on`), if active.
+    pub schema: Option<Arc<crate::json_schema::SchemaMask>>,
     pub cancel: Arc<AtomicBool>,
     pub tx: tokio::sync::mpsc::UnboundedSender<Out>,
     /// a score job (leg CE): an exact prefill of `prompt` and its per-token log-probs, no generation, no prefix state
@@ -149,8 +151,10 @@ struct Lane {
     feed: u32,
     prov: Option<Prov>,
     think_left: Option<u64>,
+    schema: Option<crate::json_schema::SchemaTracker>,
     forced: VecDeque<u32>,
     cached: usize,
+    admitted_at: std::time::Instant,
 }
 
 /// The receiving half of the engine's channel and its shared flags (what `run_loop` runs on).
@@ -194,7 +198,7 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
     }
     let n_lanes = cfg.lanes.min(fwd.lanes()).max(1);
     let mut lanes: Vec<Option<Lane>> = (0..n_lanes).map(|_| None).collect();
-    let mut queue: VecDeque<Job> = VecDeque::new();
+    let mut queue: VecDeque<(Job, std::time::Instant)> = VecDeque::new();
     let mut pool = cfg.prefix.map(|(b, k)| PrefixPool::new(b, k));
     let mut pfx_pub = PoolPublished::default();
     let pool_budget = cfg.prefix.map_or(0, |p| p.0);
@@ -209,7 +213,7 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
         if idle {
             // wake every 250 ms so a forward with peers (TP) can keep them awake
             match rx.recv_timeout(std::time::Duration::from_millis(250)) {
-                Ok(j) => queue.push_back(j),
+                Ok(j) => queue.push_back((j, std::time::Instant::now())),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     m::set(&m::ACTIVE, 0);
                     if let Some(p) = pool.as_mut() { govern(&mut *fwd, p, pool_budget); publish(p, &mut pfx_pub); }
@@ -221,7 +225,7 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
                 Err(mpsc::RecvTimeoutError::Disconnected) => break 'outer,
             }
         }
-        while let Ok(j) = rx.try_recv() { queue.push_back(j); }
+        while let Ok(j) = rx.try_recv() { queue.push_back((j, std::time::Instant::now())); }
         // leg P7.3: coalesce concurrent HTTP requests currently tokenizing in `prepare()` when no lane is decoding yet
         if ba != BatchAdmit::Off {
             let any_dec = lanes.iter().any(|l| l.as_ref().is_some_and(|l| l.pf_next >= l.job.prompt.len() && !l.need_start));
@@ -233,12 +237,12 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
                     if now >= deadline { break; }
                     let wait = (deadline - now).min(std::time::Duration::from_micros(400));
                     match rx.recv_timeout(wait) {
-                        Ok(j) => queue.push_back(j),
+                        Ok(j) => queue.push_back((j, std::time::Instant::now())),
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
-                while let Ok(j) = rx.try_recv() { queue.push_back(j); }
+                while let Ok(j) = rx.try_recv() { queue.push_back((j, std::time::Instant::now())); }
             }
         }
         // leg MEM1: the prefix pool follows the box's free memory (it gives states back before the memory watchdog's floor)
@@ -246,7 +250,13 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
 
         // ---- admission ----
         while let Some(li) = lanes.iter().position(|l| l.is_none()) {
-            let Some(job) = queue.pop_front() else { break };
+            let pick = crate::kelly_sched::pick_admission_idx(
+                queue.len(),
+                crate::kelly_sched::sched_policy(),
+                std::time::Instant::now(),
+                |i| (queue[i].0.prompt.len(), queue[i].1),
+            );
+            let Some((job, _)) = pick.and_then(|idx| queue.remove(idx)) else { break };
             waiting.fetch_sub(1, Ordering::SeqCst);
             m::dec(&m::WAITING);
             if job.cancel.load(Ordering::SeqCst) || job.tx.is_closed() { m::inc(&m::REQ_CANCELLED); continue; }
@@ -317,7 +327,12 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
                 }
             }
             if !ran_any {
-                if let Some(li) = lanes.iter().position(|l| l.as_ref().map_or(false, |l| l.pf_next < l.job.prompt.len())) {
+                let now = std::time::Instant::now();
+                let pf_cands: Vec<(usize, usize, f64)> = lanes.iter().enumerate().filter_map(|(i, l)| {
+                    l.as_ref().filter(|l| l.pf_next < l.job.prompt.len())
+                        .map(|l| (i, l.job.prompt.len() - l.pf_next, now.saturating_duration_since(l.admitted_at).as_secs_f64()))
+                }).collect();
+                if let Some(li) = crate::kelly_sched::pick_prefill_lane(&pf_cands, crate::kelly_sched::sched_policy()) {
                     match prefill_chunk(&mut *fwd, pool.as_mut(), &cfg, &mut lanes, li, false) {
                         Ok(Some(f)) => { end(&mut *fwd, pool.as_mut(), li, &mut lanes[li], f); lanes[li] = None; fwd.release(li); }
                         Ok(None) => {}
@@ -325,7 +340,13 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
                     }
                 }
             }
-        } else if let Some(li) = lanes.iter().position(|l| l.as_ref().map_or(false, |l| l.pf_next < l.job.prompt.len())) {
+        } else {
+            let now = std::time::Instant::now();
+            let pf_cands: Vec<(usize, usize, f64)> = lanes.iter().enumerate().filter_map(|(i, l)| {
+                l.as_ref().filter(|l| l.pf_next < l.job.prompt.len())
+                    .map(|l| (i, l.job.prompt.len() - l.pf_next, now.saturating_duration_since(l.admitted_at).as_secs_f64()))
+            }).collect();
+            if let Some(li) = crate::kelly_sched::pick_prefill_lane(&pf_cands, crate::kelly_sched::sched_policy()) {
             match prefill_chunk(&mut *fwd, pool.as_mut(), &cfg, &mut lanes, li, false) {
                 Ok(Some(f)) => { end(&mut *fwd, pool.as_mut(), li, &mut lanes[li], f); lanes[li] = None; fwd.release(li); }
                 Ok(None) => {
@@ -334,6 +355,7 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
                     if still && lanes.iter().enumerate().any(|(i, l)| i != li && l.as_ref().map_or(false, |l| l.pf_next >= l.job.prompt.len() && !l.need_start)) { m::inc(&m::PREFILL_YIELDS); }
                 }
                 Err(e) => fail_lane(&mut *fwd, &mut lanes, li, &format!("prefill failed: {e:#}")),
+            }
             }
         }
 
@@ -350,6 +372,19 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
                 Some((i, sup))
             }).collect();
             if !dec.is_empty() {
+                let mut mask_err = None;
+                for &(li, _) in &dec {
+                    if let Some(st) = lanes[li].as_ref().and_then(|l| l.schema.as_ref()) {
+                        let bits = st.allowed_bitset();
+                        if let Err(e) = fwd.set_schema_mask(li, bits.as_deref().map(|v| v.as_slice()), true) {
+                            mask_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = mask_err {
+                    for &(li, _) in &dec { fail_lane(&mut *fwd, &mut lanes, li, &format!("schema mask failed: {e:#}")); }
+                } else {
                 match fwd.round_ex(&dec) {
                     Ok(chains) => {
                         m::inc(&m::TP_ROUNDS);
@@ -359,12 +394,13 @@ fn run(fwd: &mut dyn Forward, cfg: EngineCfg, rx: mpsc::Receiver<Job>, waiting: 
                     }
                     Err(e) => { for &(li, _) in &dec { fail_lane(&mut *fwd, &mut lanes, li, &format!("forward round failed: {e:#}")); } }
                 }
+                }
             }
             if fwd.fatal() {
                 m::inc(&m::TP_FATAL);
                 let why = "the TP forward failed and stopped (the ranks may disagree); restart the server";
                 for slot in lanes.iter_mut() { if let Some(l) = slot.take() { let _ = l.job.tx.send(Out::Failed(why.into())); } }
-                for j in queue.drain(..) { let _ = j.tx.send(Out::Failed(why.into())); }
+                for (j, _) in queue.drain(..) { let _ = j.tx.send(Out::Failed(why.into())); }
                 break 'outer;
             }
             if let Some(p) = &pool { publish(p, &mut pfx_pub); }
@@ -404,6 +440,20 @@ fn govern(fwd: &mut dyn Forward, p: &mut PrefixPool, budget: u64) {
             if let Err(e) = fwd.flush_frees() { crate::reprintln!("dsv41: flush_frees after governor eviction failed: {e:#}"); }
         }
         m::set(&m::PFX_BUDGET, p.budget());
+    } else if p.bytes() > (16 << 20) {
+        let deficit = crate::prefix_pool::uma_pressure_deficit_live();
+        if deficit > 0 {
+            let target = p.bytes().saturating_sub(deficit);
+            let ev = p.set_budget(target);
+            if ev > 0 {
+                crate::dsv41::tp::mem::pressure_evicted(ev);
+                if let Err(e) = fwd.flush_frees() { crate::reprintln!("dsv41: flush_frees after UMA pressure eviction failed: {e:#}"); }
+            }
+            m::set(&m::PFX_BUDGET, p.budget());
+        } else if p.budget() < budget {
+            let _ = p.set_budget(budget);
+            m::set(&m::PFX_BUDGET, p.budget());
+        }
     }
 }
 
@@ -555,8 +605,9 @@ fn admit(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, cfg: &EngineCfg, 
     }
     if !full.is_empty() { fwd.prefill_snapshots(li, cached, job.prompt.len(), &full); }
     let think_left = if job.starts_in_think { job.think_budget } else { None };
+    let schema = job.schema.clone().map(crate::json_schema::SchemaTracker::new);
     Ok(Lane { pos: cached, fed, pf_next: cached, need_start: false, plan, full, mid_snaps: Vec::new(), history: Vec::new(), gen: 0, feed: 0, prov: None, think_left,
-              forced: VecDeque::new(), cached, job })
+              schema, forced: VecDeque::new(), cached, admitted_at: std::time::Instant::now(), job })
 }
 
 /// Leg PP1: the end of the look-ahead after a prefill call that ends at `end` (exclusive): the next call's chunk, plus the tail
@@ -648,6 +699,15 @@ fn start_ready_lanes(fwd: &mut dyn Forward, mut pool: Option<&mut PrefixPool>, c
     let ready: Vec<usize> = lanes.iter().enumerate().filter_map(|(i, l)| l.as_ref().filter(|l| l.need_start).map(|_| i)).collect();
     if ready.is_empty() { return; }
     for &li in &ready { if let Some(l) = lanes[li].as_mut() { l.need_start = false; } }
+    for &li in &ready {
+        if let Some(st) = lanes[li].as_ref().and_then(|l| l.schema.as_ref()) {
+            let bits = st.allowed_bitset();
+            if let Err(e) = fwd.set_schema_mask(li, bits.as_deref().map(|v| v.as_slice()), true) {
+                fail_lane(fwd, lanes, li, &format!("schema mask failed: {e:#}"));
+                return;
+            }
+        }
+    }
     let res = if ready.len() == 1 {
         let li = ready[0];
         let l = lanes[li].as_ref().expect("lane");
@@ -681,14 +741,24 @@ fn start_ready_lanes(fwd: &mut dyn Forward, mut pool: Option<&mut PrefixPool>, c
 }
 
 fn prefill_chunk(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, cfg: &EngineCfg, lanes: &mut [Option<Lane>], li: usize, defer_start: bool) -> anyhow::Result<Option<Finish>> {
+    let n_decoding = lanes.iter().enumerate()
+        .filter(|&(i, l)| i != li && l.as_ref().is_some_and(|l| l.pf_next >= l.job.prompt.len() && !l.need_start))
+        .count();
+    let base_chunk = cfg.prefill_chunk.max(1);
+    let eff_chunk = crate::kelly_sched::prefill_chunk_size(
+        crate::kelly_sched::chunked_prefill_mode(),
+        base_chunk,
+        base_chunk,
+        n_decoding,
+    );
     let l = lanes[li].as_mut().expect("lane");
     let plen = l.job.prompt.len();
-    let mut end = (l.pf_next + cfg.prefill_chunk.max(1)).min(plen);
+    let mut end = (l.pf_next + eff_chunk).min(plen);
     // the last call carries the prompt's tail rows (the forward reads them right after it: the DSpark taps), so no other lane's round runs in between
     if end < plen && plen - end < eff_tail(fwd, cfg) { end = plen; }
     if let Some(&p) = l.plan.iter().find(|&&p| p > l.pf_next && p < end) { end = p; }
     // leg PP1: the next call's rows (a chunk, plus the tail rule's extension), so the forward can read ahead for them
-    fwd.prefill_lookahead(li, &l.job.prompt[end..lookahead_end(end, plen, cfg.prefill_chunk.max(1), eff_tail(fwd, cfg))]);
+    fwd.prefill_lookahead(li, &l.job.prompt[end..lookahead_end(end, plen, eff_chunk, eff_tail(fwd, cfg))]);
     let row = fwd.prefill(li, l.pf_next, &l.job.prompt[l.pf_next..end])?;
     l.fed.extend_from_slice(&l.job.prompt[l.pf_next..end]);
     l.pf_next = end;
@@ -716,6 +786,10 @@ fn prefill_chunk(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, cfg: &Eng
                 l.need_start = true;
                 return Ok(None);
             }
+            if let Some(st) = l.schema.as_ref() {
+                let bits = st.allowed_bitset();
+                fwd.set_schema_mask(li, bits.as_deref().map(|v| v.as_slice()), true)?;
+            }
             let tok = fwd.start_ex(li, &l.job.sampling, l.job.seed, suppress_eos_now(&l.job, 0))?;
             return finish_round_start(fwd, cfg, li, l, tok);
         }
@@ -726,8 +800,11 @@ fn prefill_chunk(fwd: &mut dyn Forward, pool: Option<&mut PrefixPool>, cfg: &Eng
 }
 
 /// Draw the next token from `row` for `l` and either commit it (returns the finish when it ends the request) or hold it.
-fn draw_next(cfg: &EngineCfg, l: &mut Lane, row: RowOut) -> Option<Finish> {
+fn draw_next(cfg: &EngineCfg, l: &mut Lane, mut row: RowOut) -> Option<Finish> {
     let position = l.pos; // the position the drawn token will occupy
+    if let Some(st) = l.schema.as_ref() {
+        st.mask_f32_slice(&mut row.logits, 0);
+    }
     let tok = if let Some(t) = l.forced.pop_front() { t } else {
         let budget_hit = l.think_left == Some(0);
         if budget_hit {
@@ -767,6 +844,20 @@ fn commit(_cfg: &EngineCfg, l: &mut Lane, tok: u32, ends: bool) -> Option<Finish
     l.gen += 1;
     if let Some(left) = l.think_left.as_mut() {
         if tok == THINK_END_ID { l.think_left = None; } else { *left = left.saturating_sub(1); }
+    }
+    if let Some(st) = l.schema.as_mut() {
+        match st.step(tok) {
+            crate::json_schema::SchemaStep::Continue => {}
+            crate::json_schema::SchemaStep::Complete => {
+                l.feed = tok;
+                return Some(Finish::Stop);
+            }
+            crate::json_schema::SchemaStep::Invalid => {
+                let _ = l.job.tx.send(Out::Failed("error: json-schema constrained decoding reached a state with no valid continuation".into()));
+                l.feed = tok;
+                return Some(Finish::Stop);
+            }
+        }
     }
     l.feed = tok;
     if l.gen >= l.job.max_new { return Some(Finish::Length); }

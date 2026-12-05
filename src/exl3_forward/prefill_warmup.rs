@@ -301,53 +301,74 @@ impl FwdModel {
             }
         }
         note += "]";
+        let precap_rq = lanes <= 4 && self.lm_head_draft.as_ref().map_or(false, |q| crate::wp24::draft_fits(q.n as usize));
+        let cap_bytes = if precap_rq { 4096usize << 20 } else { 1024usize << 20 };
         let over = || cudarc::driver::result::mem_get_info()
-            .map(|(f, _)| free0.saturating_sub(f) > (1usize << 30)).unwrap_or(false);
-        const CAP: &str = " [stopped at the 1 GB precapture cap]";
-        for &(sparse, p) in &regimes {
-            let (qg, qb) = self.qsa_grid_bucket_key(p);
-            if step_ok {
-                // decode step: m = 1 (seam steps, control rounds) up to every lane (batched plain lanes)
-                for m in 1..=lanes {
-                    let key = gkey_of(m, sparse, qb) | sk(sc) | self.vp_key(sc, m);
-                    if self.graphs.lock().unwrap().contains_key(&key) { continue; }
-                    if over() { note += CAP; return Ok(note); }
-                    sc.qsa_grid_nblk = qg;
-                    self.capture_step_graph(&l, sc, m, key, sparse, 0); // mixed-regime steps capture lazily, per (m, md) seen
-                }
-            }
-            let Some(h) = head else { continue };
-            for s in 0..lanes {
-                if verify_ok {
-                    let widths: Vec<usize> = if dds { (2..=k + 1).collect() } else { vec![k + 1] };
-                    for m in widths {
-                        let key = vkey_of(s, m, sparse, qb) | sk(sc) | self.vp_key(sc, m);
-                        if self.graphs.lock().unwrap().contains_key(&key) { continue; }
-                        if over() { note += CAP; return Ok(note); }
-                        sc.qsa_grid_nblk = qg;
-                        self.capture_verify_graph(&l, sc, s, m, m - 1, sparse, key);
-                    }
-                }
-                if draft_ok {
-                    if dds {
-                        for i in 0..k {
-                            let key = pkey_of(s, i, sparse, qb) | sk(sc);
+            .map(|(f, _)| free0.saturating_sub(f) > cap_bytes).unwrap_or(false);
+        let cap_str = if precap_rq { " [stopped at the 4 GB precapture cap]" } else { " [stopped at the 1 GB precapture cap]" };
+        // Capture greedy (samp=false, rq=false, rq_mode=0) and, for production T>0 traffic under
+        // --spec-sampling ratio, the real-q sampled graphs so T>0 serving pays zero lazy captures.
+        let modes: &[(bool, bool, u8)] = if precap_rq {
+            &[(false, false, 0), (true, true, 2)]
+        } else {
+            &[(false, false, 0)]
+        };
+        let cap_res: Result<()> = (|| {
+            for &(samp_live, rq_live, rq_mode) in modes {
+                sc.samp_live = samp_live;
+                sc.rq_live = rq_live;
+                sc.rq_mode = rq_mode;
+                for &(sparse, p) in &regimes {
+                    let (qg, qb) = self.qsa_grid_bucket_key(p);
+                    if step_ok {
+                        // decode step: m = 1 (seam steps, control rounds) up to every lane (batched plain lanes)
+                        for m in 1..=lanes {
+                            let key = gkey_of(m, sparse, qb) | sk(sc) | self.vp_key(sc, m);
                             if self.graphs.lock().unwrap().contains_key(&key) { continue; }
-                            if over() { note += CAP; return Ok(note); }
+                            if over() { note += cap_str; return Ok(()); }
                             sc.qsa_grid_nblk = qg;
-                            self.capture_pass_graph(&l, sc, h, i, sparse, key);
+                            self.capture_step_graph(&l, sc, m, key, sparse, 0); // mixed-regime steps capture lazily, per (m, md) seen
                         }
-                    } else {
-                        let key = dkey_of(s, k, sparse, qb) | sk(sc);
-                        if !self.graphs.lock().unwrap().contains_key(&key) {
-                            if over() { note += CAP; return Ok(note); }
-                            sc.qsa_grid_nblk = qg;
-                            self.capture_draft_graph(&l, sc, h, k, sparse, key);
+                    }
+                    let Some(h) = head else { continue };
+                    for s in 0..lanes {
+                        if verify_ok {
+                            let widths: Vec<usize> = if dds { (2..=k + 1).collect() } else { vec![k + 1] };
+                            for m in widths {
+                                let key = vkey_of(s, m, sparse, qb) | sk(sc) | rq_verify_key(sc) | self.vp_key(sc, m);
+                                if self.graphs.lock().unwrap().contains_key(&key) { continue; }
+                                if over() { note += cap_str; return Ok(()); }
+                                sc.qsa_grid_nblk = qg;
+                                self.capture_verify_graph(&l, sc, s, m, m - 1, sparse, key);
+                            }
+                        }
+                        if draft_ok {
+                            if dds {
+                                for i in 0..k {
+                                    let key = pkey_of(s, i, sparse, qb) | self.pen_draft_key(sc) | sk(sc);
+                                    if self.graphs.lock().unwrap().contains_key(&key) { continue; }
+                                    if over() { note += cap_str; return Ok(()); }
+                                    sc.qsa_grid_nblk = qg;
+                                    self.capture_pass_graph(&l, sc, h, i, sparse, key);
+                                }
+                            } else {
+                                let key = dkey_of(s, k, sparse, qb) | self.pen_draft_key(sc) | sk(sc);
+                                if !self.graphs.lock().unwrap().contains_key(&key) {
+                                    if over() { note += cap_str; return Ok(()); }
+                                    sc.qsa_grid_nblk = qg;
+                                    self.capture_draft_graph(&l, sc, h, k, sparse, key);
+                                }
+                            }
                         }
                     }
                 }
             }
-        }
+            Ok(())
+        })();
+        sc.samp_live = false;
+        sc.rq_live = false;
+        sc.rq_mode = 0;
+        cap_res?;
         Ok(note)
     }
 

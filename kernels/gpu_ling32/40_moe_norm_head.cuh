@@ -1048,7 +1048,7 @@ extern "C" __global__ __launch_bounds__(256) void ling32_vp_merge_topk64(
         float* __restrict__ draft_confs,         // MTP: [MAX_MTP_STEPS]
         uint32_t* __restrict__ pair_out,         // MTP: [MAX_MTP_STEPS * 2]
         int M, int world, int step_idx,
-        float inv_temp, float top_p, int top_k, uint64_t seed, uint64_t pos0) {
+        float inv_temp, float top_p, float min_p, int top_k, uint64_t seed, uint64_t pos0) {
     LING32_PDL_ENTRY();
     const int t = blockIdx.x;
     if (t >= M) return;
@@ -1113,6 +1113,7 @@ extern "C" __global__ __launch_bounds__(256) void ling32_vp_merge_topk64(
 
     if (tid == 0) {
         const float eff_top_p = meta ? __uint_as_float(meta[9]) : top_p;
+        const float eff_min_p = meta ? __uint_as_float(meta[13]) : min_p;
         const int eff_top_k   = meta ? (int)meta[10] : top_k;
         const uint64_t eff_seed = meta
             ? ((uint64_t)meta[11] | ((uint64_t)meta[12] << 32))
@@ -1125,7 +1126,18 @@ extern "C" __global__ __launch_bounds__(256) void ling32_vp_merge_topk64(
         while (n_valid < P && si[n_valid] != 0xFFFFFFFFu && sv[n_valid] > -1e29f) {
             ++n_valid;
         }
-        const int k_lim = (eff_top_k > 0 && eff_top_k < n_valid) ? eff_top_k : n_valid;
+        int k_lim = (eff_top_k > 0 && eff_top_k < n_valid) ? eff_top_k : n_valid;
+        if (k_lim > 1 && eff_min_p > 0.0f) {
+            int m_keep = 1;
+            for (int i = 1; i < k_lim; ++i) {
+                if (sp[i] >= eff_min_p) {
+                    m_keep = i + 1;
+                } else {
+                    break;
+                }
+            }
+            k_lim = m_keep;
+        }
         uint32_t best_id = 0u;
         float conf = 0.0f;
         if (k_lim > 0) {
@@ -1581,5 +1593,54 @@ extern "C" __global__ __launch_bounds__(128) void ling32_lazy_lm_refine_b32(
     __syncthreads();
     if (tid == 0) {
         logits[(size_t)t * vn + row] = (sw[0] + sw[1]) + (sw[2] + sw[3]);
+    }
+}
+
+// Sparse in-place OpenAI repetition / frequency / presence penalty kernel on local shard logits [rows, vn].
+// Launched ONLY when penalties are non-default (0 ns overhead when default).
+extern "C" __global__ __launch_bounds__(256) void ling32_apply_penalties_sparse(
+        float* __restrict__ logits,
+        const uint32_t* __restrict__ rows,
+        const uint32_t* __restrict__ cols,
+        const uint32_t* __restrict__ counts,
+        const float* __restrict__ rep_ps,
+        const float* __restrict__ freq_ps,
+        const float* __restrict__ pres_ps,
+        int n_entries, int vn) {
+    LING32_PDL_ENTRY();
+    const int i = (int)blockIdx.x * 256 + threadIdx.x;
+    if (i >= n_entries) return;
+    const uint32_t r = rows[i];
+    const uint32_t c = cols[i];
+    const float cnt = (float)counts[i];
+    const float rep = rep_ps[r];
+    const float freq = freq_ps[r];
+    const float pres = pres_ps[r];
+    const size_t idx = (size_t)r * (size_t)vn + (size_t)c;
+    float l = logits[idx];
+    if (rep != 1.0f) {
+        l = (l > 0.0f) ? (l / rep) : (l * rep);
+    }
+    l -= freq * cnt + pres;
+    logits[idx] = l;
+}
+
+// JSON-schema constrained decoding: mask local shard f32 logits [rows, vn] (global ids v0 + i).
+// Launched ONLY when at least one row carries an armed schema mask (0 ns overhead otherwise).
+extern "C" __global__ __launch_bounds__(256) void ling32_apply_schema_mask(
+        float* __restrict__ logits,
+        const uint32_t* __restrict__ words,
+        const int* __restrict__ flags,
+        int nw, int vn, int v0) {
+    LING32_PDL_ENTRY();
+    const int row = (int)blockIdx.y;
+    if (flags[row] == 0) return;
+    const int i = (int)blockIdx.x * 256 + threadIdx.x;
+    if (i >= vn) return;
+    const int t = v0 + i;
+    const int w = t >> 5;
+    const uint32_t* W = words + (size_t)row * (size_t)nw;
+    if (w >= nw || ((W[w] >> (t & 31)) & 1u) == 0u) {
+        logits[(size_t)row * (size_t)vn + (size_t)i] = -__int_as_float(0x7f800000);
     }
 }

@@ -18,7 +18,7 @@ use crate::gemma4::chat::request::{prepare_request, prompt_opens_thought, render
 use crate::gemma4::chat::special::{BOI_ID, EOI_ID, IMAGE_ID};
 use crate::gemma4::config::Gemma4Config;
 use crate::gemma4::gpu::dp;
-use crate::gemma4::model::{G4KvMode, G4Model, KvSnapshot, Seg, TapTarget};
+use crate::gemma4::model::{G4KvMode, G4Model, G4Work, KvSnapshot, Seg, TapTarget};
 use crate::gemma4::spec::{accept_greedy, DFlashDrafter, SpecOpts};
 use crate::gemma4::tp::{Op, SampleParams};
 use crate::gemma4::vision::{decode_and_prepare_image, splice_image_tokens, VisionTower, DEFAULT_VISUAL_BUDGET};
@@ -331,6 +331,17 @@ struct AppState {
     template: String,
     created: i64,
     tx: tokio::sync::mpsc::Sender<WorkReq>,
+    worker_alive: Arc<AtomicBool>,
+    otel: Option<Arc<crate::otel::OtelSink>>,
+    think_markers: Option<crate::think_budget::Markers>,
+}
+
+/// Flips `worker_alive` to false on normal exit OR panic unwind so `/health` immediately returns 503.
+struct WorkerAliveGuard(Arc<AtomicBool>);
+impl Drop for WorkerAliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Cancels a lane immediately when the HTTP response future or stream task is dropped.
@@ -365,11 +376,58 @@ struct WorkReq {
     max_tokens: usize,
     temperature: f32,
     top_p: f32,
+    min_p: f32,
     top_k: usize,
+    repetition_penalty: f32,
+    frequency_penalty: f32,
+    presence_penalty: f32,
     seed: u64,
+    think_budget: Option<crate::think_budget::ThinkBudget>,
+    schema: Option<Arc<crate::json_schema::SchemaMask>>,
     arrived: std::time::Instant,
     cancel: Arc<AtomicBool>,
     out_tx: tokio::sync::mpsc::UnboundedSender<TokenMsg>,
+}
+
+#[inline]
+fn g4_has_penalties(req: &WorkReq) -> bool {
+    crate::sampler::penalties_active(req.repetition_penalty, req.frequency_penalty, req.presence_penalty)
+}
+
+fn g4_apply_penalties(
+    model: &G4Model,
+    ws: &mut G4Work,
+    sp: &crate::sampler::SparsePenalties,
+) -> Result<()> {
+    if let Some(tp) = &model.tp {
+        tp.announce(Op::ApplyPenalties {
+            rows: sp.rows,
+            entries: sp.entries.clone(),
+            rep: sp.rep.clone(),
+            freq: sp.freq.clone(),
+            pres: sp.pres.clone(),
+        })?;
+    }
+    model.apply_penalties_sparse(ws, sp.rows, &sp.entries, &sp.rep, &sp.freq, &sp.pres)
+}
+
+fn g4_apply_schema_mask(
+    model: &G4Model,
+    ws: &mut G4Work,
+    rows: usize,
+    words: &[u32],
+    nw: usize,
+    flags: &[i32],
+) -> Result<()> {
+    if let Some(tp) = &model.tp {
+        tp.announce(Op::ApplySchemaMask {
+            rows,
+            words: words.to_vec(),
+            nw,
+            flags: flags.to_vec(),
+        })?;
+    }
+    model.apply_schema_mask(ws, rows, words, nw, flags)
 }
 
 struct PrefillLane {
@@ -398,6 +456,13 @@ struct ActiveLane {
     prefix_hit: bool,
     step: u64,
     last_tok: u32,
+    reprobe: crate::mtp_reprobe::ReProbe,
+    spec_ema_ms: f64,
+    spec_ema_tok: f64,
+    spec_ema_n: usize,
+    seed_plain_probe: bool,
+    think_budget: Option<crate::think_budget::ThinkBudget>,
+    schema: Option<crate::json_schema::SchemaTracker>,
 }
 
 fn g4_flush_copy_rec(al: &mut ActiveLane, copy_rec: Option<&mut crate::copy_record::CopyRecord>) {
@@ -443,7 +508,14 @@ impl ActiveLane {
 pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     let st_cfg = crate::boot_report::Stage::begin("config");
     let mut su = setup(args, model_dir)?;
+    crate::dispatch_assert::init_from_opts();
+    debug_assert!(crate::elastic_pool::supports_family("gemma4"));
     let (sched_pol, chunk_mode) = crate::kelly_sched::set_from_args(args)?;
+    crate::family_defaults::record_family("gemma4", su.tp, vec![
+        crate::family_defaults::resolved("max-batch", su.lanes.to_string()),
+        crate::family_defaults::resolved("kv-cache", su.kv_mode.label()),
+        crate::family_defaults::resolved("prefix-cache", if su.prefix_on { "on" } else { "off" }),
+    ]);
     crate::boot_report::notice(&format!(
         "--scheduler {sched_pol:?} --chunked-prefill {chunk_mode:?} --kv-cache {}: Wave 7 Kelly-Stall + non-blocking Sarathi chunked prefill active",
         su.kv_mode.label()
@@ -538,10 +610,16 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         None
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkReq>(128);
+    let worker_alive = Arc::new(AtomicBool::new(true));
+    let worker_alive_t = worker_alive.clone();
+    crate::uma_mem::trim(&model.dev);
+    crate::thermal::start();
+    let _ = crate::cpu_affinity::apply_for_serve(args, &[5, 18, 19], "gemma4")?;
 
     std::thread::Builder::new()
         .name("gemma4-gpu-worker".into())
         .spawn(move || {
+            let _alive_guard = WorkerAliveGuard(worker_alive_t);
             // Pin GPU worker off hot Cluster 1 zone0 cores (15..19) and RDMA proxy cores.
             crate::net::pin_thread(5);
             if let Err(e) = model.k.bind_ctx() {
@@ -564,14 +642,23 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                 copy_cfg.yield_w = copy_opts.max_w;
             }
             let mut cpv_price = crate::copy_prefill::Price::default();
+            let reprobe_on = crate::opts::var(crate::opt!("mtp-reprobe")).map_or(true, |v| v != "off");
+            let reprobe_cfg = if crate::opts::var(crate::opt!("mtp-reprobe-drill")).is_ok() {
+                crate::mtp_reprobe::ReProbeCfg::drill()
+            } else {
+                crate::mtp_reprobe::ReProbeCfg::default()
+            };
+            let mut engine_ema_plain = 0.0f64;
             let eos = model.cfg.text.eos_token_ids.clone();
             let mut active: Vec<Option<ActiveLane>> = (0..max_lanes).map(|_| None).collect();
             let mut prefilling: Vec<Option<PrefillLane>> = (0..max_lanes).map(|_| None).collect();
             let mut pending: std::collections::VecDeque<WorkReq> = std::collections::VecDeque::new();
             let mut rx_closed = false;
-            let mut prefix_cache: HashMap<u64, (Vec<u32>, KvSnapshot)> = HashMap::new();
-            let mut prefix_order: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
-            let mut prefix_tokens: usize = 0;
+            if model.tp.is_some() {
+                crate::kv_vmm::note_tp_role();
+            }
+            let mut prefix_pool: crate::prefix_pool::Pool<(u64, u64, KvSnapshot)> =
+                crate::prefix_pool::Pool::new(crate::prefix_pool::cap_bytes_from_opts(8));
 
             let log_done = |al: &ActiveLane, fr: &str| {
                 let total_s = al.t_start.elapsed().as_secs_f64();
@@ -616,6 +703,21 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                         Ok(r) => pending.push_back(r),
                         Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                         Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => { rx_closed = true; break; }
+                    }
+                }
+                crate::thermal::pace();
+                if !prefix_pool.is_empty() {
+                    let deficit = crate::prefix_pool::uma_pressure_deficit_live();
+                    if deficit > 0 {
+                        let evicted = prefix_pool.evict_for_pressure(deficit);
+                        if !evicted.is_empty() {
+                            let keys: Vec<u64> = evicted.iter().map(|e| e.buf.0).collect();
+                            drop(evicted);
+                            if let Some(tp) = &model.tp {
+                                let _ = tp.announce(Op::SnapEvict { keys });
+                            }
+                            crate::uma_mem::trim(&model.dev);
+                        }
                     }
                 }
 
@@ -664,22 +766,19 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                             }
                         }
 
-                        // Prefix cache lookup (text-only prompts)
+                        // Cross-lane VL-safe prefix pool lookup (cost-weighted PFXPOOL3 + image-URL digest)
+                        let img_refs: Vec<&[u8]> = req.image_urls.iter().map(|s| s.as_bytes()).collect();
+                        let img_digest = crate::prefix_pool::hash_vl_tag(&img_refs);
                         let mut p0 = 0usize;
                         kv.pos[lane] = 0;
                         if let Some((_, _, dkv)) = dflash.as_mut() { dkv.ctx_len[lane] = 0; }
-                        if prefix_on && img_feats_global.is_empty() && req.prompt_ids.len() >= 64 {
-                            let mut best: Option<(u64, usize)> = None;
-                            for (&k, (pids, _)) in &prefix_cache {
-                                if pids.len() < req.prompt_ids.len() && req.prompt_ids.starts_with(pids) {
-                                    if best.map_or(true, |b| pids.len() > b.1) {
-                                        best = Some((k, pids.len()));
-                                    }
-                                }
-                            }
-                            if let Some((key, plen)) = best {
+                        if prefix_on && req.prompt_ids.len() >= 64 {
+                            let end = req.prompt_ids.len() - 1;
+                            if let Some((idx, plen)) = prefix_pool.lookup_matching(&req.prompt_ids, end, |&(_, d, _)| d == img_digest) {
+                                prefix_pool.touch(idx);
+                                let (key, _, snap) = &prefix_pool.get(idx).unwrap().buf;
+                                let key = *key;
                                 if let Some(tp) = &model.tp { tp.announce(Op::SnapRestore { lane, key })?; }
-                                let snap = &prefix_cache[&key].1;
                                 kv.restore_snapshot(&model.dev, lane, snap)?;
                                 if let (Some((d, _, dkv)), Some(ds)) = (dflash.as_mut(), snap.dflash.as_ref()) {
                                     dkv.restore_snapshot(&d.dev, lane, ds)?;
@@ -775,9 +874,19 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                             let first_samp = [SampleParams {
                                 temperature: pf.req.temperature,
                                 top_p: pf.req.top_p,
+                                min_p: pf.req.min_p,
                                 top_k: pf.req.top_k,
                                 seed: pf.req.seed,
                             }];
+                            if let Some(sm) = pf.req.schema.as_ref() {
+                                let tr = crate::json_schema::SchemaTracker::new(sm.clone());
+                                if let Some((words, flags, nw)) = crate::json_schema::pack_row_bitsets(
+                                    &[tr.allowed_bitset()],
+                                    model.cfg.text.vocab_size,
+                                ) {
+                                    g4_apply_schema_mask(&model, &mut ws, 1, &words, nw, &flags)?;
+                                }
+                            }
                             if let Some(tp) = &model.tp {
                                 let prev = tp.last.borrow().clone();
                                 tp.announce(Op::Sample { params: first_samp.to_vec(), check: prev })?;
@@ -792,40 +901,59 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                 prefilling[lane] = Some(pf);
                             }
                             Ok(Some(first_tok)) => {
-                                let req = pf.req;
+                                let mut req = pf.req;
+                                let mut think_budget = req.think_budget.take();
+                                let first_tok = crate::think_budget::filter_tok(&mut think_budget, first_tok);
+                                let mut schema = req.schema.clone().map(crate::json_schema::SchemaTracker::new);
+                                let first_schema_done = schema.as_mut().map_or(false, |st| {
+                                    !matches!(st.step(first_tok), crate::json_schema::SchemaStep::Continue)
+                                });
                                 let t_start = pf.t_start;
                                 let prefix_hit = pf.prefix_hit;
                                 let t_first = std::time::Instant::now();
                                 TOKENS_GENERATED.fetch_add(1, Ordering::Relaxed);
                                 let send_ok = req.out_tx.send(TokenMsg::Token(first_tok)).is_ok();
-                                if prefix_on && req.image_urls.is_empty() && req.prompt_ids.len() >= 64 && kv.pos[lane] <= PREFIX_CACHE_MAX_TOKENS {
+                                if prefix_on && prefix_pool.on() && req.prompt_ids.len() >= 64 && kv.pos[lane] <= PREFIX_CACHE_MAX_TOKENS {
                                     let snap_len = req.prompt_ids.len() - 1;
-                                    let key = hash_prefix(&req.prompt_ids[..snap_len]);
-                                    if !prefix_cache.contains_key(&key) {
-                                        let need_toks = kv.pos[lane];
-                                        while prefix_cache.len() >= PREFIX_CACHE_MAX_ENTRIES
-                                            || (!prefix_order.is_empty() && prefix_tokens + need_toks > PREFIX_CACHE_MAX_TOKENS)
-                                        {
-                                            if let Some(k0) = prefix_order.pop_front() {
-                                                if let Some((_, old)) = prefix_cache.remove(&k0) {
-                                                    prefix_tokens = prefix_tokens.saturating_sub(old.pos);
-                                                }
-                                            } else {
-                                                break;
-                                            }
-                                        }
-                                        if let Some(tp) = &model.tp {
-                                            let _ = tp.announce(Op::SnapSave { lane, key });
-                                        }
+                                    let img_refs: Vec<&[u8]> = req.image_urls.iter().map(|s| s.as_bytes()).collect();
+                                    let img_digest = crate::prefix_pool::hash_vl_tag(&img_refs);
+                                    let key = hash_prefix(&req.prompt_ids[..snap_len]) ^ img_digest;
+                                    let already = prefix_pool
+                                        .lookup_matching(&req.prompt_ids[..snap_len], snap_len, |&(k, d, _)| k == key && d == img_digest)
+                                        .is_some();
+                                    if !already {
                                         if let Ok(mut snap) = kv.save_snapshot(&model.dev, lane) {
                                             if let Some((d, _, dkv)) = dflash.as_ref() {
                                                 if let Ok(ds) = dkv.save_snapshot(&d.dev, lane) {
                                                     snap.dflash = Some(ds);
                                                 }
                                             }
-                                            prefix_tokens += snap.pos;
-                                            prefix_order.push_back(key);
-                                            prefix_cache.insert(key, (req.prompt_ids[..snap_len].to_vec(), snap));
+                                            let sbytes = snap.bytes();
+                                            if let Some(evicted) = prefix_pool.make_room(sbytes, snap_len) {
+                                                let mut ev_keys: Vec<u64> = evicted.iter().map(|e| e.buf.0).collect();
+                                                while prefix_pool.len() >= PREFIX_CACHE_MAX_ENTRIES {
+                                                    let popped = prefix_pool.pop_lru();
+                                                    if popped.is_empty() { break; }
+                                                    ev_keys.extend(popped.iter().map(|e| e.buf.0));
+                                                }
+                                                drop(evicted);
+                                                if !ev_keys.is_empty() {
+                                                    if let Some(tp) = &model.tp {
+                                                        let _ = tp.announce(Op::SnapEvict { keys: ev_keys });
+                                                    }
+                                                }
+                                                if let Some(tp) = &model.tp {
+                                                    let _ = tp.announce(Op::SnapSave { lane, key });
+                                                }
+                                                let replaced = prefix_pool.insert(req.prompt_ids[..snap_len].to_vec(), sbytes, (key, img_digest, snap));
+                                                if !replaced.is_empty() {
+                                                    let rk: Vec<u64> = replaced.iter().map(|e| e.buf.0).collect();
+                                                    drop(replaced);
+                                                    if let Some(tp) = &model.tp {
+                                                        let _ = tp.announce(Op::SnapEvict { keys: rk });
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -858,12 +986,19 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                     prefix_hit,
                                     step: 1,
                                     last_tok: first_tok,
+                                    reprobe: crate::mtp_reprobe::ReProbe::new(&reprobe_cfg),
+                                    spec_ema_ms: 0.0,
+                                    spec_ema_tok: 0.0,
+                                    spec_ema_n: 0,
+                                    seed_plain_probe: false,
+                                    think_budget,
+                                    schema,
                                 };
                                 if !send_ok || al.is_cancelled() {
                                     g4_flush_copy_rec(&mut al, copy_rec.as_mut());
                                     log_done(&al, "cancelled");
-                                } else if eos.contains(&first_tok) || 1 >= al.req.max_tokens || kv.pos[lane] + 1 >= max_seq_len {
-                                    let fr = if eos.contains(&first_tok) { "stop" } else { "length" };
+                                } else if first_schema_done || eos.contains(&first_tok) || 1 >= al.req.max_tokens || kv.pos[lane] + 1 >= max_seq_len {
+                                    let fr = if first_schema_done || eos.contains(&first_tok) { "stop" } else { "length" };
                                     g4_flush_copy_rec(&mut al, copy_rec.as_mut());
                                     log_done(&al, fr);
                                     al.send_done(fr);
@@ -921,20 +1056,29 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                 if live_lanes.len() == 1 {
                     let lane = live_lanes[0];
                     let pos0 = kv.pos[lane];
-                    let (anchor, samp0, depth_cap, has_images) = {
+                    let (anchor, samp0, depth_cap, has_images, lane_has_pen) = {
                         let al = active[lane].as_ref().unwrap();
                         let rem_gen = al.req.max_tokens.saturating_sub(al.gen_count);
-                        let cap = rem_gen.saturating_sub(1).min(max_seq_len.saturating_sub(pos0 + 2));
+                        let cap = if al.schema.is_some() {
+                            0
+                        } else {
+                            crate::think_budget::clamp_drafts(
+                                rem_gen.saturating_sub(1).min(max_seq_len.saturating_sub(pos0 + 2)),
+                                al.think_budget.as_ref(),
+                            )
+                        };
                         (
                             al.last_tok,
                             SampleParams {
                                 temperature: al.req.temperature,
                                 top_p: al.req.top_p,
+                                min_p: al.req.min_p,
                                 top_k: al.req.top_k,
                                 seed: al.req.seed.wrapping_add(al.step),
                             },
                             cap,
                             !al.req.image_urls.is_empty(),
+                            g4_has_penalties(&al.req),
                         )
                     };
                     let dflash_synced = dflash
@@ -942,7 +1086,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                         .map_or(false, |(_, _, dkv)| dkv.ctx_len[lane] == pos0);
 
                     // ---- Tier 2: COPYPF1 + ECHOPRICE prefill-width copy stretch ----
-                    if copy_opts.prefill_on && depth_cap > 0 {
+                    if copy_opts.prefill_on && depth_cap > 0 && !lane_has_pen {
                         let cpv_plan = active[lane].as_ref().unwrap().copy.as_ref().and_then(|cs| {
                             if cs.cursor().is_none() {
                                 return None;
@@ -1064,6 +1208,10 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                                 SPEC_ACCEPTED.fetch_add(n_acc as u64, Ordering::Relaxed);
                                                 let mut finished: Option<&'static str> = None;
                                                 let al = active[lane].as_mut().unwrap();
+                                                let mut emitted = emitted;
+                                                if al.think_budget.is_some() {
+                                                    for t in &mut emitted { *t = crate::think_budget::filter_tok(&mut al.think_budget, *t); }
+                                                }
                                                 al.spec_steps += 1;
                                                 al.spec_drafted += n_drafted;
                                                 al.spec_accepted += n_acc;
@@ -1141,21 +1289,21 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                     .map(|j| SampleParams {
                                         temperature: samp0.temperature,
                                         top_p: samp0.top_p,
+                                        min_p: samp0.min_p,
                                         top_k: samp0.top_k,
                                         seed: samp0.seed.wrapping_add(j as u64),
                                     })
                                     .collect();
-                                if let Some(tp) = &model.tp {
-                                    let prev = tp.last.borrow().clone();
-                                    tp.announce(Op::VerifyAndSample {
-                                        segs: vec![(lane, verify_toks.clone(), pos0)],
-                                        graph: true,
-                                        taps: dflash_synced,
-                                        params: ver_params.clone(),
-                                        ingest_copy: Some((lane, pos0)),
-                                        check: prev,
-                                    })?;
-                                }
+                                let pen_opt = {
+                                    let al = active[lane].as_ref().unwrap();
+                                    crate::sampler::build_sparse_penalties(&[(
+                                        &al.gen_toks,
+                                        &verify_toks,
+                                        al.req.repetition_penalty,
+                                        al.req.frequency_penalty,
+                                        al.req.presence_penalty,
+                                    )])
+                                };
                                 let taps = if dflash_synced {
                                     dflash.as_ref().map(|(d, dw, _)| TapTarget {
                                         layer_ids: &d.cfg.target_layer_ids,
@@ -1164,7 +1312,34 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                 } else {
                                     None
                                 };
-                                model.verify_lanes(&mut ws, &mut kv, &[(lane, &verify_toks)], true, taps)?;
+                                if pen_opt.is_none() {
+                                    if let Some(tp) = &model.tp {
+                                        let prev = tp.last.borrow().clone();
+                                        tp.announce(Op::VerifyAndSample {
+                                            segs: vec![(lane, verify_toks.clone(), pos0)],
+                                            graph: true,
+                                            taps: dflash_synced,
+                                            params: ver_params.clone(),
+                                            ingest_copy: Some((lane, pos0)),
+                                            check: prev,
+                                        })?;
+                                    }
+                                    model.verify_lanes(&mut ws, &mut kv, &[(lane, &verify_toks)], true, taps)?;
+                                } else {
+                                    if let Some(tp) = &model.tp {
+                                        tp.announce(Op::Verify {
+                                            segs: vec![(lane, verify_toks.clone(), pos0)],
+                                            graph: true,
+                                            taps: dflash_synced,
+                                        })?;
+                                    }
+                                    model.verify_lanes(&mut ws, &mut kv, &[(lane, &verify_toks)], true, taps)?;
+                                    g4_apply_penalties(&model, &mut ws, pen_opt.as_ref().unwrap())?;
+                                    if let Some(tp) = &model.tp {
+                                        let prev = tp.last.borrow().clone();
+                                        tp.announce(Op::Sample { params: ver_params.clone(), check: prev })?;
+                                    }
+                                }
                                 GRAPH_CAPTURES.store(ws.graphs.captures, Ordering::Relaxed);
                                 GRAPH_REPLAYS.store(ws.graphs.replays, Ordering::Relaxed);
                                 let target_draws = model.sample(&mut ws, &ver_params)?;
@@ -1177,6 +1352,11 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                 kv.pos[lane] = pos0 + n_commit;
                                 if dflash_synced {
                                     if let Some((d, dw, dkv)) = dflash.as_mut() {
+                                        if pen_opt.is_some() {
+                                            if let Some(tp) = &model.tp {
+                                                tp.announce(Op::DFlashIngest { lane, n_rows: n_commit, pos0 })?;
+                                            }
+                                        }
                                         d.ingest_taps(&model, &mut ws, dw, dkv, lane, n_commit, pos0)?;
                                     }
                                 }
@@ -1198,6 +1378,10 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                     SPEC_ACCEPTED.fetch_add(n_acc as u64, Ordering::Relaxed);
                                     let mut finished: Option<&'static str> = None;
                                     let al = active[lane].as_mut().unwrap();
+                                    let mut emitted = emitted;
+                                    if al.think_budget.is_some() {
+                                        for t in &mut emitted { *t = crate::think_budget::filter_tok(&mut al.think_budget, *t); }
+                                    }
                                     al.spec_steps += 1;
                                     al.spec_drafted += n_drafted;
                                     al.spec_accepted += n_acc;
@@ -1254,25 +1438,36 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                     }
 
                     // ---- Neural DFlash / DFlash2 speculative path ----
+                    let reprobe_allows_spec = {
+                        let al = active[lane].as_ref().unwrap();
+                        !reprobe_on
+                            || (al.reprobe.phase != crate::mtp_reprobe::Phase::Off
+                                && !al.reprobe.confirm_pending
+                                && !al.seed_plain_probe)
+                    };
                     let use_spec = dflash_synced
+                        && reprobe_allows_spec
                         && depth_cap > 0
                         && pos0 + active_block < max_seq_len;
 
                     if use_spec {
                         let b_draft = active_block.min(depth_cap + 1).min(max_seq_len - pos0 - 1).max(2);
-                        let suffix_tail_opt = if suffix_drafter_on && samp0.temperature <= 0.0 {
+                        // Coupled Gumbel-Max verify guarantees 100% bit-exactness to plain decode at ALL
+                        // temperatures (T == 0 and T > 0), so suffix extension works losslessly at T > 0 too.
+                        let suffix_tail_opt = if suffix_drafter_on {
                             let al = active[lane].as_ref().unwrap();
                             Some(g4_build_ctx_tail(&al.req.prompt_ids, &al.gen_toks, anchor))
                         } else {
                             None
                         };
+                        let t_spec = std::time::Instant::now();
+                        let caps_before = ws.graphs.captures + dflash.as_ref().map_or(0, |(_, dw, _)| dw.graphs.captures);
 
                         let spec_step = (|| -> Result<(Vec<u32>, usize, usize)> {
                             let (d, dw, dkv) = dflash.as_mut().unwrap();
                             // Fused 1-RPC `Op::DFlashRound` fast path (eliminates 3 TCP RPCs/round on TP2..8!):
-                            // used whenever C5 greedy suffix extension cannot extend (all DFlash block=16,
-                            // all temp > 0, or when suffix_drafter is off).
-                            let can_fuse_round = suffix_tail_opt.is_none() || b_draft >= 16;
+                            // used whenever C5 greedy suffix extension cannot extend and no sparse penalties are active.
+                            let can_fuse_round = (suffix_tail_opt.is_none() || b_draft >= 16) && !lane_has_pen;
                             if can_fuse_round {
                                 if let Some(tp) = &model.tp {
                                     let prev = tp.last.borrow().clone();
@@ -1296,6 +1491,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                     .map(|j| SampleParams {
                                         temperature: samp0.temperature,
                                         top_p: samp0.top_p,
+                                        min_p: samp0.min_p,
                                         top_k: samp0.top_k,
                                         seed: samp0.seed.wrapping_add(j as u64),
                                     })
@@ -1340,23 +1536,50 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                 .map(|j| SampleParams {
                                     temperature: samp0.temperature,
                                     top_p: samp0.top_p,
+                                    min_p: samp0.min_p,
                                     top_k: samp0.top_k,
                                     seed: samp0.seed.wrapping_add(j as u64),
                                 })
                                 .collect();
-                            if let Some(tp) = &model.tp {
-                                let prev = tp.last.borrow().clone();
-                                tp.announce(Op::VerifyAndSample {
-                                    segs: vec![(lane, verify_toks.clone(), pos0)],
-                                    graph: true,
-                                    taps: true,
-                                    params: ver_params.clone(),
-                                    ingest_copy: Some((lane, pos0)),
-                                    check: prev,
-                                })?;
-                            }
+                            let pen_opt = {
+                                let al = active[lane].as_ref().unwrap();
+                                crate::sampler::build_sparse_penalties(&[(
+                                    &al.gen_toks,
+                                    &verify_toks,
+                                    al.req.repetition_penalty,
+                                    al.req.frequency_penalty,
+                                    al.req.presence_penalty,
+                                )])
+                            };
                             let taps = TapTarget { layer_ids: &d.cfg.target_layer_ids, dst_ptr: dp(&dw.taps_bf16) };
-                            model.verify_lanes(&mut ws, &mut kv, &[(lane, &verify_toks)], true, Some(taps))?;
+                            if pen_opt.is_none() {
+                                if let Some(tp) = &model.tp {
+                                    let prev = tp.last.borrow().clone();
+                                    tp.announce(Op::VerifyAndSample {
+                                        segs: vec![(lane, verify_toks.clone(), pos0)],
+                                        graph: true,
+                                        taps: true,
+                                        params: ver_params.clone(),
+                                        ingest_copy: Some((lane, pos0)),
+                                        check: prev,
+                                    })?;
+                                }
+                                model.verify_lanes(&mut ws, &mut kv, &[(lane, &verify_toks)], true, Some(taps))?;
+                            } else {
+                                if let Some(tp) = &model.tp {
+                                    tp.announce(Op::Verify {
+                                        segs: vec![(lane, verify_toks.clone(), pos0)],
+                                        graph: true,
+                                        taps: true,
+                                    })?;
+                                }
+                                model.verify_lanes(&mut ws, &mut kv, &[(lane, &verify_toks)], true, Some(taps))?;
+                                g4_apply_penalties(&model, &mut ws, pen_opt.as_ref().unwrap())?;
+                                if let Some(tp) = &model.tp {
+                                    let prev = tp.last.borrow().clone();
+                                    tp.announce(Op::Sample { params: ver_params.clone(), check: prev })?;
+                                }
+                            }
                             GRAPH_CAPTURES.store(ws.graphs.captures + dw.graphs.captures, Ordering::Relaxed);
                             GRAPH_REPLAYS.store(ws.graphs.replays + dw.graphs.replays, Ordering::Relaxed);
                             let target_draws = model.sample(&mut ws, &ver_params)?;
@@ -1368,6 +1591,11 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
 
                             let n_commit = n_acc + 1;
                             kv.pos[lane] = pos0 + n_commit;
+                            if pen_opt.is_some() {
+                                if let Some(tp) = &model.tp {
+                                    tp.announce(Op::DFlashIngest { lane, n_rows: n_commit, pos0 })?;
+                                }
+                            }
                             d.ingest_taps(&model, &mut ws, dw, dkv, lane, n_commit, pos0)?;
 
                             let mut emitted = drafted[..n_acc].to_vec();
@@ -1377,12 +1605,51 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
 
                         match spec_step {
                             Ok((emitted, n_drafted, n_acc)) => {
+                                let spec_ms = t_spec.elapsed().as_secs_f64() * 1e3;
+                                let caps_after = ws.graphs.captures + dflash.as_ref().map_or(0, |(_, dw, _)| dw.graphs.captures);
+                                let spec_captured = caps_after > caps_before;
                                 let mut finished: Option<&'static str> = None;
                                 let al = active[lane].as_mut().unwrap();
+                                let mut emitted = emitted;
+                                if al.think_budget.is_some() {
+                                    for t in &mut emitted { *t = crate::think_budget::filter_tok(&mut al.think_budget, *t); }
+                                }
                                 al.spec_steps += 1;
                                 al.spec_drafted += n_drafted;
                                 al.spec_accepted += n_acc;
                                 al.cpv_rung = 0;
+                                if reprobe_on {
+                                    crate::mtp_reprobe::blend_cost_ema(
+                                        &mut al.spec_ema_ms,
+                                        &mut al.spec_ema_tok,
+                                        &mut al.spec_ema_n,
+                                        spec_ms,
+                                        emitted.len() as f64,
+                                        spec_captured,
+                                        reprobe_cfg.probe_warmup,
+                                        reprobe_cfg.ema_w,
+                                    );
+                                    if !spec_captured {
+                                        if engine_ema_plain <= 0.0 && al.spec_ema_n >= reprobe_cfg.warmup {
+                                            al.seed_plain_probe = true;
+                                        } else {
+                                            let cost = if al.spec_ema_tok > 0.0 { al.spec_ema_ms / al.spec_ema_tok } else { 0.0 };
+                                            match al.reprobe.observe_round(cost, engine_ema_plain, &reprobe_cfg) {
+                                                crate::mtp_reprobe::RoundVerdict::Continue
+                                                | crate::mtp_reprobe::RoundVerdict::ConfirmControl => {}
+                                                crate::mtp_reprobe::RoundVerdict::Off => {
+                                                    al.reprobe.went_off(0, false, &reprobe_cfg);
+                                                }
+                                                crate::mtp_reprobe::RoundVerdict::ProbeFailed => {
+                                                    al.reprobe.went_off(0, true, &reprobe_cfg);
+                                                }
+                                                crate::mtp_reprobe::RoundVerdict::ProbeSucceeded => {
+                                                    al.reprobe.probe_ok(&reprobe_cfg);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 if let Some(cs) = al.copy.as_mut() {
                                     cs.commit(None, 0, &emitted);
                                     cs.note_neural_round(emitted.len());
@@ -1401,6 +1668,20 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                     al.gen_count += 1;
                                     al.step += 1;
                                     al.last_tok = tok;
+                                    if let Some(st) = al.schema.as_mut() {
+                                        match st.step(tok) {
+                                            crate::json_schema::SchemaStep::Continue => {}
+                                            crate::json_schema::SchemaStep::Complete => {
+                                                finished = Some("stop");
+                                                break;
+                                            }
+                                            crate::json_schema::SchemaStep::Invalid => {
+                                                crate::reprintln!("[gemma4] req #{} json_schema dead-end on token {tok}", al.req.req_id);
+                                                finished = Some("stop");
+                                                break;
+                                            }
+                                        }
+                                    }
                                     if eos.contains(&tok) {
                                         finished = Some("stop");
                                         break;
@@ -1430,7 +1711,9 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                     }
 
                     // ---- Wave 6 (C5): Standalone Grace-CPU suffix drafter (6-gram local + 8-gram CopyRecord) when DFlash is absent ----
-                    if suffix_drafter_on && samp0.temperature <= 0.0 && depth_cap > 0 {
+                    // Coupled Gumbel-Max verify makes this 100% bit-exact to plain decode at both T == 0 and T > 0.
+                    let suffix_allowed = !dflash_synced;
+                    if suffix_drafter_on && suffix_allowed && depth_cap > 0 {
                         let max_ext = 8usize.min(depth_cap).min(max_seq_len.saturating_sub(pos0 + 2));
                         if max_ext > 0 {
                             let ctx_tail = {
@@ -1463,21 +1746,21 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                         .map(|j| SampleParams {
                                             temperature: samp0.temperature,
                                             top_p: samp0.top_p,
+                                            min_p: samp0.min_p,
                                             top_k: samp0.top_k,
                                             seed: samp0.seed.wrapping_add(j as u64),
                                         })
                                         .collect();
-                                    if let Some(tp) = &model.tp {
-                                        let prev = tp.last.borrow().clone();
-                                        tp.announce(Op::VerifyAndSample {
-                                            segs: vec![(lane, verify_toks.clone(), pos0)],
-                                            graph: true,
-                                            taps: dflash_synced,
-                                            params: ver_params.clone(),
-                                            ingest_copy: Some((lane, pos0)),
-                                            check: prev,
-                                        })?;
-                                    }
+                                    let pen_opt = {
+                                        let al = active[lane].as_ref().unwrap();
+                                        crate::sampler::build_sparse_penalties(&[(
+                                            &al.gen_toks,
+                                            &verify_toks,
+                                            al.req.repetition_penalty,
+                                            al.req.frequency_penalty,
+                                            al.req.presence_penalty,
+                                        )])
+                                    };
                                     let taps = if dflash_synced {
                                         dflash.as_ref().map(|(d, dw, _)| TapTarget {
                                             layer_ids: &d.cfg.target_layer_ids,
@@ -1486,7 +1769,34 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                     } else {
                                         None
                                     };
-                                    model.verify_lanes(&mut ws, &mut kv, &[(lane, &verify_toks)], true, taps)?;
+                                    if pen_opt.is_none() {
+                                        if let Some(tp) = &model.tp {
+                                            let prev = tp.last.borrow().clone();
+                                            tp.announce(Op::VerifyAndSample {
+                                                segs: vec![(lane, verify_toks.clone(), pos0)],
+                                                graph: true,
+                                                taps: dflash_synced,
+                                                params: ver_params.clone(),
+                                                ingest_copy: Some((lane, pos0)),
+                                                check: prev,
+                                            })?;
+                                        }
+                                        model.verify_lanes(&mut ws, &mut kv, &[(lane, &verify_toks)], true, taps)?;
+                                    } else {
+                                        if let Some(tp) = &model.tp {
+                                            tp.announce(Op::Verify {
+                                                segs: vec![(lane, verify_toks.clone(), pos0)],
+                                                graph: true,
+                                                taps: dflash_synced,
+                                            })?;
+                                        }
+                                        model.verify_lanes(&mut ws, &mut kv, &[(lane, &verify_toks)], true, taps)?;
+                                        g4_apply_penalties(&model, &mut ws, pen_opt.as_ref().unwrap())?;
+                                        if let Some(tp) = &model.tp {
+                                            let prev = tp.last.borrow().clone();
+                                            tp.announce(Op::Sample { params: ver_params.clone(), check: prev })?;
+                                        }
+                                    }
                                     GRAPH_CAPTURES.store(ws.graphs.captures, Ordering::Relaxed);
                                     GRAPH_REPLAYS.store(ws.graphs.replays, Ordering::Relaxed);
                                     let target_draws = model.sample(&mut ws, &ver_params)?;
@@ -1496,6 +1806,11 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                     kv.pos[lane] = pos0 + n_commit;
                                     if dflash_synced {
                                         if let Some((d, dw, dkv)) = dflash.as_mut() {
+                                            if pen_opt.is_some() {
+                                                if let Some(tp) = &model.tp {
+                                                    tp.announce(Op::DFlashIngest { lane, n_rows: n_commit, pos0 })?;
+                                                }
+                                            }
                                             d.ingest_taps(&model, &mut ws, dw, dkv, lane, n_commit, pos0)?;
                                         }
                                     }
@@ -1512,6 +1827,10 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                         SPEC_ACCEPTED.fetch_add(n_acc as u64, Ordering::Relaxed);
                                         let mut finished: Option<&'static str> = None;
                                         let al = active[lane].as_mut().unwrap();
+                                        let mut emitted = emitted;
+                                        if al.think_budget.is_some() {
+                                            for t in &mut emitted { *t = crate::think_budget::filter_tok(&mut al.think_budget, *t); }
+                                        }
                                         al.spec_steps += 1;
                                         al.spec_drafted += n_drafted;
                                         al.spec_accepted += n_acc;
@@ -1570,7 +1889,9 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                 // Packs `L` active lanes x `b_per = (32 / L).min(active_block)` (`2x16`, `3..4x8`, `5..8x4`,
                 // `9..16x2`) into ONE fused `Op::DFlashRound` (1 CUDA-Graphed batched draft + 1 CUDA-Graphed
                 // target verify + 1-RTT all_gather_bytes sample + 1 sharded batched tap ingest)!
-                let multi_dflash_b = if live_lanes.len() >= 2 && dflash.is_some() {
+                let any_live_pen = live_lanes.iter().any(|&l| g4_has_penalties(&active[l].as_ref().unwrap().req));
+                let any_live_schema = live_lanes.iter().any(|&l| active[l].as_ref().unwrap().schema.is_some());
+                let multi_dflash_b = if live_lanes.len() >= 2 && dflash.is_some() && !any_live_schema && !(model.tp.is_some() && any_live_pen) {
                     let b_per = (32 / live_lanes.len()).min(active_block);
                     if b_per >= 2 {
                         let (_, _, dkv) = dflash.as_ref().unwrap();
@@ -1578,7 +1899,8 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                             let al = active[l].as_ref().unwrap();
                             let pos0 = kv.pos[l];
                             let rem_gen = al.req.max_tokens.saturating_sub(al.gen_count);
-                            dkv.ctx_len[l] == pos0 && rem_gen >= 2 && pos0 + b_per < max_seq_len
+                            let tb_ok = crate::think_budget::clamp_drafts(b_per - 1, al.think_budget.as_ref()) + 1 >= b_per;
+                            dkv.ctx_len[l] == pos0 && rem_gen >= 2 && pos0 + b_per < max_seq_len && tb_ok
                         });
                         if all_ready { Some(b_per) } else { None }
                     } else {
@@ -1600,6 +1922,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                 SampleParams {
                                     temperature: al.req.temperature,
                                     top_p: al.req.top_p,
+                                    min_p: al.req.min_p,
                                     top_k: al.req.top_k,
                                     seed: al.req.seed.wrapping_add(al.step),
                                 },
@@ -1629,6 +1952,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                 ver_params.push(SampleParams {
                                     temperature: samp0.temperature,
                                     top_p: samp0.top_p,
+                                    min_p: samp0.min_p,
                                     top_k: samp0.top_k,
                                     seed: samp0.seed.wrapping_add(j as u64),
                                 });
@@ -1638,6 +1962,18 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                         let sv: Vec<(usize, &[u32])> = verify_owned.iter().map(|(l, v, _)| (*l, &v[..])).collect();
                         let taps = TapTarget { layer_ids: &d.cfg.target_layer_ids, dst_ptr: dp(&dw.taps_bf16) };
                         model.verify_lanes(&mut ws, &mut kv, &sv, true, Some(taps))?;
+                        if any_live_pen {
+                            let pen_segs: Vec<(&[u32], &[u32], f32, f32, f32)> = verify_owned
+                                .iter()
+                                .map(|(l, vt, _)| {
+                                    let al = active[*l].as_ref().unwrap();
+                                    (al.gen_toks.as_slice(), vt.as_slice(), al.req.repetition_penalty, al.req.frequency_penalty, al.req.presence_penalty)
+                                })
+                                .collect();
+                            if let Some(sp) = crate::sampler::build_sparse_penalties(&pen_segs) {
+                                model.apply_penalties_sparse(&mut ws, sp.rows, &sp.entries, &sp.rep, &sp.freq, &sp.pres)?;
+                            }
+                        }
                         GRAPH_CAPTURES.store(ws.graphs.captures + dw.graphs.captures, Ordering::Relaxed);
                         GRAPH_REPLAYS.store(ws.graphs.replays + dw.graphs.replays, Ordering::Relaxed);
                         let target_draws = model.sample(&mut ws, &ver_params)?;
@@ -1669,6 +2005,10 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                             for (&lane, (emitted, n_drafted, n_acc)) in live_lanes.iter().zip(per_lane) {
                                 let mut finished: Option<&'static str> = None;
                                 if let Some(al) = active[lane].as_mut() {
+                                    let mut emitted = emitted;
+                                    if al.think_budget.is_some() {
+                                        for t in &mut emitted { *t = crate::think_budget::filter_tok(&mut al.think_budget, *t); }
+                                    }
                                     al.spec_steps += 1;
                                     al.spec_drafted += n_drafted;
                                     al.spec_accepted += n_acc;
@@ -1730,8 +2070,15 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                             .filter(|(_, &l)| {
                                 let al = active[l].as_ref().unwrap();
                                 let pos0 = kv.pos[l];
-                                let cap = al.req.max_tokens.saturating_sub(al.gen_count).saturating_sub(1)
-                                    .min(max_seq_len.saturating_sub(pos0 + 2));
+                                let cap = if al.schema.is_some() {
+                                    0
+                                } else {
+                                    crate::think_budget::clamp_drafts(
+                                        al.req.max_tokens.saturating_sub(al.gen_count).saturating_sub(1)
+                                            .min(max_seq_len.saturating_sub(pos0 + 2)),
+                                        al.think_budget.as_ref(),
+                                    )
+                                };
                                 cap > 0 && al.copy.as_ref().is_some_and(|cs| cs.peek(copy_opts.max_w.min(cap)).is_some())
                             })
                             .map(|(idx, _)| idx)
@@ -1744,8 +2091,15 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                 let l = live_lanes[idx];
                                 let pos0 = kv.pos[l];
                                 let al = active[l].as_mut().unwrap();
-                                let cap = al.req.max_tokens.saturating_sub(al.gen_count).saturating_sub(1)
-                                    .min(max_seq_len.saturating_sub(pos0 + 2));
+                                let cap = if al.schema.is_some() {
+                                    0
+                                } else {
+                                    crate::think_budget::clamp_drafts(
+                                        al.req.max_tokens.saturating_sub(al.gen_count).saturating_sub(1)
+                                            .min(max_seq_len.saturating_sub(pos0 + 2)),
+                                        al.think_budget.as_ref(),
+                                    )
+                                };
                                 let w = copy_opts.max_w.min(cap).min(per_lane).min(rem_rows);
                                 if let Some(p) = al.copy.as_mut().and_then(|cs| cs.propose_with(w, copy_rec.as_mut())) {
                                     rem_rows = rem_rows.saturating_sub(p.tokens.len());
@@ -1758,6 +2112,8 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                 let any_packed_copy = lane_props.iter().any(Option::is_some);
                 let solo_plain_taps = live_lanes.len() == 1
                     && dflash.as_ref().map_or(false, |(_, _, dkv)| dkv.ctx_len[live_lanes[0]] == kv.pos[live_lanes[0]]);
+                let t_plain = std::time::Instant::now();
+                let plain_caps_before = ws.graphs.captures;
 
                 let step_res = (|| -> Result<Vec<Vec<u32>>> {
                     let mut wire_segs: Vec<(usize, Vec<u32>, usize)> = Vec::with_capacity(live_lanes.len());
@@ -1774,24 +2130,39 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                             step_params.push(SampleParams {
                                 temperature: a.req.temperature,
                                 top_p: a.req.top_p,
+                                min_p: a.req.min_p,
                                 top_k: a.req.top_k,
                                 seed: a.req.seed.wrapping_add(a.step).wrapping_add(j as u64),
                             });
                         }
                         wire_segs.push((l, toks, pos0));
                     }
-                    let ingest_copy = if solo_plain_taps { Some((live_lanes[0], wire_segs[0].2)) } else { None };
-                    if let Some(tp) = &model.tp {
-                        let prev = tp.last.borrow().clone();
-                        tp.announce(Op::VerifyAndSample {
-                            segs: wire_segs.clone(),
-                            graph: true,
-                            taps: solo_plain_taps,
-                            params: step_params.clone(),
-                            ingest_copy,
-                            check: prev,
-                        })?;
-                    }
+                    let pen_opt = if any_live_pen {
+                        let pen_segs: Vec<(&[u32], &[u32], f32, f32, f32)> = wire_segs
+                            .iter()
+                            .map(|(l, vt, _)| {
+                                let al = active[*l].as_ref().unwrap();
+                                (al.gen_toks.as_slice(), vt.as_slice(), al.req.repetition_penalty, al.req.frequency_penalty, al.req.presence_penalty)
+                            })
+                            .collect();
+                        crate::sampler::build_sparse_penalties(&pen_segs)
+                    } else {
+                        None
+                    };
+                    let schema_opt = if any_live_schema {
+                        let mut row_masks: Vec<Option<Arc<Vec<u32>>>> = Vec::with_capacity(step_params.len());
+                        for (l, toks, _) in &wire_segs {
+                            let b = active[*l].as_ref().unwrap().schema.as_ref().and_then(|s| s.allowed_bitset());
+                            for _ in 0..toks.len() {
+                                row_masks.push(b.clone());
+                            }
+                        }
+                        crate::json_schema::pack_row_bitsets(&row_masks, model.cfg.text.vocab_size)
+                    } else {
+                        None
+                    };
+                    let need_unfused = pen_opt.is_some() || schema_opt.is_some();
+                    let ingest_copy = if solo_plain_taps && !need_unfused { Some((live_lanes[0], wire_segs[0].2)) } else { None };
                     let slice_segs: Vec<(usize, &[u32])> = wire_segs.iter().map(|(l, v, _)| (*l, &v[..])).collect();
                     let taps = if solo_plain_taps {
                         dflash.as_ref().map(|(d, dw, _)| TapTarget {
@@ -1801,12 +2172,49 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                     } else {
                         None
                     };
-                    model.verify_lanes(&mut ws, &mut kv, &slice_segs, true, taps)?;
+                    if !need_unfused {
+                        if let Some(tp) = &model.tp {
+                            let prev = tp.last.borrow().clone();
+                            tp.announce(Op::VerifyAndSample {
+                                segs: wire_segs.clone(),
+                                graph: true,
+                                taps: solo_plain_taps,
+                                params: step_params.clone(),
+                                ingest_copy,
+                                check: prev,
+                            })?;
+                        }
+                        model.verify_lanes(&mut ws, &mut kv, &slice_segs, true, taps)?;
+                    } else {
+                        if let Some(tp) = &model.tp {
+                            tp.announce(Op::Verify {
+                                segs: wire_segs.clone(),
+                                graph: true,
+                                taps: solo_plain_taps,
+                            })?;
+                        }
+                        model.verify_lanes(&mut ws, &mut kv, &slice_segs, true, taps)?;
+                        if let Some(sp) = pen_opt.as_ref() {
+                            g4_apply_penalties(&model, &mut ws, sp)?;
+                        }
+                        if let Some((words, flags, nw)) = schema_opt.as_ref() {
+                            g4_apply_schema_mask(&model, &mut ws, step_params.len(), words, *nw, flags)?;
+                        }
+                        if let Some(tp) = &model.tp {
+                            let prev = tp.last.borrow().clone();
+                            tp.announce(Op::Sample { params: step_params.clone(), check: prev })?;
+                        }
+                    }
                     GRAPH_CAPTURES.store(ws.graphs.captures, Ordering::Relaxed);
                     GRAPH_REPLAYS.store(ws.graphs.replays, Ordering::Relaxed);
 
                     let picked = model.sample(&mut ws, &step_params)?;
-                    if let Some(tp) = &model.tp { *tp.last.borrow_mut() = picked.clone(); }
+                    if let Some(tp) = &model.tp {
+                        *tp.last.borrow_mut() = picked.clone();
+                        if solo_plain_taps && need_unfused {
+                            tp.announce(Op::DFlashIngest { lane: live_lanes[0], n_rows: 1, pos0: wire_segs[0].2 })?;
+                        }
+                    }
 
                     if solo_plain_taps {
                         let l = live_lanes[0];
@@ -1838,9 +2246,45 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
 
                 match step_res {
                     Ok(emitted_per_lane) => {
-                        for (idx, (&lane, emitted)) in live_lanes.iter().zip(emitted_per_lane).enumerate() {
+                        let plain_ms = t_plain.elapsed().as_secs_f64() * 1e3;
+                        let plain_captured = ws.graphs.captures > plain_caps_before;
+                        if live_lanes.len() == 1 && !any_packed_copy && !plain_captured && plain_ms > 0.0 {
+                            engine_ema_plain = if engine_ema_plain <= 0.0 {
+                                plain_ms
+                            } else {
+                                0.75 * engine_ema_plain + 0.25 * plain_ms
+                            };
+                            if reprobe_on {
+                                if let Some(al) = active[live_lanes[0]].as_mut() {
+                                    if al.seed_plain_probe {
+                                        al.seed_plain_probe = false;
+                                    } else if al.reprobe.confirm_pending {
+                                        al.reprobe.confirm_sample(plain_ms);
+                                        let cost = if al.spec_ema_tok > 0.0 { al.spec_ema_ms / al.spec_ema_tok } else { 0.0 };
+                                        let pref = al.reprobe.plain_reference(engine_ema_plain);
+                                        if reprobe_cfg.drill_force || crate::mtp_reprobe::ReProbe::trips(cost, pref, &reprobe_cfg) {
+                                            al.reprobe.went_off(0, false, &reprobe_cfg);
+                                        } else {
+                                            al.reprobe.confirm_pending = false;
+                                            al.reprobe.confirm_plain = 0.0;
+                                        }
+                                    } else if al.reprobe.phase == crate::mtp_reprobe::Phase::Off {
+                                        if al.reprobe.observe_plain(plain_ms, &reprobe_cfg) == crate::mtp_reprobe::PlainVerdict::ProbeDue {
+                                            al.reprobe.armed_for_probe();
+                                            al.spec_ema_ms = 0.0;
+                                            al.spec_ema_tok = 0.0;
+                                            al.spec_ema_n = 0;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for (idx, (&lane, mut emitted)) in live_lanes.iter().zip(emitted_per_lane).enumerate() {
                             let mut finished: Option<&'static str> = None;
                             if let Some(al) = active[lane].as_mut() {
+                                if al.think_budget.is_some() {
+                                    for t in &mut emitted { *t = crate::think_budget::filter_tok(&mut al.think_budget, *t); }
+                                }
                                 if let Some(prop) = lane_props[idx].as_ref() {
                                     let n_drafted = prop.tokens.len();
                                     let n_acc = emitted.len().saturating_sub(1);
@@ -1877,6 +2321,20 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
                                     al.gen_count += 1;
                                     al.step += 1;
                                     al.last_tok = tok;
+                                    if let Some(st) = al.schema.as_mut() {
+                                        match st.step(tok) {
+                                            crate::json_schema::SchemaStep::Continue => {}
+                                            crate::json_schema::SchemaStep::Complete => {
+                                                finished = Some("stop");
+                                                break;
+                                            }
+                                            crate::json_schema::SchemaStep::Invalid => {
+                                                crate::reprintln!("[gemma4] req #{} json_schema dead-end on token {tok}", al.req.req_id);
+                                                finished = Some("stop");
+                                                break;
+                                            }
+                                        }
+                                    }
                                     if eos.contains(&tok) {
                                         finished = Some("stop");
                                         break;
@@ -1914,6 +2372,14 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         .context("spawn gemma4 worker")?;
 
     let created = unix_now();
+    crate::tool_scrub::boot_notice();
+    let otel_sink = crate::otel::sink_from_args(args, &su.settings.model_name, Some(su.tp as u32))?;
+    let think_markers = crate::think_budget::Markers::from_pair(
+        |s| tok.encode(s, false).ok(),
+        crate::gemma4::chat::special::THOUGHT_OPEN,
+        crate::gemma4::chat::special::CHANNEL_CLOSE,
+        crate::think_budget::reasoning_cfg(),
+    );
     let state = Arc::new(AppState {
         settings: su.settings.clone(),
         cfg,
@@ -1921,12 +2387,19 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         template,
         created,
         tx,
+        worker_alive,
+        otel: otel_sink.clone(),
+        think_markers,
     });
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
-        let addr = format!("{}:{}", su.host, su.port);
-        let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("bind {addr}"))?;
+        if let Some(sink) = otel_sink {
+            tokio::spawn(crate::otel::run_sender(sink));
+        }
+        let addr = crate::server::http_bind_addr(su.port)
+            .unwrap_or_else(|_| format!("{}:{}", su.host, su.port).parse().unwrap_or_else(|_| std::net::SocketAddr::from(([0, 0, 0, 0], su.port))));
+        let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("bind {addr}"))?;
         let spec_label = match (su.spec.is_some(), su.copy.enabled, su.copy.prefill_on) {
             (true, true, true) => "dflash+copy+cpv",
             (true, true, false) => "dflash+copy",
@@ -1948,6 +2421,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
             port: su.port,
             url: format!("http://{addr}"),
         });
+        crate::kv_vmm::bind_notice();
         axum::serve(listener, router(state)).tcp_nodelay(true).await.context("axum serve")
     })
 }
@@ -2153,92 +2627,71 @@ impl IncDecoder {
 }
 
 fn router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/health", get(health))
-        .route("/metrics", get(metrics))
-        .route("/v1/models", get(models))
-        .route("/v1/models/*id", get(model_one))
-        .route("/v1/tokenize", post(tokenize))
-        .route("/tokenize", post(tokenize))
-        .route("/v1/detokenize", post(detokenize))
-        .route("/detokenize", post(detokenize))
-        .route("/v1/completions", post(completions))
-        .route("/v1/chat/completions", post(chat_completions))
-        .layer(
-            tower_http::cors::CorsLayer::new()
-                .allow_origin(tower_http::cors::Any)
-                .allow_methods(tower_http::cors::Any)
-                .allow_headers(tower_http::cors::Any),
-        )
-        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
-        .with_state(state)
+    crate::server::apply_common_shell(
+        Router::new()
+            .route("/health", get(health))
+            .route("/metrics", get(metrics))
+            .route("/v1/models", get(models))
+            .route("/v1/models/*id", get(model_one))
+            .route("/v1/tokenize", post(tokenize))
+            .route("/tokenize", post(tokenize))
+            .route("/v1/detokenize", post(detokenize))
+            .route("/detokenize", post(detokenize))
+            .route("/v1/completions", post(completions))
+            .route("/v1/chat/completions", post(chat_completions)),
+    )
+    .with_state(state)
 }
 
-async fn health() -> impl IntoResponse { Json(json!({"status": "ok"})) }
+async fn health(State(st): State<Arc<AppState>>) -> Response {
+    crate::server::health_response(st.worker_alive.load(Ordering::Relaxed))
+}
 
 fn model_card(st: &AppState) -> Value {
-    json!({
-        "id": st.settings.model_name,
-        "object": "model",
-        "created": st.created,
-        "owned_by": "google-gemma4",
-        "max_model_len": st.settings.max_seq_len,
-    })
+    crate::server::model_card(
+        &st.settings.model_name,
+        st.created,
+        "google-gemma4",
+        st.settings.max_seq_len,
+    )
 }
 
-async fn models(State(st): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(json!({
-        "object": "list",
-        "data": [model_card(&st)]
-    }))
+async fn models(State(st): State<Arc<AppState>>) -> Response {
+    crate::server::models_list_response(model_card(&st))
 }
 
 async fn model_one(State(st): State<Arc<AppState>>, AxumPath(id): AxumPath<String>) -> Response {
-    if id == st.settings.model_name {
-        return Json(model_card(&st)).into_response();
-    }
-    (
-        StatusCode::NOT_FOUND,
-        Json(json!({"error": {"message": format!("Model '{id}' not found. Available: {}", st.settings.model_name), "type": "invalid_request_error"}})),
-    )
-        .into_response()
+    crate::server::model_one_response(&id, &st.settings.model_name, model_card(&st))
 }
 
-async fn metrics() -> Response {
-    let mut body = format!(
-        "velogb10_gemma4_requests_total {}\n\
-         velogb10_gemma4_tokens_generated_total {}\n\
-         velogb10_velo_fabric_world {}\n\
-         velogb10_velo_fabric_dual_rail {}\n\
-         velogb10_gemma4_graph_captures {}\n\
-         velogb10_gemma4_graph_replays {}\n\
-         velogb10_gemma4_spec_drafted_total {}\n\
-         velogb10_gemma4_spec_accepted_total {}\n\
-         velogb10_gemma4_copy_rounds_total {}\n\
-         velogb10_gemma4_copy_drafted_total {}\n\
-         velogb10_gemma4_copy_accepted_total {}\n\
-         velogb10_gemma4_copy_prefill_steps_total {}\n\
-         velogb10_gemma4_copy_prefill_accepted_total {}\n\
-         velogb10_gemma4_prefix_cache_hits_total {}\n",
-        REQUESTS_TOTAL.load(Ordering::Relaxed),
-        TOKENS_GENERATED.load(Ordering::Relaxed),
-        VELO_FABRIC_WORLD.load(Ordering::Relaxed),
-        VELO_FABRIC_DUAL_RAIL.load(Ordering::Relaxed),
-        GRAPH_CAPTURES.load(Ordering::Relaxed),
-        GRAPH_REPLAYS.load(Ordering::Relaxed),
-        SPEC_DRAFTED.load(Ordering::Relaxed),
-        SPEC_ACCEPTED.load(Ordering::Relaxed),
-        COPY_ROUNDS.load(Ordering::Relaxed),
-        COPY_DRAFTED.load(Ordering::Relaxed),
-        COPY_ACCEPTED.load(Ordering::Relaxed),
-        COPY_PREFILL_STEPS.load(Ordering::Relaxed),
-        COPY_PREFILL_ACCEPTED.load(Ordering::Relaxed),
-        PREFIX_HITS.load(Ordering::Relaxed),
-    );
+async fn metrics(State(st): State<Arc<AppState>>) -> Response {
+    let alive = st.worker_alive.load(Ordering::Relaxed);
+    let mut body = crate::metrics::render(alive);
+    let rows: [(&str, &str, &str, u64); 12] = [
+        ("velogb10_gemma4_requests_total", "Total Gemma-4 HTTP inference requests.", "counter", REQUESTS_TOTAL.load(Ordering::Relaxed)),
+        ("velogb10_gemma4_tokens_generated_total", "Total generated tokens on Gemma-4.", "counter", TOKENS_GENERATED.load(Ordering::Relaxed)),
+        ("velogb10_gemma4_graph_captures", "Total Gemma-4 CUDA graph captures.", "counter", GRAPH_CAPTURES.load(Ordering::Relaxed)),
+        ("velogb10_gemma4_graph_replays", "Total Gemma-4 CUDA graph replays.", "counter", GRAPH_REPLAYS.load(Ordering::Relaxed)),
+        ("velogb10_gemma4_spec_drafted_total", "Total Gemma-4 DFlash drafted tokens.", "counter", SPEC_DRAFTED.load(Ordering::Relaxed)),
+        ("velogb10_gemma4_spec_accepted_total", "Total Gemma-4 DFlash accepted tokens.", "counter", SPEC_ACCEPTED.load(Ordering::Relaxed)),
+        ("velogb10_gemma4_copy_rounds_total", "Total Gemma-4 copy-span rounds.", "counter", COPY_ROUNDS.load(Ordering::Relaxed)),
+        ("velogb10_gemma4_copy_drafted_total", "Total Gemma-4 copy-span drafted tokens.", "counter", COPY_DRAFTED.load(Ordering::Relaxed)),
+        ("velogb10_gemma4_copy_accepted_total", "Total Gemma-4 copy-span accepted tokens.", "counter", COPY_ACCEPTED.load(Ordering::Relaxed)),
+        ("velogb10_gemma4_copy_prefill_steps_total", "Total Gemma-4 copy-prefill verify steps.", "counter", COPY_PREFILL_STEPS.load(Ordering::Relaxed)),
+        ("velogb10_gemma4_copy_prefill_accepted_total", "Total Gemma-4 copy-prefill accepted tokens.", "counter", COPY_PREFILL_ACCEPTED.load(Ordering::Relaxed)),
+        ("velogb10_gemma4_prefix_cache_hits_total", "Total Gemma-4 prefix cache hits.", "counter", PREFIX_HITS.load(Ordering::Relaxed)),
+    ];
+    for (name, help, kind, val) in rows {
+        body.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {val}\n"));
+    }
+    if VELO_FABRIC_WORLD.load(Ordering::Relaxed) <= 1 {
+        body.push_str(&format!(
+            "# HELP velogb10_gemma4_tp_world Active Gemma-4 TP world size.\n# TYPE velogb10_gemma4_tp_world gauge\nvelogb10_gemma4_tp_world {}\n",
+            VELO_FABRIC_WORLD.load(Ordering::Relaxed)
+        ));
+    }
     crate::copy_prefill::metrics_append(&mut body);
-    let mut r = Response::new(Body::from(body));
-    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; version=0.0.4"));
-    r
+    crate::server::metrics_response(body)
 }
 
 async fn tokenize(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> impl IntoResponse {
@@ -2293,6 +2746,32 @@ async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
     let temperature = body.get("temperature").and_then(Value::as_f64).map(|x| x as f32).unwrap_or(st.settings.temperature);
     let top_p = body.get("top_p").and_then(Value::as_f64).map(|x| (x as f32).clamp(0.0, 1.0)).unwrap_or(st.settings.top_p);
     let top_k = body.get("top_k").and_then(Value::as_u64).map(|x| x as usize).unwrap_or(st.settings.top_k);
+    let (min_p, repetition_penalty, frequency_penalty, presence_penalty) = match crate::sampler::parse_min_p_and_penalties(&body) {
+        Ok(v) => v,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": msg, "type": "invalid_request_error"}}))).into_response(),
+    };
+    let think_budget = match crate::think_budget::parse_value(body.get("thinking_token_budget")) {
+        Ok(Some(b)) => match st.think_markers.clone() {
+            Some(m) => {
+                crate::metrics::think_budget_applied();
+                Some(crate::think_budget::ThinkBudget::new(b, m, &prompt_ids))
+            }
+            None => {
+                crate::think_budget::note_unsupported(Some(b), "Gemma-4");
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": msg, "type": "invalid_request_error"}}))).into_response(),
+    };
+    let req_schema = crate::json_schema::compile_request_schema(
+        body.get("response_format"),
+        &st.tok,
+        false,
+        None,
+    );
+    let schema_enforced = req_schema.enforced();
+    let schema_unenforced = req_schema.is_unenforced();
     let seed = resolve_req_seed(&body, req_id, temperature);
     let stops = parse_stop_seqs(&body);
     let loop_cfg = st.settings.loop_detect;
@@ -2304,7 +2783,8 @@ async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
     let prompt_len_init = prompt_ids.len();
     let req = WorkReq {
         req_id, kind: "cmpl", stream, prompt_ids, spans: vec![], image_urls: vec![],
-        max_tokens, temperature, top_p, top_k, seed, arrived: std::time::Instant::now(), cancel: cancel.clone(), out_tx,
+        max_tokens, temperature, top_p, min_p, top_k, repetition_penalty, frequency_penalty, presence_penalty,
+        seed, think_budget, schema: req_schema.mask, arrived: std::time::Instant::now(), cancel: cancel.clone(), out_tx,
     };
     if st.tx.send(req).await.is_err() {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "worker stopped"}))).into_response();
@@ -2444,7 +2924,9 @@ async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
             let _ = btx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
             guard.1 = false;
         });
-        return sse_response(brx);
+        let mut resp = sse_response(brx);
+        crate::json_schema::attach_schema_header(&mut resp, schema_enforced, schema_unenforced);
+        return resp;
     }
 
     let mut guard = CancelGuard(cancel.clone(), true);
@@ -2530,7 +3012,49 @@ async fn completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -
     })).into_response()
 }
 
-async fn chat_completions(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+fn scrub_g4_events(sc: Option<&mut crate::tool_scrub::Scrubber>, evs: Vec<ParseEvent>) -> Vec<ParseEvent> {
+    let Some(sc) = sc else { return evs };
+    let mut out = Vec::with_capacity(evs.len());
+    for ev in evs {
+        match ev {
+            ParseEvent::Reasoning(r) => {
+                let s = sc.push_reasoning(&r).into_owned();
+                if !s.is_empty() { out.push(ParseEvent::Reasoning(s)); }
+            }
+            ParseEvent::Content(c) => {
+                let r = sc.finish_reasoning("");
+                if !r.is_empty() { out.push(ParseEvent::Reasoning(r)); }
+                let s = sc.push_content(&c).into_owned();
+                if !s.is_empty() { out.push(ParseEvent::Content(s)); }
+            }
+            ParseEvent::ToolCall(mut tc) => {
+                let r = sc.finish_reasoning("");
+                if !r.is_empty() { out.push(ParseEvent::Reasoning(r)); }
+                let c = sc.finish_content("");
+                if !c.is_empty() { out.push(ParseEvent::Content(c)); }
+                tc.arguments_json = sc.scrub_full(&tc.arguments_json).into_owned();
+                out.push(ParseEvent::ToolCall(tc));
+            }
+        }
+    }
+    out
+}
+
+fn scrub_g4_tail(sc: Option<&mut crate::tool_scrub::Scrubber>) -> Vec<ParseEvent> {
+    let Some(sc) = sc else { return Vec::new() };
+    let mut out = Vec::new();
+    let r = sc.finish_reasoning("");
+    if !r.is_empty() { out.push(ParseEvent::Reasoning(r)); }
+    let c = sc.finish_content("");
+    if !c.is_empty() { out.push(ParseEvent::Content(c)); }
+    out
+}
+
+async fn chat_completions(
+    State(st): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
     let req_id = REQUESTS_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
     let prep = match prepare_request(&body, st.settings.default_thinking) {
         Ok(p) => p,
@@ -2559,6 +3083,32 @@ async fn chat_completions(State(st): State<Arc<AppState>>, Json(body): Json<Valu
     let temperature = body.get("temperature").and_then(Value::as_f64).map(|x| x as f32).unwrap_or(st.settings.temperature);
     let top_p = body.get("top_p").and_then(Value::as_f64).map(|x| (x as f32).clamp(0.0, 1.0)).unwrap_or(st.settings.top_p);
     let top_k = body.get("top_k").and_then(Value::as_u64).map(|x| x as usize).unwrap_or(st.settings.top_k);
+    let (min_p, repetition_penalty, frequency_penalty, presence_penalty) = match crate::sampler::parse_min_p_and_penalties(&body) {
+        Ok(v) => v,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": msg, "type": "invalid_request_error"}}))).into_response(),
+    };
+    let think_budget = match crate::think_budget::parse_value(body.get("thinking_token_budget")) {
+        Ok(Some(b)) => match st.think_markers.clone() {
+            Some(m) => {
+                crate::metrics::think_budget_applied();
+                Some(crate::think_budget::ThinkBudget::new(b, m, &prompt_ids))
+            }
+            None => {
+                crate::think_budget::note_unsupported(Some(b), "Gemma-4");
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": msg, "type": "invalid_request_error"}}))).into_response(),
+    };
+    let req_schema = crate::json_schema::compile_request_schema(
+        body.get("response_format"),
+        &st.tok,
+        starts_in_thought,
+        st.think_markers.as_ref().and_then(|m| (m.end.len() == 1).then(|| m.end[0])),
+    );
+    let schema_enforced = req_schema.enforced();
+    let schema_unenforced = req_schema.is_unenforced();
     let seed = resolve_req_seed(&body, req_id, temperature);
     let stops = parse_stop_seqs(&body);
     let loop_cfg = st.settings.loop_detect;
@@ -2566,6 +3116,31 @@ async fn chat_completions(State(st): State<Arc<AppState>>, Json(body): Json<Valu
     let include_usage = body.pointer("/stream_options/include_usage").and_then(Value::as_bool).unwrap_or(false);
     let image_urls: Vec<String> = prep.images.iter().map(|i| i.url.clone()).collect();
     let prompt_len_init = prompt_ids.len();
+
+    let created = unix_now();
+    let cid = format!("chatcmpl-g4-{req_id}-{created}");
+    let scrub_mode = crate::tool_scrub::Mode::from_opt();
+    let scrub_msgs = (scrub_mode != crate::tool_scrub::Mode::Off)
+        .then(|| crate::tool_scrub::messages_from_json(body.get("messages")));
+    let trace_turn = if crate::tool_trace::has_tool_context(&body) {
+        crate::tool_trace::capture(
+            &rendered,
+            json!({
+                "family": "gemma4", "model": st.settings.model_name, "stream": stream,
+                "temperature": temperature, "top_p": top_p, "top_k": top_k, "seed": seed,
+            }),
+        )
+    } else {
+        None
+    };
+    let otel_req = if stream {
+        st.otel.as_ref().map(|sink| {
+            let sid = headers.get("x-session-id").and_then(|h| h.to_str().ok());
+            sink.open_from_json(sid, &body, &cid).1
+        })
+    } else {
+        None
+    };
 
     let cancel = Arc::new(AtomicBool::new(false));
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<TokenMsg>();
@@ -2579,8 +3154,14 @@ async fn chat_completions(State(st): State<Arc<AppState>>, Json(body): Json<Valu
         max_tokens,
         temperature,
         top_p,
+        min_p,
         top_k,
+        repetition_penalty,
+        frequency_penalty,
+        presence_penalty,
         seed,
+        think_budget,
+        schema: req_schema.mask,
         arrived: std::time::Instant::now(),
         cancel: cancel.clone(),
         out_tx,
@@ -2588,9 +3169,6 @@ async fn chat_completions(State(st): State<Arc<AppState>>, Json(body): Json<Valu
     if st.tx.send(req).await.is_err() {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": {"message": "gemma4 worker stopped", "type": "server_error"}}))).into_response();
     }
-
-    let created = unix_now();
-    let cid = format!("chatcmpl-g4-{req_id}-{created}");
 
     if stream {
         let model_name = st.settings.model_name.clone();
@@ -2602,6 +3180,10 @@ async fn chat_completions(State(st): State<Arc<AppState>>, Json(body): Json<Valu
             let mut parser = StreamParser::new(starts_in_thought);
             let mut dec = IncDecoder::new();
             let mut stop_matcher = StopMatcher::new(stops);
+            let mut scrubber = scrub_msgs.as_ref().map(|m| crate::tool_scrub::Scrubber::new(scrub_mode, m));
+            let mut raw_trace = String::new();
+            let mut trace_content = String::new();
+            let mut trace_calls: Vec<crate::tokenizer::ToolCall> = Vec::new();
             let mut loop_det = loop_cfg.map(|(w, r)| crate::loop_detect::LoopDetector::for_stop_on_loop(w, r));
             let mut tc_idx = 0usize;
             let mut saw_tool = false;
@@ -2614,6 +3196,17 @@ async fn chat_completions(State(st): State<Arc<AppState>>, Json(body): Json<Valu
             let mut finish_reason = "stop";
             let mut stop_reason: Option<&'static str> = None;
             let mut hit_stop = false;
+
+            let role_chunk_str = json!({
+                "id": cid,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_name,
+                "choices": [{ "index": 0, "delta": { "role": "assistant" }, "finish_reason": Value::Null }]
+            }).to_string();
+            if let Some(ot) = otel_req.as_ref() {
+                ot.start(&role_chunk_str);
+            }
 
             let emit_events = |evs: Vec<ParseEvent>, tc_idx: &mut usize, saw_tool: &mut bool, cid: &str, created: i64, model_name: &str| -> Vec<String> {
                 let mut chunks = Vec::new();
@@ -2666,25 +3259,34 @@ async fn chat_completions(State(st): State<Arc<AppState>>, Json(body): Json<Valu
                         completion_tokens += 1;
                         if !role_sent {
                             role_sent = true;
-                            let role_chunk = json!({
-                                "id": cid,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": model_name,
-                                "choices": [{ "index": 0, "delta": { "role": "assistant" }, "finish_reason": Value::Null }]
-                            }).to_string();
-                            if btx.send(Ok(sse_bytes(&role_chunk))).await.is_err() { return; }
+                            if btx.send(Ok(sse_bytes(&role_chunk_str))).await.is_err() { return; }
                         }
                         let raw_piece = dec.push(&tok, t);
+                        if trace_turn.is_some() { raw_trace.push_str(&raw_piece); }
                         let (piece, matched) = stop_matcher.push(&raw_piece);
                         let was_in_thought = parser.is_in_thought();
                         if !piece.is_empty() {
                             let evs = parser.push(&piece);
+                            if trace_turn.is_some() {
+                                for e in &evs {
+                                    match e {
+                                        ParseEvent::Content(c) => trace_content.push_str(c),
+                                        ParseEvent::ToolCall(tc) => trace_calls.push(crate::tokenizer::ToolCall {
+                                            id: format!("call_g4_{}", trace_calls.len()),
+                                            kind: "function".into(),
+                                            function: crate::tokenizer::FunctionCall { name: tc.name.clone(), arguments: tc.arguments_json.clone() },
+                                        }),
+                                        ParseEvent::Reasoning(_) => {}
+                                    }
+                                }
+                            }
                             let emitted_reasoning = evs.iter().any(|e| matches!(e, ParseEvent::Reasoning(_)));
                             if was_in_thought || emitted_reasoning || parser.is_in_thought() {
                                 reasoning_tokens += 1;
                             }
-                            for s in emit_events(evs, &mut tc_idx, &mut saw_tool, &cid, created, &model_name) {
+                            let served = scrub_g4_events(scrubber.as_mut(), evs);
+                            for s in emit_events(served, &mut tc_idx, &mut saw_tool, &cid, created, &model_name) {
+                                if let Some(ot) = otel_req.as_ref() { ot.delta(&s); }
                                 if btx.send(Ok(sse_bytes(&s))).await.is_err() { return; }
                             }
                         } else if was_in_thought {
@@ -2727,17 +3329,11 @@ async fn chat_completions(State(st): State<Arc<AppState>>, Json(body): Json<Valu
                 }
             }
             if !role_sent {
-                let role_chunk = json!({
-                    "id": cid,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model_name,
-                    "choices": [{ "index": 0, "delta": { "role": "assistant" }, "finish_reason": Value::Null }]
-                }).to_string();
-                let _ = btx.send(Ok(sse_bytes(&role_chunk))).await;
+                let _ = btx.send(Ok(sse_bytes(&role_chunk_str))).await;
             }
             if !hit_stop {
                 let rem_raw = dec.flush(&tok);
+                if trace_turn.is_some() { raw_trace.push_str(&rem_raw); }
                 let (p1, matched) = stop_matcher.push(&rem_raw);
                 if matched.is_some() {
                     hit_stop = true;
@@ -2749,16 +3345,50 @@ async fn chat_completions(State(st): State<Arc<AppState>>, Json(body): Json<Valu
                 }
                 if !rem.is_empty() {
                     let evs = parser.push(&rem);
-                    for s in emit_events(evs, &mut tc_idx, &mut saw_tool, &cid, created, &model_name) {
+                    if trace_turn.is_some() {
+                        for e in &evs {
+                            match e {
+                                ParseEvent::Content(c) => trace_content.push_str(c),
+                                ParseEvent::ToolCall(tc) => trace_calls.push(crate::tokenizer::ToolCall {
+                                    id: format!("call_g4_{}", trace_calls.len()),
+                                    kind: "function".into(),
+                                    function: crate::tokenizer::FunctionCall { name: tc.name.clone(), arguments: tc.arguments_json.clone() },
+                                }),
+                                ParseEvent::Reasoning(_) => {}
+                            }
+                        }
+                    }
+                    let served = scrub_g4_events(scrubber.as_mut(), evs);
+                    for s in emit_events(served, &mut tc_idx, &mut saw_tool, &cid, created, &model_name) {
+                        if let Some(ot) = otel_req.as_ref() { ot.delta(&s); }
                         let _ = btx.send(Ok(sse_bytes(&s))).await;
                     }
                 }
             }
-            let tail = parser.finish();
+            let raw_tail = parser.finish();
+            if trace_turn.is_some() {
+                for e in &raw_tail {
+                    match e {
+                        ParseEvent::Content(c) => trace_content.push_str(c),
+                        ParseEvent::ToolCall(tc) => trace_calls.push(crate::tokenizer::ToolCall {
+                            id: format!("call_g4_{}", trace_calls.len()),
+                            kind: "function".into(),
+                            function: crate::tokenizer::FunctionCall { name: tc.name.clone(), arguments: tc.arguments_json.clone() },
+                        }),
+                        ParseEvent::Reasoning(_) => {}
+                    }
+                }
+            }
+            let mut tail = scrub_g4_events(scrubber.as_mut(), raw_tail);
+            tail.extend(scrub_g4_tail(scrubber.as_mut()));
             for s in emit_events(tail, &mut tc_idx, &mut saw_tool, &cid, created, &model_name) {
+                if let Some(ot) = otel_req.as_ref() { ot.delta(&s); }
                 let _ = btx.send(Ok(sse_bytes(&s))).await;
             }
             if saw_tool && stop_reason.is_none() { finish_reason = "tool_calls"; }
+            if let Some(turn) = trace_turn.as_ref() {
+                crate::tool_trace::log(turn, &raw_trace, &raw_trace, Some(&trace_content), &trace_calls, finish_reason);
+            }
             let mut end_choice = serde_json::Map::new();
             end_choice.insert("index".into(), json!(0));
             end_choice.insert("delta".into(), json!({}));
@@ -2773,6 +3403,7 @@ async fn chat_completions(State(st): State<Arc<AppState>>, Json(body): Json<Valu
                 "model": model_name,
                 "choices": [Value::Object(end_choice)]
             }).to_string();
+            if let Some(ot) = otel_req.as_ref() { ot.end(&end_chunk); }
             let _ = btx.send(Ok(sse_bytes(&end_chunk))).await;
             if include_usage {
                 let usage_chunk = json!({
@@ -2794,7 +3425,9 @@ async fn chat_completions(State(st): State<Arc<AppState>>, Json(body): Json<Valu
             let _ = btx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
             guard.1 = false;
         });
-        return sse_response(brx);
+        let mut resp = sse_response(brx);
+        crate::json_schema::attach_schema_header(&mut resp, schema_enforced, schema_unenforced);
+        return resp;
     }
 
     // Non-streaming completion
@@ -2865,8 +3498,24 @@ async fn chat_completions(State(st): State<Arc<AppState>>, Json(body): Json<Valu
         }
     }
 
-    let (reasoning, content, tool_calls) = parse_full(&raw_text, starts_in_thought);
+    let (mut reasoning, mut content, mut tool_calls) = parse_full(&raw_text, starts_in_thought);
     if !tool_calls.is_empty() && stop_reason.is_none() { finish_reason = "tool_calls"; }
+    if let Some(turn) = trace_turn.as_ref() {
+        let calls: Vec<crate::tokenizer::ToolCall> = tool_calls.iter().enumerate().map(|(i, tc)| crate::tokenizer::ToolCall {
+            id: format!("call_g4_{i}"),
+            kind: "function".into(),
+            function: crate::tokenizer::FunctionCall { name: tc.name.clone(), arguments: tc.arguments_json.clone() },
+        }).collect();
+        crate::tool_trace::log(turn, &raw_text, &raw_text, Some(&content), &calls, finish_reason);
+    }
+    if let Some(msgs) = scrub_msgs.as_ref() {
+        let sc = crate::tool_scrub::Scrubber::new(scrub_mode, msgs);
+        reasoning = sc.scrub_full(&reasoning).into_owned();
+        content = sc.scrub_full(&content).into_owned();
+        for tc in &mut tool_calls {
+            tc.arguments_json = sc.scrub_full(&tc.arguments_json).into_owned();
+        }
+    }
     let reasoning_tokens = if reasoning.is_empty() {
         0
     } else {
@@ -2899,7 +3548,7 @@ async fn chat_completions(State(st): State<Arc<AppState>>, Json(body): Json<Valu
         choice.insert("stop_reason".into(), json!(sr));
     }
 
-    Json(json!({
+    let mut resp = Json(json!({
         "id": cid,
         "object": "chat.completion",
         "created": created,
@@ -2912,7 +3561,9 @@ async fn chat_completions(State(st): State<Arc<AppState>>, Json(body): Json<Valu
             spec_drafted,
             spec_accepted,
         ),
-    })).into_response()
+    })).into_response();
+    crate::json_schema::attach_schema_header(&mut resp, schema_enforced, schema_unenforced);
+    resp
 }
 
 #[cfg(test)]

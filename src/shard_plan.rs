@@ -20,7 +20,7 @@ pub const PLAN_VERSION: u32 = 1;
 pub const SHARD_FILE: &str = "gb10_shard.json";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ShardFormat { Exl3, Nvfp4, Naive, Fp4l, Dsv41, Gemma4, Inkling2, Ling32 }
+pub enum ShardFormat { Exl3, Nvfp4, Naive, Fp4l, Dsv41, Gemma4, Inkling2, Ling32, Ergo, MiniCpm5, Flint, Kimi31 }
 
 impl ShardFormat {
     pub fn name(self) -> &'static str {
@@ -33,6 +33,10 @@ impl ShardFormat {
             ShardFormat::Gemma4 => "gemma4",
             ShardFormat::Inkling2 => "inkling2",
             ShardFormat::Ling32 => "ling32",
+            ShardFormat::Ergo => "ergo",
+            ShardFormat::MiniCpm5 => "minicpm5",
+            ShardFormat::Flint => "flint",
+            ShardFormat::Kimi31 => "kimi31",
         }
     }
 }
@@ -526,10 +530,18 @@ pub fn segment_recipe(pieces: &[Piece]) -> Result<String> {
 
 /// Which format a model dir is (None = neither shard-plannable format).
 pub fn detect_format(dir: &Path) -> Option<ShardFormat> {
+    // MINICPM5: openbmb/MiniCPM5-15B-A2.5B (Asym-TFQ5 + Raw BF16)
+    if crate::minicpm5::config::is_minicpm5_dir(dir) { return Some(ShardFormat::MiniCpm5); }
+    // ERGO: Amazon-FMR/Ergo (1.1T / 55B MXFP4 MoE)
+    if crate::ergo::config::is_ergo_dir(dir) { return Some(ShardFormat::Ergo); }
     // Gemma 4 EXL3/NVFP4/BF16 packs: check BEFORE is_exl3_dir (which would claim an EXL3 Gemma 4 pack for Qwen)
     if crate::gemma4::config::Gemma4Config::is_gemma4_dir(dir) { return Some(ShardFormat::Gemma4); }
     // LING32: inclusionAI/Ling-3.2-air (ModelOpt MXFP8+NVFP4 or Stock FP8-b128)
     if crate::ling32::config::Ling32Config::is_ling32_dir(dir) { return Some(ShardFormat::Ling32); }
+    // FLINT: RecursiveSI/flint-v1.1 & flint-v1.1-nvfp4
+    if crate::flint::config::FlintConfig::is_flint_dir(dir) { return Some(ShardFormat::Flint); }
+    // KIMI31: moonshotai/Kimi-K3.1-Pro (checked BEFORE is_exl3_dir so EXL3 Kimi-K3.1 packs route to kimi31::tp::ship)
+    if crate::kimi31::config::Kimi31Config::is_kimi31_dir(dir) { return Some(ShardFormat::Kimi31); }
     // DSV4.1 (leg LS): a DeepSeek-V4.1 pack (native or EXL3) has its own plan; checked BEFORE the EXL3 test, which would claim an EXL3 V4.1 pack
     if crate::dsv41::config::is_dsv41_dir(&dir.to_string_lossy()) { return Some(ShardFormat::Dsv41); }
     // Inkling-2: checked BEFORE the EXL3 test, which would otherwise claim an EXL3 Inkling-2-Small pack for Flash-Next
@@ -542,7 +554,7 @@ pub fn detect_format(dir: &Path) -> Option<ShardFormat> {
     let raw = std::fs::read_to_string(dir.join("config.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let mt = v.get("text_config").and_then(|t| t.get("model_type")).or_else(|| v.get("model_type"))?.as_str()?;
-    if mt.starts_with("qwen4_exp") && dir.join("model.safetensors.index.json").is_file() { Some(ShardFormat::Nvfp4) } else { None }
+    if (mt.starts_with("qwen4_exp") || mt.starts_with("qwen4_moe")) && dir.join("model.safetensors.index.json").is_file() { Some(ShardFormat::Nvfp4) } else { None }
 }
 
 /// B32: the format whose per-rank shards the head ALWAYS ships for this model at `world` (owner 2026-10-02: no
@@ -550,8 +562,12 @@ pub fn detect_format(dir: &Path) -> Option<ShardFormat> {
 /// plan does not cover the model (every other Qwen model, the 27B / 35B EXL3 packs, DSV4, ...): its path is unchanged.
 pub fn applies(dir: &Path, world: usize) -> Option<ShardFormat> {
     let fmt = detect_format(dir)?;
+    if fmt == ShardFormat::MiniCpm5 { return crate::minicpm5::tp::ship::applies(dir, world).then_some(fmt); }
+    if fmt == ShardFormat::Ergo { return crate::ergo::tp::ship::applies(dir, world).then_some(fmt); }
     if fmt == ShardFormat::Gemma4 { return crate::gemma4::tp::ship::applies(dir, world).then_some(fmt); }
     if fmt == ShardFormat::Ling32 { return crate::ling32::tp::ship::applies(dir, world).then_some(fmt); }
+    if fmt == ShardFormat::Flint { return crate::flint::tp::ship::applies(dir, world).then_some(fmt); }
+    if fmt == ShardFormat::Kimi31 { return crate::kimi31::tp::ship::applies(dir, world).then_some(fmt); }
     if fmt == ShardFormat::Dsv41 { return crate::dsv41::load::ship::applies(dir, world).then_some(fmt); }
     if fmt == ShardFormat::Inkling2 {
         let pack = crate::inkling2::pack::Inkling2Pack::open(dir).ok()?;
@@ -574,7 +590,7 @@ pub fn applies(dir: &Path, world: usize) -> Option<ShardFormat> {
     let raw = std::fs::read_to_string(dir.join("config.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let mt = v.get("text_config").and_then(|t| t.get("model_type")).or_else(|| v.get("model_type"))?.as_str()?;
-    if !mt.starts_with("qwen4_exp") { return None; }
+    if !(mt.starts_with("qwen4_exp") || mt.starts_with("qwen4_moe")) { return None; }
     let cfg = crate::qwen::Config::from_config_json(&dir.join("config.json").to_string_lossy()).ok()?;
     (world >= 2 && cfg.num_experts >= world).then_some(fmt)
 }
@@ -664,6 +680,16 @@ pub fn shard_plan(dir: &Path, fmt: ShardFormat, world: usize, rank: usize, deal:
         ShardFormat::Gemma4 => crate::gemma4::tp::ship::plan_rank(dir, world, rank),
         ShardFormat::Inkling2 => plan_inkling2(dir, world, rank, deal),
         ShardFormat::Ling32 => crate::ling32::tp::ship::plan_rank(dir, world, rank, deal),
+        ShardFormat::Ergo => {
+            let (layout, ep_mirror) = crate::ergo::tp::ship::parse_deal(deal);
+            crate::ergo::tp::ship::plan_with_mirror(dir, world, rank, layout, ep_mirror)
+        }
+        ShardFormat::MiniCpm5 => {
+            let layout = crate::minicpm5::tp::ship::parse_deal(deal);
+            crate::minicpm5::tp::ship::plan(dir, world, rank, layout)
+        }
+        ShardFormat::Flint => crate::flint::tp::ship::plan_rank(dir, world, rank, deal),
+        ShardFormat::Kimi31 => crate::kimi31::tp::ship::plan_rank(dir, world, rank, deal),
     }
 }
 
@@ -934,6 +960,82 @@ fn plan_exl3_fmt(dir: &Path, world: usize, rank: usize, deal: &str, fmt: ShardFo
     Ok(plan)
 }
 
+/// Streamed per-rank `TFP5 v5` 2D `(EP=[e0..e1), Inner-TP=[ni0..ni1))` slice generator for `Asym-TFQ5`
+/// trunk layers (`moe_L{00..39}.tffp5`), eliminating full-corpus shipping to peer nodes (12.54 GB -> 1.57 GB at TP8).
+#[derive(Debug)]
+struct Tfp5SliceGen {
+    src: PathBuf,
+    src_len: u64,
+    src_mtime: u64,
+    e0: usize,
+    e1: usize,
+    ni0: usize,
+    ni1: usize,
+    total_experts: usize,
+    hidden: usize,
+    full_moe_ni: usize,
+    out_size: u64,
+}
+
+impl GenSource for Tfp5SliceGen {
+    fn size(&self) -> u64 { self.out_size }
+    fn key(&self) -> String {
+        format!(
+            "gen|tfp5-2d|{}|{}|{}|e{}-{}|ni{}-{}|v{}",
+            self.src.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+            self.src_len, self.src_mtime, self.e0, self.e1, self.ni0, self.ni1, PLAN_VERSION
+        )
+    }
+    fn known_hash(&self) -> Option<String> { None }
+    fn hash(&self) -> Result<String> {
+        struct HashWriter(crate::net::bulk::FastSha256);
+        impl Write for HashWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.update(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let mut hw = HashWriter(crate::net::bulk::FastSha256::new());
+        self.write_to(&mut hw)?;
+        Ok(hw.0.finalize_hex())
+    }
+    fn write_to(&self, w: &mut dyn Write) -> Result<()> {
+        let host = crate::tfq5::Tfq5SwigluLayerHost::load_2d_slice(
+            &self.src, self.e0, self.e1, self.ni0, self.ni1,
+            self.total_experts, self.hidden, self.full_moe_ni,
+        )?;
+        host.write_tfp5(w)
+    }
+}
+
+/// Match ModelOpt per-expert trunk tensor:
+/// `model[.language_model].layers.<L>.mlp.experts.<E>.<gate_proj|up_proj|down_proj>.<part>`
+/// (excludes `mtp.*`). Returns `(expert_idx, proj, part)`.
+fn nvfp4_per_expert(name: &str) -> Option<(usize, &'static str, &'static str)> {
+    let rest = name.strip_prefix("model.language_model.layers.")
+        .or_else(|| name.strip_prefix("model.layers."))?;
+    let (_l, rest) = rest.split_once('.')?;
+    let rest = rest.strip_prefix("mlp.experts.")?;
+    let (e_str, rest) = rest.split_once('.')?;
+    let e: usize = e_str.parse().ok()?;
+    let (proj, part) = rest.split_once('.')?;
+    let proj_s: &'static str = match proj {
+        "gate_proj" => "gate_proj",
+        "up_proj" => "up_proj",
+        "down_proj" => "down_proj",
+        _ => return None,
+    };
+    let part_s: &'static str = match part {
+        "weight" => "weight",
+        "weight_scale" => "weight_scale",
+        "weight_scale_2" => "weight_scale_2",
+        "input_scale" => "input_scale",
+        _ => return None,
+    };
+    Some((e, proj_s, part_s))
+}
+
 /// NVFP4: a stacked routed-expert raw tensor (`...mlp.experts.{gate_up,down}_proj.weight_{packed,scale}`) whose
 /// load-time op is `Col` — shipped as the rank's contiguous row band (`col_band`, the loader's own).
 fn nvfp4_band(name: &str, cfg: &crate::qwen::Config, world: usize) -> bool {
@@ -945,9 +1047,15 @@ fn nvfp4_band(name: &str, cfg: &crate::qwen::Config, world: usize) -> bool {
 fn plan_nvfp4(dir: &Path, world: usize, rank: usize) -> Result<RankPlan> {
     let cfg = crate::qwen::Config::from_config_json(&dir.join("config.json").to_string_lossy())?;
     let (_wmap, files) = index_files(dir)?;
+    let (ep_w, it_w, (e0, e1), (ni0, ni1)) = crate::gpu::moe_2d_span_for(
+        cfg.num_experts, cfg.moe_intermediate_size, 128, rank, world, true,
+    );
+    let moe_2d_active = ep_w * it_w > 1;
+    let ni_cnt = ni1 - ni0;
     let mut out = Vec::new();
     let mut new_map: BTreeMap<String, String> = BTreeMap::new();
     let mut presliced = Vec::new();
+    let mut used_moe2d = false;
     for f in &files {
         let path = dir.join(f);
         let hdr = crate::exl3::shard_header(&path.to_string_lossy())?;
@@ -960,6 +1068,44 @@ fn plan_nvfp4(dir: &Path, world: usize, rank: usize) -> Result<RankPlan> {
             .filter_map(|(n, _)| n.rsplit_once(".weight_").map(|(b, _)| b.to_string())).collect();
         for (name, e) in ents {
             if name.contains(".visual.") || name.starts_with("model.visual") { continue; } // the tower runs on the head
+            // ModelOpt per-expert NVFP4 (`RadixArk/Qwen4-35B-A3B-NVFP4`): drop off-rank experts and
+            // preslice Inner-TP `[ni0..ni1)` on each kept expert's gate/up rows and down columns.
+            if moe_2d_active {
+                if let Some((e_idx, proj, part)) = nvfp4_per_expert(name) {
+                    used_moe2d = true;
+                    if e_idx < e0 || e_idx >= e1 { continue; }
+                    let mut piece = Piece { rows: 1, stride: 0, name: name.clone(), dtype: e.dtype.clone(), shape: e.shape.clone(), src: path.clone(),
+                                            off: e.offset as u64, len: e.n_bytes as u64 };
+                    if it_w > 1 && e.shape.len() == 2 && (part == "weight" || part == "weight_scale") {
+                        let (m, cols) = (e.shape[0], e.shape[1]);
+                        if proj == "gate_proj" || proj == "up_proj" {
+                            anyhow::ensure!(m == cfg.moe_intermediate_size, "shard plan (nvfp4 per-expert): {name} rows {m} != {}", cfg.moe_intermediate_size);
+                            let row_b = (e.n_bytes / m) as u64;
+                            piece.off += ni0 as u64 * row_b;
+                            piece.len = ni_cnt as u64 * row_b;
+                            piece.shape = vec![ni_cnt, cols];
+                        } else {
+                            // down_proj: [hidden, moe_ni/2] (weight) or [hidden, moe_ni/16] (weight_scale) — strided K slice!
+                            let div = if part == "weight" { 2usize } else { 16usize };
+                            anyhow::ensure!(cols == cfg.moe_intermediate_size / div, "shard plan (nvfp4 per-expert): {name} cols {cols} != {}", cfg.moe_intermediate_size / div);
+                            let row_b = (e.n_bytes / m) as u64;
+                            let elem_b = row_b / (cols as u64);
+                            let c0 = ni0 / div;
+                            let c_cnt = ni_cnt / div;
+                            piece.rows = m as u64;
+                            piece.stride = row_b;
+                            piece.off += c0 as u64 * elem_b;
+                            piece.len = (m as u64) * (c_cnt as u64) * elem_b;
+                            piece.shape = vec![m, c_cnt];
+                        }
+                        if part == "weight" {
+                            presliced.push(name.clone());
+                        }
+                    }
+                    band.push(piece);
+                    continue;
+                }
+            }
             let sibling = name.rsplit_once(".weight_").map_or(false, |(b, _)| banded_bases.contains(b));
             let mut piece = Piece { rows: 1, stride: 0, name: name.clone(), dtype: e.dtype.clone(), shape: e.shape.clone(), src: path.clone(),
                                     off: e.offset as u64, len: e.n_bytes as u64 };
@@ -989,17 +1135,53 @@ fn plan_nvfp4(dir: &Path, world: usize, rank: usize) -> Result<RankPlan> {
             out.push(PlanFile { logical, src: PlanSrc::Segment(ps) });
         }
     }
-    // every other top-level file (config, tokenizer, chat template, the PLE table + its json, ...) ships whole
+    // every other top-level file (config, tokenizer, chat template, PLE table + json, ...) ships whole,
+    // EXCEPT Asym-TFQ5 trunk layers (`moe_L{00..39}.tffp5`), which stream per-rank 2D `(EP x Inner-TP)` slices!
     for e in std::fs::read_dir(dir)? {
         let e = e?;
         let n = e.file_name().to_string_lossy().to_string();
-        if n.starts_with('.') || n.ends_with(".safetensors") || n == "model.safetensors.index.json" || !e.path().is_file() { continue; }
-        out.push(PlanFile { logical: n, src: PlanSrc::Whole(e.path()) });
+        if n.starts_with('.') || n.ends_with(".safetensors") || n == "model.safetensors.index.json" { continue; }
+        if e.path().is_file() {
+            if moe_2d_active && n.starts_with("moe_L") && n.ends_with(".tffp5") {
+                used_moe2d = true;
+                let md = std::fs::metadata(e.path())?;
+                let mtime = md.modified().ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs()).unwrap_or(0);
+                let out_size = crate::tfq5::Tfq5SwigluLayerHost::sliced_tfp5_size(
+                    &e.path(), e1 - e0, cfg.hidden_size, ni_cnt,
+                )?;
+                out.push(PlanFile {
+                    logical: n,
+                    src: PlanSrc::Generated(std::sync::Arc::new(Tfp5SliceGen {
+                        src: e.path(),
+                        src_len: md.len(),
+                        src_mtime: mtime,
+                        e0, e1, ni0, ni1,
+                        total_experts: cfg.num_experts,
+                        hidden: cfg.hidden_size,
+                        full_moe_ni: cfg.moe_intermediate_size,
+                        out_size,
+                    })),
+                });
+            } else {
+                out.push(PlanFile { logical: n, src: PlanSrc::Whole(e.path()) });
+            }
+        } else if n == "tokenizer-compat" && e.path().is_dir() {
+            for te in std::fs::read_dir(e.path())? {
+                let te = te?;
+                if te.path().is_file() {
+                    let tn = te.file_name().to_string_lossy().to_string();
+                    out.push(PlanFile { logical: format!("tokenizer-compat/{tn}"), src: PlanSrc::Whole(te.path()) });
+                }
+            }
+        }
     }
-    let mut plan = RankPlan { format: ShardFormat::Nvfp4, world, rank, deal: "contig".into(), files: out, presliced: presliced.clone() };
+    let deal = if used_moe2d { "moe2d" } else { "contig" };
+    let mut plan = RankPlan { format: ShardFormat::Nvfp4, world, rank, deal: deal.into(), files: out, presliced: presliced.clone() };
     let total = plan.total_bytes()?;
     plan.files.push(PlanFile { logical: "model.safetensors.index.json".into(), src: PlanSrc::Bytes(index_bytes(&new_map, total)?) });
-    plan.files.push(PlanFile { logical: SHARD_FILE.into(), src: PlanSrc::Bytes(shard_info_bytes(ShardFormat::Nvfp4, world, rank, "contig", dir, &presliced)?) });
+    plan.files.push(PlanFile { logical: SHARD_FILE.into(), src: PlanSrc::Bytes(shard_info_bytes(ShardFormat::Nvfp4, world, rank, deal, dir, &presliced)?) });
     plan.files.sort_by(|a, b| a.logical.cmp(&b.logical));
     Ok(plan)
 }
@@ -1040,6 +1222,8 @@ pub fn is_visual(name: &str) -> bool { name.contains(".visual.") || name.starts_
 pub fn probe(dir: &Path, worlds: &[usize], deals: &[String], tmp: &Path) -> Result<()> {
     let fmt = detect_format(dir).context("probe-shard-plan: not an EXL3 pack nor a qwen4_exp NVFP4 model")?;
     if fmt == ShardFormat::Ling32 { bail!("probe-shard-plan covers the Flash-Next plans; a Ling-3.2 pack is checked with --probe-ling32-shard-plan"); }
+    if fmt == ShardFormat::Flint { bail!("probe-shard-plan covers the Flash-Next plans; a Flint pack is checked with --probe-flint-shard-plan"); }
+    if fmt == ShardFormat::Kimi31 { bail!("probe-shard-plan covers the Flash-Next plans; a Kimi-K3.1 pack is checked with --probe-kimi31-shard-plan"); }
     if fmt == ShardFormat::Dsv41 { bail!("probe-shard-plan covers the Flash-Next plans; a DeepSeek-V4.1 pack is checked with --dsv41-shard-plan"); }
     if fmt == ShardFormat::Inkling2 {
         let cfg = crate::inkling2::config::Inkling2Config::load(dir)?;
@@ -1099,7 +1283,7 @@ pub fn probe(dir: &Path, worlds: &[usize], deals: &[String], tmp: &Path) -> Resu
                         Some((l, e)) => vec![crate::exl3_forward::xtp::ep_layer_owners_kind(deal, cfg.num_experts, world, l)?[e]],
                         None => (0..world).collect(),
                     },
-                    ShardFormat::Nvfp4 | ShardFormat::Dsv41 | ShardFormat::Gemma4 | ShardFormat::Inkling2 | ShardFormat::Ling32 => (0..world).collect(), // bands: every rank holds its own slice
+                    ShardFormat::Nvfp4 | ShardFormat::Dsv41 | ShardFormat::Gemma4 | ShardFormat::Inkling2 | ShardFormat::Ling32 | ShardFormat::Ergo | ShardFormat::MiniCpm5 | ShardFormat::Flint | ShardFormat::Kimi31 => (0..world).collect(), // bands: every rank holds its own slice
                     ShardFormat::Naive => match crate::naive::shipplan::expert_of(n) {
                         // expert TP: every rank holds a slice of every expert
                         Some((_, e)) if deal != crate::naive::shipplan::DEAL_TP => vec![e % world],
@@ -1128,7 +1312,7 @@ pub fn probe(dir: &Path, worlds: &[usize], deals: &[String], tmp: &Path) -> Resu
                     }
                 }
                 match fmt {
-                    ShardFormat::Dsv41 | ShardFormat::Gemma4 | ShardFormat::Inkling2 | ShardFormat::Ling32 => {}
+                    ShardFormat::Dsv41 | ShardFormat::Gemma4 | ShardFormat::Inkling2 | ShardFormat::Ling32 | ShardFormat::Ergo | ShardFormat::MiniCpm5 | ShardFormat::Flint | ShardFormat::Kimi31 => {}
                     ShardFormat::Fp4l => {
                         // FP4L: the sparse shard dir opens as an FP4-Local pack holding exactly this rank's experts
                         let pk = crate::fp4l::pack::Fp4lPack::open(&d)?;

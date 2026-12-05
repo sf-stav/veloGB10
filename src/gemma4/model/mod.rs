@@ -27,6 +27,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+mod stage;
+
 /// Prefill chunk segment descriptor.
 #[derive(Clone, Copy, Debug)]
 pub struct Seg {
@@ -359,14 +361,21 @@ impl G4Linear {
         k.bind_ctx()?;
         match &self.kind {
             G4LinKind::Exl3 { w, .. } => {
+                let arm = if x.rows <= 32 { crate::dispatch_assert::ARM_MMA } else { crate::dispatch_assert::ARM_PREFILL };
+                crate::dispatch_assert::record(crate::dispatch_assert::FMT_NVFP4, x.rows, arm, 32, "g4_exl3_linear");
                 let l = Launch { stream: k.stream.get() as u64, pdl: k.pdl.get() };
                 crate::dsv41::weights::exl3::dense::dense(&l, w, x, y, Accum::Overwrite, scratch)?;
                 Ok(())
             }
-            G4LinKind::Nvfp4 { .. } => Self::run_nvfp4_group(k, &[self], x, &[y], scratch),
+            G4LinKind::Nvfp4 { .. } => {
+                let arm = if x.rows <= 32 { crate::dispatch_assert::ARM_MMA } else { crate::dispatch_assert::ARM_PREFILL };
+                crate::dispatch_assert::record(crate::dispatch_assert::FMT_NVFP4, x.rows, arm, 32, "g4_nvfp4_linear");
+                Self::run_nvfp4_group(k, &[self], x, &[y], scratch)
+            }
             G4LinKind::PlainBf16 { w_ptr } => {
                 ensure!(y.dtype == ActDtype::F32, "gemma4 PlainBf16: expected F32 output");
                 if x.rows <= 32 && self.local_in % 16 == 0 {
+                    crate::dispatch_assert::record(crate::dispatch_assert::FMT_BF16, x.rows, crate::dispatch_assert::ARM_BF16_BINV, 32, "g4_bf16_dec");
                     let x_is_f32 = match x.dtype {
                         ActDtype::Bf16 => 0i32,
                         ActDtype::F32 => 1i32,
@@ -1014,6 +1023,20 @@ pub struct KvSnapshot {
     pub dflash: Option<crate::gemma4::spec::DFlashSnapshot>,
 }
 
+impl KvSnapshot {
+    /// Total GPU device bytes owned by this snapshot (for prefix-pool budgeting & UMA pressure eviction).
+    pub fn bytes(&self) -> u64 {
+        let mut b = (self.sl_buf.len() * 2 + self.gl_buf.len() * 2 + self.spans.len() * 4) as u64;
+        if let Some(s) = &self.sl_buf_u8 { b += s.len() as u64; }
+        if let Some(s) = &self.sl_base_u8 { b += s.len() as u64; }
+        if let Some(s) = &self.gl_buf_u8 { b += s.len() as u64; }
+        if let Some(s) = &self.gl_base_u8 { b += s.len() as u64; }
+        if let Some(s) = &self.sl_scale_f32 { b += (s.len() * 4) as u64; }
+        if let Some(s) = &self.gl_scale_f32 { b += (s.len() * 4) as u64; }
+        b.max(1)
+    }
+}
+
 impl KvPool {
     /// Save a GPU-resident prefix snapshot of `lane` at its current `pos[lane]` via async D2D (~2-5 ms instead of 6 s!).
     pub fn save_snapshot(&self, dev: &Arc<CudaDevice>, lane: usize) -> Result<KvSnapshot> {
@@ -1271,6 +1294,7 @@ const G4_PIN_OFF_SSEEDS: usize = G4_PIN_OFF_STK + 32 * 4;
 const G4_PIN_OFF_SOUT: usize = G4_PIN_OFF_SSEEDS + 32 * 8;
 const G4_PIN_OFF_DLO: usize = G4_PIN_OFF_SOUT + 32 * 4;
 const G4_PIN_OFF_DLEN: usize = G4_PIN_OFF_DLO + 16 * 4;
+const G4_PIN_OFF_SMP: usize = G4_PIN_OFF_DLEN + 16 * 4;
 const G4_PIN_TOTAL_BYTES: usize = G4_PIN_FIXED_BASE + 4096;
 
 /// Pinned-memory staging ring + zero-spin `CUevent` prefill pacer (`host_wait::event_wait`),
@@ -1400,10 +1424,12 @@ impl G4PrefillPacer {
         temps: &[f32],
         seeds: &[u64],
         top_ps: Option<&[f32]>,
+        min_ps: Option<&[f32]>,
         top_ks: Option<&[i32]>,
         d_t: u64,
         d_seeds: u64,
         d_tp: u64,
+        d_mp: u64,
         d_tk: u64,
     ) -> Result<()> {
         ensure!(temps.len() <= 32 && seeds.len() == temps.len());
@@ -1412,6 +1438,9 @@ impl G4PrefillPacer {
             self.copy_and_upload(k, self.pin_ptr.add(G4_PIN_OFF_SSEEDS) as *mut u64, seeds, d_seeds)?;
             if let Some(tp) = top_ps {
                 self.copy_and_upload(k, self.pin_ptr.add(G4_PIN_OFF_STP) as *mut f32, tp, d_tp)?;
+            }
+            if let Some(mp) = min_ps {
+                self.copy_and_upload(k, self.pin_ptr.add(G4_PIN_OFF_SMP) as *mut f32, mp, d_mp)?;
             }
             if let Some(tk) = top_ks {
                 self.copy_and_upload(k, self.pin_ptr.add(G4_PIN_OFF_STK) as *mut i32, tk, d_tk)?;
@@ -1497,21 +1526,13 @@ pub fn global_tc_splits(rows: usize, br_t: usize, nkv: usize) -> usize {
 /// replays at any context length and across any lane subset (including Velo-Fabric PDL collectives!).
 #[derive(Default)]
 pub struct G4Graphs {
-    map: HashMap<(usize, bool, u8, usize), sys::CUgraphExec>,
+    map: crate::cuda_graph::GraphCache<(usize, bool, u8, usize)>,
     seen: std::collections::HashSet<(usize, bool, u8, usize)>,
     pub captures: u64,
     pub replays: u64,
     pub failed: Option<String>,
 }
 unsafe impl Send for G4Graphs {}
-
-impl Drop for G4Graphs {
-    fn drop(&mut self) {
-        for (_, exec) in self.map.drain() {
-            unsafe { sys::cuGraphExecDestroy(exec); }
-        }
-    }
-}
 
 /// MoE scratch buffers (allocated ONLY for `enable_moe_block == true`; zero overhead on 31B dense!).
 pub struct G4MoeWork {
@@ -1560,10 +1581,13 @@ pub struct G4Work {
     pub tok_ids: CudaSlice<u32>,
     pub sample_t: CudaSlice<f32>,
     pub sample_top_p: CudaSlice<f32>,
+    pub sample_min_p: CudaSlice<f32>,
     pub sample_top_k: CudaSlice<i32>,
     pub sample_seeds: CudaSlice<u64>,
     pub sample_rec: CudaSlice<f32>,
     pub sample_out: CudaSlice<u32>,
+    /// True after `apply_penalties_sparse` already softcapped + penalized `ws.logits` for the pending `sample()`.
+    pub pen_applied: bool,
     /// Pre-allocated producer-rotation fp16 buffers for fused `g4_normrot` & `g4_geglu_rot` (`rows <= 32`).
     pub xh_q: CudaSlice<u16>,
     pub xh_k: CudaSlice<u16>,
@@ -1619,6 +1643,29 @@ impl G4Model {
         k.bind_ctx()?;
         // Pre-initialize Stream-K dense decode counters BEFORE any CUDA Graph capture!
         dd::geometry()?;
+
+        if let Ok(Some(st)) = stage::try_load(dev, dir, &cfg, &rank) {
+            let sl_inv_freq = dev.htod_sync_copy(&build_inv_freq(t.head_dim, t.sliding_rope))?;
+            let gl_inv_freq = dev.htod_sync_copy(&build_inv_freq(t.global_head_dim, t.full_rope))?;
+            let sl_q_to_kvh = dev.htod_sync_copy(&q_to_kvh_table(rank.sliding))?;
+            let gl_q_to_kvh = dev.htod_sync_copy(&q_to_kvh_table(rank.global))?;
+            return Ok(Self {
+                dev: dev.clone(),
+                k,
+                cfg,
+                rank,
+                embed_tokens: st.embed_tokens,
+                layers: st.layers,
+                final_norm: st.final_norm,
+                lm_head: st.lm_head,
+                sl_inv_freq,
+                gl_inv_freq,
+                sl_q_to_kvh,
+                gl_q_to_kvh,
+                tp: None,
+                kv_mode: G4KvMode::Bf16,
+            });
+        }
 
         // Progress reporting (matches dsv41 / exl3_serve boot_report::Progress UX)
         let total_bytes: u64 = pack
@@ -1717,6 +1764,8 @@ impl G4Model {
         let gl_inv_freq = dev.htod_sync_copy(&build_inv_freq(t.global_head_dim, t.full_rope))?;
         let sl_q_to_kvh = dev.htod_sync_copy(&q_to_kvh_table(rank.sliding))?;
         let gl_q_to_kvh = dev.htod_sync_copy(&q_to_kvh_table(rank.global))?;
+
+        let _ = stage::try_save(dev, dir, &cfg, &rank, &embed_tokens, &final_norm, &lm_head, &layers);
 
         Ok(Self {
             dev: dev.clone(),
@@ -2025,7 +2074,7 @@ impl G4Model {
             None
         };
 
-        Ok(G4Work {
+        let ws = G4Work {
             max_rows,
             hidden: alloc_f32(max_rows * d)?,
             out_hidden: alloc_f32(max_out_rows * d)?,
@@ -2049,10 +2098,12 @@ impl G4Model {
             tok_ids: self.dev.alloc_zeros::<u32>(max_rows)?,
             sample_t: self.dev.alloc_zeros::<f32>(max_out_rows)?,
             sample_top_p: self.dev.alloc_zeros::<f32>(max_out_rows)?,
+            sample_min_p: self.dev.alloc_zeros::<f32>(max_out_rows)?,
             sample_top_k: self.dev.alloc_zeros::<i32>(max_out_rows)?,
             sample_seeds: self.dev.alloc_zeros::<u64>(max_out_rows)?,
             sample_rec: alloc_f32(max_out_rows * SAMPLE_TOPK_CAP * 2)?,
             sample_out: self.dev.alloc_zeros::<u32>(max_out_rows)?,
+            pen_applied: false,
             xh_q: alloc_u16(32 * d)?,
             xh_k: alloc_u16(32 * d)?,
             xh_v: alloc_u16(32 * d)?,
@@ -2060,7 +2111,16 @@ impl G4Model {
             moe,
             graphs: G4Graphs::default(),
             pacer: G4PrefillPacer::new(&self.dev)?,
-        })
+        };
+        if crate::l2_pin::init_persisting_l2(&self.dev) > 0 {
+            let _ = crate::l2_pin::pin_stream_window(
+                self.k.stream.get(),
+                dp(&ws.hidden),
+                crate::l2_pin::target_bytes(),
+                1.0,
+            );
+        }
+        Ok(ws)
     }
 
     fn exl3_launch(&self) -> Launch {
@@ -2186,6 +2246,9 @@ impl G4Model {
 
         let mut hidden_gathered = true;
         for (li, layer) in self.layers.iter().enumerate() {
+            if !is_decode && li > 0 && li % crate::thermal::PASS_EVERY_LAYERS == 0 {
+                crate::thermal::pace_pass(false, || self.k.sync())?;
+            }
             let is_global = layer.layer_type == LayerType::Full;
             let hs = self.rank.heads_for(layer.layer_type);
             let hd = hs.head_dim;
@@ -3375,7 +3438,7 @@ impl G4Model {
         // Graph capture & replay: first call runs eager to warm lazy state; second captures; 3+ replay!
         let can_graph = use_graph && ws.graphs.failed.is_none();
         if can_graph {
-            if let Some(&exec) = ws.graphs.map.get(&key) {
+            if let Some((exec, _)) = ws.graphs.map.get_for_replay(&key) {
                 let r = unsafe { sys::cuGraphLaunch(exec, st) };
                 ensure!(r == sys::CUresult::CUDA_SUCCESS, "gemma4 cuGraphLaunch: {r:?}");
                 ws.graphs.replays += 1;
@@ -3408,7 +3471,7 @@ impl G4Model {
                 let ri = unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0) };
                 unsafe { sys::cuGraphDestroy(graph); }
                 ensure!(ri == sys::CUresult::CUDA_SUCCESS, "gemma4 cuGraphInstantiate: {ri:?}");
-                ws.graphs.map.insert(key, exec);
+                ws.graphs.map.insert(key, exec, (), 0);
                 ws.graphs.captures += 1;
                 let rl = unsafe { sys::cuGraphLaunch(exec, st) };
                 ensure!(rl == sys::CUresult::CUDA_SUCCESS, "gemma4 cuGraphLaunch: {rl:?}");
@@ -3468,6 +3531,7 @@ impl G4Model {
                 .map(|j| SampleParams {
                     temperature: samp0.temperature,
                     top_p: samp0.top_p,
+                    min_p: samp0.min_p,
                     top_k: samp0.top_k,
                     seed: samp0.seed.wrapping_add(j as u64),
                 })
@@ -3515,6 +3579,7 @@ impl G4Model {
                 .map(|j| SampleParams {
                     temperature: samp0.temperature,
                     top_p: samp0.top_p,
+                    min_p: samp0.min_p,
                     top_k: samp0.top_k,
                     seed: samp0.seed.wrapping_add((s0 + j) as u64),
                 })
@@ -3546,30 +3611,144 @@ impl G4Model {
         Ok((n_acc, bonus, judged))
     }
 
+    /// Apply sparse in-place OpenAI repetition / frequency / presence penalties to `ws.logits[0..rows, 0..vn]`.
+    /// When `final_logit_softcapping > 0`, softcaps `ws.logits` first so penalties act on the exact post-softcap
+    /// logits, then sets `ws.pen_applied = true` so the subsequent `sample()` reads them without double-softcapping.
+    pub fn apply_penalties_sparse(
+        &self,
+        ws: &mut G4Work,
+        rows: usize,
+        entries: &[(u16, u32, u32)],
+        rep: &[f32],
+        freq: &[f32],
+        pres: &[f32],
+    ) -> Result<()> {
+        self.k.bind_ctx()?;
+        ensure!(rows > 0 && rows <= 32, "gemma4 apply_penalties_sparse: rows {rows} (1..=32)");
+        let vn = self.rank.vn;
+        let v0 = self.rank.v0;
+        let softcap = self.cfg.text.final_logit_softcapping.unwrap_or(0.0);
+        if softcap > 0.0 && !ws.pen_applied {
+            let total = rows * vn;
+            let blocks = total.div_ceil(256).min(1024) as u32;
+            self.k.launch(
+                "g4_logit_softcap",
+                (blocks, 1, 1), (256, 1, 1), 0,
+                KArgs::new().v(dp(&ws.logits)).v(rows as i32).v(vn as i32).v(softcap),
+            )?;
+            ws.pen_applied = true;
+        }
+        let mut h_rows = Vec::new();
+        let mut h_cols = Vec::new();
+        let mut h_cnts = Vec::new();
+        for &(r, gid, cnt) in entries {
+            let g = gid as usize;
+            if g >= v0 && g < v0 + vn && (r as usize) < rows {
+                h_rows.push(r as u32);
+                h_cols.push((g - v0) as u32);
+                h_cnts.push(cnt);
+            }
+        }
+        if h_rows.is_empty() {
+            return Ok(());
+        }
+        let d_rows = self.dev.htod_sync_copy(&h_rows)?;
+        let d_cols = self.dev.htod_sync_copy(&h_cols)?;
+        let d_cnts = self.dev.htod_sync_copy(&h_cnts)?;
+        let d_rep = self.dev.htod_sync_copy(rep)?;
+        let d_freq = self.dev.htod_sync_copy(freq)?;
+        let d_pres = self.dev.htod_sync_copy(pres)?;
+        let n = h_rows.len();
+        self.k.launch(
+            "g4_apply_penalties_sparse",
+            (n.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0,
+            KArgs::new()
+                .v(dp(&ws.logits))
+                .v(dp(&d_rows))
+                .v(dp(&d_cols))
+                .v(dp(&d_cnts))
+                .v(dp(&d_rep))
+                .v(dp(&d_freq))
+                .v(dp(&d_pres))
+                .v(n as i32)
+                .v(vn as i32),
+        )?;
+        self.k.sync()?;
+        Ok(())
+    }
+
+    /// Apply per-row JSON-schema allowed-token bitsets to `ws.logits[0..rows, 0..vn]` (softcapping
+    /// first if needed so `-inf` is never clamped to `-softcap` at `T > 0`).
+    pub fn apply_schema_mask(
+        &self,
+        ws: &mut G4Work,
+        rows: usize,
+        words: &[u32],
+        nw: usize,
+        flags: &[i32],
+    ) -> Result<()> {
+        self.k.bind_ctx()?;
+        ensure!(rows > 0 && rows <= 32, "gemma4 apply_schema_mask: rows {rows} (1..=32)");
+        let vn = self.rank.vn;
+        let v0 = self.rank.v0;
+        let softcap = self.cfg.text.final_logit_softcapping.unwrap_or(0.0);
+        if softcap > 0.0 && !ws.pen_applied {
+            let total = rows * vn;
+            let blocks = total.div_ceil(256).min(1024) as u32;
+            self.k.launch(
+                "g4_logit_softcap",
+                (blocks, 1, 1), (256, 1, 1), 0,
+                KArgs::new().v(dp(&ws.logits)).v(rows as i32).v(vn as i32).v(softcap),
+            )?;
+            ws.pen_applied = true;
+        }
+        let d_words = self.dev.htod_sync_copy(words)?;
+        let d_flags = self.dev.htod_sync_copy(flags)?;
+        self.k.launch(
+            "g4_apply_schema_mask",
+            (vn.div_ceil(256) as u32, rows as u32, 1), (256, 1, 1), 0,
+            KArgs::new()
+                .v(dp(&ws.logits))
+                .v(dp(&d_words))
+                .v(dp(&d_flags))
+                .v(nw as i32)
+                .v(vn as i32)
+                .v(v0 as i32),
+        )?;
+        self.k.sync()?;
+        Ok(())
+    }
+
     /// Vocab-parallel softcapped GPU sampling across TP1/2/3/4/6/8 (1-RTT `all_gather_bytes`, 8x less
     /// RDMA traffic than zero-padded all-reduce, exact u32 token IDs, pinned zero-spin `event_wait` D2H):
     /// - Greedy (`temp <= 0`): vectorized 4x float4 argmax (`rows_aligned * 8 B/rank` all-gather)
-    /// - Top-K / Top-P (`temp > 0` with `top_k > 0 || top_p < 1.0`): exact vocab-parallel top-64
-    ///   histogram + bitonic sort + nucleus cutoff + coupled Gumbel-Max (`rows * 64 * 8 B/rank` all-gather)
-    /// - Unfiltered (`temp > 0, top_k == 0, top_p >= 1.0`): full-vocab coupled Gumbel-Max
+    /// - Top-K / Min-P / Top-P (`temp > 0` with `top_k > 0 || top_p < 1.0 || min_p > 0.0`): exact vocab-parallel top-64
+    ///   histogram + bitonic sort + min_p + nucleus cutoff + coupled Gumbel-Max (`rows * 64 * 8 B/rank` all-gather)
+    /// - Unfiltered (`temp > 0, top_k == 0, top_p >= 1.0, min_p <= 0.0`): full-vocab coupled Gumbel-Max
     pub fn sample(&self, ws: &mut G4Work, params: &[SampleParams]) -> Result<Vec<u32>> {
         self.k.bind_ctx()?;
         let rows = params.len();
         ensure!(rows > 0 && rows <= 32, "gemma4 sample: rows {rows} (1..=32)");
         let world = self.rank.world;
-        let softcap = self.cfg.text.final_logit_softcapping.unwrap_or(0.0);
+        let softcap = if ws.pen_applied {
+            ws.pen_applied = false;
+            0.0
+        } else {
+            self.cfg.text.final_logit_softcapping.unwrap_or(0.0)
+        };
         let temps: Vec<f32> = params.iter().map(|p| p.temperature).collect();
         let seeds: Vec<u64> = params.iter().map(|p| p.seed).collect();
         let rec_ptr = if let Some(tp) = &self.tp { dp(&tp.rec) } else { dp(&ws.sample_rec) };
 
-        let use_topk = params.iter().any(|p| p.temperature > 0.0 && (p.top_k > 0 || p.top_p < 1.0));
+        let use_topk = params.iter().any(|p| p.temperature > 0.0 && (p.top_k > 0 || p.top_p < 1.0 || p.min_p > 0.0));
         if use_topk {
             let k_cap = SAMPLE_TOPK_CAP;
             let top_ps: Vec<f32> = params.iter().map(|p| p.top_p).collect();
+            let min_ps: Vec<f32> = params.iter().map(|p| p.min_p).collect();
             let top_ks: Vec<i32> = params.iter().map(|p| p.top_k as i32).collect();
             ws.pacer.upload_sample_params(
-                self.k, &temps, &seeds, Some(&top_ps), Some(&top_ks),
-                dp(&ws.sample_t), dp(&ws.sample_seeds), dp(&ws.sample_top_p), dp(&ws.sample_top_k),
+                self.k, &temps, &seeds, Some(&top_ps), Some(&min_ps), Some(&top_ks),
+                dp(&ws.sample_t), dp(&ws.sample_seeds), dp(&ws.sample_top_p), dp(&ws.sample_min_p), dp(&ws.sample_top_k),
             )?;
             self.k.launch(
                 "g4_softcap_topk_part_ag",
@@ -3589,14 +3768,14 @@ impl G4Model {
                 (rows as u32, 1, 1), (512, 1, 1), 0,
                 KArgs::new()
                     .v(rec_ptr).v(dp(&ws.sample_t)).v(dp(&ws.sample_top_p))
-                    .v(dp(&ws.sample_top_k)).v(dp(&ws.sample_seeds)).v(dp(&ws.sample_out))
+                    .v(dp(&ws.sample_min_p)).v(dp(&ws.sample_top_k)).v(dp(&ws.sample_seeds)).v(dp(&ws.sample_out))
                     .v(rows as i32).v(world as i32).v(k_cap as i32),
             )?;
         } else {
             let rows_aligned = rows.next_multiple_of(2);
             ws.pacer.upload_sample_params(
-                self.k, &temps, &seeds, None, None,
-                dp(&ws.sample_t), dp(&ws.sample_seeds), 0, 0,
+                self.k, &temps, &seeds, None, None, None,
+                dp(&ws.sample_t), dp(&ws.sample_seeds), 0, 0, 0,
             )?;
             self.k.launch(
                 "g4_softcap_sample_part_ag",
@@ -4027,7 +4206,7 @@ mod tests {
                         "g4_topk_topp_sample_ag",
                         (ROWS as u32, 1, 1), (512, 1, 1), 0,
                         KArgs::new()
-                            .v(dp(&d_rec)).v(dp(&d_t)).v(dp(&d_tp)).v(dp(&d_tk)).v(dp(&d_seeds))
+                            .v(dp(&d_rec)).v(dp(&d_t)).v(dp(&d_tp)).v(0u64).v(dp(&d_tk)).v(dp(&d_seeds))
                             .v(dp(&d_out)).v(ROWS as i32).v(world as i32).v(k_cap as i32),
                     )?;
                 } else {

@@ -166,12 +166,233 @@ impl PleTableMeta {
             shard_global_scales: scales,
         };
         anyhow::ensure!(m.shard_global_scales.len() == m.num_shards, "PLE sidecar: scale count != shard count");
-        anyhow::ensure!(m.dim == crate::quant::PLE_DIM && m.record_bytes == crate::quant::PLE_REC_BYTES,
-                        "PLE sidecar geometry {}x{} unsupported", m.dim, m.record_bytes);
+        let exp_rb = crate::quant::ple_nvfp4_rec_bytes(m.dim);
+        anyhow::ensure!(m.dim > 0 && m.dim % crate::quant::BLOCK == 0 && m.record_bytes == exp_rb && m.record_bytes <= 128,
+                        "PLE sidecar geometry {}x{} unsupported (expected {}x{exp_rb})", m.dim, m.record_bytes, m.dim);
         let len = std::fs::metadata(&m.file)?.len();
         anyhow::ensure!(len == (m.total_rows * m.record_bytes) as u64,
                         "{}: {len} bytes, expected {}", m.file.display(), m.total_rows * m.record_bytes);
         Ok(m)
+    }
+}
+
+/// Raw BF16 sharded PLE metadata discovered directly from `model.safetensors.index.json`
+/// (`model.language_model.layers.{ple_layer}.ple.ple_embedding.shard_{0..N-1}.weight`), enabling
+/// zero-conversion boot of raw Hugging Face BF16 `qwen4_moe` / `qwen4_exp` checkpoints.
+#[derive(Clone, Debug)]
+pub struct PleBf16ShardLoc {
+    pub file: std::path::PathBuf,
+    pub byte_offset: u64,
+    pub rows: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct PleBf16Meta {
+    pub dim: usize,
+    pub record_bytes: usize,
+    pub rows_per_shard: usize,
+    pub total_rows: usize,
+    pub shards: Vec<PleBf16ShardLoc>,
+    pub is_fp8: bool,
+    pub fp8_scale: f32,
+}
+
+impl PleBf16Meta {
+    pub fn discover(model_dir: &Path, ple_layer: usize) -> anyhow::Result<Option<Self>> {
+        use std::io::Read;
+        use std::os::unix::fs::FileExt;
+        let idx_path = model_dir.join("model.safetensors.index.json");
+        if !idx_path.is_file() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&idx_path)?;
+        let v: serde_json::Value = serde_json::from_str(&raw)?;
+        let Some(wm) = v.get("weight_map").and_then(|x| x.as_object()) else { return Ok(None); };
+        let prefix_ng = format!("model.language_model.layers.{ple_layer}.ple.ple_embedding.ngram_embedding.shard_");
+        let prefix_direct = format!("model.language_model.layers.{ple_layer}.ple.ple_embedding.shard_");
+        let mut by_idx: Vec<(usize, String, String)> = Vec::new();
+        for (k, fv) in wm {
+            if let Some(rest) = k.strip_prefix(&prefix_ng).or_else(|| k.strip_prefix(&prefix_direct)) {
+                if let Some(num_s) = rest.strip_suffix(".weight") {
+                    if let (Ok(idx), Some(fname)) = (num_s.parse::<usize>(), fv.as_str()) {
+                        by_idx.push((idx, k.clone(), fname.to_string()));
+                    }
+                }
+            }
+        }
+        if by_idx.is_empty() {
+            return Ok(None);
+        }
+        by_idx.sort_by_key(|x| x.0);
+        // Cache parsed headers per safetensors file so we read each file header at most once.
+        let mut hdr_cache: HashMap<String, (u64, serde_json::Value)> = HashMap::new();
+        fn ensure_hdr(hdr_cache: &mut HashMap<String, (u64, serde_json::Value)>, model_dir: &Path, fname: &str) -> anyhow::Result<()> {
+            use std::io::Read;
+            if !hdr_cache.contains_key(fname) {
+                let p = model_dir.join(fname);
+                let mut f = std::fs::File::open(&p)?;
+                let mut lenb = [0u8; 8];
+                f.read_exact(&mut lenb)?;
+                let hlen = u64::from_le_bytes(lenb);
+                anyhow::ensure!(hlen > 0 && hlen <= (1 << 28), "{}: bad safetensors header length {hlen}", p.display());
+                let mut hbuf = vec![0u8; hlen as usize];
+                f.read_exact(&mut hbuf)?;
+                let hj: serde_json::Value = serde_json::from_slice(&hbuf)?;
+                hdr_cache.insert(fname.to_string(), (8 + hlen, hj));
+            }
+            Ok(())
+        }
+        let mut shards = Vec::with_capacity(by_idx.len());
+        let mut dim = 0usize;
+        let mut rows_per_shard = 0usize;
+        let mut total_rows = 0usize;
+        let mut is_fp8: Option<bool> = None;
+        for (expected, (idx, tname, fname)) in by_idx.into_iter().enumerate() {
+            anyhow::ensure!(idx == expected, "PLE shards non-contiguous: expected {expected}, got {idx}");
+            ensure_hdr(&mut hdr_cache, model_dir, &fname)?;
+            let (data_base, hj) = &hdr_cache[&fname];
+            let meta = hj.get(&tname).ok_or_else(|| anyhow::anyhow!("{fname}: missing header entry {tname}"))?;
+            let dtype = meta["dtype"].as_str().unwrap_or("");
+            let elem_bytes = match dtype {
+                "BF16" => {
+                    anyhow::ensure!(is_fp8 != Some(true), "{tname}: mixed BF16/FP8 PLE shards");
+                    is_fp8 = Some(false);
+                    2usize
+                }
+                "F8_E4M3" => {
+                    anyhow::ensure!(is_fp8 != Some(false), "{tname}: mixed BF16/FP8 PLE shards");
+                    is_fp8 = Some(true);
+                    1usize
+                }
+                other => anyhow::bail!("{tname}: expected BF16 or F8_E4M3 PLE shard, got {other}"),
+            };
+            let shape = meta["shape"].as_array().ok_or_else(|| anyhow::anyhow!("{tname}: missing shape"))?;
+            anyhow::ensure!(shape.len() == 2, "{tname}: expected 2D shape");
+            let r = shape[0].as_u64().unwrap() as usize;
+            let d = shape[1].as_u64().unwrap() as usize;
+            let offs = meta["data_offsets"].as_array().ok_or_else(|| anyhow::anyhow!("{tname}: missing data_offsets"))?;
+            let off0 = offs[0].as_u64().unwrap();
+            let off1 = offs[1].as_u64().unwrap();
+            anyhow::ensure!((off1 - off0) as usize == r * d * elem_bytes, "{tname}: byte len mismatch");
+            if dim == 0 {
+                dim = d;
+                rows_per_shard = r;
+            } else {
+                anyhow::ensure!(d == dim && r == rows_per_shard, "{tname}: inconsistent shard shape [{r}, {d}] vs [{rows_per_shard}, {dim}]");
+            }
+            total_rows += r;
+            shards.push(PleBf16ShardLoc { file: model_dir.join(&fname), byte_offset: data_base + off0, rows: r });
+        }
+        let fp8 = is_fp8.unwrap_or(false);
+        let fp8_scale = if fp8 {
+            let skey = format!("model.language_model.layers.{ple_layer}.ple.ple_embedding.ngram_embedding.weight_scale");
+            let sfname = wm.get(&skey).and_then(|x| x.as_str())
+                .ok_or_else(|| anyhow::anyhow!("FP8 PLE shards found but missing {skey} in weight_map"))?;
+            ensure_hdr(&mut hdr_cache, model_dir, sfname)?;
+            let (sbase, shj) = &hdr_cache[sfname];
+            let smeta = shj.get(&skey).ok_or_else(|| anyhow::anyhow!("{sfname}: missing {skey}"))?;
+            let sdt = smeta["dtype"].as_str().unwrap_or("");
+            let soffs = smeta["data_offsets"].as_array().ok_or_else(|| anyhow::anyhow!("{skey}: missing data_offsets"))?;
+            let so0 = soffs[0].as_u64().unwrap();
+            let so1 = soffs[1].as_u64().unwrap();
+            let blen = (so1 - so0) as usize;
+            let mut sb = vec![0u8; blen];
+            std::fs::File::open(model_dir.join(sfname))?.read_exact_at(&mut sb, sbase + so0)?;
+            let s = match sdt {
+                "F32" if blen >= 4 => f32::from_le_bytes(sb[..4].try_into().unwrap()),
+                "BF16" if blen >= 2 => half::bf16::from_bits(u16::from_le_bytes([sb[0], sb[1]])).to_f32(),
+                "F16" if blen >= 2 => half::f16::from_bits(u16::from_le_bytes([sb[0], sb[1]])).to_f32(),
+                other => anyhow::bail!("{skey}: unsupported dtype {other} ({blen} bytes)"),
+            };
+            anyhow::ensure!(s.is_finite() && s > 0.0, "{skey}: invalid fp8 scale {s}");
+            s
+        } else {
+            1.0f32
+        };
+        let record_bytes = if fp8 { dim } else { dim * 2 };
+        Ok(Some(Self { dim, record_bytes, rows_per_shard, total_rows, shards, is_fp8: fp8, fp8_scale }))
+    }
+}
+
+/// SSD-resident raw BF16 sharded PLE reader (zero conversion needed for raw HF checkpoints).
+pub struct PleBf16Ssd {
+    files: Vec<std::fs::File>,
+    pub meta: PleBf16Meta,
+    threads: usize,
+    cache: parking_lot::Mutex<HashMap<i64, Vec<u8>>>,
+    cache_cap: usize,
+    pub stats: parking_lot::Mutex<PleSsdStats>,
+}
+
+impl PleBf16Ssd {
+    pub fn open(meta: PleBf16Meta) -> anyhow::Result<Self> {
+        let mut files = Vec::with_capacity(meta.shards.len());
+        for s in &meta.shards {
+            files.push(std::fs::File::open(&s.file)?);
+        }
+        let threads = crate::opts::var(crate::opt!("ple-ssd-threads")).ok().and_then(|v| v.parse().ok()).unwrap_or(32usize).max(1);
+        let cache_cap = crate::opts::var(crate::opt!("ple-ssd-cache-rows")).ok().and_then(|v| v.parse().ok()).unwrap_or(1usize << 17);
+        Ok(Self {
+            files, meta, threads,
+            cache: parking_lot::Mutex::new(HashMap::new()),
+            cache_cap,
+            stats: parking_lot::Mutex::new(PleSsdStats::default()),
+        })
+    }
+
+    pub fn gather(&self, rows: &[i64], out: &mut [u8]) -> anyhow::Result<()> {
+        let rb = self.meta.record_bytes;
+        assert_eq!(out.len(), rows.len() * rb);
+        let t0 = std::time::Instant::now();
+        let mut hits = 0u64;
+        let mut misses: Vec<(usize, i64)> = Vec::new();
+        {
+            let c = self.cache.lock();
+            for (i, &r) in rows.iter().enumerate() {
+                if let Some(rec) = c.get(&r) { out[i * rb..(i + 1) * rb].copy_from_slice(rec); hits += 1; }
+                else { misses.push((i, r)); }
+            }
+        }
+        if !misses.is_empty() {
+            let total = self.meta.total_rows as i64;
+            let rps = self.meta.rows_per_shard as i64;
+            for &(_, r) in &misses { anyhow::ensure!(r >= 0 && r < total, "PLE BF16 row {r} out of range [0,{total})"); }
+            let nthr = self.threads.min(misses.len());
+            let per = misses.len().div_ceil(nthr);
+            let files = &self.files;
+            let shards = &self.meta.shards;
+            let out_ptr = out.as_mut_ptr() as usize;
+            let res: Vec<std::io::Result<()>> = std::thread::scope(|sc| {
+                let hs: Vec<_> = misses.chunks(per).map(|chunk| {
+                    sc.spawn(move || -> std::io::Result<()> {
+                        use std::os::unix::io::AsRawFd;
+                        for &(_, r) in chunk {
+                            let sidx = (r / rps) as usize;
+                            let off = shards[sidx].byte_offset + ((r % rps) as u64) * (rb as u64);
+                            unsafe { libc::posix_fadvise(files[sidx].as_raw_fd(), off as i64, rb as i64, libc::POSIX_FADV_WILLNEED); }
+                        }
+                        for &(i, r) in chunk {
+                            let sidx = (r / rps) as usize;
+                            let off = shards[sidx].byte_offset + ((r % rps) as u64) * (rb as u64);
+                            let dst = unsafe { std::slice::from_raw_parts_mut((out_ptr + i * rb) as *mut u8, rb) };
+                            files[sidx].read_exact_at(dst, off)?;
+                        }
+                        Ok(())
+                    })
+                }).collect();
+                hs.into_iter().map(|h| h.join().expect("ple bf16 ssd thread")).collect()
+            });
+            for r in res { r?; }
+            let mut c = self.cache.lock();
+            if c.len() + misses.len() > self.cache_cap { c.clear(); }
+            for &(i, r) in &misses {
+                c.insert(r, out[i * rb..(i + 1) * rb].to_vec());
+            }
+        }
+        let mut s = self.stats.lock();
+        s.gathers += 1; s.rows += rows.len() as u64; s.cache_hits += hits;
+        s.read_ns += t0.elapsed().as_nanos() as u64;
+        Ok(())
     }
 }
 
@@ -182,8 +403,8 @@ pub struct PleSsd {
     pub meta: PleTableMeta,
     /// Reads in flight per gather: one thread per `rows_per_thread` records.
     threads: usize,
-    /// Optional application-level cache of the last records (row -> record) for repeated tokens.
-    cache: parking_lot::Mutex<HashMap<i64, [u8; 96]>>,
+    /// Optional application-level cache of the last records (row -> record, first `record_bytes` valid).
+    cache: parking_lot::Mutex<HashMap<i64, [u8; 128]>>,
     cache_cap: usize,
     pub stats: parking_lot::Mutex<PleSsdStats>,
 }
@@ -200,10 +421,10 @@ impl PleSsd {
                   stats: parking_lot::Mutex::new(PleSsdStats::default()) })
     }
 
-    /// Read the records for `rows` into `out` (`rows.len() * 96` bytes), in order.
+    /// Read the records for `rows` into `out` (`rows.len() * meta.record_bytes` bytes), in order.
     pub fn gather(&self, rows: &[i64], out: &mut [u8]) -> anyhow::Result<()> {
-        const RB: usize = crate::quant::PLE_REC_BYTES;
-        assert_eq!(out.len(), rows.len() * RB);
+        let rb = self.meta.record_bytes;
+        assert_eq!(out.len(), rows.len() * rb);
         let t0 = std::time::Instant::now();
         let mut hits = 0u64;
         // 1. cache pass: fill what we have, collect the misses.
@@ -211,7 +432,7 @@ impl PleSsd {
         {
             let c = self.cache.lock();
             for (i, &r) in rows.iter().enumerate() {
-                if let Some(rec) = c.get(&r) { out[i * RB..(i + 1) * RB].copy_from_slice(rec); hits += 1; }
+                if let Some(rec) = c.get(&r) { out[i * rb..(i + 1) * rb].copy_from_slice(&rec[..rb]); hits += 1; }
                 else { misses.push((i, r)); }
             }
         }
@@ -226,18 +447,13 @@ impl PleSsd {
             let res: Vec<std::io::Result<()>> = std::thread::scope(|sc| {
                 let hs: Vec<_> = misses.chunks(per).map(|chunk| {
                     sc.spawn(move || -> std::io::Result<()> {
-                        // PR #32 (andersc), the trunk's twin of the EXL3 prefill prefetch: queue every row of this
-                        // thread's share first (posix_fadvise WILLNEED; advisory, reads nothing), so all of the
-                        // gather's misses are in flight at once instead of one synchronous pread per thread.
                         use std::os::unix::io::AsRawFd;
                         for &(_, r) in chunk {
-                            // SAFETY: a valid fd and an advisory range; the call reads or writes no memory of ours.
-                            unsafe { libc::posix_fadvise(file.as_raw_fd(), r * RB as i64, RB as i64, libc::POSIX_FADV_WILLNEED); }
+                            unsafe { libc::posix_fadvise(file.as_raw_fd(), r * rb as i64, rb as i64, libc::POSIX_FADV_WILLNEED); }
                         }
                         for &(i, r) in chunk {
-                            // SAFETY: rows are unique per index i → disjoint 96-B slices of `out`.
-                            let dst = unsafe { std::slice::from_raw_parts_mut((out_ptr + i * RB) as *mut u8, RB) };
-                            file.read_exact_at(dst, r as u64 * RB as u64)?;
+                            let dst = unsafe { std::slice::from_raw_parts_mut((out_ptr + i * rb) as *mut u8, rb) };
+                            file.read_exact_at(dst, r as u64 * rb as u64)?;
                         }
                         Ok(())
                     })
@@ -248,8 +464,8 @@ impl PleSsd {
             let mut c = self.cache.lock();
             if c.len() + misses.len() > self.cache_cap { c.clear(); }
             for &(i, r) in &misses {
-                let mut rec = [0u8; 96];
-                rec.copy_from_slice(&out[i * RB..(i + 1) * RB]);
+                let mut rec = [0u8; 128];
+                rec[..rb].copy_from_slice(&out[i * rb..(i + 1) * rb]);
                 c.insert(r, rec);
             }
         }
@@ -277,5 +493,20 @@ mod tests {
         assert_eq!(primes, vec![20000003, 20000023, 20000033, 20000047, 20000059, 20000063, 20000069, 20000077,
                                 20000081, 20000093, 20000107, 20000147, 20000153, 20000159, 20000161, 20000171]);
         assert_eq!(primes.iter().sum::<u64>(), 320_001_446);
+    }
+
+    #[test]
+    fn qwen4_35b_a3b_ple_geometry_matches_checkpoint() {
+        // Exact Qwen/Qwen4-35B-A3B PLE parameters: 10M base, 16 heads, divisor 512, dim=128 (72-B NVFP4 rec).
+        let mut p = 9_999_999u64;
+        let mut primes = Vec::new();
+        for _ in 0..16 { p = nth_prime_after(p, 1); primes.push(p); }
+        assert_eq!(primes[0], 10_000_019);
+        assert_eq!(primes[15], 10_000_339);
+        let sum: u64 = primes.iter().sum();
+        assert_eq!(sum.div_ceil(512) * 512, 160_003_584);
+        assert_eq!(160_003_584usize / 128, 1_250_028);
+        assert_eq!(crate::quant::ple_nvfp4_rec_bytes(128), 72);
+        assert_eq!(crate::quant::ple_nvfp4_rec_bytes(160), 96);
     }
 }

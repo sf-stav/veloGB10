@@ -16,6 +16,13 @@
         assert!(df2_carry_ok(ON, DF2, 2048, 2440, SLOT_A, Some(SLOT_A), 2240, FULL));
     }
 
+    /// Short prompts whose ring never wrapped (`ring_len <= RING = 2048`) have every row `[0, reuse)`
+    /// intact even when `plen < ring_len` (e.g., short retries / re-sends), so carry is 100% exact.
+    #[test]
+    fn short_unwrapped_prompt_carries() {
+        assert!(df2_carry_ok(ON, DF2, 512, 600, SLOT_A, Some(SLOT_A), 900, FULL));
+    }
+
     /// Turn 2's prompt is SHORTER than turn 1's frontier: the rows the draft needs are exactly
     /// the ones the generation has already overwritten. Must refuse. THIS is the case the
     /// frontier term exists for -- and the case `len_only` wrongly allows.

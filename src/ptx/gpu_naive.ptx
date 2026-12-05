@@ -117,7 +117,7 @@
 
 	ld.param.u64 	%rd1, [nv_kernel_build_id_param_0];
 	cvta.to.global.u64 	%rd2, %rd1;
-	mov.b64 	%rd3, 7017557402021370399;
+	mov.b64 	%rd3, 5481735723104152525;
 	st.global.u64 	[%rd2], %rd3;
 	ret;
 
@@ -160934,11 +160934,66 @@ $L__BB87_97:
 	ret;
 
 }
+	// .globl	nv_vmask_f16
+.visible .entry nv_vmask_f16(
+	.param .u64 .ptr .align 1 nv_vmask_f16_param_0,
+	.param .u64 .ptr .align 1 nv_vmask_f16_param_1,
+	.param .u32 nv_vmask_f16_param_2,
+	.param .u32 nv_vmask_f16_param_3,
+	.param .u32 nv_vmask_f16_param_4
+)
+.maxntid 256
+{
+	.reg .pred 	%p<4>;
+	.reg .b16 	%rs<2>;
+	.reg .b32 	%r<14>;
+	.reg .b64 	%rd<9>;
+
+	ld.param.u64 	%rd1, [nv_vmask_f16_param_0];
+	ld.param.u64 	%rd2, [nv_vmask_f16_param_1];
+	ld.param.u32 	%r4, [nv_vmask_f16_param_2];
+	ld.param.u32 	%r6, [nv_vmask_f16_param_3];
+	ld.param.u32 	%r5, [nv_vmask_f16_param_4];
+	// begin inline asm
+	griddepcontrol.wait;
+	// end inline asm
+	// begin inline asm
+	griddepcontrol.launch_dependents;
+	// end inline asm
+	mov.u32 	%r7, %ctaid.x;
+	shl.b32 	%r8, %r7, 8;
+	mov.u32 	%r9, %tid.x;
+	or.b32  	%r1, %r8, %r9;
+	setp.ge.s32 	%p1, %r1, %r6;
+	@%p1 bra 	$L__BB88_4;
+	add.s32 	%r2, %r5, %r1;
+	shr.s32 	%r3, %r2, 5;
+	setp.ge.s32 	%p2, %r3, %r4;
+	@%p2 bra 	$L__BB88_3;
+	cvta.to.global.u64 	%rd3, %rd2;
+	mul.wide.s32 	%rd4, %r3, 4;
+	add.s64 	%rd5, %rd3, %rd4;
+	ld.global.nc.u32 	%r10, [%rd5];
+	and.b32  	%r11, %r2, 31;
+	shr.u32 	%r12, %r10, %r11;
+	and.b32  	%r13, %r12, 1;
+	setp.eq.b32 	%p3, %r13, 1;
+	@%p3 bra 	$L__BB88_4;
+$L__BB88_3:
+	cvta.to.global.u64 	%rd6, %rd1;
+	mul.wide.u32 	%rd7, %r1, 2;
+	add.s64 	%rd8, %rd6, %rd7;
+	mov.b16 	%rs1, -1024;
+	st.global.u16 	[%rd8], %rs1;
+$L__BB88_4:
+	ret;
+
+}
 .func  (.param .align 16 .b8 func_retval0[16]) __internal_trig_reduction_slowpathd(
 	.param .b64 __internal_trig_reduction_slowpathd_param_0
 )
 {
-	.local .align 8 .b8 	__local_depot88[40];
+	.local .align 8 .b8 	__local_depot89[40];
 	.reg .b64 	%SP;
 	.reg .b64 	%SPL;
 	.reg .pred 	%p<10>;
@@ -160946,7 +161001,7 @@ $L__BB87_97:
 	.reg .b64 	%rd<74>;
 	.reg .b64 	%fd<5>;
 
-	mov.u64 	%SPL, __local_depot88;
+	mov.u64 	%SPL, __local_depot89;
 	ld.param.f64 	%fd4, [__internal_trig_reduction_slowpathd_param_0];
 	add.u64 	%rd1, %SPL, 0;
 	{
@@ -160957,7 +161012,7 @@ $L__BB87_97:
 	and.b32  	%r3, %r2, 2047;
 	setp.eq.s32 	%p1, %r3, 2047;
 	mov.b32 	%r46, 0;
-	@%p1 bra 	$L__BB88_9;
+	@%p1 bra 	$L__BB89_9;
 	add.s32 	%r20, %r3, -1024;
 	mov.b64 	%rd20, %fd4;
 	shl.b64 	%rd2, %rd20, 11;
@@ -160968,7 +161023,7 @@ $L__BB87_97:
 	selp.b32 	%r6, 18, %r21, %p2;
 	setp.ge.s32 	%p3, %r45, %r6;
 	mov.b64 	%rd70, 0;
-	@%p3 bra 	$L__BB88_4;
+	@%p3 bra 	$L__BB89_4;
 	add.s32 	%r23, %r6, %r4;
 	neg.s32 	%r43, %r23;
 	or.b64  	%rd3, %rd2, -9223372036854775808;
@@ -160976,7 +161031,7 @@ $L__BB87_97:
 	mov.b32 	%r42, 0;
 	mov.u64 	%rd25, __cudart_i2opi_d;
 	mov.u32 	%r44, %r45;
-$L__BB88_3:
+$L__BB89_3:
 	.pragma "nounroll";
 	mul.wide.s32 	%rd22, %r42, 8;
 	add.s64 	%rd23, %rd1, %rd22;
@@ -161006,8 +161061,8 @@ $L__BB88_3:
 	add.s32 	%r42, %r42, 1;
 	setp.ne.s32 	%p4, %r43, -15;
 	mov.u32 	%r45, %r6;
-	@%p4 bra 	$L__BB88_3;
-$L__BB88_4:
+	@%p4 bra 	$L__BB89_3;
+$L__BB89_4:
 	cvt.s64.s32 	%rd29, %r45;
 	cvt.u64.u32 	%rd30, %r4;
 	add.s64 	%rd31, %rd30, %rd29;
@@ -161018,7 +161073,7 @@ $L__BB88_4:
 	ld.local.u64 	%rd72, [%rd1+16];
 	ld.local.u64 	%rd71, [%rd1+24];
 	setp.eq.s32 	%p5, %r15, 0;
-	@%p5 bra 	$L__BB88_6;
+	@%p5 bra 	$L__BB89_6;
 	shl.b64 	%rd34, %rd71, %r15;
 	shr.u64 	%rd35, %rd72, 1;
 	xor.b32  	%r24, %r15, 63;
@@ -161029,7 +161084,7 @@ $L__BB88_4:
 	shr.u64 	%rd39, %rd37, 1;
 	shr.u64 	%rd40, %rd39, %r24;
 	or.b64  	%rd72, %rd38, %rd40;
-$L__BB88_6:
+$L__BB89_6:
 	and.b32  	%r25, %r1, -2147483648;
 	shr.u64 	%rd41, %rd71, 62;
 	cvt.u32.u64 	%r26, %rd41;
@@ -161067,7 +161122,7 @@ $L__BB88_6:
 	clz.b64 	%r37, %rd73;
 	cvt.u64.u32 	%rd15, %r37;
 	setp.eq.s32 	%p8, %r37, 0;
-	@%p8 bra 	$L__BB88_8;
+	@%p8 bra 	$L__BB89_8;
 	cvt.u32.u64 	%r38, %rd15;
 	and.b32  	%r39, %r38, 63;
 	shl.b64 	%rd48, %rd73, %r39;
@@ -161076,7 +161131,7 @@ $L__BB88_6:
 	and.b32  	%r41, %r40, 63;
 	shr.u64 	%rd50, %rd49, %r41;
 	or.b64  	%rd73, %rd48, %rd50;
-$L__BB88_8:
+$L__BB89_8:
 	mov.b64 	%rd51, -3958705157555305931;
 	{
 	.reg .u32 %r0, %r1, %r2, %r3, %alo, %ahi, %blo, %bhi;
@@ -161122,7 +161177,7 @@ $L__BB88_8:
 	add.s64 	%rd67, %rd66, 4602678819172646912;
 	or.b64  	%rd68, %rd67, %rd60;
 	mov.b64 	%fd4, %rd68;
-$L__BB88_9:
+$L__BB89_9:
 	st.param.f64 	[func_retval0], %fd4;
 	st.param.b32 	[func_retval0+8], %r46;
 	ret;
@@ -161150,7 +161205,7 @@ $L__BB88_9:
 	}
 	shr.u32 	%r47, %r46, 20;
 	setp.gt.u32 	%p1, %r46, 1048575;
-	@%p1 bra 	$L__BB89_2;
+	@%p1 bra 	$L__BB90_2;
 	mul.f64 	%fd12, %fd10, 0d4350000000000000;
 	{
 	.reg .b32 %temp; 
@@ -161162,13 +161217,13 @@ $L__BB88_9:
 	}
 	shr.u32 	%r16, %r46, 20;
 	add.s32 	%r47, %r16, -54;
-$L__BB89_2:
+$L__BB90_2:
 	add.s32 	%r48, %r47, -1023;
 	and.b32  	%r17, %r46, -2146435073;
 	or.b32  	%r18, %r17, 1072693248;
 	mov.b64 	%fd107, {%r45, %r18};
 	setp.lt.u32 	%p2, %r18, 1073127583;
-	@%p2 bra 	$L__BB89_4;
+	@%p2 bra 	$L__BB90_4;
 	{
 	.reg .b32 %temp; 
 	mov.b64 	{%r19, %temp}, %fd107;
@@ -161180,7 +161235,7 @@ $L__BB89_2:
 	add.s32 	%r21, %r20, -1048576;
 	mov.b64 	%fd107, {%r19, %r21};
 	add.s32 	%r48, %r47, -1022;
-$L__BB89_4:
+$L__BB90_4:
 	add.f64 	%fd13, %fd107, 0dBFF0000000000000;
 	add.f64 	%fd14, %fd107, 0d3FF0000000000000;
 	rcp.approx.ftz.f64 	%fd15, %fd14;
@@ -161317,12 +161372,12 @@ $L__BB89_4:
 	mov.b32 	%f2, %r35;
 	abs.f32 	%f1, %f2;
 	setp.lt.f32 	%p4, %f1, 0f4086232B;
-	@%p4 bra 	$L__BB89_7;
+	@%p4 bra 	$L__BB90_7;
 	setp.lt.f64 	%p5, %fd4, 0d0000000000000000;
 	add.f64 	%fd101, %fd4, 0d7FF0000000000000;
 	selp.f64 	%fd108, 0d0000000000000000, %fd101, %p5;
 	setp.geu.f32 	%p6, %f1, 0f40874800;
-	@%p6 bra 	$L__BB89_7;
+	@%p6 bra 	$L__BB90_7;
 	shr.u32 	%r36, %r13, 31;
 	add.s32 	%r37, %r13, %r36;
 	shr.s32 	%r38, %r37, 1;
@@ -161335,7 +161390,7 @@ $L__BB89_4:
 	mov.b32 	%r44, 0;
 	mov.b64 	%fd103, {%r44, %r43};
 	mul.f64 	%fd108, %fd103, %fd102;
-$L__BB89_7:
+$L__BB90_7:
 	abs.f64 	%fd104, %fd108;
 	setp.eq.f64 	%p7, %fd104, 0d7FF0000000000000;
 	fma.rn.f64 	%fd105, %fd108, %fd5, %fd108;

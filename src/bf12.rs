@@ -54,23 +54,109 @@ pub fn choose_e_base(bits: &[u16]) -> u32 {
     best_eb
 }
 
-/// Pack row-major BF16 `[n][k]` (`k % 32 == 0`, padded to `ceil(n/16)*16` zero rows) into B32-native lossless `bf12`.
-/// Parallelized across 16-row tiles.
-pub fn b32_pack_bf12(bits: &[u16], n: usize, k: usize) -> Bf12B32 {
-    assert_eq!(bits.len(), n * k, "b32_pack_bf12: len {} != {n}*{k}", bits.len());
-    assert!(k % 32 == 0, "b32_pack_bf12: K {k} not a multiple of 32");
+#[inline]
+fn pack_bf12_chunk(
+    bits: &[u16],
+    n: usize,
+    k: usize,
+    g_cnt: usize,
+    tile_bytes: usize,
+    e_base: u32,
+    t0: usize,
+    bchunk: &mut [u8],
+    echunk: &mut [Vec<u64>],
+) {
+    let n_local = echunk.len();
+    for tl in 0..n_local {
+        let t = t0 + tl;
+        let esc = &mut echunk[tl];
+        let tbuf = &mut bchunk[tl * tile_bytes..(tl + 1) * tile_bytes];
+        for gg in 0..g_cnt {
+            let gdst = &mut tbuf[gg * 768..(gg + 1) * 768];
+            let mut exp_lanes = [[0u32; 2]; 32];
+            for h in 0..2usize {
+                for lane in 0..32usize {
+                    let (gid, tig) = (lane >> 2, lane & 3);
+                    let row = 16 * t + 8 * h + gid;
+                    let mut en = 0u32;
+                    if row < n {
+                        let src = &bits[row * k + 32 * gg + 8 * tig..row * k + 32 * gg + 8 * tig + 8];
+                        let sm_off = lane * 16 + h * 8;
+                        for j in 0..8usize {
+                            let bf = src[j];
+                            let sm = (((bf >> 8) & 0x80) | (bf & 0x7F)) as u8;
+                            gdst[sm_off + j] = sm;
+                            let exp = ((bf >> 7) & 0xFF) as u32;
+                            let code = if exp == 0 {
+                                0u32
+                            } else if exp >= e_base && exp < e_base + 14 {
+                                exp - e_base + 1
+                            } else {
+                                let key = ((gg as u32) << 9)
+                                    | ((h as u32) << 8)
+                                    | ((lane as u32) << 3)
+                                    | (j as u32);
+                                esc.push(((key as u64) << 16) | (bf as u64));
+                                15u32
+                            };
+                            en |= code << (4 * j);
+                        }
+                    }
+                    exp_lanes[lane][h] = en;
+                }
+            }
+            for lane in 0..32usize {
+                let off = 512 + lane * 8;
+                gdst[off..off + 4].copy_from_slice(&exp_lanes[lane][0].to_le_bytes());
+                gdst[off + 4..off + 8].copy_from_slice(&exp_lanes[lane][1].to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Single-threaded `b32_pack_bf12` for callers already parallelizing across outer MoE experts (zero nested thread spawns).
+pub fn b32_pack_bf12_seq(bits: &[u16], n: usize, k: usize) -> Bf12B32 {
+    assert_eq!(bits.len(), n * k, "b32_pack_bf12_seq: len {} != {n}*{k}", bits.len());
+    assert!(k % 32 == 0, "b32_pack_bf12_seq: K {k} not a multiple of 32");
     let nt = n.div_ceil(16);
     let g_cnt = k / 32;
     let e_base = choose_e_base(bits);
     let tile_bytes = g_cnt * 768;
     let mut buf = vec![0u8; nt * tile_bytes];
     let mut tile_escs: Vec<Vec<u64>> = (0..nt).map(|_| Vec::new()).collect();
+    pack_bf12_chunk(bits, n, k, g_cnt, tile_bytes, e_base, 0, &mut buf, &mut tile_escs);
+    let n_escapes: usize = tile_escs.iter().map(|v| v.len()).sum();
+    let mut esc_off = Vec::with_capacity(nt + 1);
+    let mut esc_kv = Vec::with_capacity(n_escapes.max(1));
+    let mut cur = 0i32;
+    for v in tile_escs {
+        esc_off.push(cur);
+        cur += v.len() as i32;
+        esc_kv.extend_from_slice(&v);
+    }
+    esc_off.push(cur);
+    if esc_kv.is_empty() {
+        esc_kv.push(0);
+    }
+    Bf12B32 { buf, esc_off, esc_kv, e_base, n_escapes, ntiles: nt, k }
+}
 
-    let th = if nt >= 32 {
-        std::thread::available_parallelism().map(|v| v.get()).unwrap_or(8).clamp(1, 16)
-    } else {
-        1
-    };
+/// Pack row-major BF16 `[n][k]` (`k % 32 == 0`, padded to `ceil(n/16)*16` zero rows) into B32-native lossless `bf12`.
+/// Parallelized across 16-row tiles.
+pub fn b32_pack_bf12(bits: &[u16], n: usize, k: usize) -> Bf12B32 {
+    assert_eq!(bits.len(), n * k, "b32_pack_bf12: len {} != {n}*{k}", bits.len());
+    assert!(k % 32 == 0, "b32_pack_bf12: K {k} not a multiple of 32");
+    let nt = n.div_ceil(16);
+    if nt < 32 {
+        return b32_pack_bf12_seq(bits, n, k);
+    }
+    let g_cnt = k / 32;
+    let e_base = choose_e_base(bits);
+    let tile_bytes = g_cnt * 768;
+    let mut buf = vec![0u8; nt * tile_bytes];
+    let mut tile_escs: Vec<Vec<u64>> = (0..nt).map(|_| Vec::new()).collect();
+
+    let th = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(8).clamp(1, 16);
     let per = nt.div_ceil(th).max(1);
     std::thread::scope(|sco| {
         for (ci, (bchunk, echunk)) in buf
@@ -80,53 +166,7 @@ pub fn b32_pack_bf12(bits: &[u16], n: usize, k: usize) -> Bf12B32 {
         {
             let t0 = ci * per;
             sco.spawn(move || {
-                let n_local = echunk.len();
-                for tl in 0..n_local {
-                    let t = t0 + tl;
-                    let esc = &mut echunk[tl];
-                    let tbuf = &mut bchunk[tl * tile_bytes..(tl + 1) * tile_bytes];
-                    for gg in 0..g_cnt {
-                        let gdst = &mut tbuf[gg * 768..(gg + 1) * 768];
-                        // Emit escapes in strict ascending key order: g -> h -> lane -> j!
-                        let mut exp_lanes = [[0u32; 2]; 32];
-                        for h in 0..2usize {
-                            for lane in 0..32usize {
-                                let (gid, tig) = (lane >> 2, lane & 3);
-                                let row = 16 * t + 8 * h + gid;
-                                let mut en = 0u32;
-                                if row < n {
-                                    let src = &bits[row * k + 32 * gg + 8 * tig..row * k + 32 * gg + 8 * tig + 8];
-                                    let sm_off = lane * 16 + h * 8;
-                                    for j in 0..8usize {
-                                        let bf = src[j];
-                                        let sm = (((bf >> 8) & 0x80) | (bf & 0x7F)) as u8;
-                                        gdst[sm_off + j] = sm;
-                                        let exp = ((bf >> 7) & 0xFF) as u32;
-                                        let code = if exp == 0 {
-                                            0u32
-                                        } else if exp >= e_base && exp < e_base + 14 {
-                                            exp - e_base + 1
-                                        } else {
-                                            let key = ((gg as u32) << 9)
-                                                | ((h as u32) << 8)
-                                                | ((lane as u32) << 3)
-                                                | (j as u32);
-                                            esc.push(((key as u64) << 16) | (bf as u64));
-                                            15u32
-                                        };
-                                        en |= code << (4 * j);
-                                    }
-                                }
-                                exp_lanes[lane][h] = en;
-                            }
-                        }
-                        for lane in 0..32usize {
-                            let off = 512 + lane * 8;
-                            gdst[off..off + 4].copy_from_slice(&exp_lanes[lane][0].to_le_bytes());
-                            gdst[off + 4..off + 8].copy_from_slice(&exp_lanes[lane][1].to_le_bytes());
-                        }
-                    }
-                }
+                pack_bf12_chunk(bits, n, k, g_cnt, tile_bytes, e_base, t0, bchunk, echunk);
             });
         }
     });

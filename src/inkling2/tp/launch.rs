@@ -281,11 +281,15 @@ pub fn run_node(tpc: &crate::tp::TpConfig, dir: &Path, head_ip: std::net::IpAddr
 /// Replay the head's calls until Shutdown (or the head goes away).
 pub fn node_loop(g: &GpuModel, ws: &mut crate::inkling2::model::Work, lanes: &mut [Lane],
                  mut drafter: Option<&mut NodeDrafter>, stream: &mut std::net::TcpStream) -> Result<()> {
+    crate::thermal::start();
+    crate::kv_vmm::note_tp_role();
+    crate::cpu_affinity::ensure_worker_mask(&[5, 18, 19]);
     crate::net::pin_thread(5);
     use crate::inkling2::gpu::dp;
     let d = g.cfg.hidden;
     let mut snaps: Vec<Option<crate::inkling2::model::prefix::Snap>> = (0..lanes.len()).map(|_| None).collect();
     let mut mtp_snaps: Vec<Option<NodeDrafterSnap>> = (0..lanes.len()).map(|_| None).collect();
+    let mut pool_snaps: std::collections::HashMap<u64, (crate::inkling2::model::prefix::Snap, crate::inkling2::model::prefix::FullKv, Option<NodeDrafterSnap>)> = std::collections::HashMap::new();
     let mut prev: Vec<u32> = Vec::new();
     let tp = g.tp.as_ref().context("node without TP state")?;
     loop {
@@ -293,6 +297,7 @@ pub fn node_loop(g: &GpuModel, ws: &mut crate::inkling2::model::Work, lanes: &mu
             Ok(o) => o,
             Err(e) => return Err(e.context("the control stream from the head closed (head gone)")),
         };
+        crate::thermal::pace();
         match op {
             Op::Forward { segs, ids, out, img } => {
                 let s: Vec<Seg> = segs.iter().map(|&(lane, p0, m)| Seg { lane, p0, m }).collect();
@@ -400,6 +405,12 @@ pub fn node_loop(g: &GpuModel, ws: &mut crate::inkling2::model::Work, lanes: &mu
             Op::VpTopK128 { n, inv_t } => {
                 let _ = g.vp_topk128(ws, n, &inv_t)?;
             }
+            Op::ApplyPenalties(sp) => {
+                g.apply_penalties_sparse(ws, &sp)?;
+            }
+            Op::ApplySchemaMask { rows, words, nw, flags } => {
+                g.apply_schema_mask(ws, rows, &words, nw, &flags)?;
+            }
             Op::MtpGatherIds { lane, rows, k_stride, ids } => {
                 let step_p = match drafter.as_deref().context("node received MtpGatherIds without drafter loaded")? {
                     NodeDrafter::Stock(sp) => dp(&sp.w[lane].step),
@@ -443,6 +454,39 @@ pub fn node_loop(g: &GpuModel, ws: &mut crate::inkling2::model::Work, lanes: &mu
                     }
                     (Some(_), _) => bail!("prefix restore of drafter lane never saved"),
                     (None, _) => {}
+                }
+            }
+            Op::PoolSave { lane, id, pos } => {
+                if let Some(sn) = snaps[lane].take() {
+                    let full = g.save_full_kv(&lanes[lane], pos)?;
+                    let ms = mtp_snaps[lane].take();
+                    pool_snaps.insert(id, (sn, full, ms));
+                }
+            }
+            Op::PoolRestore { lane, id, p } => {
+                let (sn, full, ms) = pool_snaps.get(&id).context("pool restore of unknown entry on node")?;
+                g.snap_copy_local(&lanes[lane], sn, false, p)?;
+                g.restore_full_kv(&lanes[lane], full)?;
+                match (drafter.as_deref(), ms.as_ref()) {
+                    (Some(NodeDrafter::Stock(sp)), Some(NodeDrafterSnap::Stock(m))) => {
+                        sp.dev.snap_copy(&sp.lanes[lane], m, false)?;
+                    }
+                    (Some(NodeDrafter::Dwarp { dev, lanes: dw_lanes, .. }), Some(NodeDrafterSnap::Dwarp(d))) => {
+                        dev.snap_copy(&dw_lanes[lane], d, false)?;
+                    }
+                    (Some(_), _) => bail!("pool restore of drafter entry missing drafter snap"),
+                    (None, _) => {}
+                }
+            }
+            Op::PoolDrop { ids } => {
+                let mut dropped = false;
+                for id in ids {
+                    if pool_snaps.remove(&id).is_some() {
+                        dropped = true;
+                    }
+                }
+                if dropped {
+                    crate::uma_mem::trim(&g.dev);
                 }
             }
             Op::Shutdown => return Ok(()),

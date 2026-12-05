@@ -297,8 +297,9 @@ impl BatchScheduler {
             let mut nacc = 0usize;
             while nacc < draft_count && preds[l.start + nacc] == l.drafts[nacc] { nacc += 1; }
             let bonus = preds[l.start + nacc];
-            // Rollback on partial reject: restore this lane's state as of its last accepted column.
-            if nacc + 1 != l.n {
+            // Commit/rollback BOTH GDN and PLE for EVERY lane (non-last lanes always need
+            // `snapshot + l.start + nacc` copied to `l.phys` even on full accept!).
+            if l.start + nacc != ntot - 1 {
                 self.gpu.copy_gdn_slot(&self.state, snapshot + l.start + nacc, l.phys);
             }
             self.record_decode_ring_ckpts(l.phys, l.main_pos, nacc, snapshot + l.start);

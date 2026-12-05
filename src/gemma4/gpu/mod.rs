@@ -32,6 +32,8 @@ pub const FNS: &[&str] = &[
     "g4_sample_pick_ag",
     "g4_softcap_topk_part_ag",
     "g4_topk_topp_sample_ag",
+    "g4_apply_penalties_sparse",
+    "g4_apply_schema_mask",
     // 20_rope_kv.cuh
     "g4_qkv_rope_kv_hd256",
     "g4_qkv_rope_kv_hd512",

@@ -51,7 +51,7 @@ pub fn parse_value(v: Option<&serde_json::Value>) -> Result<Option<usize>, &'sta
 /// The reasoning markers of a model: the start sequence that opens a reasoning block, the end
 /// sequence that closes it naturally, and the sequence the server forces at the budget (vLLM's
 /// `reasoning_end_str`: the end marker, optionally preceded by a transition phrase).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Markers {
     pub start: Vec<u32>,
     pub end: Vec<u32>,
@@ -136,6 +136,33 @@ impl Markers {
 </think> marker, so it would never close the reasoning; the budget forces </think> alone"));
                     end.clone()
                 }
+            },
+            None => end.clone(),
+        };
+        Some(Self { start, end, force })
+    }
+
+    /// Build markers from explicit family start/end strings (e.g. Gemma-4's `<|channel>thought\n` /
+    /// `<channel|>`), allowing multi-token start sequences while honoring `--reasoning-config`.
+    pub fn from_pair(
+        encode: impl Fn(&str) -> Option<Vec<u32>>,
+        start_default: &str,
+        end_default: &str,
+        cfg: &ReasoningCfg,
+    ) -> Option<Self> {
+        let s0 = encode(start_default).filter(|v| !v.is_empty())?;
+        let end = encode(end_default).filter(|v| !v.is_empty())?;
+        if s0 == end {
+            return None;
+        }
+        let start = match cfg.start_str.as_deref() {
+            Some(s) => encode(s).filter(|v| !v.is_empty()).unwrap_or(s0),
+            None => s0,
+        };
+        let force = match cfg.end_str.as_deref() {
+            Some(s) => match encode(s) {
+                Some(v) if v.windows(end.len()).any(|w| w == end.as_slice()) => v,
+                _ => end.clone(),
             },
             None => end.clone(),
         };
@@ -261,6 +288,30 @@ requests that send it run without a thinking budget (counted in velogb10_thinkin
 /// Clamp a round's emittable token count by the budget's room (None = unconstrained).
 pub fn clamp_room(remaining: usize, room: Option<usize>) -> usize {
     room.map_or(remaining, |r| remaining.min(r))
+}
+
+/// Clamp a speculative draft count (excluding the 1 bonus token) by an optional ThinkBudget's room:
+/// - `room == None`: unconstrained (`draft_cap`).
+/// - `room == Some(0)`: returns `0` (run a plain 1-token step so the closing token can be forced without KV rollback).
+/// - `room == Some(r)` (`r >= 1`): returns `draft_cap.min(r - 1)` so the round emits at most `r` tokens.
+#[inline]
+pub fn clamp_drafts(draft_cap: usize, tb: Option<&ThinkBudget>) -> usize {
+    match tb.and_then(|b| b.room()) {
+        None => draft_cap,
+        Some(0) => 0,
+        Some(r) => draft_cap.min(r.saturating_sub(1)),
+    }
+}
+
+/// Filter one emitted token through an optional ThinkBudget and record forced-end metrics.
+#[inline]
+pub fn filter_tok(tb: &mut Option<ThinkBudget>, tok: u32) -> u32 {
+    let Some(b) = tb.as_mut() else { return tok };
+    let (out, forced) = b.filter(tok);
+    if forced {
+        crate::metrics::think_budget_forced();
+    }
+    out
 }
 
 fn rfind(hay: &[u32], needle: &[u32]) -> Option<usize> {
@@ -413,5 +464,28 @@ mod tests {
         }
         let end_at = emitted.iter().position(|&t| t == E).unwrap();
         assert_eq!(end_at, 9, "1 prompt-side + 9 generated reasoning tokens = the budget of 10");
+    }
+
+    #[test]
+    fn from_pair_and_clamp_drafts_exact() {
+        let enc = |s: &str| match s {
+            "<|channel>thought\n" => Some(vec![50, 51, 52]),
+            "<channel|>" => Some(vec![53]),
+            _ => None,
+        };
+        let m = Markers::from_pair(enc, "<|channel>thought\n", "<channel|>", &ReasoningCfg::default()).unwrap();
+        assert_eq!(m.start, vec![50, 51, 52]);
+        assert_eq!(m.end, vec![53]);
+        assert_eq!(m.force, vec![53]);
+
+        // Prompt ends right at "<|channel>thought\n": 0 prompt-side reasoning tokens counted.
+        let mut tb = Some(ThinkBudget::new(4, m, &[1, 2, 50, 51, 52]));
+        assert_eq!(clamp_drafts(15, tb.as_ref()), 3); // 3 drafts + 1 bonus = 4 max
+        for i in 0..4u32 {
+            assert_eq!(filter_tok(&mut tb, 100 + i), 100 + i);
+        }
+        assert_eq!(clamp_drafts(15, tb.as_ref()), 0); // budget exhausted -> plain step
+        assert_eq!(filter_tok(&mut tb, 999), 53);     // forced <channel|>
+        assert_eq!(clamp_drafts(15, tb.as_ref()), 15); // outside think -> unconstrained
     }
 }

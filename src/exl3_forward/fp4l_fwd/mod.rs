@@ -43,7 +43,7 @@ pub(super) const XF_FNS: &[&str] = &[
     "xf_hc_mix_bf", "xf_pf_hc_mix_bf", "xf_embed_resid_bf", "xf_sg_gate", "xf_ple_norm_f16_f", "xf_ple_norm_f32_f",
     "xf_ple_norm_hh_f", "xf_ple_conv_f", "xf_ple_conv_chunk_f", "xf_ple_conv_chunk_seg_f",
     "xf_mx8_dequant_bf16", "xf_copy_u16", "xf_b32_to_rm", "xf_hc_fuse_b32", "xf_mx8_tc", "xf_bf16_tc", "xf_nv4_tc", "xf_nv4_tc_i",
-    "xf_dhs_screen", "xf_dhs_select", "xf_dhs_rescore", "xf_tr_gemm", "xf_tr_combine", "xf_router_topk",
+    "xf_dhs_screen", "xf_dhs_select", "xf_dhs_rescore", "xf_dhs_screen_m", "xf_dhs_select_m", "xf_dhs_rescore_m", "xf_tr_gemm", "xf_tr_combine", "xf_router_topk",
     "xf_mx8_gemm_x2", "xf_bf16_small",
 ];
 
@@ -155,6 +155,13 @@ pub(crate) fn head_prec() -> HeadPrec {
         Ok("mxfp8") => HeadPrec::Mx8,
         _ => HeadPrec::Bf16,
     })
+}
+
+/// `--fp4l-mtp-prec mxfp8|bf16` (default mxfp8, draft-only): quantize stock FP4-Local bf16 `mtp.*`
+/// dense linears to MXFP8 and the 3 MTP HC mixers to int8 at load. Served output is unchanged.
+pub(crate) fn mtp_prec_mx8() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::opts::var(crate::opt!("fp4l-mtp-prec")).as_deref() != Ok("bf16"))
 }
 
 /// Process-wide: an FP4-Local pack with --fp4l-plain exact is loaded, so every Scratch built from here on

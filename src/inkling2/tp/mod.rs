@@ -60,6 +60,15 @@ pub enum Op {
     MtpGatherStep { lane: usize, c: usize },
     /// Exact GPU vocab-parallel top-128 + local (max, sumexp) across ranks for `n` rows of `ws.logits`
     VpTopK128 { n: usize, inv_t: Vec<f32> },
+    /// Sparse in-place OpenAI penalties on `ws.logits` across all ranks before sampling / verify accept.
+    ApplyPenalties(crate::sampler::SparsePenalties),
+    /// JSON-schema constrained decoding bitsets on `ws.logits` across all ranks before sampling.
+    ApplySchemaMask {
+        rows: usize,
+        words: Vec<u32>,
+        nw: usize,
+        flags: Vec<i32>,
+    },
     /// Sparse gather of `ids[rows * k_stride]` from drafter `w[lane].step` across ranks (exact truncated accept)
     MtpGatherIds { lane: usize, rows: usize, k_stride: usize, ids: Vec<u32> },
     /// DWarp-v1 optional drafter (`--spec-source dwarp --draft-dir`): single-lane draft in lockstep (with optional Carry-Over Edit tail)
@@ -72,6 +81,12 @@ pub enum Op {
     WfdStep { lane: usize, tok: u32, pos: usize, graph: bool },
     SnapSave { lane: usize, pos: usize },
     SnapRestore { lane: usize, p: usize },
+    /// Archive lane's saved sliding+conv snap plus full-attention KV rows `[0..pos)` into cross-lane prefix pool `id`.
+    PoolSave { lane: usize, id: u64, pos: usize },
+    /// Restore cross-lane prefix pool entry `id` (sliding + full-attention KV + drafter) onto `lane` at `p`.
+    PoolRestore { lane: usize, id: u64, p: usize },
+    /// Evict cross-lane prefix pool entries `ids` (cap or UMA pressure) and trim allocator.
+    PoolDrop { ids: Vec<u64> },
     Shutdown,
 }
 

@@ -106,11 +106,87 @@ fn main() {
     // exactly, which is what makes flag-off identity structural rather than re-verified.
     // (On a TP node the head's value arrives on TpConfig and is installed at the node install
     // site below — a node is never given --df2-block by hand.)
-    if let Some(v) = parse_arg(&args, "--df2-block") {
+    let df2_block_arg = parse_arg(&args, "--df2-block");
+    if let Some(v) = df2_block_arg {
         let b: usize = v.parse().unwrap_or_else(|_| {
             panic!("--df2-block must be 8 or 16 (got '{v}')")
         });
         gb10_inference::dflash2::set_block(b).unwrap_or_else(|e| panic!("--df2-block: {e}"));
+    }
+    // DWarp-v1 adaptive depth (`--df2-adapt`) + CUDA-graphed 2-branch Pivot-Tree (`--df2-tree-adapt`):
+    // Live-benchmarked across TP=1/4/8 (`T=1.0` & `T=0.0`), both strictly beat static verify width
+    // and Stock DFlash2-NVFP4, so they AUTO-ENABLE on DWarp-v1 artifacts unless explicitly overridden!
+    // Block auto-sizing when `--df2-block` is omitted on DWarp-v1:
+    //   - TP=1: block=8 ({3,4,6,8} + Tree-6/8) avoids +1.5 ms/r N=16 draft cost on single GB10.
+    //   - TP>=2: block=16 ({3,4,6,8,12,16} + Tree-6/8) unlocks M=12/16 bursts where MoE slope is flat.
+    let adapt_arg = parse_arg(&args, "--df2-adapt");
+    let tree_arg = parse_arg(&args, "--df2-tree-adapt");
+    let nodes_arg = parse_arg(&args, "--nodes");
+    let is_node = args.iter().any(|a| a == "--node");
+    let is_dwarp_head = !is_node
+        && gb10_inference::opt_or_arg(&args, "--draft-dir")
+            .is_some_and(|d| gb10_inference::dflash2::is_dwarp_v1_dir(&d));
+    let is_multi_tp = nodes_arg.is_some()
+        || parse_arg(&args, "--tp").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1) >= 2;
+
+    if adapt_arg.is_none() && tree_arg.is_none() {
+        if is_dwarp_head {
+            gb10_inference::dflash2::set_dwarp_adapt(true);
+            gb10_inference::dflash2::set_dwarp_tree_adapt(true);
+        }
+    } else {
+        if let Some(v) = adapt_arg {
+            let on = matches!(v, "on" | "true" | "1" | "yes");
+            gb10_inference::dflash2::set_dwarp_adapt(on);
+        }
+        if let Some(v) = tree_arg {
+            let on = matches!(v, "on" | "true" | "1" | "yes");
+            gb10_inference::dflash2::set_dwarp_tree_adapt(on);
+            if on {
+                gb10_inference::dflash2::set_dwarp_adapt(true);
+            }
+        }
+    }
+    if is_dwarp_head
+        && df2_block_arg.is_none()
+        && gb10_inference::dflash2::dwarp_adapt_enabled()
+        && is_multi_tp
+    {
+        gb10_inference::dflash2::set_block(16)
+            .unwrap_or_else(|e| panic!("dwarp-v1 multi-tp adapt block 16: {e}"));
+    }
+    let edit_arg = parse_arg(&args, "--df2-edit");
+    if let Some(v) = edit_arg {
+        let mode = match v {
+            "auto" | "gated" => gb10_inference::dflash2::DwarpEditMode::Auto,
+            "on" | "true" | "1" | "yes" => gb10_inference::dflash2::DwarpEditMode::On,
+            _ => gb10_inference::dflash2::DwarpEditMode::Off,
+        };
+        gb10_inference::dflash2::set_dwarp_edit_mode(mode);
+    } else if !is_node
+        && gb10_inference::opt_or_arg(&args, "--draft-dir")
+            .is_some_and(|d| gb10_inference::dflash2::is_dwarp_v2_dir(&d))
+    {
+        // DWarp-v2 trained Carry-Over Edit on real rejected suffixes -> shortlist-gated `Auto`
+        // lifts T=1.0 live throughput across TP=1/4/8 while keeping DWarp-v1 at `Off`.
+        gb10_inference::dflash2::set_dwarp_edit_mode(gb10_inference::dflash2::DwarpEditMode::Auto);
+    }
+    let tree_pass2_arg = parse_arg(&args, "--df2-tree-pass2");
+    if let Some(v) = tree_pass2_arg {
+        let on = matches!(v, "on" | "true" | "1" | "yes");
+        gb10_inference::dflash2::set_dwarp_tree_pass2(on);
+    } else if !is_node
+        && gb10_inference::opt_or_arg(&args, "--draft-dir")
+            .is_some_and(|d| gb10_inference::dflash2::is_dwarp_v2_dir(&d))
+        && gb10_inference::dflash2::dwarp_tree_adapt_enabled()
+    {
+        // DWarp-v2 trained Branch-B supervision with `commit_embed` -> enable tiny B=4 Pass-2 by default on v2.
+        gb10_inference::dflash2::set_dwarp_tree_pass2(true);
+    }
+    let dual_blk_arg = parse_arg(&args, "--df2-dual-block");
+    if let Some(v) = dual_blk_arg {
+        let on = matches!(v, "on" | "true" | "1" | "yes");
+        gb10_inference::dflash2::set_dwarp_dual_block(on);
     }
     // DFLASH2-GEN: the mask-row override lever (default ON; the OFF arm is the A/B cell).
     // Rides TpConfig to the nodes (SPMD); single-box reads the global directly.
@@ -360,6 +436,64 @@ fn main() {
         std::fs::create_dir_all(&tmp).expect("--tmp dir");
         if let Err(e) = gb10_inference::shard_plan::probe(std::path::Path::new(dir), &worlds, &deals, &tmp) {
             eprintln!("--probe-shard-plan: {e:#}"); std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--minicpm5-gen-synth") {
+        let out = parse_arg(&args, "--out").expect("--minicpm5-gen-synth requires --out <DIR>");
+        let draft = parse_arg(&args, "--draft-dir").map(std::path::Path::new);
+        let tfq5 = !args.iter().any(|a| a == "--raw-bf16");
+        if let Err(e) = gb10_inference::minicpm5::cli::cmd_gen_synth(std::path::Path::new(out), draft, tfq5) {
+            gb10_inference::reprintln!("--minicpm5-gen-synth: {e:#}"); std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--probe-minicpm5-cpu") {
+        let dir = parse_arg(&args, "--model-dir").expect("--probe-minicpm5-cpu requires --model-dir <DIR>");
+        let draft = parse_arg(&args, "--draft-dir").map(std::path::Path::new);
+        if let Err(e) = gb10_inference::minicpm5::cli::cmd_probe_cpu(std::path::Path::new(dir), draft) {
+            gb10_inference::reprintln!("--probe-minicpm5-cpu: {e:#}"); std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--probe-minicpm5-gpu") {
+        let dir = parse_arg(&args, "--model-dir").expect("--probe-minicpm5-gpu requires --model-dir <DIR>");
+        let draft = parse_arg(&args, "--draft-dir").map(std::path::Path::new);
+        if let Err(e) = gb10_inference::minicpm5::cli::cmd_probe_gpu(&args, std::path::Path::new(dir), draft) {
+            gb10_inference::reprintln!("--probe-minicpm5-gpu: {e:#}"); std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--ergo-gen-synth") {
+        let out = parse_arg(&args, "--out").expect("--ergo-gen-synth requires --out <DIR>");
+        let draft = parse_arg(&args, "--draft-dir").map(std::path::Path::new);
+        if let Err(e) = gb10_inference::ergo::cli::cmd_gen_synth(std::path::Path::new(out), draft) {
+            gb10_inference::reprintln!("--ergo-gen-synth: {e:#}"); std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--ergo-slice-pack") {
+        let src = parse_arg(&args, "--model-dir").expect("--ergo-slice-pack requires --model-dir <SRC_DIR>");
+        let dst = parse_arg(&args, "--out").expect("--ergo-slice-pack requires --out <DST_DIR>");
+        let n_layers: usize = parse_arg(&args, "--layers").and_then(|s| s.parse().ok()).unwrap_or(4);
+        if let Err(e) = gb10_inference::ergo::cli::cmd_slice_pack(std::path::Path::new(src), std::path::Path::new(dst), n_layers) {
+            gb10_inference::reprintln!("--ergo-slice-pack: {e:#}"); std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--probe-ergo-cpu") {
+        let dir = parse_arg(&args, "--model-dir").expect("--probe-ergo-cpu requires --model-dir <DIR>");
+        let draft = parse_arg(&args, "--draft-dir").map(std::path::Path::new);
+        if let Err(e) = gb10_inference::ergo::cli::cmd_probe_cpu(std::path::Path::new(dir), draft) {
+            gb10_inference::reprintln!("--probe-ergo-cpu: {e:#}"); std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--probe-ergo-gpu") {
+        let dir = parse_arg(&args, "--model-dir").expect("--probe-ergo-gpu requires --model-dir <DIR>");
+        let draft = parse_arg(&args, "--draft-dir").map(std::path::Path::new);
+        if let Err(e) = gb10_inference::ergo::cli::cmd_probe_gpu(&args, std::path::Path::new(dir), draft) {
+            gb10_inference::reprintln!("--probe-ergo-gpu: {e:#}"); std::process::exit(1);
         }
         return;
     }
@@ -958,6 +1092,22 @@ fn main() {
     if let Some(res) = gb10_inference::ling32::cli::try_dispatch(&args) {
         if let Err(e) = res {
             gb10_inference::boot_report::error(&format!("ling32 probe failed: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
+    // FLINT probes (--probe-flint-pack, --probe-flint-binv, --probe-flint-xchain, --probe-flint-shard-plan, --probe-flint-tp-loopback)
+    if let Some(res) = gb10_inference::flint::cli::try_dispatch(&args) {
+        if let Err(e) = res {
+            gb10_inference::boot_report::error(&format!("flint probe failed: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
+    // KIMI31 probes (--probe-kimi31-cpu, --probe-kimi31-pack, --probe-kimi31-shard-plan)
+    if let Some(res) = gb10_inference::kimi31::cli::try_dispatch(&args) {
+        if let Err(e) = res {
+            gb10_inference::boot_report::error(&format!("kimi31 probe failed: {e:#}"));
             gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
         }
         return;

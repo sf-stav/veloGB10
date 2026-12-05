@@ -18,7 +18,7 @@
 //! Types whose fields are touched by several submodules (`AppState`, the request structs, `ChatSse`, `NextTurn`, `GenLog`) stay here.
 
 use axum::{
-    extract::{DefaultBodyLimit, Json, State},
+    extract::{Json, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response, Sse},
     response::sse::Event,
@@ -29,7 +29,6 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt};
-use tower_http::cors::{CorsLayer, Any};
 use uuid::Uuid;
 use chrono;
 
@@ -49,6 +48,7 @@ mod admin;
 mod tokenize;
 mod completions;
 mod vision;
+mod shell;
 
 pub use self::sse::*;
 use self::helpers::*;
@@ -62,6 +62,7 @@ use self::admin::*;
 use self::tokenize::*;
 use self::completions::*;
 pub(crate) use self::vision::*;
+pub use self::shell::*;
 
 /// Sampling values used for the parameters a request leaves out, per thinking mode.
 #[derive(Clone, Copy, Debug)]
@@ -194,55 +195,26 @@ pub struct AppState {
     pub otel: Option<std::sync::Arc<crate::otel::OtelSink>>,
 }
 
-#[derive(Serialize)]
-struct ModelInfo {
-    id: String,
-    object: String,
-    created: i64,
-    owned_by: String,
-    /// v0.7.3 (issue #8.1): the served context length — the engine-clamped
-    /// `--max-seq-len`, the vLLM convention — so clients stop guessing. Additive:
-    /// the pre-existing fields are unchanged.
-    max_model_len: usize,
-}
-
-#[derive(Serialize)]
-struct ModelList {
-    object: String,
-    data: Vec<ModelInfo>,
-}
-
-async fn list_models(State(state): State<AppState>) -> impl IntoResponse {
-    let model = ModelInfo {
-        id: state.model_name.clone(),
-        object: "model".to_string(),
-        created: chrono::Utc::now().timestamp(),
-        owned_by: "rust_infer".to_string(),
-        max_model_len: state.max_seq_len,
-    };
-    Json(ModelList {
-        object: "list".to_string(),
-        data: vec![model],
-    })
+async fn list_models(State(state): State<AppState>) -> Response {
+    models_list_response(model_card(
+        &state.model_name,
+        chrono::Utc::now().timestamp(),
+        "rust_infer",
+        state.max_seq_len,
+    ))
 }
 
 async fn get_model(State(state): State<AppState>, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
-    if id == state.model_name {
-        Json(ModelInfo {
-            id: state.model_name.clone(),
-            object: "model".to_string(),
-            created: chrono::Utc::now().timestamp(),
-            owned_by: "rust_infer".to_string(),
-            max_model_len: state.max_seq_len,
-        })
-        .into_response()
-    } else {
-        (
-            StatusCode::NOT_FOUND,
-            format!("Model '{}' not found. Available: {}", id, state.model_name),
-        )
-            .into_response()
-    }
+    model_one_response(
+        &id,
+        &state.model_name,
+        model_card(
+            &state.model_name,
+            chrono::Utc::now().timestamp(),
+            "rust_infer",
+            state.max_seq_len,
+        ),
+    )
 }
 
 /// The HTTP API listen address: `--host` (default 0.0.0.0, every interface) + the port. Every server
@@ -417,7 +389,7 @@ struct ChatCompletionRequest {
     /// non-object value, or a non-bool `enable_thinking`, is a loud 400 — never accepted-and-ignored.
     #[serde(default)]
     chat_template_kwargs: Option<serde_json::Value>,
-    /// OpenAI/DeepSeek top-level thinking toggle (`bool`, `"on"|"off"|"enabled"|"disabled"`,
+    /// OpenAI/Anthropic/DeepSeek top-level thinking toggle (`bool`, `"on"|"off"|"enabled"|"disabled"`,
     /// or `{"type": "enabled" | "disabled"}`) mapped onto `chat_template_kwargs.enable_thinking`.
     #[serde(default)]
     thinking: Option<serde_json::Value>,
@@ -697,27 +669,22 @@ struct CompletionRequest {
 }
 
 pub fn create_router(state: AppState) -> Router {
-    Router::new()
-        .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/completions", post(completions))
-        .route("/v1/tokenize", post(tokenize))
-        .route("/v1/detokenize", post(detokenize))
-        .route("/v1/models", get(list_models))
-        // S10 (REL_V0_7_3): the served id contains a slash (base_model, e.g.
-        // Qwen/Qwen3.8-Flash-Next); a :id param matched only the %2F form. The wildcard
-        // serves the raw-slash spelling AND the %2F form (decoded after routing); the
-        // handler id comparison is unchanged. :id + *id cannot coexist in matchit.
-        .route("/v1/models/*id", get(get_model))
-        .route("/health", get(health))
-        .route("/metrics", get(metrics))
-        // COPYREC1: the cross-request copy record's state, and emptying it (--copy-span-record)
-        .route("/v1/copy-record", get(copy_record_get).delete(copy_record_delete))
-        .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any))
-        // Base64 image bodies inflate ~4/3x; a high-res PNG at ~2-4 MB exceeds axum's 2 MB default
-        // (""Failed to buffer the request body: length limit exceeded"" on image requests). Raise it
-        // so images that other engines accept also arrive here.
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
-        .with_state(state)
+    apply_common_shell(
+        Router::new()
+            .route("/v1/chat/completions", post(chat_completions))
+            .route("/v1/completions", post(completions))
+            .route("/v1/tokenize", post(tokenize))
+            .route("/v1/detokenize", post(detokenize))
+            .route("/v1/models", get(list_models))
+            // S10 (REL_V0_7_3): the served id contains a slash (base_model, e.g.
+            // Qwen/Qwen3.8-Flash-Next); a :id param matched only the %2F form. The wildcard
+            // serves the raw-slash spelling AND the %2F form (decoded after routing); the
+            // handler id comparison is unchanged. :id + *id cannot coexist in matchit.
+            .route("/v1/models/*id", get(get_model))
+            .route("/health", get(health))
+            .route("/metrics", get(metrics)),
+    )
+    .with_state(state)
 }
 
 /// ISSUES 129: a token-id prompt is accepted only when EVERY element is an integer in `[0, vocab)`: nothing is

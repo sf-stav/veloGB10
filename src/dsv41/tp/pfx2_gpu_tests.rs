@@ -295,7 +295,7 @@ fn dsv41_pfx2_gpu_slice_short_and_long_tail_resumes_are_bit_identical() {
                     samp.temperature = 0.0;
                     assert!(handle.submit(Job {
                         prompt: pr.clone(), max_new: 12, min_tokens: 0, sampling: samp, seed: 77, ignore_eos: true,
-                        starts_in_think: false, think_budget: None,
+                        starts_in_think: false, think_budget: None, schema: None,
                         cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)), tx, score: false,
                         vl_types: Vec::new(), vl_images: Vec::new(), image_spans: Vec::new(),
                     }).is_ok());

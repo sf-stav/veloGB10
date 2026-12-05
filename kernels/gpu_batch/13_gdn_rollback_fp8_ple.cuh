@@ -534,6 +534,83 @@ extern "C" __global__ void hc_inject_b(__nv_bfloat16* resid, const __nv_bfloat16
     resid[idx] = f2b(v);
 }
 
+// Fused deferred `hc_inject_b` + `hc_norm_b`: updates `resid` in place with the pending sublayer output
+// `y_prev * inj_prev` and computes the grouped RMSNorm `out` in one launch (bit-exact to `hc_inject_b` +
+// `hc_norm_b` because `vr = f2b(v)` matches the exact bf16 residual rounding boundary).
+// Grid: (B * hc, 1, 1), Block: (1024, 1, 1), Smem: 4096 B.
+extern "C" __global__ void hc_inj_norm_b(__nv_bfloat16* out, __nv_bfloat16* resid,
+                                         const __nv_bfloat16* y_prev, const float* inj_prev,
+                                         const float* w, int h, int hc, int B, float eps) {
+    int blk = blockIdx.x;
+    if (blk >= B * hc) return;
+    int b = blk / hc, s = blk % hc;
+    extern __shared__ float sm[];
+    int tid = threadIdx.x, bs = blockDim.x;
+    long long off = (long long)b * ((long long)h * hc) + (long long)s * h;
+    const __nv_bfloat16* yp = y_prev + (long long)b * h;
+    const float sc = inj_prev[(long long)b * hc + s];
+    float sum_sq = 0.0f;
+    for (int i = tid; i < h; i += bs) {
+        __nv_bfloat16 vr = f2b(b2f(resid[off + i]) + b2f(yp[i]) * sc);
+        resid[off + i] = vr;
+        float vf = b2f(vr);
+        sum_sq += vf * vf;
+    }
+    sm[tid] = sum_sq;
+    __syncthreads();
+    for (int s2 = bs / 2; s2 > 0; s2 >>= 1) { if (tid < s2) sm[tid] += sm[tid + s2]; __syncthreads(); }
+    float inv = rsqrtf(sm[0] / (float)h + eps);
+    for (int i = tid; i < h; i += bs) {
+        float v = b2f(resid[off + i]);
+        out[off + i] = f2b(v * inv * (1.0f + w[s * h + i]));
+    }
+}
+
+// Fast vectorized Hyper-Connection injection gate (`inj[s, b] = 2 * sigmoid((winj[s] · hn[b]) / hc)`):
+// One 256-thread block per `(b, s)` = 32 blocks at B=8 (vs 8-block serial loop in `hc_mix_b`),
+// vectorized 128-bit `uint4` loads (8 BF16s/load) + warp-shuffle reduction (~2 us vs 18.4 us!).
+// Grid: (B * hc, 1, 1), Block: (256, 1, 1). Requires rw % 8 == 0.
+extern "C" __global__ __launch_bounds__(256) void hc_winj_b(
+    float* __restrict__ inj, const __nv_bfloat16* __restrict__ hn,
+    const __nv_bfloat16* __restrict__ winj, int rw, int hc, int B)
+{
+    const int blk = blockIdx.x;
+    if (blk >= B * hc) return;
+    const int b = blk / hc, s = blk % hc;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const uint4* hp = reinterpret_cast<const uint4*>(hn + (long long)b * rw);
+    const uint4* wp = reinterpret_cast<const uint4*>(winj + (long long)s * rw);
+    const int n8 = rw >> 3;
+    float part = 0.0f;
+    for (int c = tid; c < n8; c += 256) {
+        const uint4 hv = hp[c];
+        const uint4 wv = wp[c];
+        const __nv_bfloat162 h0 = *reinterpret_cast<const __nv_bfloat162*>(&hv.x);
+        const __nv_bfloat162 w0 = *reinterpret_cast<const __nv_bfloat162*>(&wv.x);
+        const __nv_bfloat162 h1 = *reinterpret_cast<const __nv_bfloat162*>(&hv.y);
+        const __nv_bfloat162 w1 = *reinterpret_cast<const __nv_bfloat162*>(&wv.y);
+        const __nv_bfloat162 h2 = *reinterpret_cast<const __nv_bfloat162*>(&hv.z);
+        const __nv_bfloat162 w2 = *reinterpret_cast<const __nv_bfloat162*>(&wv.z);
+        const __nv_bfloat162 h3 = *reinterpret_cast<const __nv_bfloat162*>(&hv.w);
+        const __nv_bfloat162 w3 = *reinterpret_cast<const __nv_bfloat162*>(&wv.w);
+        part += b2f(h0.x) * b2f(w0.x) + b2f(h0.y) * b2f(w0.y)
+              + b2f(h1.x) * b2f(w1.x) + b2f(h1.y) * b2f(w1.y)
+              + b2f(h2.x) * b2f(w2.x) + b2f(h2.y) * b2f(w2.y)
+              + b2f(h3.x) * b2f(w3.x) + b2f(h3.y) * b2f(w3.y);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) part += __shfl_down_sync(0xFFFFFFFFu, part, off);
+    __shared__ float wsum[8];
+    if (lane == 0) wsum[warp] = part;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += wsum[w];
+        inj[(long long)b * hc + s] = 2.0f / (1.0f + __expf(-(tot / (float)hc)));
+    }
+}
+
 // GDN output norm with a SIGMOID gate (qwen4_exp `output_gate_type: sigmoid`); twin of rmsnorm_gated_b.
 extern "C" __global__ void rmsnorm_gated_sig_b(__nv_bfloat16* out, const __nv_bfloat16* x, const __nv_bfloat16* z,
                                                const float* w, int vd, int nh, int B, float eps, int z_off_z_stride) {
@@ -642,13 +719,16 @@ extern "C" __global__ void ple_ring_commit_b(int* dst_ring, int dst_slot0, const
 }
 
 // ---- PLE table records: gather (device-resident table) and dequant ----
-// stage[r*96 ..] = table[ids[r]*96 ..], 24 u32 words per record.
-extern "C" __global__ void ple_gather_rows_b(unsigned char* stage, const unsigned char* table, const long long* ids, int nrec) {
+// stage[r*rec_bytes ..] = table[ids[r]*rec_bytes ..], rec_u32 = rec_bytes / 4 (24 for 96-B Flash-Next,
+// 18 for 72-B Qwen4-35B-A3B NVFP4, 64 for 256-B Qwen4-35B-A3B raw BF16).
+extern "C" __global__ void ple_gather_rows_b(unsigned char* stage, const unsigned char* table,
+                                             const long long* ids, int nrec, int rec_u32) {
     long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= (long long)nrec * 24) return;
-    long long r = idx / 24; int w = (int)(idx % 24);
-    const unsigned int* src = (const unsigned int*)(table + ids[r] * 96);
-    unsigned int* dst = (unsigned int*)(stage + r * 96);
+    if (idx >= (long long)nrec * rec_u32) return;
+    long long r = idx / rec_u32; int w = (int)(idx % rec_u32);
+    long long rec_bytes = (long long)rec_u32 * 4;
+    const unsigned int* src = (const unsigned int*)(table + ids[r] * rec_bytes);
+    unsigned int* dst = (unsigned int*)(stage + r * rec_bytes);
     dst[w] = src[w];
 }
 
@@ -661,19 +741,23 @@ __device__ __forceinline__ float ple_e4m3(unsigned char b) {
 }
 __constant__ float PLE_E2M1[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
 
-// emb[(head*160 + blk*16 + i), col] for record r = col*heads + head; one thread per (record, 16-block).
+// emb[(head*dim + blk*16 + i), col] for record r = col*heads + head; one thread per (record, 16-block).
+// Supports both dim=160/rec_bytes=96 (Flash-Next) and dim=128/rec_bytes=72 (Qwen4-35B-A3B).
 // gs[shard] is the RECIPROCAL global scale of the record's source shard: w = e2m1 * e4m3 / gs.
 extern "C" __global__ void ple_dequant_rows_b(__nv_bfloat16* emb, const unsigned char* stage, const long long* ids,
-                                              const float* gs, int rows_per_shard, int heads, int n) {
+                                              const float* gs, int rows_per_shard, int heads, int n,
+                                              int dim, int rec_bytes) {
+    int nblk = dim >> 4;
+    int qw_bytes = dim >> 1;
     long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long nrec = (long long)n * heads;
-    if (idx >= nrec * 10) return;
-    long long r = idx / 10; int blk = (int)(idx % 10);
+    if (idx >= nrec * nblk) return;
+    long long r = idx / nblk; int blk = (int)(idx % nblk);
     int col = (int)(r / heads), head = (int)(r % heads);
-    const unsigned char* rec = stage + r * 96;
+    const unsigned char* rec = stage + r * rec_bytes;
     float st = 1.0f / gs[(int)(ids[r] / rows_per_shard)];
-    float s = ple_e4m3(rec[80 + blk]) * st;
-    __nv_bfloat16* o = emb + (long long)col * (heads * 160) + (long long)head * 160 + blk * 16;
+    float s = ple_e4m3(rec[qw_bytes + blk]) * st;
+    __nv_bfloat16* o = emb + (long long)col * ((long long)heads * dim) + (long long)head * dim + blk * 16;
     for (int i = 0; i < 16; i++) {
         int e = blk * 16 + i;
         unsigned char byte = rec[e >> 1];
@@ -682,6 +766,21 @@ extern "C" __global__ void ple_dequant_rows_b(__nv_bfloat16* emb, const unsigned
         if (code & 8) v = -v;
         o[i] = f2b(v * s);
     }
+}
+
+// Direct coalesced FP8-E4M3 gather + per-tensor scale into emb [heads*dim, n] BF16 (ModelOpt FP8 PLE,
+// e.g. RadixArk/Qwen4-35B-A3B-NVFP4). One thread per element (nrec * dim); CUDA-graph safe.
+extern "C" __global__ void ple_gather_fp8_b(__nv_bfloat16* __restrict__ emb,
+                                            const unsigned char* __restrict__ table,
+                                            const long long* __restrict__ ids,
+                                            float scale, int nrec, int dim) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)nrec * dim;
+    if (idx >= total) return;
+    long long r = idx / dim;
+    int d = (int)(idx % dim);
+    long long row = ids[r];
+    emb[idx] = f2b(ple_e4m3(table[row * (long long)dim + d]) * scale);
 }
 
 // ---- PLE gate: gv[s*h+i, b] = sigmoid(gate[s,b]) * value[i, b] ----

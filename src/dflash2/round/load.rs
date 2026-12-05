@@ -50,6 +50,13 @@ impl Df2Round {
     /// `load_tp` with an explicit artifact sha256 pin override (see `load_pinned`).
     pub fn load_tp_pinned(dir: &str, head: Option<BorrowedW>, embed: Option<BorrowedW>, max_c: usize,
                           ar: Option<Df2ArCtx>, sha_pin: Option<&str>) -> Result<Self> {
+        Self::load_tp_pinned_v(dir, head, embed, max_c, ar, sha_pin, None)
+    }
+
+    /// Wave 2: `load_tp_pinned` with optional vocab-parallel borrowed trunk `lm_head` (`Df2VocabTp`).
+    pub fn load_tp_pinned_v(dir: &str, head: Option<BorrowedW>, embed: Option<BorrowedW>, max_c: usize,
+                            ar: Option<Df2ArCtx>, sha_pin: Option<&str>,
+                            vocab_tp: Option<Df2VocabTp>) -> Result<Self> {
         // DFLASH2-GEN: install the artifact geometry (from its config.json) BEFORE anything is
         // sized, then pin it — after this point the process cannot silently re-shape the round.
         crate::dflash2::geom::install_geom_from_dir(dir)?;
@@ -92,26 +99,25 @@ impl Df2Round {
         let cfg = crate::dflash2::oracle::Dflash2Config::default();
         let max_pos = max_c + block() + 1;
 
-        // Resolve the shard geometry ONCE (a pure function of constants + world ⇒ identical on
-        // every rank; a non-divisible world refuses the load loudly — the head's round outcome
-        // then ships false via CalibTable and every rank serves MTP in lockstep).
-        let (sharded, shard_rank, world) = match &ar {
+        // Resolve the shard geometry ONCE (supports ALL Velo-Fabric worlds {2, 3, 4, 6, 8} via
+        // KV-head replication + uneven Q-per-KV + 128-aligned MLP intermediate spans).
+        let (sharded, shard_rank, world, q0_l, nq_l, kv0_l, nkv_l, ni0_l, ni_l) = match &ar {
             Some(a) => {
                 let world = a.world as usize;
+                let sr = a.rank as usize;
                 anyhow::ensure!(world > 1, "df2 round shard: world {} <= 1", world);
-                anyhow::ensure!(num_heads() % world == 0 && num_kv_heads() % world == 0
-                                && inter() % world == 0,
-                    "df2 round shard: world {world} does not divide heads {}/{} or inter {}", num_heads(), num_kv_heads(), inter());
-                anyhow::ensure!((0..world).contains(&(a.rank as usize)),
+                anyhow::ensure!((0..world).contains(&sr),
                     "df2 round shard: rank {} out of range for world {world}", a.rank);
-                (true, a.rank as usize, world)
+                let ((q0, nq), (kv0, nkv)) = df2_attn_span(num_heads(), num_kv_heads(), sr, world)
+                    .ok_or_else(|| anyhow::anyhow!(
+                        "df2 round shard: world {world} cannot partition attn heads {}/{}",
+                        num_heads(), num_kv_heads()))?;
+                let (ni0, ni) = df2_inter_span(inter(), sr, world)
+                    .ok_or_else(|| anyhow::anyhow!(
+                        "df2 round shard: world {world} cannot partition inter {}", inter()))?;
+                (true, sr, world, q0, nq, kv0, nkv, ni0, ni)
             }
-            None => (false, 0, 1),
-        };
-        let (nq_l, nkv_l, ni_l) = if sharded {
-            (num_heads() / world, num_kv_heads() / world, inter() / world)
-        } else {
-            (num_heads(), num_kv_heads(), inter())
+            None => (false, 0, 1, 0, num_heads(), 0, num_kv_heads(), 0, inter()),
         };
 
         let dev = CudaDevice::new(0).context("CudaDevice")?;
@@ -121,7 +127,7 @@ impl Df2Round {
         let mut bfnames = ["rmsnorm_b", "rmsnorm_perhead_b", "rope_b", "gather_rope_b",
             "write_kv_b", "add_residual_b", "silu_mul_b", "kernel_build_id",
             "gemm_mma_fp4_b", "gemm_mma_fp8_b", "embed_gather_fp4_tiled_b", "dequant_fp4_tiled_b",
-            "embed_gather_b", "gemm_binv_b"].to_vec();
+            "embed_gather_b", "gemm_binv_b", "gemm_bf16_mma_det_b"].to_vec();
         // P2: the all-reduce handshake kernels live in gpu_batch.cu (the trunk AR path's module);
         // f32tobf16 lives in gpu_kernels.cu — it joins kfnames below (a name from the wrong
         // module is a load-time CUDA_ERROR_NOT_FOUND, caught live at the first SHARD=on boot).
@@ -136,7 +142,13 @@ impl Df2Round {
         // S5F adds gemm_tiled_b (the S3F large-M ctx GEMM) for the prompt-prime path
         // (prime_window runs fc + per-layer k/v at M = the whole prefill window).
         let kfnames = ["gemm_dsp_b_m8_r4", "gemm_tiled_b", "gqa_attn_band_b", "gqa_attn_band_ring_b",
-            "top16_b", "df2_sel_walk_b", "df2_sel_walk_sample_b", "bf16tof32", "conv2_dynamic_b",
+            "top16_b", "top16_pack_local_b", "df2_merge_top16_b",
+            "top64_b", "top64_pack_local_b", "df2_merge_top64_b",
+            "df2_sel_walk_b", "df2_sel_walk_sample_b",
+            "df2_sel_walk64_b", "df2_sel_walk64_sample_b",
+            "dwarp_block_in_b", "dwarp_tap_delta_norm_b", "dwarp_delta_scatter_b",
+            "dwarp_pair_gate_mod_b", "dwarp_conf_head_b", "dwarp_pack_sample_host_b",
+            "bf16tof32", "conv2_dynamic_b",
             "f32tobf16", "kernel_build_id",
             // F8-CATCHUP two-stage draft head (coarse NVFP4 + exact bf16 re-rank)
             "df2_top256_b", "df2_head_rerank_b",
@@ -176,20 +188,19 @@ impl Df2Round {
                     for r in 0..rows_n { o.extend_from_slice(&v[r * cols_n + c0..r * cols_n + c1]); }
                     o
                 };
-                let nq_rows = nq_l * head_dim();    // 1024 @ world=4
-                let nkv_rows = nkv_l * head_dim();  // 256
+                let (rq0, rq1) = (q0_l * head_dim(), (q0_l + nq_l) * head_dim());
+                let (rk0, rk1) = (kv0_l * head_dim(), (kv0_l + nkv_l) * head_dim());
+                let (ri0, ri1) = (ni0_l, ni0_l + ni_l);
                 layers.push(GpuLayer {
-                    q_proj: Df2W::Bf16(upload_bf16(&dev, &rows(&l.q_proj, hidden(), shard_rank * nq_rows, (shard_rank + 1) * nq_rows))),
-                    k_proj: Df2W::Bf16(upload_bf16(&dev, &rows(&l.k_proj, hidden(), shard_rank * nkv_rows, (shard_rank + 1) * nkv_rows))),
+                    q_proj: Df2W::Bf16(upload_bf16(&dev, &rows(&l.q_proj, hidden(), rq0, rq1))),
+                    k_proj: Df2W::Bf16(upload_bf16(&dev, &rows(&l.k_proj, hidden(), rk0, rk1))),
                     k_proj_bf16: None,
-                    v_proj: Df2W::Bf16(upload_bf16(&dev, &rows(&l.v_proj, hidden(), shard_rank * nkv_rows, (shard_rank + 1) * nkv_rows))),
+                    v_proj: Df2W::Bf16(upload_bf16(&dev, &rows(&l.v_proj, hidden(), rk0, rk1))),
                     v_proj_bf16: None,
-                    o_proj: Df2W::Bf16(upload_bf16(&dev, &cols(&l.o_proj, hidden(), num_heads() * head_dim(),
-                                                    shard_rank * nq_rows, (shard_rank + 1) * nq_rows))),
-                    gate_proj: Df2W::Bf16(upload_bf16(&dev, &rows(&l.gate_proj, hidden(), shard_rank * ni_l, (shard_rank + 1) * ni_l))),
-                    up_proj: Df2W::Bf16(upload_bf16(&dev, &rows(&l.up_proj, hidden(), shard_rank * ni_l, (shard_rank + 1) * ni_l))),
-                    down_proj: Df2W::Bf16(upload_bf16(&dev, &cols(&l.down_proj, hidden(), inter(),
-                                                       shard_rank * ni_l, (shard_rank + 1) * ni_l))),
+                    o_proj: Df2W::Bf16(upload_bf16(&dev, &cols(&l.o_proj, hidden(), num_heads() * head_dim(), rq0, rq1))),
+                    gate_proj: Df2W::Bf16(upload_bf16(&dev, &rows(&l.gate_proj, hidden(), ri0, ri1))),
+                    up_proj: Df2W::Bf16(upload_bf16(&dev, &rows(&l.up_proj, hidden(), ri0, ri1))),
+                    down_proj: Df2W::Bf16(upload_bf16(&dev, &cols(&l.down_proj, hidden(), inter(), ri0, ri1))),
                     q_norm: upload_norm(&dev, &l.q_norm),
                     k_norm: upload_norm(&dev, &l.k_norm),
                     input_ln: upload_norm(&dev, &l.input_ln),
@@ -229,26 +240,28 @@ impl Df2Round {
                               QT::Fp8(p) => QT::Fp8(p.slice_k(k0, k1)) }
                 };
                 let ln = |sfx: &str| format!("layers.{li}.{sfx}");
+                let attn_pfx = if is_dwarp_v1() { "" } else { "self_attn." };
+                let mlp_pfx = if is_dwarp_v1() { "" } else { "mlp." };
+                let la = |s: &str| ln(&format!("{attn_pfx}{s}"));
+                let lm = |s: &str| ln(&format!("{mlp_pfx}{s}"));
                 if sharded {
                     let rows16 = |v: &[f32], cols: usize, r0: usize, r1: usize| -> Vec<f32> {
                         assert!(r1 <= v.len() / cols, "bf16 twin slice {r0}..{r1} out of range");
                         v[r0 * cols..r1 * cols].to_vec()
                     };
-                    let nq_rows = nq_l * head_dim();
-                    let nkv_rows = nkv_l * head_dim();
-                    let (rq0, rq1) = (shard_rank * nq_rows, (shard_rank + 1) * nq_rows);
-                    let (rk0, rk1) = (shard_rank * nkv_rows, (shard_rank + 1) * nkv_rows);
-                    let (ri0, ri1) = (shard_rank * ni_l, (shard_rank + 1) * ni_l);
+                    let (rq0, rq1) = (q0_l * head_dim(), (q0_l + nq_l) * head_dim());
+                    let (rk0, rk1) = (kv0_l * head_dim(), (kv0_l + nkv_l) * head_dim());
+                    let (ri0, ri1) = (ni0_l, ni0_l + ni_l);
                     layers.push(GpuLayer {
-                        q_proj: up4(sl_rows(pick(&ln("self_attn.q_proj.weight")), rq0, rq1)),
-                        k_proj: up4(sl_rows(pick(&ln("self_attn.k_proj.weight")), rk0, rk1)),
+                        q_proj: up4(sl_rows(pick(&la("q_proj.weight")), rq0, rq1)),
+                        k_proj: up4(sl_rows(pick(&la("k_proj.weight")), rk0, rk1)),
                         k_proj_bf16: Some(upload_bf16(&dev, &rows16(&l.k_proj, hidden(), rk0, rk1))),
-                        v_proj: up4(sl_rows(pick(&ln("self_attn.v_proj.weight")), rk0, rk1)),
+                        v_proj: up4(sl_rows(pick(&la("v_proj.weight")), rk0, rk1)),
                         v_proj_bf16: Some(upload_bf16(&dev, &rows16(&l.v_proj, hidden(), rk0, rk1))),
-                        o_proj: up4(sl_k(pick(&ln("self_attn.o_proj.weight")), rq0, rq1)),
-                        gate_proj: up4(sl_rows(pick(&ln("mlp.gate_proj.weight")), ri0, ri1)),
-                        up_proj: up4(sl_rows(pick(&ln("mlp.up_proj.weight")), ri0, ri1)),
-                        down_proj: up4(sl_k(pick(&ln("mlp.down_proj.weight")), ri0, ri1)),
+                        o_proj: up4(sl_k(pick(&la("o_proj.weight")), rq0, rq1)),
+                        gate_proj: up4(sl_rows(pick(&lm("gate_proj.weight")), ri0, ri1)),
+                        up_proj: up4(sl_rows(pick(&lm("up_proj.weight")), ri0, ri1)),
+                        down_proj: up4(sl_k(pick(&lm("down_proj.weight")), ri0, ri1)),
                         q_norm: upload_norm(&dev, &l.q_norm),
                         k_norm: upload_norm(&dev, &l.k_norm),
                         input_ln: upload_norm(&dev, &l.input_ln),
@@ -261,15 +274,15 @@ impl Df2Round {
                     continue;
                 }
                 layers.push(GpuLayer {
-                    q_proj: up4(pick(&ln("self_attn.q_proj.weight"))),
-                    k_proj: up4(pick(&ln("self_attn.k_proj.weight"))),
+                    q_proj: up4(pick(&la("q_proj.weight"))),
+                    k_proj: up4(pick(&la("k_proj.weight"))),
                     k_proj_bf16: Some(up_b(&l.k_proj)),
-                    v_proj: up4(pick(&ln("self_attn.v_proj.weight"))),
+                    v_proj: up4(pick(&la("v_proj.weight"))),
                     v_proj_bf16: Some(up_b(&l.v_proj)),
-                    o_proj: up4(pick(&ln("self_attn.o_proj.weight"))),
-                    gate_proj: up4(pick(&ln("mlp.gate_proj.weight"))),
-                    up_proj: up4(pick(&ln("mlp.up_proj.weight"))),
-                    down_proj: up4(pick(&ln("mlp.down_proj.weight"))),
+                    o_proj: up4(pick(&la("o_proj.weight"))),
+                    gate_proj: up4(pick(&lm("gate_proj.weight"))),
+                    up_proj: up4(pick(&lm("up_proj.weight"))),
+                    down_proj: up4(pick(&lm("down_proj.weight"))),
                     q_norm: upload_norm(&dev, &l.q_norm),
                     k_norm: upload_norm(&dev, &l.k_norm),
                     input_ln: upload_norm(&dev, &l.input_ln),
@@ -380,11 +393,10 @@ impl Df2Round {
             up: alloc_z(inter() * block()),
             mlp_out: alloc_z(hidden() * block()),
             fin2: alloc_z(hidden() * block()),
-            // gemm_dsp (m8) reads X rows 1..=8 at +HIDDEN for the selector projection: the
-            // 9th row is a permanently-zero guard row (row 8 never written, only read by the
-            // hp GEMM's 8th column, which no consumer reads).
-            h_final: dev6.htod_sync_copy(&vec![bf16::default(); hidden() * (block() + 1)])
-                .expect("h_final zeroed 9 rows"),
+            // gemm_dsp (m8) reads 8 columns starting at col 1 (Pass-1) or col 2 (Pass-2 B=4):
+            // allocate `block() + 2` zero-padded rows so col 2..10 is strictly in bounds even at block=8.
+            h_final: dev6.htod_sync_copy(&vec![bf16::default(); hidden() * (block() + 2)])
+                .expect("h_final zeroed guard rows"),
             cos8: alloc_zf(block() * head_dim()),
             sin8: alloc_zf(block() * head_dim()),
             slot_ids: dev.htod_sync_copy(&vec![0i32; block()])?,
@@ -404,9 +416,113 @@ impl Df2Round {
                        ring KV [{} x {} x {}]/layer, 2 all-reduce sites/layer on the round stream",
                       nq_l, nkv_l, ni_l, nkv_l, ring_stride(), head_dim());
         }
+        let sel_k = selector_top_k();
+        anyhow::ensure!(sel_k == 16 || sel_k == 64, "unsupported df2 selector_top_k={sel_k} (expected 16 or 64)");
+        let dwarp: Option<DwarpDev> = if let Some(dw) = &w.dwarp {
+            let h_dim = hidden();
+            let r_dim = selector_rank();
+            let dr_dim = delta_rank();
+            // Precompute tanh(bf16(edit_gate)) matching qwen4_dwarp_model.py:351
+            let gate_tanh: Vec<f32> = dw.edit_gate.iter()
+                .map(|&g| bf16::from_f32(g).to_f32().tanh())
+                .collect();
+            // Split pair_gate.weight [R, H + DR + 16] into [R, H], [R, DR], [R, 16]
+            let pg_cols = h_dim + dr_dim + 16;
+            let mut pg_h_v = Vec::with_capacity(r_dim * h_dim);
+            let mut pg_d_v = Vec::with_capacity(r_dim * dr_dim);
+            let mut pg_s_v = Vec::with_capacity(r_dim * 16);
+            for r in 0..r_dim {
+                let row = &dw.pair_gate_w[r * pg_cols..(r + 1) * pg_cols];
+                pg_h_v.extend_from_slice(&row[..h_dim]);
+                pg_d_v.extend_from_slice(&row[h_dim..h_dim + dr_dim]);
+                pg_s_v.extend_from_slice(&row[h_dim + dr_dim..pg_cols]);
+            }
+            let mut conf_meta_host = vec![bf16::default(); 144];
+            for (idx, &v) in dw.conf_fc1_b.iter().take(64).enumerate() {
+                conf_meta_host[idx] = bf16::from_f32(v);
+            }
+            for (idx, &v) in dw.conf_fc2_w.iter().take(64).enumerate() {
+                conf_meta_host[64 + idx] = bf16::from_f32(v);
+            }
+            if let Some(&b2) = dw.conf_fc2_b.first() {
+                conf_meta_host[128] = bf16::from_f32(b2);
+            }
+            let conf_hdr = [h_dim as i32, r_dim as i32, dr_dim as i32, ring() as i32, block() as i32];
+            for (idx, &v) in conf_hdr.iter().enumerate() {
+                let bits = v as u32;
+                conf_meta_host[130 + idx * 2] = bf16::from_bits((bits & 0xFFFF) as u16);
+                conf_meta_host[130 + idx * 2 + 1] = bf16::from_bits((bits >> 16) as u16);
+            }
+            let mut dw_dev = DwarpDev {
+                slot_pos_embed: up_b(&dw.slot_pos_embed),
+                commit_embed: up_b(&dw.commit_embed),
+                edit_gate_tanh: up_b(&gate_tanh),
+                edit_proj: up_b(&dw.edit_proj),
+                delta_down: up_b(&dw.delta_down),
+                pg_w_h: up_b(&pg_h_v),
+                pg_w_d: up_b(&pg_d_v),
+                pg_w_s: up_b(&pg_s_v),
+                pg_bias: up_b(&dw.pair_gate_b),
+                conf_fc1_w_dev: up_b(&dw.conf_fc1_w),
+                conf_meta_dev: dev.htod_sync_copy(&conf_meta_host)?,
+                conf_probs: alloc_zf(levels()),
+                samp_fc1_w: dw.samp_fc1_w.clone(),
+                samp_fc1_b: dw.samp_fc1_b.clone(),
+                samp_fc2_w: dw.samp_fc2_w.clone(),
+                samp_fc2_b: dw.samp_fc2_b.clone(),
+                samp_to_h: dw.samp_to_h.clone(),
+                delta_ring: dev.htod_sync_copy(&vec![bf16::default(); ring() * dr_dim])?,
+                delta_raw: alloc_z(h_dim * block()),
+                delta_tmp: alloc_z(dr_dim * block()),
+                carry_toks: dev.htod_sync_copy(&vec![0i32; block()])?,
+                is_carry: dev.htod_sync_copy(&vec![0i32; block()])?,
+                pass2_is_carry: dev.htod_sync_copy(&[0i32, 2, 0, 0])?,
+                carry_emb: alloc_z(h_dim * block()),
+                edit_proj_out: alloc_z(h_dim * block()),
+                s16: dev.htod_sync_copy(&vec![bf16::default(); 16])?,
+                samp_h: dev.htod_sync_copy(&vec![bf16::default(); h_dim])?,
+                pg_h: alloc_z(r_dim * block()),
+                last_samp_key: None,
+                host_s16: Vec::with_capacity(16),
+                host_samp_h: Vec::with_capacity(h_dim),
+                host_carry_toks: vec![0i32; block()],
+                host_is_carry: vec![0i32; block()],
+            };
+            // Pre-populate greedy (T=0.0, top_p=1.0) sampler conditioning so even unconditioned
+            // probes read exact initialized device tensors.
+            dw_dev.encode_sampler_host(0.0, 1.0);
+            dev.htod_sync_copy_into(&dw_dev.host_s16, &mut dw_dev.s16)?;
+            dev.htod_sync_copy_into(&dw_dev.host_samp_h, &mut dw_dev.samp_h)?;
+            crate::reprintln!(
+                "[df2] DWarp-v1 ENGAGED (qwen4-dwarp-v1): block={} (K={}), top-{}, delta_rank={}, edit={:?}, adapt={}, tree={}, pass2={}, dual_block={}",
+                block(), levels(), sel_k, dr_dim,
+                crate::dflash2::dwarp_edit_mode(),
+                if crate::dflash2::dwarp_adapt_enabled() { "on" } else { "off" },
+                if crate::dflash2::dwarp_tree_adapt_enabled() { "on" } else { "off" },
+                if crate::dflash2::dwarp_tree_pass2_enabled() { "on" } else { "off" },
+                if crate::dflash2::dwarp_dual_block_enabled() { "on" } else { "off" }
+            );
+            Some(dw_dev)
+        } else {
+            None
+        };
+
+        let logits_rows = vocab_tp.as_ref().map_or(vocab(), |vt| vt.v_local);
+        let tp_top16_stage = vocab_tp.as_ref().map(|vt| {
+            dev5.alloc_zeros::<u64>(vt.world * levels() * sel_k).expect("alloc tp_top16_stage")
+        });
+        if let Some(vt) = &vocab_tp {
+            crate::reprintln!("[df2] vocab-parallel head ENGAGED (world={}, rank={}, v_off={}, v_local={}) — 1-RTT {}B top-{} gather",
+                      vt.world, vt.rank, vt.v_off, vt.v_local, levels() * sel_k * 8, sel_k);
+        }
         let mut me = Self {
             dev, stream, bk, layers, glob, hp_w, pred_cb, succ_cb, head, embed,
             cos_table, sin_table, k_ring, v_ring, nprev: 0, ring_slot: None, ring_len: 0,
+            slot_rings: Vec::new(),
+            prompt_rings: Vec::new(),
+            pending_taps: Vec::new(),
+            slot_ring_bank_enabled: false,
+            slot_ring_swaps: 0,
             staging,
             sink: None,
             mask_ovr_row: None,
@@ -421,25 +537,43 @@ impl Df2Round {
             wrow_c: alloc_zi(block()),
             slot_c: dev5.htod_sync_copy(&vec![0i32; block()])?,
             blk, pos_blk, wrow_blk, wrow_ctl, toks_blk,
-            logits: alloc_z(vocab() * levels()),
+            logits: alloc_z(logits_rows * levels()),
             coarse_idx: dev5.alloc_zeros::<u32>(levels() * 256).expect("alloc coarse_idx"),
-            h2d_stage: dev5.alloc_zeros::<i32>(2 * block() + 2).expect("alloc h2d_stage"),
-            out_vals: alloc_zf(levels() * 16),
-            out_ids: dev5.alloc_zeros::<u32>(levels() * 16).expect("alloc u32"),
+            // [toks(B) | pos(B) | ntot(1) | anchor(1) | seeds(L+4) | carry_toks(B) | is_carry(B)]
+            h2d_stage: dev5.alloc_zeros::<i32>(4 * block() + 2 + levels() + 4).expect("alloc h2d_stage"),
+            out_vals: alloc_zf(levels() * sel_k),
+            out_ids: dev5.alloc_zeros::<u32>(levels() * sel_k).expect("alloc u32"),
             hp_bf16: alloc_z(selector_rank() * block()),  // the hp GEMM is launched per m8 tile; block() cols
             hp_f32: alloc_zf(selector_rank() * block()),
-            unary_ctl: alloc_zf(levels() * 16),
+            unary_ctl: alloc_zf(levels() * sel_k),
             walk_tokens: dev5.alloc_zeros::<u32>(levels()).expect("alloc u32"),
             ctl_attn_ref: alloc_z(num_heads() * head_dim() * block()),
             ctl_attn: alloc_z(num_heads() * head_dim() * block()),
-            walk_scores: alloc_zf(levels() * 16),
-            walk_out_tok: dev5.alloc_zeros::<u32>(levels() + levels() * 16).expect("alloc u32"),
-            walk_out_q: alloc_zf(levels() + levels() * 16),
-            walk_seeds: dev5.alloc_zeros::<u32>(levels()).expect("alloc u32"),
+            walk_scores: alloc_zf(levels() * sel_k),
+            walk_out_tok: dev5.alloc_zeros::<u32>(levels() + levels() * sel_k).expect("alloc u32"),
+            walk_out_q: alloc_zf(levels() + levels() * sel_k),
+            walk_b_tok: dev5.alloc_zeros::<u32>(4 + 4 * sel_k).expect("alloc walk_b_tok"),
+            walk_b_q: alloc_zf(4 + 4 * sel_k),
+            sample_host_pack: dev5.alloc_zeros::<u32>(11 * levels() + 2 * sel_k).expect("alloc sample_host_pack"),
+            // slots [levels..levels+4) hold (temp_bits, top_k, top_p_bits, min_p_bits) for graphed sampled walks.
+            walk_seeds: dev5.alloc_zeros::<u32>(levels() + 4).expect("alloc u32"),
             max_c,
             ntot_dev: 0,
             anchor_dev: 0,
             round_graph: None,
+            round_graph_sample: None,
+            round_graph_edit: None,
+            round_graph_sample_edit: None,
+            round_graph_b8: None,
+            round_graph_b8_edit: None,
+            round_graph_sample_b8: None,
+            round_graph_sample_b8_edit: None,
+            round_graph_b4_greedy: None,
+            round_graph_b4_sample: None,
+            round_graph_b4_packed: None,
+            round_graph_b4_packed_edit: None,
+            round_graph_sample_b4_packed: None,
+            round_graph_sample_b4_packed_edit: None,
             pos_at: None,
             inject_graphs: std::collections::HashMap::new(),
             ntot_buf: None,
@@ -448,6 +582,9 @@ impl Df2Round {
             nq_l,
             nkv_l,
             ni_l,
+            vocab_tp,
+            tp_top16_stage,
+            dwarp,
         };
         // DFLASH2-GEN (mask sub-item): measure the trunk's quantized mask row against the
         // artifact's shipped BF16 copy ONCE at boot; logs, never fails the load.

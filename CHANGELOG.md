@@ -1,5 +1,40 @@
 # Changelog
 
+## v0.8.3 — Kimi-K3.1-Pro, Amazon Ergo, Qwen4-35B-A3B, MiniCPM5-15B, Flint-v1.1, engine-wide OpenAI parity
+
+Five new model families and a large engine-wide parity & performance push:
+
+- **Kimi-K3.1-Pro** (2.8T, 93 layers: 69 KDA + 24 NoPE MLA with DSA Lightning
+  Indexer, latent MoE, MoonViT vision): EXL3 K2-MC/K6 and MUL1 packs, KDA+DSA
+  BF12, DSpark speculative decoding (T>=0, exact Leviathan rejection sampling),
+  full OpenAI server, TP=4–8. Live TP=8: 34.5 tok/s greedy, 36.5 tok/s sampled
+  edits, 84.6–94.3 tok/s prefill.
+- **Amazon Ergo** (1.1T / 56.9B active): Asym-TFQ5-3.0bpw pack (426.4 GiB,
+  recommended), SealKV K4V2 131K context, Ergo-DSpark speculative decoding,
+  hub-steered expert mirroring. TP=8: 51.1 tok/s greedy, 35–40.8 tok/s sampled,
+  634–726 prefill tok/s, 10,682 effective tok/s on warm UMA prefix-snapshot
+  restore (564 ms TTFT). Also runs on as few as 4 GB10s (TP=4, 20–27 tok/s).
+- **Qwen4-35B-A3B**: Asym-TFQ5 (2.33–4.00 bpw ladder) and RadixArk NVFP4 packs
+  + DFlash2-NVFP4 / DotH-DWarp-v2 drafters; DWarp Waves 1–4 (2D sharding, fused
+  FP8 hyper-connections, CUDA-graphed packed multi-lane forest verify, per-slot
+  ring banks, persistent prefix pool). TP=8: up to 252.8–299.9 tok/s single-lane,
+  490.6 wall / 589.4 decode tok/s at c=8; 3,700 tok/s prefill to 31K context.
+- **MiniCPM5-15B-A2.5B**: Asym-TFQ5-3.00bpw + DotH-DWarp-v1, SealKV K4V2 512K
+  context, Dyn-EP. TP=8: up to 682 tok/s single-lane; c=32 elastic pool
+  DP4×TP2: 2,341 tok/s aggregate; 33K NIAH exact-recall PASS.
+- **RecursiveSI Flint-v1.1**: NVFP4, lossless Bf12, and Asym-TFQ5-3.0bpw packs
+  + Flint-DFlash2 diffusion drafter (graphed T>=0 drafting, KV-ring prefix
+  cache, exact Real-Q Leviathan sampling). GQA-8/Split-K decode rewrite lifts
+  NVFP4 decode 61.3 -> 116.1 tok/s; T=1.0 + DFlash2: 165.1 median / 184.9 peak.
+- **Engine-wide (all families):** OpenAI sampling parity (min_p, repetition /
+  frequency / presence penalties), JSON-schema-constrained generation (FSM
+  logit masking), Kelly-scheduler admission control, Sarathi adaptive prefill
+  chunking, unified HTTP shell, real /health 503 readiness, thinking token
+  budget, bounded CUDA-graph LRU caches, O_DIRECT stage cache, thermal guard.
+
+No external contributions are included in this release.
+
+(2026-12-05)
 ## v0.8.2 — Gemma 4, Ling-3.2-Air, Inkling-2-Small, DSV4.1 native quant, Velo-Fabric TP 2/3/4/6/8, elastic pool, faster loads
 
 A large feature release on top of v0.8.1: three new model families (Gemma 4,

@@ -623,3 +623,16 @@ extern "C" __global__ void nv_smp_accept3(const float* __restrict__ xb, int worl
         if (ok) { tok[0] = ci; acc[0] = 1; return; }
     }
 }
+
+// JSON-schema constrained decoding: mask one f16 local logit slice [Vl] covering global ids [v0, v0+Vl).
+// Disallowed tokens become -inf (f16 0xFC00), giving zero mass in both greedy and sampled (T > 0) paths.
+extern "C" __global__ void __launch_bounds__(256) nv_vmask_f16(
+        unsigned short* __restrict__ logits, const unsigned int* __restrict__ words,
+        int nw, int Vl, int v0) {
+    NV_PDL_ENTRY();
+    const int i = (int)blockIdx.x * 256 + threadIdx.x;
+    if (i >= Vl) return;
+    const int t = v0 + i;
+    const int w = t >> 5;
+    if (w >= nw || ((words[w] >> (t & 31)) & 1u) == 0u) logits[i] = (unsigned short)0xFC00u;
+}

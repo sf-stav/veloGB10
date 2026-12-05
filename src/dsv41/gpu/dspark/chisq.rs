@@ -64,8 +64,10 @@ pub fn synth_rows(v: usize, rows: usize, sigma: f64, pert: f64, seed: u64) -> (V
 
 /// The cut of `row` under `s` (the last kept element in the (a desc, id asc) order), or None when nothing is cut.
 pub fn host_cut(row: &[f32], s: &Sampling) -> Option<(f32, i32)> {
-    if s.top_k == 0 && s.top_p >= 1.0 { return None; }
+    if s.top_k == 0 && s.top_p >= 1.0 && s.min_p <= 0.0 { return None; }
     let kept = kept_set(row, s, &[]);
+    let n_finite = row.iter().filter(|l| l.is_finite()).count();
+    if kept.len() >= n_finite { return None; }
     let ca = kept.iter().map(|&(id, _)| row[id as usize]).fold(f32::INFINITY, f32::min);
     let cid = kept.iter().filter(|&&(id, _)| row[id as usize] == ca).map(|&(id, _)| id as i32).max()?;
     Some((ca, cid))

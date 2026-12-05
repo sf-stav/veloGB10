@@ -46,7 +46,7 @@ fn one(v: &Value) -> Result<(Value, f64, Option<String>), String> {
     }
 }
 
-/// Parse OpenAI `thinking` / `enable_thinking` switch: bool, `"on"|"off"|"enabled"|"disabled"`,
+/// Parse OpenAI/Anthropic `thinking` / `enable_thinking` switch: bool, `"on"|"off"|"enabled"|"disabled"`,
 /// or `{"type": "enabled" | "disabled"}`.
 pub fn parse_thinking(v: Option<&Value>) -> Result<Option<bool>, String> {
     match v {

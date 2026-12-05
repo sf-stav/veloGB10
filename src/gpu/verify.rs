@@ -88,11 +88,11 @@ impl GpuModel {
         }
         if topo.is_none() && crate::opts::var(crate::opt!("no-verify-graph")).is_err() && self.decode_graphs_supported() {
             let n = tokens.len();
-            let key = (n, ckpt_slot.unwrap_or(usize::MAX), penalty.is_some(), state.graph_epoch);
+            let key = (n, 0usize, ckpt_slot.unwrap_or(usize::MAX), penalty.is_some(), state.graph_epoch);
             let have = self.verify_graphs.lock().unwrap().contains_key(&key);
             if have {
                 // host: params + tokens into the persistent buffers, replay, read preds, copy resid.
-                let params = [pos_start as i32, slot as i32, n as i32, self.cfg.conv_kernel as i32];
+                let params = [pos_start as i32, slot as i32, n as i32, self.cfg.conv_kernel as i32, 0i32];
                 let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
                 unsafe {
                     cudarc::driver::result::memcpy_htod_async(*self.verify_params.device_ptr() as cudarc::driver::sys::CUdeviceptr, &params, self.stream.stream).expect("htod verify params");
@@ -106,12 +106,6 @@ impl GpuModel {
                 self.sync_stream();
                 let tids = self.dev.dtoh_sync_copy(&self.sc_tok).unwrap();
                 let preds: Vec<u32> = tids.into_iter().take(n).map(|x| x as u32).collect();
-                // vout contract: the PRE-final-norm residual STREAM STACK [mtp_hidden_width() x n] —
-                // the hc-stream stack (rw = 4x hidden) on qwen4_exp, hidden_size elsewhere. The
-                // captured backbone built it rw-wide in verify_resid (both constructors allocate
-                // resid_width() * MAX_VERIFY); sizing this copy by hidden_size truncated it to
-                // stream 0 — the MTP lanes then read rw-wide columns out of the allocation
-                // (slab neighbors) and every REPLAYED verify (2nd+ per key) drafted from garbage.
                 let mw = self.mtp_hidden_width();
                 let vout = pool.get_bf16(mw * n);
                 unsafe {
@@ -122,7 +116,7 @@ impl GpuModel {
             }
             // First verify at this key: eager answer (warms the pool), then capture for next time.
             let out = self.verify_forward_topo_eager(pool, tokens, state, slot, kv_stride, pos_start, ckpt_slot, penalty, topo);
-            if let Some(g) = self.capture_verify_graph(pool, state, slot, kv_stride, pos_start, n, ckpt_slot, penalty) {
+            if let Some(g) = self.capture_verify_graph(pool, state, slot, kv_stride, pos_start, n, 0, ckpt_slot, penalty) {
                 {
                     let mut graphs = self.verify_graphs.lock().unwrap();
                     graphs.insert(key, g);
@@ -132,6 +126,57 @@ impl GpuModel {
             return out;
         }
         self.verify_forward_topo_eager(pool, tokens, state, slot, kv_stride, pos_start, ckpt_slot, penalty, topo)
+    }
+
+    /// CUDA-graphed greedy 2-branch Pivot-Tree verify (`[anchor, A1..A_{a_len}, B1..B_{b_len}]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_forward_tree2(&self, pool: &mut Pool, tokens: &[u32],
+                                state: &mut BatchGpuState, slot: usize, kv_stride: usize,
+                                pos_start: usize, ckpt_slot: Option<usize>,
+                                penalty: Option<VerifyPenalty>, a_len: usize) -> (Vec<u32>, B) {
+        let n = tokens.len();
+        assert!(a_len >= 1 && a_len + 1 < n && n <= MAX_VERIFY, "invalid tree2 shape n={n} a_len={a_len}");
+        let mut parent = vec![-1i32; n];
+        for t in 1..=a_len { parent[t] = (t - 1) as i32; }
+        parent[1 + a_len] = 0;
+        for t in (2 + a_len)..n { parent[t] = (t - 1) as i32; }
+        let use_graph = self.verify_mask_ptrs().is_none()
+            && crate::opts::var(crate::opt!("no-verify-graph")).is_err()
+            && self.decode_graphs_supported();
+        let key = (n, a_len, ckpt_slot.unwrap_or(usize::MAX), penalty.is_some(), state.graph_epoch);
+        if use_graph && self.verify_graphs.lock().unwrap().contains_key(&key) {
+            let params = [pos_start as i32, slot as i32, n as i32, self.cfg.conv_kernel as i32, a_len as i32];
+            let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+            unsafe {
+                cudarc::driver::result::memcpy_htod_async(*self.verify_params.device_ptr() as cudarc::driver::sys::CUdeviceptr, &params, self.stream.stream).expect("htod tree2 params");
+                cudarc::driver::result::memcpy_htod_async(*self.sc_tok.device_ptr() as cudarc::driver::sys::CUdeviceptr, &toks_i32[..], self.stream.stream).expect("htod tree2 tokens");
+            }
+            {
+                let graphs = self.verify_graphs.lock().unwrap();
+                graphs.get(&key).unwrap().launch();
+                VERIFY_GRAPH_REPLAYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.sync_stream();
+            let tids = self.dev.dtoh_sync_copy(&self.sc_tok).unwrap();
+            let preds: Vec<u32> = tids.into_iter().take(n).map(|x| x as u32).collect();
+            let mw = self.mtp_hidden_width();
+            let vout = pool.get_bf16(mw * n);
+            unsafe {
+                cudarc::driver::result::memcpy_dtod_async(*vout.device_ptr() as cudarc::driver::sys::CUdeviceptr,
+                    *self.verify_resid.device_ptr() as cudarc::driver::sys::CUdeviceptr, mw * n * 2, self.stream.stream).expect("dtod tree2 resid");
+            }
+            return (preds, vout);
+        }
+        let topo = self.topo_from_parent(&parent, pos_start);
+        let out = self.verify_forward_topo_eager(pool, tokens, state, slot, kv_stride, pos_start, ckpt_slot, penalty, Some(&topo));
+        if use_graph {
+            if let Some(g) = self.capture_verify_graph(pool, state, slot, kv_stride, pos_start, n, a_len, ckpt_slot, penalty) {
+                let mut graphs = self.verify_graphs.lock().unwrap();
+                graphs.insert(key, g);
+                crate::metrics::set_graph_entries(graphs.len() as u64);
+            }
+        }
+        out
     }
 
     /// The eager (uncaptured) verify path — every tree verify, the first chain verify of each
@@ -145,14 +190,22 @@ impl GpuModel {
         let _h = cfg.hidden_size;
         let n = tokens.len();
 
-        let (logits, residual) = self.verify_forward_core_topo(pool, tokens, state, slot, kv_stride, pos_start, ckpt_slot, topo, true, false);
+        let allow_local = self.can_dist_vocab_tail(n, cfg.lm_head_fp32, self.verify_mask_ptrs().is_some());
+        let (logits, residual) = self.verify_forward_core_topo_int(pool, tokens, state, slot, kv_stride, pos_start, ckpt_slot, topo, true, false, allow_local, 0);
 
         // Optional repetition/presence/frequency penalty (so MTP greedy lanes keep their penalty →
         // no repetition). All n verify positions share the lane's committed-history penalty.
         // hy_v3: the greedy verify's argmax must come from unrounded FP32 logits — the decode side
         // uses them, and a bf16 round here would flip near-ties against it (silent divergence).
         match logits {
-            VerifyLogits::B16(lg) => {
+            VerifyLogitsInt::LocalB16 { buf: lg, v_off, v_local } => {
+                if let Some(p) = penalty {
+                    self.pen_apply_local_verify(&p, d(&lg), v_off, v_local, n);
+                }
+                self.dist_argmax_bf16(*self.sc_tok.device_ptr() as u64, d(&lg), v_off, v_local, n);
+                pool.release_bf16(lg, v_local * n);
+            }
+            VerifyLogitsInt::Full(VerifyLogits::B16(lg)) => {
                 if let Some(p) = penalty {
                     self.pen_apply_verify(&p, d(&lg), false, n);
                 }
@@ -166,7 +219,7 @@ impl GpuModel {
                     (*self.sc_tok.device_ptr() as u64, d(&lg), vocab as i32, n as i32));
                 pool.release_bf16(lg, vocab*n);
             }
-            VerifyLogits::F32(lg) => {
+            VerifyLogitsInt::Full(VerifyLogits::F32(lg)) => {
                 if let Some(p) = penalty {
                     self.pen_apply_verify(&p, d(&lg), true, n);
                 }
@@ -206,6 +259,18 @@ impl GpuModel {
                            state: &mut BatchGpuState, slot: usize, kv_stride: usize,
                            pos_start: usize, ckpt_slot: Option<usize>, topo: Option<&TreeTopo>, f32_logits: bool,
                            capture: bool) -> (VerifyLogits, B) {
+        let (lg, res) = self.verify_forward_core_topo_int(pool, tokens, state, slot, kv_stride, pos_start, ckpt_slot, topo, f32_logits, capture, false, 0);
+        match lg {
+            VerifyLogitsInt::Full(v) => (v, res),
+            VerifyLogitsInt::LocalB16 { .. } => unreachable!("allow_local=false"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn verify_forward_core_topo_int(&self, pool: &mut Pool, tokens: &[u32],
+                           state: &mut BatchGpuState, slot: usize, kv_stride: usize,
+                           pos_start: usize, ckpt_slot: Option<usize>, topo: Option<&TreeTopo>, f32_logits: bool,
+                           capture: bool, allow_local: bool, tree2_a_len: usize) -> (VerifyLogitsInt, B) {
         // A verify wider than MAX_VERIFY does not fail -- it QUIETLY FALLS OFF A CLIFF. `gemm_act`
         // dispatches batch > MAX_VERIFY to the PREFILL path, which (a) dequantizes every weight into
         // scratch on every single step, and (b) finishes on cuBLAS, which is NOT batch-invariant. So a
@@ -256,6 +321,7 @@ impl GpuModel {
         // [pos_start, slot, n, ck] there pre-replay); tokens are read from sc_tok; the backbone
         // hidden builds in the persistent verify_resid. Everything below is kernel-only.
         let capture = capture && topo.is_none();
+        let is_forest_cap = capture && tree2_a_len == VERIFY_MODE_FOREST;
         let chain_pos: Vec<i32> = (pos_start as i32..(pos_start + n) as i32).collect();
         let pos_i32: Vec<i32> = topo.map(|t| t.kv_pos.clone()).unwrap_or_else(|| chain_pos.clone());
         let rope_i32: Vec<i32> = topo.map(|t| t.rope.clone()).unwrap_or_else(|| chain_pos.clone());
@@ -265,11 +331,16 @@ impl GpuModel {
         // (single lane / tree), which is byte-identical to the pre-forest rank-space attention.
         let col_pos_start: Option<Vec<i32>> = topo.and_then(|t| t.col_pos_start.clone());
         if capture {
-            blaunch!(self, "verify_chain_params_b", (1u32,1,1), (32u32,1,1), 0,
-                (*self.verify_params.device_ptr() as u64, *self.sc_pos.device_ptr() as u64,
-                 *self.sc_rope.device_ptr() as u64, *self.sc_slot.device_ptr() as u64,
-                 *self.sc_winsrc.device_ptr() as u64, *self.sc_parent.device_ptr() as u64,
-                 *self.sc_path.device_ptr() as u64, MAX_VERIFY as i32));
+            // Wave 4A: Forest capture leaves `sc_*` untouched — host uploads all 7 per-column
+            // topology arrays async pre-replay so ONE graph per width `n` serves arbitrary b=2..4!
+            if !is_forest_cap {
+                let kname = if tree2_a_len > 0 { "verify_tree2_params_b" } else { "verify_chain_params_b" };
+                blaunch!(self, kname, (1u32,1,1), (32u32,1,1), 0,
+                    (*self.verify_params.device_ptr() as u64, *self.sc_pos.device_ptr() as u64,
+                     *self.sc_rope.device_ptr() as u64, *self.sc_slot.device_ptr() as u64,
+                     *self.sc_winsrc.device_ptr() as u64, *self.sc_parent.device_ptr() as u64,
+                     *self.sc_path.device_ptr() as u64, MAX_VERIFY as i32));
+            }
         } else {
         unsafe {
             cudarc::driver::result::memcpy_htod_async(*self.sc_pos.device_ptr() as cudarc::driver::sys::CUdeviceptr, &pos_i32[..n], self.stream.stream).expect("htod pos");
@@ -280,7 +351,7 @@ impl GpuModel {
             }
         }
         }
-        let col_pos_start_ptr: u64 = if col_pos_start.is_some() { *self.sc_pstart.device_ptr() as u64 } else { 0 };
+        let col_pos_start_ptr: u64 = if col_pos_start.is_some() || is_forest_cap { *self.sc_pstart.device_ptr() as u64 } else { 0 };
         // FOREST lane segments (start, len): a new lane begins at each scan ROOT (raw parent == -1). The
         // per-lane conv-state carry (conv1d_prefill_state) must run ONCE PER LANE — committing each lane's
         // final conv window to its own slot — else a non-last lane's conv state goes stale after a full
@@ -388,13 +459,43 @@ impl GpuModel {
             blaunch!(self, "rmsnorm_b", (n as u32,1,1), (1024,1,1), (4096) as u32,
                 (d(&normed), res_ptr, d(&self.layers[0].input_ln), h as i32, n as i32, fbits(cfg.rms_eps)));
         }
+        let mut hc_pend: Option<B> = None;
         for (li, layer) in self.layers.iter().enumerate() {
             if q4 {
                 if let Some(ple) = &layer.ple {
+                    if let Some(p) = hc_pend.take() {
+                        self.hc_post(res_ptr, &p, inj.as_ref().unwrap(), n);
+                        pool.release_bf16(p, h * n);
+                    }
                     self.ple_forward(pool, res_ptr, ple, state, *self.sc_tok.device_ptr() as u64,
                                      slot_ids_ptr, slot, parent_ptr, true, n, ckpt_slot, false);
                 }
-                self.hc_pre(pool, &normed, inj.as_ref(), res_ptr, &layer.hc.as_ref().unwrap().0, n);
+                self.hc_pre_p(pool, &normed, inj.as_ref(), res_ptr, &layer.hc.as_ref().unwrap().0, n, hc_pend.as_ref());
+                if let Some(p) = hc_pend.take() { pool.release_bf16(p, h * n); }
+                // Causal qwen4_exp DFlash2 drafters (e.g. RadixArk/Qwen4-35B-A3B-Dflash2)
+                // tap layer l+1's mixed attention readout (`normed` from `hc_pre`, hcn=1),
+                // +26.4% AL vs 4-stream mean. Non-causal drafters (Qwen3.8-Flash-Next) keep
+                // the bottom-of-layer 4-stream mean capture below.
+                if (self.df2_capture.is_some() || self.df2_capture_tree.is_some())
+                    && crate::dflash2::is_causal()
+                {
+                    if n > crate::dflash2::block() && n <= MAX_VERIFY {
+                        if let Some(sink) = &self.df2_capture_tree {
+                            if let Some(k) = crate::dflash2::tap_layers().iter().position(|&l| l + 1 == li) {
+                                crate::dflash2::capture::capture_cols(&self.dev, &self.stream, sink,
+                                    d(&normed), h, 1, n, k);
+                            }
+                        }
+                    }
+                    if n <= crate::dflash2::block() {
+                        if let Some(sink) = &self.df2_capture {
+                            if let Some(k) = crate::dflash2::tap_layers().iter().position(|&l| l + 1 == li) {
+                                crate::dflash2::capture::capture_cols(&self.dev, &self.stream, sink,
+                                    d(&normed), h, 1, n, k);
+                            }
+                        }
+                    }
+                }
             } else if !fuse {
                 blaunch!(self, "rmsnorm_b", (n as u32,1,1), (1024,1,1), (4096) as u32,
                     (d(&normed), res_ptr, d(&layer.input_ln), h as i32, n as i32, fbits(cfg.rms_eps)));
@@ -485,12 +586,14 @@ impl GpuModel {
                          conv_dim as i32, ck as i32, n as i32, mid_conv_ptr, winsrc_ptr, slot_ids_ptr, conv_in_stride as i32));
                     // Per-lane conv-state carry: commit each lane's final window to ITS slot (see lane_segs).
                     for &(seg_start, seg_len) in &lane_segs {
+                        let ws_carry = if topo.is_some() || tree2_a_len > 0 { winsrc_ptr } else { 0u64 };
                         blaunch!(self, "conv1d_prefill_state", grid(conv_dim), (256,1,1), 0,
                             (conv_ptr, conv_in_ptr, conv_dim as i32, ck as i32,
-                             (seg_start + seg_len - 1) as i32, seg_len as i32, slot_ids_ptr, conv_in_stride as i32));
+                             (seg_start + seg_len - 1) as i32, seg_len as i32, slot_ids_ptr, conv_in_stride as i32, ws_carry));
                     }
                     let core = pool.get_bf16(lin_nh * vd * n);
-                    let (nchunk, smem) = gdn_launch(kd, vd);
+                    let (gdn_k, gdn_c) = gdn_prefill_c(lin_nh, vd);
+                    let (nchunk, smem) = gdn_launch_c(kd, vd, gdn_c);
                     // b/a pointers: packed buffers, or the fused views pre-offset past [qkv|z] + h0.
                     // Split path: replicated-full b/a — offset to THIS rank's head band (bf16 rows).
                     let (b_ptr, a_ptr): (u64, u64) = match &fused_qkv {
@@ -501,7 +604,7 @@ impl GpuModel {
                     };
                     let ba_stride = if fused_qkv.is_some() { mtot } else { nh_src };
                     let stride_pack = ((conv_dim as u32) << 15) | (ba_stride as u32);
-                    blaunch!(self, "delta_step_prefill", ((lin_nh*nchunk) as u32,1,1), (kd as u32,1,1), smem,
+                    blaunch!(self, gdn_k, ((lin_nh*nchunk) as u32,1,1), (kd as u32,1,1), smem,
                         (d(&core), d(&convo), s_ptr, b_ptr, a_ptr, stride_pack as i32, (kd as i32) | ((vd as i32) << 16),
                          d(&la.a_log), d(&la.dt_bias), (n as i32 & 0xFFFFFF) | ((self.eff_lin_k_heads() as i32 & 0xFF) << 24),
                          mid_s_ptr, parent_ptr));
@@ -545,18 +648,17 @@ impl GpuModel {
                 }
                 LayerType::FullAttention => {
                     let fa = layer.fa.as_ref().unwrap();
-                    let kc_ptr = *state.k_cache[li].as_ref().unwrap().device_ptr();
-                    let vc_ptr = *state.v_cache[li].as_ref().unwrap().device_ptr();
+                    let (kc_ptr, vc_ptr) = state.kv_ptrs(li);
                     // qwen3_5 fuses a sigmoid output-gate into q_proj ([q|gate]); hy_v3's q_proj is bare.
                     let qmul = if cfg.attn_out_gate() { 2 } else { 1 };
                     let qg_dim = nh*hd*qmul;
                     let kv_dim = nkv*hd;
                     let mtot = if self.attn_shard_factor() > 1 { qg_dim + 2*kv_dim } else { AttnIn::fused_m(cfg) };
                     // F0/F4: see full_attn_batch — the fused qkv output IS [token, [q|k|v]] (views
-                    // under the default); the escapes + TQ/K8v4 keep the packed split.
+                    // under the default); the escapes + TQ/K8v4/SealKV keep the packed split.
                     let old_pipeline = crate::opts::var(crate::opt!("no-qkv-view")).is_ok()
                         || crate::opts::var(crate::opt!("no-fused-perhead-rope")).is_ok()
-                        || matches!(self.kv_mode(), KVCacheMode::Tq | KVCacheMode::K8v4 | KVCacheMode::K8v8);
+                        || matches!(self.kv_mode(), KVCacheMode::Tq | KVCacheMode::K8v4 | KVCacheMode::K8v8 | KVCacheMode::SealKvK4v2 | KVCacheMode::SealKvK2v2);
                     let mut qg: Option<B> = None;
                     let mut k: Option<B> = None;
                     let mut vbuf: Option<B> = None;
@@ -639,7 +741,7 @@ impl GpuModel {
                             };
                             {
                                 let at = self.attn_dispatch(pool, q_ref, fb, fb, q_pitch_d, true, &self.sc_pos, kc_ptr, vc_ptr,
-                                slot_ids_ptr, kv_stride, kv_stride, n, None, path_ptr, rope_dev_ptr, col_pos_start_ptr, self.attn_shard_factor() > 1, self.kv_mode(), topo.is_none(), qsa_sel_ptrs);
+                                slot_ids_ptr, kv_stride, kv_stride, n, None, path_ptr, rope_dev_ptr, col_pos_start_ptr, self.attn_shard_factor() > 1, self.kv_mode(), topo.is_none() && tree2_a_len == 0, qsa_sel_ptrs);
                                 if crate::opts::var(crate::opt!("f9-xhash")).as_deref() == Ok("3") && li == 3 && !capture {
                                     let tag = |buf: &B, wdt: usize, nm: &str| {
                                         let host = self.dev.dtoh_sync_copy(buf).unwrap_or_default();
@@ -670,7 +772,7 @@ impl GpuModel {
                             blaunch!(self, "rmsnorm_rope_b", ((n*nh) as u32,1,1), (hd as u32,1,1), (hd*4) as u32, (q_ptr, d(&fa.q_norm), d(&cos), d(&sin), nh as i32, hd as i32, rdim as i32, n as i32, eps, 0i32, q_pitch as i32));
                             blaunch!(self, "rmsnorm_rope_b", ((n*nkv) as u32,1,1), (hd as u32,1,1), (hd*4) as u32, (d(kb), d(&fa.k_norm), d(&cos), d(&sin), nkv as i32, hd as i32, rdim as i32, n as i32, eps, 0i32, kv_dim as i32));
                             self.attn_dispatch(pool, qb, kb, vbn, nh*hd, false, &self.sc_pos, kc_ptr, vc_ptr,
-                                slot_ids_ptr, kv_stride, kv_stride, n, None, path_ptr, rope_dev_ptr, col_pos_start_ptr, self.attn_shard_factor() > 1, self.kv_mode(), topo.is_none(), qsa_sel_ptrs)
+                                slot_ids_ptr, kv_stride, kv_stride, n, None, path_ptr, rope_dev_ptr, col_pos_start_ptr, self.attn_shard_factor() > 1, self.kv_mode(), topo.is_none() && tree2_a_len == 0, qsa_sel_ptrs)
                         }
                     } else {
                         // Old pipeline: packed q/k/v; the rope is fused unless the F4 escape is set.
@@ -687,7 +789,7 @@ impl GpuModel {
                             blaunch!(self, "rmsnorm_rope_b", ((n*nkv) as u32,1,1), (hd as u32,1,1), (hd*4) as u32, (d(kb), d(&fa.k_norm), d(&cos), d(&sin), nkv as i32, hd as i32, rdim as i32, n as i32, eps, 0i32, kv_dim as i32));
                         }
                         let at = self.attn_dispatch(pool, qb, kb, vbn, nh*hd, false, &self.sc_pos, kc_ptr, vc_ptr,
-                            slot_ids_ptr, kv_stride, kv_stride, n, None, path_ptr, rope_dev_ptr, col_pos_start_ptr, self.attn_shard_factor() > 1, self.kv_mode(), topo.is_none(), qsa_sel_ptrs);
+                            slot_ids_ptr, kv_stride, kv_stride, n, None, path_ptr, rope_dev_ptr, col_pos_start_ptr, self.attn_shard_factor() > 1, self.kv_mode(), topo.is_none() && tree2_a_len == 0, qsa_sel_ptrs);
                         if crate::opts::var(crate::opt!("f9-xhash")).as_deref() == Ok("3") && li == 3 && !capture {
                             let tag = |buf: &B, wdt: usize, nm: &str| {
                                 let host = self.dev.dtoh_sync_copy(buf).unwrap_or_default();
@@ -731,17 +833,29 @@ impl GpuModel {
             };
             if q4 {
                 let ReduceOut::Full(m) = mixer else { unreachable!("qwen4_exp: fused TP reduce is not supported") };
-                self.hc_post(res_ptr, &m, inj.as_ref().unwrap(), n);
+                self.hc_pre_p(pool, &normed, inj.as_ref(), res_ptr, &layer.hc.as_ref().unwrap().1, n, Some(&m));
                 pool.release_bf16(m, h * n);
-                self.hc_pre(pool, &normed, inj.as_ref(), res_ptr, &layer.hc.as_ref().unwrap().1, n);
             } else {
                 self.mixer_epilogue(pool, d(&normed), res_ptr, mixer, &layer.post_ln, h, n, false);
             }
             let mlp_out = self.ffn_batch(pool, &normed, &layer.mlp, n, self.ffn_shard_factor() > 1, reduce_fuse && fuse);
             if q4 {
                 let ReduceOut::Full(m) = mlp_out else { unreachable!("qwen4_exp: fused TP reduce is not supported") };
-                self.hc_post(res_ptr, &m, inj.as_ref().unwrap(), n);
-                pool.release_bf16(m, h * n);
+                let needs_res_now =
+                    self.dflash_tap.as_ref().is_some_and(|t| t.tap_index(li).is_some())
+                    || (n > crate::dflash2::block() && n <= MAX_VERIFY && self.df2_capture_tree.is_some()
+                        && !crate::dflash2::is_causal() && crate::dflash2::tap_layers().contains(&li))
+                    || (n <= crate::dflash2::block() && self.df2_capture.is_some()
+                        && !crate::dflash2::is_causal() && crate::dflash2::tap_layers().contains(&li))
+                    || (n <= crate::dspark::BLOCK + 1 && self.dspark_capture.is_some()
+                        && crate::dspark::TAP_LAYERS.iter().any(|&l| (l as i32 + Self::dspark_tap_shift()) == li as i32))
+                    || (state_tap_active() && !capture);
+                if needs_res_now {
+                    self.hc_post(res_ptr, &m, inj.as_ref().unwrap(), n);
+                    pool.release_bf16(m, h * n);
+                } else {
+                    hc_pend = Some(m);
+                }
             } else {
             let next_w = if li + 1 < self.layers.len() { &self.layers[li + 1].input_ln } else { &self.final_norm };
             // F5: the FFN epilogue's flavor-Q kernel is BIT-EXACT to add_residual_b + rmsnorm_b
@@ -802,17 +916,21 @@ impl GpuModel {
             // per-column taps land in the WIDE sink; the accepted path is gathered out of it.
             if n > crate::dflash2::block() && n <= MAX_VERIFY {
                 if let Some(sink) = &self.df2_capture_tree {
-                    if let Some(k) = crate::dflash2::tap_layers().iter().position(|&l| l == li) {
-                        crate::dflash2::capture::capture_cols(&self.dev, &self.stream, sink,
-                            res_ptr, h, hcn, n, k);
+                    if !(q4 && crate::dflash2::is_causal()) {
+                        if let Some(k) = crate::dflash2::tap_layers().iter().position(|&l| l == li) {
+                            crate::dflash2::capture::capture_cols(&self.dev, &self.stream, sink,
+                                res_ptr, h, hcn, n, k);
+                        }
                     }
                 }
             }
             if n <= crate::dflash2::block() {
                 if let Some(sink) = &self.df2_capture {
-                    if let Some(k) = crate::dflash2::tap_layers().iter().position(|&l| l == li) {
-                        crate::dflash2::capture::capture_cols(&self.dev, &self.stream, sink,
-                            res_ptr, h, hcn, n, k);
+                    if !(q4 && crate::dflash2::is_causal()) {
+                        if let Some(k) = crate::dflash2::tap_layers().iter().position(|&l| l == li) {
+                            crate::dflash2::capture::capture_cols(&self.dev, &self.stream, sink,
+                                res_ptr, h, hcn, n, k);
+                        }
                     }
                 }
             }
@@ -835,7 +953,8 @@ impl GpuModel {
         }
         let out = if q4 {
             let o = pool.get_bf16(h * n);
-            self.hc_pre(pool, &o, None, res_ptr, self.hc_mixer.as_ref().unwrap(), n);
+            self.hc_pre_p(pool, &o, inj.as_ref(), res_ptr, self.hc_mixer.as_ref().unwrap(), n, hc_pend.as_ref());
+            if let Some(p) = hc_pend.take() { pool.release_bf16(p, h * n); }
             pool.release_bf16(normed, h*n);
             o
         } else if fuse {
@@ -852,9 +971,12 @@ impl GpuModel {
         pool.release(sin, n*rdim);
 
         let logits = if f32_logits && cfg.lm_head_fp32 {
-            VerifyLogits::F32(self.logits_batch_f32(pool, &out, n))
+            VerifyLogitsInt::Full(VerifyLogits::F32(self.logits_batch_f32(pool, &out, n)))
+        } else if allow_local {
+            let (buf, v_off, v_local) = self.logits_batch_local_bf16(pool, &out, n);
+            VerifyLogitsInt::LocalB16 { buf, v_off, v_local }
         } else {
-            VerifyLogits::B16(self.logits_batch(pool, &out, n))
+            VerifyLogitsInt::Full(VerifyLogits::B16(self.logits_batch(pool, &out, n)))
         };
         pool.release_bf16(out, h*n);
         // capture: the backbone hidden is in verify_resid (the caller's replay arm reads it from

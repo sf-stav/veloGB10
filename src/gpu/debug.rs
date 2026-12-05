@@ -141,9 +141,11 @@ impl GpuModel {
         eprintln!("  [dbghash] {tag}.prefill a0={a0} plen={plen} kv_stride={kv_stride}");
         self.dbg_hash_bf16(&format!("{tag}.hout0"), hout0, h * plen);
         if let Some(fa_li) = self.cfg.layer_types.iter().position(|t| matches!(t, LayerType::FullAttention)) {
-            let (nkv, hd) = (self.eff_num_kv_heads(), self.cfg.head_dim);
-            self.dbg_hash_kv(&format!("{tag}.maink0.L{fa_li}"), state.k_cache[fa_li].as_ref().unwrap(), nkv, kv_stride, hd, plen);
-            self.dbg_hash_kv(&format!("{tag}.mainv0.L{fa_li}"), state.v_cache[fa_li].as_ref().unwrap(), nkv, kv_stride, hd, plen);
+            if let (Some(kc), Some(vc)) = (state.k_cache[fa_li].as_ref(), state.v_cache[fa_li].as_ref()) {
+                let (nkv, hd) = (self.eff_num_kv_heads(), self.cfg.head_dim);
+                self.dbg_hash_kv(&format!("{tag}.maink0.L{fa_li}"), kc, nkv, kv_stride, hd, plen);
+                self.dbg_hash_kv(&format!("{tag}.mainv0.L{fa_li}"), vc, nkv, kv_stride, hd, plen);
+            }
         }
     }
     // --- end --debug-hash instrumentation

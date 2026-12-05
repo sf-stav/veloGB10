@@ -51,7 +51,7 @@ pub fn is_flash_next_dir(model_dir: &str) -> bool {
     let p = std::path::Path::new(model_dir).join("config.json");
     let Ok(raw) = std::fs::read_to_string(p) else { return false };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { return false };
-    let fam = |t: &serde_json::Value| matches!(t.as_str(), Some("qwen4_exp") | Some("qwen4_exp_text"));
+    let fam = |t: &serde_json::Value| matches!(t.as_str(), Some("qwen4_exp") | Some("qwen4_exp_text") | Some("qwen4_moe") | Some("qwen4_moe_text"));
     fam(&v["model_type"]) || fam(&v["text_config"]["model_type"])
 }
 
@@ -118,7 +118,34 @@ pub fn resolve_exl3(model_dir: &str, world: usize) {
     *RESOLVED.lock().unwrap_or_else(|e| e.into_inner()) = rows;
 }
 
-/// `velogb10_resolved_default{option,value,source} 1` per resolved option (nothing before an EXL3 boot).
+/// Build one [`Resolved`] entry checking the canonical option store to distinguish auto vs explicit.
+pub fn resolved(flag: &'static str, value: impl Into<String>) -> Resolved {
+    let auto = crate::opts::lookup(flag).and_then(crate::opts::get).is_none();
+    Resolved { flag, value: value.into(), auto }
+}
+
+/// Record resolved family/TP defaults for any serving family so `/metrics` uniformly exposes
+/// `velogb10_resolved_default{option,value,source}` across all 6 production model families.
+pub fn record_family(family: &str, world: usize, rows: Vec<Resolved>) {
+    let items: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            format!(
+                "--{} {} ({})",
+                r.flag,
+                word(r.flag, &r.value),
+                if r.auto { "auto" } else { "set" }
+            )
+        })
+        .collect();
+    crate::drprintln!(
+        "[{family}-serve] resolved defaults (TP={world}): {}",
+        items.join(", ")
+    );
+    *RESOLVED.lock().unwrap_or_else(|e| e.into_inner()) = rows;
+}
+
+/// `velogb10_resolved_default{option,value,source} 1` per resolved option (nothing before a boot).
 pub fn metrics_append(o: &mut String) {
     let g = RESOLVED.lock().unwrap_or_else(|e| e.into_inner());
     if g.is_empty() { return; }

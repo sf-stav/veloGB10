@@ -824,7 +824,9 @@ __device__ __forceinline__ void pen_apply_row(T* col, int b, const int* row_slot
     const unsigned int* c = cnt + (long long)slot * vocab;
     const unsigned int* pb = pbits + (long long)slot * words;
     const int ne = nex;
-    for (int v = threadIdx.x; v < vocab; v += blockDim.x) {
+    const int start = blockIdx.y * blockDim.x + threadIdx.x;
+    const int stride = gridDim.y * blockDim.x;
+    for (int v = start; v < vocab; v += stride) {
         unsigned int k = c[v];
         for (int j = 0; j < ne; j++) k += (ex[j] == v) ? 1u : 0u;
         const bool in_prompt = use_rep && ((pb[v >> 5] >> (v & 31)) & 1u);
@@ -835,7 +837,7 @@ __device__ __forceinline__ void pen_apply_row(T* col, int b, const int* row_slot
         pen_st(&col[v], x);
     }
 }
-// grid (B,1,1), block (256,1,1) — the list kernels' launch shape (graph captures unchanged in form).
+// grid (B, gy, 1), block (256,1,1) — 2D grid saturates all 48 SMs (gy=1 stays identical to legacy).
 extern "C" __global__ void pen_apply_b(__nv_bfloat16* logits, const int* row_slot, const int* row_extra,
     int extra_stride, const unsigned int* cnt, const unsigned int* pbits,
     const float* rep_factors, const float* presences, const float* frequencies, int vocab, int words, int B) {
@@ -851,6 +853,54 @@ extern "C" __global__ void pen_apply_f32_b(float* logits, const int* row_slot, c
     if (b >= B) return;
     pen_apply_row<float>(logits + (long long)b * vocab, b, row_slot, row_extra, extra_stride, cnt,
                          pbits, rep_factors, presences, frequencies, vocab, words);
+}
+// Vocab-parallel rank-local penalty kernel: applies exact vLLM penalties to rank's `[v_off .. v_off + v_local)`
+// BF16 logits in place without full-vocab all-gather. Grid: (B, gy, 1), Block: (256, 1, 1). 11 args.
+extern "C" __global__ void pen_apply_local_b(__nv_bfloat16* logits, const int* row_slot, const int* row_extra,
+    const unsigned int* cnt, const unsigned int* pbits,
+    const float* rep_factors, const float* presences, const float* frequencies,
+    unsigned long long voff_vloc, unsigned long long vfull_words, unsigned long long b_exstride) {
+    const int B = (int)(b_exstride >> 32);
+    const int extra_stride = (int)(b_exstride & 0xFFFFFFFFu);
+    const int b = blockIdx.x;
+    if (b >= B) return;
+    const float rep = rep_factors[b], pres = presences[b], freq = frequencies[b];
+    const bool use_rep = rep > 1.0f;
+    if (!use_rep && pres == 0.0f && freq == 0.0f) return;
+    const int slot = row_slot[b];
+    if (slot < 0) return;
+    const int v_off = (int)(voff_vloc >> 32);
+    const int v_local = (int)(voff_vloc & 0xFFFFFFFFu);
+    const int full_vocab = (int)(vfull_words >> 32);
+    const int words = (int)(vfull_words & 0xFFFFFFFFu);
+    __shared__ int ex[PEN_EXTRA_MAX];
+    __shared__ int nex;
+    if (threadIdx.x == 0) {
+        int n = 0;
+        for (int j = 0; j < extra_stride && n < PEN_EXTRA_MAX; j++) {
+            const int t = row_extra[(long long)b * extra_stride + j];
+            if (t >= v_off && t < v_off + v_local) ex[n++] = t;
+        }
+        nex = n;
+    }
+    __syncthreads();
+    const unsigned int* c = cnt + (long long)slot * full_vocab;
+    const unsigned int* pb = pbits + (long long)slot * words;
+    __nv_bfloat16* col = logits + (long long)b * v_local;
+    const int ne = nex;
+    const int start = blockIdx.y * blockDim.x + threadIdx.x;
+    const int stride = gridDim.y * blockDim.x;
+    for (int lv = start; lv < v_local; lv += stride) {
+        const int gv = v_off + lv;
+        unsigned int k = c[gv];
+        for (int j = 0; j < ne; j++) k += (ex[j] == gv) ? 1u : 0u;
+        const bool in_prompt = use_rep && ((pb[gv >> 5] >> (gv & 31)) & 1u);
+        if (k == 0u && !in_prompt) continue;
+        float x = b2f(col[lv]);
+        if (use_rep) x = x > 0.0f ? x / rep : x * rep;
+        if (k > 0u) { x -= pres; x -= freq * (float)k; }
+        col[lv] = f2b(x);
+    }
 }
 // Count newly committed output tokens: cnt[slots[i]][toks[i]] += 1. grid (ceil(n/256)), block 256.
 extern "C" __global__ void pen_count_add_b(unsigned int* cnt, const int* slots, const int* toks, int n, int vocab) {
@@ -946,9 +996,11 @@ extern "C" __global__ void argmax_b(int* token_ids, const __nv_bfloat16* logits,
     __syncthreads();
     for (int s2 = blockDim.x / 2; s2 > 0; s2 >>= 1) {
         if (tid < s2) {
-            if (s_vals[tid + s2] > s_vals[tid]) {
-                s_vals[tid] = s_vals[tid + s2];
-                s_idxs[tid] = s_idxs[tid + s2];
+            const float rv = s_vals[tid + s2];
+            const int ri = s_idxs[tid + s2];
+            if (rv > s_vals[tid] || (rv == s_vals[tid] && ri < s_idxs[tid])) {
+                s_vals[tid] = rv;
+                s_idxs[tid] = ri;
             }
         }
         __syncthreads();
@@ -976,9 +1028,11 @@ extern "C" __global__ void argmax_f32_b(int* token_ids, const float* logits, int
     __syncthreads();
     for (int s2 = blockDim.x / 2; s2 > 0; s2 >>= 1) {
         if (tid < s2) {
-            if (s_vals[tid + s2] > s_vals[tid]) {
-                s_vals[tid] = s_vals[tid + s2];
-                s_idxs[tid] = s_idxs[tid + s2];
+            const float rv = s_vals[tid + s2];
+            const int ri = s_idxs[tid + s2];
+            if (rv > s_vals[tid] || (rv == s_vals[tid] && ri < s_idxs[tid])) {
+                s_vals[tid] = rv;
+                s_idxs[tid] = ri;
             }
         }
         __syncthreads();

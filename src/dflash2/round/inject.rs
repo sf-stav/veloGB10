@@ -33,13 +33,13 @@ impl Df2Round {
 
     // ---- kernel helpers (S3F's launch shapes) --------------------------------
 
-    /// DF2 block-16: the bf16 block-pass GEMM instance is m8 (8 token columns). At block 16 the
-    /// block has 16 columns, so `block()/8` m8 tiles are launched back to back — column-major
-    /// slabs, so tile t starts at column 8t of both `x` and `out`. At block 8 this is exactly one
-    /// tile with zero offsets, i.e. today's single launch.
-    pub(super) fn gemm_dsp(&self, out: &CudaSlice<bf16>, w: &CudaSlice<bf16>, x_ptr: u64, outn: usize, inn: usize) {
+    /// DF2 block-16 / Dual-Block B=8 / Pass-2 B=4: `gemm_dsp_b_m8_r4` tiled for `n_cols` columns
+    /// (`n_cols.div_ceil(8)` m8 tiles). Caller guarantees `out` and `x` have >= `ceil(n_cols/8)*8` cols.
+    pub(super) fn gemm_dsp_n(&self, out: &CudaSlice<bf16>, w: &CudaSlice<bf16>, x_ptr: u64,
+                             outn: usize, inn: usize, n_cols: usize) {
         let g = ((outn + 3) / 4) as u32; // R=4
-        for t in 0..(block() / 8) {
+        let tiles = n_cols.div_ceil(8).max(1);
+        for t in 0..tiles {
             let ob = (outn * 8 * t * std::mem::size_of::<bf16>()) as u64;
             let xb = (inn * 8 * t * std::mem::size_of::<bf16>()) as u64;
             klaunch!(self, "gemm_dsp_b_m8_r4", (g, 1, 1), (256, 1, 1), 0,
@@ -47,32 +47,36 @@ impl Df2Round {
         }
     }
 
-    /// PLAN/25 §1a: dispatch one block-pass linear on its storage. Nvfp4 runs the TRUNK's
-    /// persistent `gemm_mma_fp4_b`, Fp8 its sibling `gemm_mma_fp8_b` (both M=outn rows,
-    /// K=inn, N=BLOCK token columns — the N≤16-clamped X reads cover the round's fixed
-    /// width; X/out layouts match `gemm_dsp` exactly). The drafter's own numbers gate on
-    /// the acceptance quartet, not on binv (a trunk-verify property).
-    pub(super) fn gemm_lin(&self, out: &CudaSlice<bf16>, w: &Df2W, x_ptr: u64, outn: usize, inn: usize) {
+    pub(super) fn gemm_dsp(&self, out: &CudaSlice<bf16>, w: &CudaSlice<bf16>, x_ptr: u64, outn: usize, inn: usize) {
+        self.gemm_dsp_n(out, w, x_ptr, outn, inn, block());
+    }
+
+    /// Width-parameterized block-pass linear (`n_cols` in `1..=block()`, e.g. `4`, `8`, or `16`).
+    pub(super) fn gemm_lin_n(&self, out: &CudaSlice<bf16>, w: &Df2W, x_ptr: u64,
+                             outn: usize, inn: usize, n_cols: usize) {
         match w {
-            Df2W::Bf16(w) => self.gemm_dsp(out, w, x_ptr, outn, inn),
+            Df2W::Bf16(w) => self.gemm_dsp_n(out, w, x_ptr, outn, inn, n_cols),
             Df2W::Nvfp4(q) => {
                 debug_assert_eq!(outn, q.m);
                 debug_assert_eq!(inn, q.k);
                 let persistent = (crate::gpu::GB10_SMS * 6).min(q.m / 16) as u32;
                 klaunch!(self, "gemm_mma_fp4_b", (persistent, 1, 1), (256, 1, 1), 0,
                     (d(out), d(&q.wt), d(&q.st), d(&q.gs), x_ptr,
-                     q.m as i32, q.k as i32, block() as i32, 0u64, 0i32));
+                     q.m as i32, q.k as i32, n_cols as i32, 0u64, 0i32));
             }
             Df2W::Fp8(q) => {
                 debug_assert_eq!(outn, q.m);
                 debug_assert_eq!(inn, q.k);
-                // One CTA per 16-row tile (the kernel's own grid choice — the trunk serving
-                // path runs it exactly like this); NO PDL arg (unlike gemm_mma_fp4_b).
                 klaunch!(self, "gemm_mma_fp8_b", (q.m as u32 / 16, 1, 1), (256, 1, 1), 0,
                     (d(out), d(&q.wt), d(&q.rs), x_ptr,
-                     q.m as i32, q.k as i32, block() as i32, 0u64));
+                     q.m as i32, q.k as i32, n_cols as i32, 0u64));
             }
         }
+    }
+
+    /// PLAN/25 §1a: dispatch one block-pass linear at full `block()` width.
+    pub(super) fn gemm_lin(&self, out: &CudaSlice<bf16>, w: &Df2W, x_ptr: u64, outn: usize, inn: usize) {
+        self.gemm_lin_n(out, w, x_ptr, outn, inn, block());
     }
 
 
@@ -185,6 +189,17 @@ impl Df2Round {
         self.gemm_lin(&self.th_raw, &self.glob.fc, d(&self.staging), hidden(), tap_concat_dim());
         self.rmsnorm(&self.th, &self.th_raw, &self.glob.hidden_norm, hidden(), m);
 
+        // DWarp-v1: late-depth convergence delta at each committed position (rmsnorm(tap[last]-tap[0]) @ delta_down^T)
+        if let Some(dw) = &self.dwarp {
+            let dr = delta_rank();
+            klaunch!(self, "dwarp_tap_delta_norm_b", (m as u32, 1, 1), (256, 1, 1), 0,
+                (d(&dw.delta_raw), d(&self.staging), hidden() as i32, tap_concat_dim() as i32,
+                 tap_layers().len() as i32, m as i32, fbits(rms_eps())));
+            self.gemm_dsp(&dw.delta_tmp, &dw.delta_down, d(&dw.delta_raw), dr, hidden());
+            klaunch!(self, "dwarp_delta_scatter_b", grid(m * dr), (256, 1, 1), 0,
+                (d(&dw.delta_ring), d(&dw.delta_tmp), d(&self.wrow_c), dr as i32, m as i32));
+        }
+
         // per-layer k/v: k = rope(k_norm(k_proj(th))) @ ring rows; v raw
         // P2: the projections run at the rank-local kv-head width (heads are independent —
         // no all-reduce; each rank writes only ITS kv-heads' ring rows).
@@ -265,6 +280,19 @@ impl Df2Round {
         let th = self.dev.alloc_zeros::<bf16>(hidden() * n).context("prime th")?;
         self.gemm_tiled(&th_raw, self.fc_prime(), d(taps), hidden(), tap_concat_dim(), n);
         self.rmsnorm(&th, &th_raw, &self.glob.hidden_norm, hidden(), n);
+
+        // DWarp-v1: prime delta_ring for positions [pos_start .. pos_start + n).
+        if let Some(dw) = &self.dwarp {
+            let dr = delta_rank();
+            let d_raw = self.dev.alloc_zeros::<bf16>(hidden() * n).context("prime dwarp delta_raw")?;
+            let d_tmp = self.dev.alloc_zeros::<bf16>(dr * n).context("prime dwarp delta_tmp")?;
+            klaunch!(self, "dwarp_tap_delta_norm_b", (n as u32, 1, 1), (256, 1, 1), 0,
+                (d(&d_raw), d(taps), hidden() as i32, tap_concat_dim() as i32,
+                 tap_layers().len() as i32, n as i32, fbits(rms_eps())));
+            self.gemm_tiled(&d_tmp, &dw.delta_down, d(&d_raw), dr, hidden(), n);
+            klaunch!(self, "dwarp_delta_scatter_b", grid(n * dr), (256, 1, 1), 0,
+                (d(&dw.delta_ring), d(&d_tmp), d(&wrow_dev), dr as i32, n as i32));
+        }
 
         // per-layer k/v at M=n, written at ring rows (pos_start+j) % ring().
         // P2: rank-local kv-head width (same as inject_dev).

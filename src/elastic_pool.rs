@@ -61,6 +61,7 @@ pub fn strip_pool_flags(args: &[String]) -> Vec<String> {
         "--tp",
         "--nodes",
         "--port",
+        "--host",
         "--model-dir",
         "--draft-dir",
     ];
@@ -109,6 +110,8 @@ pub fn run_subhead_node(
     cmd.arg("--server")
         .arg("--model-dir")
         .arg(model_dir)
+        .arg("--host")
+        .arg("0.0.0.0")
         .arg("--port")
         .arg(spec.port.to_string());
     if let Some(dd) = draft_dir {
@@ -739,6 +742,8 @@ pub fn run_head_pool(args: &[String]) -> Result<()> {
         cmd0.arg("--server")
             .arg("--model-dir")
             .arg(&dir_abs)
+            .arg("--host")
+            .arg("127.0.0.1")
             .arg("--port")
             .arg(rep_port.to_string());
         if let Some(ref dd) = draft_dir {
@@ -880,7 +885,7 @@ pub fn run_head_pool(args: &[String]) -> Result<()> {
         });
 
         let app = build_router(pool.clone());
-        let addr = SocketAddr::from(([0, 0, 0, 0], port));
+        let addr = crate::server::http_bind_addr(port).unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], port)));
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .with_context(|| format!("bind elastic-pool router on {addr}"))?;
@@ -909,6 +914,12 @@ pub fn run_head_pool(args: &[String]) -> Result<()> {
     res
 }
 
+/// Every serving family that exposes `--server --host <ip> --port <p>` and `/health` (200/503) is
+/// compatible with `--exec-mode elastic-pool` (DPxTP sub-cluster replicas).
+pub fn supports_family(family: &str) -> bool {
+    matches!(family, "exl3/fp4l" | "naive" | "dsv41" | "gemma4" | "ling32" | "inkling2" | "ergo" | "minicpm5" | "flint" | "kimi31")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -918,13 +929,16 @@ mod tests {
         let args: Vec<String> = [
             "gb10_inference", "--server", "--model-dir", "/m", "--exec-mode", "elastic-pool",
             "--pool-tp=4", "--pool-affinity-slack", "3", "--nodes", "1.1.1.2,1.1.1.3",
-            "--port", "8000", "--max-batch", "8", "--max-seq-len=65536", "--kv-cache", "bf12",
+            "--host", "0.0.0.0", "--port", "8000", "--max-batch", "8", "--max-seq-len=65536", "--kv-cache", "bf12",
         ]
         .iter()
         .map(|s| s.to_string())
         .collect();
         let kept = strip_pool_flags(&args);
         assert_eq!(kept, vec!["--max-batch", "8", "--max-seq-len=65536", "--kv-cache", "bf12"]);
+        for fam in ["exl3/fp4l", "naive", "dsv41", "gemma4", "ling32", "inkling2", "ergo", "minicpm5", "flint", "kimi31"] {
+            assert!(supports_family(fam), "{fam} must be supported by elastic-pool");
+        }
     }
 
     #[test]

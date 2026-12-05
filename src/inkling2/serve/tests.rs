@@ -46,7 +46,7 @@ async fn server_with_loop(fwd: Arc<dyn Forward>, tok: Arc<QwenTokenizer>, loop_d
         image_max_tokens: 4096,
         loop_detect,
     };
-    let app = Arc::new(App { settings, tok, forward: fwd, created: 1 });
+    let app = Arc::new(App { settings, tok, forward: fwd, created: 1, otel: None });
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { let _ = super::serve_on(l, app).await; });

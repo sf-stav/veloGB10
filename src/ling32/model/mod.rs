@@ -328,30 +328,15 @@ impl Drop for PrefillPacer {
 /// Warmup runs eager on first sighting of a key, captures on the 2nd call, and replays in 1 `cuGraphLaunch` thereafter.
 #[derive(Default)]
 pub struct Ling32Graphs {
-    fwd: HashMap<(usize, bool, bool, bool, usize, usize, u64), sys::CUgraphExec>,
+    fwd: crate::cuda_graph::GraphCache<(usize, bool, bool, bool, usize, usize, u64)>,
     fwd_seen: HashSet<(usize, bool, bool, bool, usize, usize, u64)>,
-    mtp: HashMap<(usize, bool, usize, usize, u64), sys::CUgraphExec>,
+    mtp: crate::cuda_graph::GraphCache<(usize, bool, usize, usize, u64)>,
     mtp_seen: HashSet<(usize, bool, usize, usize, u64)>,
     pub captures: u64,
     pub replays: u64,
     pub failed: Option<String>,
 }
 unsafe impl Send for Ling32Graphs {}
-
-impl Drop for Ling32Graphs {
-    fn drop(&mut self) {
-        for (_, exec) in self.fwd.drain() {
-            if !exec.is_null() {
-                unsafe { let _ = sys::cuGraphExecDestroy(exec); }
-            }
-        }
-        for (_, exec) in self.mtp.drain() {
-            if !exec.is_null() {
-                unsafe { let _ = sys::cuGraphExecDestroy(exec); }
-            }
-        }
-    }
-}
 
 /// MLA compressed latent KV storage mode (`--kv-cache bf16|bf12|fp8|nvfp4`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -912,7 +897,7 @@ impl GpuModel {
         } else {
             (None, None, None)
         };
-        Ok(Work {
+        let ws = Work {
             ids: self.dev.alloc_zeros::<u32>(MAX_CHUNK)?,
             pos_3d: self.dev.alloc_zeros::<i32>(MAX_CHUNK * 3)?,
             cache_pos: self.dev.alloc_zeros::<i32>(MAX_CHUNK)?,
@@ -1019,7 +1004,16 @@ impl GpuModel {
             last_lazy: false,
             graphs: Ling32Graphs::default(),
             pf_pacer: PrefillPacer::new(&self.dev)?,
-        })
+        };
+        if crate::l2_pin::init_persisting_l2(&self.dev) > 0 {
+            let _ = crate::l2_pin::pin_stream_window(
+                self.k.stream.get(),
+                dp(&ws.h),
+                crate::l2_pin::target_bytes(),
+                1.0,
+            );
+        }
+        Ok(ws)
     }
 
     /// Wait for the previous prefill chunk's half-way event (`ev_mid`, after Layer 20) via hybrid
@@ -1813,7 +1807,7 @@ impl GpuModel {
         if can_graph {
             let key = (m, need_logits, save_spec_snaps, use_lazy, n_splits, sparse_recent, dp(&lane.kda_state));
             let st = self.k.stream.get();
-            if let Some(&exec) = ws.graphs.fwd.get(&key) {
+            if let Some((exec, _)) = ws.graphs.fwd.get_for_replay(&key) {
                 self.k.bind_ctx()?;
                 let r = unsafe { sys::cuGraphLaunch(exec, st) };
                 ensure!(r == sys::CUresult::CUDA_SUCCESS, "ling32 cuGraphLaunch(m={m}): {r:?}");
@@ -1845,7 +1839,7 @@ impl GpuModel {
                         let ri = unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0) };
                         unsafe { let _ = sys::cuGraphDestroy(graph); }
                         if ri == sys::CUresult::CUDA_SUCCESS && !exec.is_null() {
-                            ws.graphs.fwd.insert(key, exec);
+                            ws.graphs.fwd.insert(key, exec, (), 0);
                             ws.graphs.captures += 1;
                             let rl = unsafe { sys::cuGraphLaunch(exec, st) };
                             ensure!(rl == sys::CUresult::CUDA_SUCCESS, "ling32 cuGraphLaunch(m={m}): {rl:?}");
@@ -1972,6 +1966,9 @@ impl GpuModel {
         }
 
         for (l, layer) in self.w.layers.iter().enumerate() {
+            if m > 16 && l > 0 && l % crate::thermal::PASS_EVERY_LAYERS == 0 {
+                crate::thermal::pace_pass(false, || self.k.sync())?;
+            }
             if use_sp {
                 let mut an = KArgs::new();
                 an.v(dp(&ws.h) + (sp_r0 * d * 2) as u64)
@@ -2184,6 +2181,7 @@ impl GpuModel {
         pos_3d: &[[i32; 3]],
         temperature: f32,
         top_p: f32,
+        min_p: f32,
         top_k: usize,
         seed: u64,
         pos0: usize,
@@ -2222,7 +2220,7 @@ impl GpuModel {
             let src_h = dp(&ws.h) + (r0 * d * 2) as u64;
             ws.last_lazy = self.run_lm_head(ws, src_h, cnt, lazy_greedy)?;
             ws.last_m = cnt;
-            let slice_toks = self.sample_rows_filtered(ws, cnt, temperature, top_p, top_k, seed, pos0 + r0)?;
+            let slice_toks = self.sample_rows_filtered(ws, cnt, temperature, top_p, min_p, top_k, seed, pos0 + r0)?;
             verified.extend_from_slice(&slice_toks);
             r0 += cnt;
         }
@@ -2313,7 +2311,8 @@ impl GpuModel {
         top_ks: &[usize],
         seeds: &[u64],
     ) -> Result<Vec<u32>> {
-        self.forward_lanes_batched_hydragen(ws, lanes, lane_ids, tok_ids, pos_3d, temps, top_ps, top_ks, seeds, 0)
+        let min_ps = vec![0.0f32; lane_ids.len()];
+        self.forward_lanes_batched_hydragen(ws, lanes, lane_ids, tok_ids, pos_3d, temps, top_ps, &min_ps, top_ks, seeds, 0, None)
     }
 
     /// Wave 6 (C3): Continuous multi-lane batched decode with automatic Hydragen Shared-Prefix MLA
@@ -2329,9 +2328,11 @@ impl GpuModel {
         pos_3d: &[[i32; 3]],
         temps: &[f32],
         top_ps: &[f32],
+        min_ps: &[f32],
         top_ks: &[usize],
         seeds: &[u64],
         shared_prefix: usize,
+        pen: Option<&crate::sampler::SparsePenalties>,
     ) -> Result<Vec<u32>> {
         let b = lane_ids.len();
         ensure!(b >= 1 && b <= MAX_VERIFY && tok_ids.len() == b && pos_3d.len() == b, "batched decode invalid b={b}");
@@ -2623,8 +2624,8 @@ impl GpuModel {
             }
         }
 
-        // Final RMSNorm + vocab-parallel LM head for all B rows in one launch (Certified Lazy LM Head if all greedy!)
-        let all_greedy = temps.iter().all(|&t| t <= 1e-5);
+        // Final RMSNorm + vocab-parallel LM head for all B rows in one launch (Certified Lazy LM Head if all greedy & no penalties!)
+        let all_greedy = temps.iter().all(|&t| t <= 1e-5) && pen.is_none();
         ws.last_lazy = self.run_lm_head(ws, dp(&ws.h), b, all_greedy)?;
         ws.last_m = b;
 
@@ -2730,13 +2731,19 @@ impl GpuModel {
             }
         }
 
-        // Sample each active lane (fast batch path when all greedy, else per-row heterogeneous sampling)
+        // Apply sparse OpenAI penalties in-place on `ws.logits` if any lane has non-default penalties.
+        if let Some(sp) = pen {
+            self.apply_penalties_sparse(ws, sp)?;
+        }
+
+        // Sample each active lane (fast batch path when all greedy & no penalties, else per-row heterogeneous sampling)
         if all_greedy {
-            self.sample_rows_filtered(ws, b, 0.0, 1.0, 0, 0, 0)
+            self.sample_rows_filtered(ws, b, 0.0, 1.0, 0.0, 0, 0, 0)
         } else {
             let mut out = Vec::with_capacity(b);
             for i in 0..b {
-                let tok = self.sample_row(ws, i, temps[i], top_ps[i], top_ks[i], seeds[i], lanes[lane_ids[i]].pos)?;
+                let mp = min_ps.get(i).copied().unwrap_or(0.0);
+                let tok = self.sample_row(ws, i, temps[i], top_ps[i], mp, top_ks[i], seeds[i], lanes[lane_ids[i]].pos)?;
                 out.push(tok);
             }
             Ok(out)
@@ -2914,6 +2921,7 @@ impl GpuModel {
                 .v(step_idx as i32)
                 .v(0.0f32)
                 .v(1.0f32)
+                .v(0.0f32)
                 .v(0i32)
                 .v(0u64)
                 .v(0u64);
@@ -2956,6 +2964,7 @@ impl GpuModel {
         start_pos_3d: [i32; 3],
         temperature: f32,
         top_p: f32,
+        min_p: f32,
         top_k: usize,
         seed: u64,
         use_dds: bool,
@@ -2966,7 +2975,7 @@ impl GpuModel {
         }
         let cap = max_steps.min(MAX_MTP_STEPS);
         let inv_t = if temperature > 1e-5 { 1.0f32 / temperature } else { 0.0f32 };
-        let filtered = temperature > 1e-5 && (top_k > 0 || top_p < 0.9999);
+        let filtered = temperature > 1e-5 && (top_k > 0 || top_p < 0.9999 || min_p > 0.0);
 
         // Single 64-byte pinned H2D upload per round — zero host uploads between recursive steps!
         let meta_words: [u32; 16] = [
@@ -2983,7 +2992,7 @@ impl GpuModel {
             top_k as u32,
             (seed & 0xFFFF_FFFF) as u32,
             (seed >> 32) as u32,
-            0,
+            min_p.to_bits(),
             0,
             0,
         ];
@@ -3007,7 +3016,7 @@ impl GpuModel {
             if can_graph && ws.graphs.failed.is_none() {
                 let key = (s, filtered, n_splits, sparse_recent, dp(&lane.kda_state));
                 let st = self.k.stream.get();
-                if let Some(&exec) = ws.graphs.mtp.get(&key) {
+                if let Some((exec, _)) = ws.graphs.mtp.get_for_replay(&key) {
                     self.k.bind_ctx()?;
                     let r = unsafe { sys::cuGraphLaunch(exec, st) };
                     ensure!(r == sys::CUresult::CUDA_SUCCESS, "ling32 mtp cuGraphLaunch(s={s}): {r:?}");
@@ -3039,7 +3048,7 @@ impl GpuModel {
                             let ri = unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0) };
                             unsafe { let _ = sys::cuGraphDestroy(graph); }
                             if ri == sys::CUresult::CUDA_SUCCESS && !exec.is_null() {
-                                ws.graphs.mtp.insert(key, exec);
+                                ws.graphs.mtp.insert(key, exec, (), 0);
                                 ws.graphs.captures += 1;
                                 let rl = unsafe { sys::cuGraphLaunch(exec, st) };
                                 ensure!(rl == sys::CUresult::CUDA_SUCCESS, "ling32 mtp cuGraphLaunch(s={s}): {rl:?}");
@@ -3093,10 +3102,11 @@ impl GpuModel {
         start_pos_3d: [i32; 3],
         temperature: f32,
         top_p: f32,
+        min_p: f32,
         top_k: usize,
         seed: u64,
     ) -> Result<(Vec<u32>, Vec<f32>)> {
-        self.mtp_draft_dds_inner(ws, lane, p0, anchor, max_steps, start_pos_3d, temperature, top_p, top_k, seed, true)
+        self.mtp_draft_dds_inner(ws, lane, p0, anchor, max_steps, start_pos_3d, temperature, top_p, min_p, top_k, seed, true)
     }
 
     /// Fixed-depth MTP drafting (backward-compatible wrapper for `Op::MtpDraft`).
@@ -3111,10 +3121,11 @@ impl GpuModel {
         start_pos_3d: [i32; 3],
         temperature: f32,
         top_p: f32,
+        min_p: f32,
         top_k: usize,
         seed: u64,
     ) -> Result<Vec<u32>> {
-        Ok(self.mtp_draft_dds_inner(ws, lane, p0, anchor, steps, start_pos_3d, temperature, top_p, top_k, seed, false)?.0)
+        Ok(self.mtp_draft_dds_inner(ws, lane, p0, anchor, steps, start_pos_3d, temperature, top_p, min_p, top_k, seed, false)?.0)
     }
 
     /// NextN v2: Fused Verify -> 1-RTT GPU Sample -> Deterministic DDS Calibration -> Rollback/Commit.
@@ -3129,16 +3140,21 @@ impl GpuModel {
         pos_3d: &[[i32; 3]],
         temperature: f32,
         top_p: f32,
+        min_p: f32,
         top_k: usize,
         seed: u64,
         pos0: usize,
         rem_new: usize,
         mtp_confs: &[f32],
+        pen: Option<&crate::sampler::SparsePenalties>,
     ) -> Result<SpecRoundOut> {
         ensure!(!ids.is_empty() && ids.len() <= MAX_VERIFY && pos_3d.len() == ids.len(), "verify_and_commit invalid len={}", ids.len());
         lane.pos = p0;
-        self.forward_tokens(ws, lane, ids, pos_3d, &[], true, true, temperature <= 1e-5)?;
-        let verified = self.sample_rows_filtered(ws, ids.len(), temperature, top_p, top_k, seed, pos0)?;
+        self.forward_tokens(ws, lane, ids, pos_3d, &[], true, true, temperature <= 1e-5 && pen.is_none())?;
+        if let Some(sp) = pen {
+            self.apply_penalties_sparse(ws, sp)?;
+        }
+        let verified = self.sample_rows_filtered(ws, ids.len(), temperature, top_p, min_p, top_k, seed, pos0)?;
 
         let drafts = &ids[1..];
         let mut accepted = 0usize;
@@ -3198,13 +3214,14 @@ impl GpuModel {
         start_pos_3d: [i32; 3],
         temperature: f32,
         top_p: f32,
+        min_p: f32,
         top_k: usize,
         seed: u64,
         rem_new: usize,
     ) -> Result<SpecRoundOut> {
         let (drafts, confs) = self.mtp_draft_dds(
             ws, lane, p0, anchor, max_steps, start_pos_3d,
-            temperature, top_p, top_k, seed,
+            temperature, top_p, min_p, top_k, seed,
         )?;
         let m_len = 1 + drafts.len();
         let mut v_ids = Vec::with_capacity(m_len);
@@ -3217,34 +3234,96 @@ impl GpuModel {
         }
         self.verify_and_commit(
             ws, lane, p0, &v_ids, &v_pos,
-            temperature, top_p, top_k, seed, p0 + 1, rem_new, &confs,
+            temperature, top_p, min_p, top_k, seed, p0 + 1, rem_new, &confs, None,
         )
     }
 
+    /// Apply sparse in-place OpenAI repetition / frequency / presence penalties to `ws.logits[0..sp.rows, 0..vn]`.
+    pub fn apply_penalties_sparse(&self, ws: &Work, sp: &crate::sampler::SparsePenalties) -> Result<()> {
+        let vn = self.rank.vn;
+        let v0 = self.rank.v0;
+        let mut h_rows = Vec::new();
+        let mut h_cols = Vec::new();
+        let mut h_cnts = Vec::new();
+        for &(r, gid, cnt) in &sp.entries {
+            let g = gid as usize;
+            if g >= v0 && g < v0 + vn && (r as usize) < sp.rows {
+                h_rows.push(r as u32);
+                h_cols.push((g - v0) as u32);
+                h_cnts.push(cnt);
+            }
+        }
+        if h_rows.is_empty() {
+            return Ok(());
+        }
+        let d_rows = self.dev.htod_sync_copy(&h_rows)?;
+        let d_cols = self.dev.htod_sync_copy(&h_cols)?;
+        let d_cnts = self.dev.htod_sync_copy(&h_cnts)?;
+        let d_rep = self.dev.htod_sync_copy(&sp.rep)?;
+        let d_freq = self.dev.htod_sync_copy(&sp.freq)?;
+        let d_pres = self.dev.htod_sync_copy(&sp.pres)?;
+        let n = h_rows.len();
+        let mut a = KArgs::new();
+        a.v(dp(&ws.logits))
+            .v(dp(&d_rows))
+            .v(dp(&d_cols))
+            .v(dp(&d_cnts))
+            .v(dp(&d_rep))
+            .v(dp(&d_freq))
+            .v(dp(&d_pres))
+            .v(n as i32)
+            .v(vn as i32);
+        self.k.launch("ling32_apply_penalties_sparse", (n.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, &mut a)?;
+        self.k.sync()?;
+        Ok(())
+    }
+
+    /// Apply per-row JSON-schema allowed-token bitsets to `ws.logits[0..rows, 0..vn]`.
+    pub fn apply_schema_mask(&self, ws: &Work, rows: usize, words: &[u32], nw: usize, flags: &[i32]) -> Result<()> {
+        let vn = self.rank.vn;
+        let v0 = self.rank.v0;
+        let d_words = self.dev.htod_sync_copy(words)?;
+        let d_flags = self.dev.htod_sync_copy(flags)?;
+        let mut a = KArgs::new();
+        a.v(dp(&ws.logits))
+            .v(dp(&d_words))
+            .v(dp(&d_flags))
+            .v(nw as i32)
+            .v(vn as i32)
+            .v(v0 as i32);
+        self.k.launch("ling32_apply_schema_mask", (vn.div_ceil(256) as u32, rows as u32, 1), (256, 1, 1), 0, &mut a)?;
+        self.k.sync()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn sample_row(
         &self,
         ws: &Work,
         row_idx: usize,
         temperature: f32,
         top_p: f32,
+        min_p: f32,
         top_k: usize,
         seed: u64,
         pos0: usize,
     ) -> Result<u32> {
         let row_ptr = dp(&ws.logits) + (row_idx * self.rank.vn * 4) as u64;
-        Ok(self.sample_rows_ptr(ws, row_ptr, 1, temperature, top_p, top_k, seed, pos0)?[0])
+        Ok(self.sample_rows_ptr(ws, row_ptr, 1, temperature, top_p, min_p, top_k, seed, pos0)?[0])
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn sample_last_row(
         &self,
         ws: &Work,
         temperature: f32,
         top_p: f32,
+        min_p: f32,
         top_k: usize,
         seed: u64,
         pos0: usize,
     ) -> Result<u32> {
-        self.sample_row(ws, ws.last_m.saturating_sub(1), temperature, top_p, top_k, seed, pos0)
+        self.sample_row(ws, ws.last_m.saturating_sub(1), temperature, top_p, min_p, top_k, seed, pos0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3254,11 +3333,12 @@ impl GpuModel {
         n_rows: usize,
         temperature: f32,
         top_p: f32,
+        min_p: f32,
         top_k: usize,
         seed: u64,
         pos0: usize,
     ) -> Result<Vec<u32>> {
-        self.sample_rows_ptr(ws, dp(&ws.logits), n_rows, temperature, top_p, top_k, seed, pos0)
+        self.sample_rows_ptr(ws, dp(&ws.logits), n_rows, temperature, top_p, min_p, top_k, seed, pos0)
     }
 
     /// 1-RTT GPU vocab-parallel sampling (`all_gather_bytes` + GPU bitonic-sort/rank-reduce + 1 pinned D2H + 1 sync).
@@ -3271,6 +3351,7 @@ impl GpuModel {
         n_rows: usize,
         temperature: f32,
         top_p: f32,
+        min_p: f32,
         top_k: usize,
         seed: u64,
         pos0: usize,
@@ -3282,7 +3363,7 @@ impl GpuModel {
         let rank = self.tp.as_ref().map_or(0, |tp| tp.x.rank);
         let pin = ws.pf_pacer.vp_out_pin();
 
-        if temperature > 1e-5 && (top_k > 0 || top_p < 0.9999) {
+        if temperature > 1e-5 && (top_k > 0 || top_p < 0.9999 || min_p > 0.0) {
             let mut atk = KArgs::new();
             atk.v(logits_ptr)
                 .v(dp(&ws.vp_tk_ag))
@@ -3308,6 +3389,7 @@ impl GpuModel {
                 .v(0i32)
                 .v(1.0f32 / temperature)
                 .v(top_p)
+                .v(min_p)
                 .v(top_k as i32)
                 .v(seed)
                 .v(pos0 as u64);
@@ -3363,11 +3445,11 @@ impl GpuModel {
     }
 
     pub fn sample_rows(&self, ws: &Work, n_rows: usize, temperature: f32, seed: u64, pos0: usize) -> Result<Vec<u32>> {
-        self.sample_rows_filtered(ws, n_rows, temperature, 1.0, 0, seed, pos0)
+        self.sample_rows_filtered(ws, n_rows, temperature, 1.0, 0.0, 0, seed, pos0)
     }
 
     pub fn sample_rows_greedy(&self, ws: &Work, n_rows: usize) -> Result<Vec<u32>> {
-        self.sample_rows_filtered(ws, n_rows, 0.0, 1.0, 0, 0, 0)
+        self.sample_rows_filtered(ws, n_rows, 0.0, 1.0, 0.0, 0, 0, 0)
     }
 
     pub fn new_snap(&self, lane: &Lane) -> Result<prefix::Snap> {
@@ -6287,7 +6369,7 @@ mod sp_tests {
                     }
                     let mut am20 = KArgs::new();
                     am20.v(dp(&d_tk_ag)).v(0u64).v(dp(&d_out)).v(0u64).v(0u64).v(0u64)
-                        .v(m as i32).v(world as i32).v(0i32).v(1.0f32).v(0.95f32).v(20i32).v(seed).v(pos0);
+                        .v(m as i32).v(world as i32).v(0i32).v(1.0f32).v(0.95f32).v(0.0f32).v(20i32).v(seed).v(pos0);
                     kk.launch("ling32_vp_merge_topk64", (m as u32, 1, 1), (256, 1, 1), 0, &mut am20)?;
                     kk.sync()?;
                     let got_f20 = d.dtoh_sync_copy(&d_out)?;
@@ -6297,7 +6379,7 @@ mod sp_tests {
                     // 4. Filtered top_k=0, top_p=0.90, T=1.0 (full world*64 nucleus)
                     let mut am90 = KArgs::new();
                     am90.v(dp(&d_tk_ag)).v(0u64).v(dp(&d_out)).v(0u64).v(0u64).v(0u64)
-                        .v(m as i32).v(world as i32).v(0i32).v(1.0f32).v(0.90f32).v(0i32).v(seed).v(pos0);
+                        .v(m as i32).v(world as i32).v(0i32).v(1.0f32).v(0.90f32).v(0.0f32).v(0i32).v(seed).v(pos0);
                     kk.launch("ling32_vp_merge_topk64", (m as u32, 1, 1), (256, 1, 1), 0, &mut am90)?;
                     kk.sync()?;
                     let got_f90 = d.dtoh_sync_copy(&d_out)?;
@@ -6367,7 +6449,7 @@ mod sp_tests {
                     }
                     let mut amf = KArgs::new();
                     amf.v(dp(&d_tk_ag)).v(dp(&d_meta_f)).v(0u64).v(dp(&d_dids)).v(dp(&d_dconfs)).v(dp(&d_pair))
-                        .v(1i32).v(world as i32).v(2i32).v(0.0f32).v(1.0f32).v(0i32).v(0u64).v(0u64);
+                        .v(1i32).v(world as i32).v(2i32).v(0.0f32).v(1.0f32).v(0.0f32).v(0i32).v(0u64).v(0u64);
                     kk.launch("ling32_vp_merge_topk64", (1, 1, 1), (256, 1, 1), 0, &mut amf)?;
                     kk.sync()?;
                     let pair2 = d.dtoh_sync_copy(&d_pair)?;

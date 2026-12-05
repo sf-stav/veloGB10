@@ -44,7 +44,7 @@ pub const FNS: &[&str] = &[
     // S6 F8 fast sampler + Wave 4A 3-RTT batched collapse
     "nv_smp_prep", "nv_smp_stats", "nv_smp_z", "nv_smp_z2", "nv_smp_gumbel", "nv_smp_pick", "nv_smp_mass", "nv_smp_mass2", "nv_smp_accept",
     "nv_smp_gumbel3", "nv_smp_pick3", "nv_smp_mass3", "nv_smp_mass3_reduce", "nv_smp_accept3",
-    "nv_smp_cands_out", "nv_smp_sample_cands", "nv_smp_note", "nv_smp_count", "nv_spec_accept_rows", "nv_rows_pack", "nv_rng_rows",
+    "nv_smp_cands_out", "nv_smp_sample_cands", "nv_smp_note", "nv_smp_count", "nv_spec_accept_rows", "nv_rows_pack", "nv_rng_rows", "nv_vmask_f16",
 ];
 
 /// Load the embedded module (idempotent) and refuse a binary/PTX build-id mismatch.

@@ -15,6 +15,8 @@ pub(super) fn build_serve(args: &[String], model_dir: &str, tp: Option<crate::ex
     // V0710: family/TP-scoped resolved defaults (--copy-span, --copy-span-max-w, --exl3-dense-resident, --exl3-mid-gemm,
     // --spec-arm-meter), BEFORE any of them is read. Pure in (family, world, set values): every TP rank resolves alike.
     crate::family_defaults::resolve_exl3(model_dir, tp_world as usize);
+    let _ = crate::kelly_sched::set_from_args(args)?;
+    debug_assert!(crate::elastic_pool::supports_family("exl3/fp4l"));
     // KVPOOL (veloGB10 #43): a TP rank serves the stock per-lane KV allocation even when --kv-pool is asked (said at bind)
     if tp_world > 1 { crate::kv_vmm::note_tp_role(); }
     // v0.7.3 ("tel"): --otel-* on the EXL3 server, the SAME shared parser as the NVFP4 path
@@ -939,6 +941,7 @@ the free memory that matters is the 'after the boot' figure of the PLE line belo
         otel,
     };
     let df2_engaged = sched.df2.is_some();
+    crate::uma_mem::trim(model.dev());
     Ok(ServeParts { sched, state, port, cpu_aff, exit_on_fatal, rx: srx,
                     boot_facts: (tp_world, max_seq_len, width, kv_name.to_string(), prefix_on,
                                  model.mtp.is_some(), crate::exl3_forward::mtp_off_by_opt().is_some(),

@@ -627,6 +627,26 @@ impl RdmaXport {
         (bytes / 2).max(4) & !7
     }
 
+    /// Minimum BF16 wire bytes before 2-RTT Direct RS+AG beats 1-RTT all-to-all (0 when unavailable).
+    pub fn direct_rsag_min_bytes(&self) -> usize { self.direct_rsag_min }
+
+    /// Optimal BF16 chunk size (elements, divisible by `8 * world`) when a wide frame (`world >= 3`,
+    /// `n * 2 >= direct_rsag_min`) should run 2-RTT dual-rail BF16 Direct RS+AG (`1.75x` wire at W=8
+    /// vs `7x` all-to-all = 4x less wire) instead of 1-RTT `all_reduce_bf16_io_raw`.
+    pub fn wide_bf16_direct_rsag_chunk(&self, n: usize, max_elems: usize) -> Option<usize> {
+        if self.world < 3 || self.direct_rsag_min == 0 || n * 2 < self.direct_rsag_min { return None; }
+        if self.xchg.as_ref().filter(|x| x.pair).is_none() || self.single.is_none() { return None; }
+        let g = 8 * self.world;
+        let cap_bound = max_elems.min(if self.dual.is_some() { self.single_cap } else { self.single_cap / 2 });
+        let mut c = (cap_bound / g) * g;
+        if self.dual.is_some() {
+            while c > 0 && !use_direct_rsag_dual(c, self.world, 2, 1, self.single_cap) { c = c.saturating_sub(g); }
+        } else {
+            while c > 0 && !use_direct_rsag(c, self.world, 2, 1, self.single_cap) { c = c.saturating_sub(g); }
+        }
+        (c >= g).then_some(c)
+    }
+
     /// Phase 1b: Native BF16-in / BF16-out 1-RTT dual-rail PDL all-reduce on `raw_stream` (no bf16<->f32 scratch).
     /// Returns `Ok(true)` when handled natively; `Ok(false)` when caller should fall back (e.g. n % 8 != 0 or > slot cap).
     pub fn all_reduce_bf16_io_raw(

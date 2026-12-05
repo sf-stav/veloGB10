@@ -174,6 +174,23 @@ pub fn topology_from_world(world: Option<u32>) -> String {
     }
 }
 
+/// Resolve `--otel-*` CLI flags into an [`OtelSink`] (returning `None` when `--otel-endpoint` is unset).
+/// Validates the endpoint URL up front so bad configs fail loudly at boot.
+pub fn sink_from_args(args: &[String], model_name: &str, tp_world: Option<u32>) -> anyhow::Result<Option<Arc<OtelSink>>> {
+    let Some(cfg) = config_from_args(|f| crate::arg_value(args, &format!("--{f}")).map(str::to_string)) else {
+        return Ok(None);
+    };
+    cfg.hostport().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let topo = topology_from_world(tp_world.filter(|&w| w >= 2));
+    Ok(Some(OtelSink::new(cfg, model_name, &topo)))
+}
+
+/// Strip optional SSE framing (`data: <json>\n\n`) so OTel `body.stringValue` always holds the raw chunk JSON.
+#[inline]
+pub fn sse_json(frame: &str) -> &str {
+    frame.trim().strip_prefix("data:").map(str::trim).unwrap_or(frame.trim())
+}
+
 /// Per-request identity (built ONCE per request at stream open — never per token).
 pub struct ReqCtx {
     pub model_id: Arc<str>,
@@ -485,6 +502,29 @@ impl OtelSink {
     /// continuation rule (see [`SessionRegistry`] + module doc). One call per REQUEST.
     pub fn resolve_session(&self, explicit: Option<String>, per_msg_json: &[String]) -> String {
         self.sessions.resolve(explicit, per_msg_json)
+    }
+
+    /// Open a per-request telemetry handle directly from a raw OpenAI chat JSON body and optional
+    /// `X-Session-Id` header. Used by family-specific HTTP servers so session resolution matches
+    /// the shared server verbatim with zero overhead when `OtelSink` is `None`.
+    pub fn open_from_json(
+        self: &Arc<Self>,
+        header_sid: Option<&str>,
+        body: &serde_json::Value,
+        generation_id: &str,
+    ) -> (String, OtelRequest) {
+        let explicit = header_sid
+            .map(str::to_string)
+            .or_else(|| body.pointer("/metadata/session_id").and_then(|v| v.as_str()).map(str::to_string))
+            .or_else(|| body.pointer("/metadata/conversation_id").and_then(|v| v.as_str()).map(str::to_string));
+        let per_msg: Vec<String> = body
+            .get("messages")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().map(|m| m.to_string()).collect())
+            .unwrap_or_default();
+        let sess = self.resolve_session(explicit, &per_msg);
+        let req = self.open_request(&sess, generation_id);
+        (sess, req)
     }
 
     /// Open a per-request telemetry handle. `request_id` is the SESSION key (explicit client

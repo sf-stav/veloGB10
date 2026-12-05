@@ -310,9 +310,9 @@ pub(crate) fn print_help() {
     println!("    --df2-mask-override <on|off> DFlash2: when the trunk's quantized mask-embedding row");
     println!("                                 measures DAMAGED (rel-L2>0.25 vs the artifact's BF16 copy),");
     println!("                                 embed the artifact's exact row for MASK positions (default on).");
-    println!("    --df2-carry <on|off>       Keep DFlash2 in the draft seat across a prefix-cache");
-    println!("                               hit (default off). Off = a cache hit falls back to MTP,");
-    println!("                               which on prefix-heavy traffic is most requests.");
+    println!("    --df2-carry <on|off>       Keep DFlash2/DWarp in the draft seat across a prefix-cache");
+    println!("                               hit (default on for DWarp, off for stock DFlash2). Off = a");
+    println!("                               cache hit falls back to MTP.");
     println!("    --df2-block <8|16>         DFlash2 draft block (default 8). 16 = anchor + 15x MASK,");
     println!("                               verify width 16 = MAX_VERIFY. Block 16 is refused with");
     println!("    --df2-k <n>                EXL3 DFlash2 verify width: verify only the first n of the round's");
@@ -536,8 +536,8 @@ println!("  --probe-exl3-ltrows      Sequence-parallel precondition (synthetic):
     println!("  SESSION BEHAVIOR FLAGS");
     println!("════════════════════════════════════════════════════════════════════════════════");
     println!();
-    println!("  --kv-cache bf16|q4|tq|tq3|k8v4|k8v8  KV cache format (q4 = 4-bit; tq = 3.5-bit");
-    println!("                           TurboQuant; k8v4 = int8-K + q4-V; k8v8 = int8 K+V; bf16 = default)");
+    println!("  --kv-cache bf16|q4|tq|tq3|k8v4|k8v8|sealkv|sealkv-k4v2|sealkv-k2v2  KV cache format");
+    println!("                           (sealkv = k4v2 3.69 bpw; sealkv-k2v2 = 2.69 bpw; q4/tq/k8v4/k8v8; bf16 = default)");
     println!("  --kv-cache f32|f16|fp8|q8|q4k  EXL3 packs: attention KV format (default q8 = H32-rotated int8");
     println!("                           + f16 per-32 scale, the reference implementation's -cq 8; q4k = the");
     println!("                           same basis at 4 bits, 2 dims per byte; f32 = exact)");

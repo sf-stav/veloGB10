@@ -878,14 +878,14 @@
         // batch for lanes outside a pair and for the control-cadence fallback), and from nowhere else.
         // The packed arm itself is entered from the rounds only, so it ends in `step`'s touch too.
         let packed = body(exl3, "fn step_packed(&mut self,");
-        let pair = body(exl3, "fn step_pair(&mut self,");
+        let pair = body(exl3, "fn step_group(&mut self,");
         let wide = body(exl3, "fn step_wide(&mut self,");
         assert_eq!(exl3.matches(&["self.", "step_packed("].concat()).count(), 2, "two calls of the packed arm (rounds, cl_rest)");
         assert_eq!(code(rounds).matches(&["self.", "step_packed("].concat()).count(), 2, "...and they are in step_rounds / cl_rest");
         assert_eq!(exl3.matches(&["self.", "cl_rest("].concat()).count(), 1, "cl_rest is entered from step_rounds only");
         assert_eq!(code(body(exl3, "fn step_rounds(&mut self) -> Result<()> {")).matches(&["self.", "cl_rest("].concat()).count(), 1);
-        assert_eq!(exl3.matches(&["self.", "step_pair("].concat()).count(), 1, "one call of the packed round");
-        assert_eq!(code(packed).matches(&["self.", "step_pair("].concat()).count(), 1, "...and it is in step_packed");
+        assert_eq!(exl3.matches(&["self.", "step_group("].concat()).count(), 1, "one call of the packed round");
+        assert_eq!(code(packed).matches(&["self.", "step_group("].concat()).count(), 1, "...and it is in step_packed");
         for arm in [["self.", "step_mtp("].concat(), ["self.", "step_plain("].concat()] {
             assert!(code(rounds).matches(arm.as_str()).count() >= 3, "{arm}: rr, fcfs and shared-plain arms");
             let inside = [rounds, packed, pair, wide].iter().map(|f| code(f).matches(arm.as_str()).count()).sum::<usize>();
@@ -907,7 +907,7 @@
         let first = dcode.lines().skip(1).map(str::trim).find(|l| !l.is_empty()).unwrap();
         assert_eq!(first, format!("{round_start};"), "the round starts with sched_step");
         assert_eq!(dcode.matches(&touch).count(), 1);
-        assert!(!dcode[..dcode.find(&touch).unwrap()].contains("return"), "decode_step returns nowhere before the signal");
+        assert!(!dcode[..dcode.find(&touch).unwrap()].lines().any(|l| l.starts_with("        return ")), "decode_step returns nowhere before the signal (top-level returns only; closure predicates excluded)");
         assert_eq!(nv.matches(&["self.", "decode_step("].concat()).count(), 4, "the scheduler loops (one box, TP head, TP node, inline) all go through it");
         // a prefill window completes -> the signal; the two returns ahead of it did no prefill
         // work (no cursor; a full prefix hit, which goes straight to pf_finish)

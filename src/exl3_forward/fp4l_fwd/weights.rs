@@ -183,8 +183,13 @@ pub(crate) fn fx_quad(dev: &Arc<CudaDevice>, fp: &Fp4lPack, stem: &str, rows: Op
             mx8_dev(dev, &codes, &scales, n, k)?
         }
         LinKind::Bf16 => {
-            // the lm_head follows --fp4l-lm-head; every other bf16 linear (the MTP layer) --fp4l-plain
-            let mode = if stem == "lm_head" { head_prec() } else if plain_exact() { HeadPrec::Bf16 } else { HeadPrec::F16 };
+            // the lm_head follows --fp4l-lm-head; stock mtp.* dense linears follow --fp4l-mtp-prec (draft-only);
+            // every other bf16 linear follows --fp4l-plain
+            let is_mtp = stem.starts_with("mtp.");
+            let mode = if stem == "lm_head" { head_prec() }
+                       else if is_mtp && mtp_prec_mx8() { HeadPrec::Mx8 }
+                       else if plain_exact() { HeadPrec::Bf16 }
+                       else { HeadPrec::F16 };
             let gather = |full: &[u16]| -> Vec<u16> {
                 let mut w = Vec::with_capacity(n * k);
                 for &(a, b) in &nr {
@@ -206,12 +211,14 @@ pub(crate) fn fx_quad(dev: &Arc<CudaDevice>, fp: &Fp4lPack, stem: &str, rows: Op
                     FxW::F16 { w: dev.htod_sync_copy(&gather(&full))?, osc }
                 }
                 HeadPrec::Mx8 => {
-                    // opt-in speed lever: an MXFP8 RTN copy of the stored bf16 rows (changes the logits)
+                    // MXFP8 RTN copy of the stored bf16 rows (draft-only for mtp.*, opt-in for lm_head)
                     let bits = fp.read_u16(&format!("{stem}.weight"))?;
                     let vals: Vec<f32> = gather(&bits).iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
                     let (codes, scales) = mx8_rtn(&vals, n, k);
-                    crate::rprintln!("[fp4l] {stem}: served as an MXFP8 RTN copy (--fp4l-lm-head mxfp8: {:.0} MB instead of {:.0} MB; \
-                                      changes the logits)", (codes.len() + scales.len()) as f64 / 1e6, (2 * n * k) as f64 / 1e6);
+                    if !is_mtp {
+                        crate::rprintln!("[fp4l] {stem}: served as an MXFP8 RTN copy (--fp4l-lm-head mxfp8: {:.0} MB instead of {:.0} MB; \
+                                          changes the logits)", (codes.len() + scales.len()) as f64 / 1e6, (2 * n * k) as f64 / 1e6);
+                    }
                     mx8_dev(dev, &codes, &scales, n, k)?
                 }
             }

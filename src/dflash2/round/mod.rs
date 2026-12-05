@@ -54,7 +54,8 @@ use crate::dflash2::gpu::{fork_blocking_stream, upload_bf16, upload_fp8, upload_
 enum Kv { K, V }
 use crate::dflash2::band_smem;
 use crate::dflash2::{block, levels, conv_group, conv_groups, conv_kernel, head_dim, hidden, inter, n_layers,
-                     num_heads, num_kv_heads, rms_eps, selector_rank, tap_concat_dim, tap_layers, vocab};
+                     num_heads, num_kv_heads, rms_eps, selector_rank, selector_top_k, tap_concat_dim, tap_layers, vocab,
+                     is_dwarp_v1, delta_rank};
 
 /// The ring depth (the sliding window; all 5 layers `sliding_attention`).
 pub fn ring() -> usize { crate::dflash2::sliding_window() } // 2048 for both shipped artifacts
@@ -113,6 +114,85 @@ pub struct Df2ArCtx {
     pub payload_bytes: usize,
 }
 
+/// Wave 2: Vocab-parallel DFlash2 LM-head context (borrows the trunk's ALREADY-SHARDED `lm_head`
+/// and gathers only `levels * 16` packed top-16 `(val, global_id)` pairs = 896 B/rank via 1-RTT
+/// Velo-Fabric `all_gather_bytes_raw`, cutting DFlash2 head time 8x at TP=8 with 100% bit-exact drafts).
+#[derive(Clone)]
+pub struct Df2VocabTp {
+    pub fabric: Arc<crate::dsv41::tp::rdma::RdmaXport>,
+    pub world: usize,
+    pub rank: usize,
+    pub v_off: usize,
+    pub v_local: usize,
+}
+
+/// Wave 2: Per-rank DFlash2 attention `(q_span, kv_span)` across ALL Velo-Fabric worlds `{2,3,4,6,8}`.
+/// Supports equal head split, KV-head replication (e.g. `4Q/1KV` at TP=4, `2Q/1KV` at TP=8 on 16Q/2KV),
+/// and uneven Q-per-KV split with KV replication (e.g. `[4,4,8]Q/1KV` at TP=3, `[3,3,2,3,3,2]Q/1KV` at TP=6).
+pub fn df2_attn_span(nh: usize, nkv: usize, rank: usize, world: usize) -> Option<((usize, usize), (usize, usize))> {
+    if world <= 1 || rank >= world || nh == 0 || nkv == 0 || nh % nkv != 0 {
+        return None;
+    }
+    if nh % world == 0 && nkv % world == 0 {
+        let (qh, kvh) = (nh / world, nkv / world);
+        return Some(((rank * qh, qh), (rank * kvh, kvh)));
+    }
+    if nh % world == 0 && world > nkv && world % nkv == 0 {
+        let qh = nh / world;
+        let kv0 = rank / (world / nkv);
+        return Some(((rank * qh, qh), (kv0, 1)));
+    }
+    if nkv >= world {
+        let base = nkv / world;
+        let rem = nkv % world;
+        let kv0 = rank * base + rank.min(rem);
+        let kvc = base + usize::from(rank < rem);
+        let gqa = nh / nkv;
+        return Some(((kv0 * gqa, kvc * gqa), (kv0, kvc)));
+    }
+    if world > nkv && nh >= world {
+        let gqa = nh / nkv;
+        let max_rpk = world.div_ceil(nkv);
+        if gqa >= max_rpk {
+            let base_r = world / nkv;
+            let rem_r = world % nkv;
+            let big_ranks = rem_r * (base_r + 1);
+            let (kv_idx, sub_r, rpk) = if rank < big_ranks {
+                (rank / (base_r + 1), rank % (base_r + 1), base_r + 1)
+            } else {
+                let tail = rank - big_ranks;
+                (rem_r + tail / base_r, tail % base_r, base_r)
+            };
+            let qb = gqa / rpk;
+            let qr = gqa % rpk;
+            let q_local0 = sub_r * qb + sub_r.min(qr);
+            let q_cnt = qb + usize::from(sub_r < qr);
+            return Some(((kv_idx * gqa + q_local0, q_cnt), (kv_idx, 1)));
+        }
+    }
+    None
+}
+
+/// Wave 2: Per-rank 128-aligned DFlash2 MLP intermediate span `(off, cnt)` across `{2,3,4,6,8}`.
+pub fn df2_inter_span(inter: usize, rank: usize, world: usize) -> Option<(usize, usize)> {
+    if world <= 1 || rank >= world {
+        return None;
+    }
+    if inter % 128 == 0 && inter / 128 >= world {
+        let nb = inter / 128;
+        let base = nb / world;
+        let rem = nb % world;
+        let off = (rank * base + rank.min(rem)) * 128;
+        let cnt = (base + usize::from(rank < rem)) * 128;
+        return Some((off, cnt));
+    }
+    if inter % (16 * world) == 0 {
+        let cnt = inter / world;
+        return Some((rank * cnt, cnt));
+    }
+    None
+}
+
 /// The trunk's borrowed lm_head/embed in either supported trunk dtype. The serving NVFP4
 /// trunk borrows the MMA-repacked tensors (the `gemm_mma_fp4_b` / `embed_gather_fp4_tiled_b`
 /// path); the plain-BF16 trunk class (`/path/to/models/Qwen3.8-27B-BF16` — the S5F2 L0 dtype
@@ -121,6 +201,7 @@ pub struct Df2ArCtx {
 #[derive(Clone, Copy, Debug)]
 pub enum BorrowedW {
     Nvfp4(Nvfp4Ptrs),
+    Fp8 { data: u64, row_scale: u64 },
     Bf16 { ptr: u64 },
     /// F8-CATCHUP two-stage draft head: coarse NVFP4-mma pass (0.68 GB) -> top-256 shortlist ->
     /// EXACT bf16 re-rank of the shortlist rows against the ORIGINAL hiddens. Downstream
@@ -182,6 +263,21 @@ pub struct Df2SampleOut {
     /// The candidate softmax weights per position, row-major `[7][16]` f32 (sums to 1 per
     /// position) — the q the exact relu(p−q) verify residual needs at every candidate.
     pub cand_q: Vec<f32>,
+}
+
+/// Lean coalesced output from `draft_round_dev_sample_lean` (1 single <= 1,172 B D2H copy).
+/// Full per-level candidate tables remain resident on GPU in `walk_out_tok`/`walk_out_q` for
+/// zero-bounce GPU-direct `pack_sv_cand_from_df2` packing into `GpuModel::sv_cand`!
+pub struct Df2SampleLeanOut {
+    pub tokens: Vec<u32>,
+    pub q_rows: Vec<f32>,
+    pub conf_probs: Option<Vec<f32>>,
+    pub l0_tok: Vec<u32>,
+    pub l0_q: Vec<f32>,
+    /// Per-level top-4 candidate tokens (`[levels * 4]`, for `--df2-edit auto` shortlist gate).
+    pub top4_tok: Vec<u32>,
+    /// Per-level top-4 candidate weights (`[levels * 4]`).
+    pub top4_q: Vec<f32>,
 }
 
 /// A minimal CUDA-event stage timer (marks + elapsed, cudarc result::event).
@@ -260,6 +356,22 @@ pub struct Df2Round {
     /// `BatchScheduler`'s carry guard, which is where the full condition lives.
     ring_slot: Option<usize>,
     ring_len: usize,
+    /// Per-slot backing bank for multi-session `--df2-carry` (`--max-batch > 1`): keeps each
+    /// cached conversation's KV + delta ring (~6–22 MiB/slot, allocated lazily per slot) so
+    /// interleaved sessions never evict each other back to MTP. Active CUDA graphs stay bound
+    /// to the fixed pointers `k_ring`/`v_ring`/`dwarp.delta_ring`; switching slots is one
+    /// ~0.05–0.15 ms async D2D swap at admission.
+    slot_rings: Vec<Option<SavedSlotRing>>,
+    /// Per-slot prefill-end ring snapshots (`ring_len == plen` before generation starts):
+    /// thinking models strip `<think>...</think>` reasoning from Turn N+1's prompt, so
+    /// `plen_{N+1} < ring_len_post_gen` even though `reuse <= plen_N <= plen_{N+1}`! Restoring
+    /// `prompt_rings[phys]` recovers 100% exact DWarp carry across every thinking turn & retry.
+    prompt_rings: Vec<Option<SavedSlotRing>>,
+    /// Wave 4D: Per-slot lazy deferred tap staging for Phase-B (`c >= 5`) batched decode steps
+    /// (~20 KiB/step async D2D, flushed in ONE `prime_window` when `b` drops back to `1..=4`).
+    pending_taps: Vec<Option<PendingTaps>>,
+    slot_ring_bank_enabled: bool,
+    slot_ring_swaps: u64,
     /// The fc input chunk buffer `[25600, 8]` col-major (the tap sink's twin or an upload).
     pub staging: CudaSlice<bf16>,
     /// S5F3: the attached TRUNK tap sink (None = no live capture; the round reads its OWN
@@ -302,9 +414,16 @@ pub struct Df2Round {
     // S5F2 sampled-walk outputs + inputs (L2 real-q path). Packed to keep the kernel launch
     // at the 12-arg cudarc cap: [0..7) = tokens / q_rows; [7 + 16p + k) = the candidate
     // (token, q) table rows.
-    walk_out_tok: CudaSlice<u32>,  // [7 + 7*16] tokens | candidate ids
-    walk_out_q: CudaSlice<f32>,    // [7 + 7*16] q_rows | candidate weights
-    walk_seeds: CudaSlice<u32>,    // [7] per-position selector draw seeds
+    walk_out_tok: CudaSlice<u32>,  // [L + L*sel_k] tokens | candidate ids
+    walk_out_q: CudaSlice<f32>,    // [L + L*sel_k] q_rows | candidate weights
+    /// Dedicated tiny Branch-B sampled-walk output buffers (`[4 + 4*sel_k]`) so `walk_branch_b_sample`
+    /// never overwrites Pass-1 `walk_out_tok`/`walk_out_q` (enabling zero-bounce GPU `sv_cand` pack).
+    walk_b_tok: CudaSlice<u32>,
+    walk_b_q: CudaSlice<f32>,
+    /// Coalesced tiny host readback buffer (`[11*L + 2*sel_k]` u32, <= 1,172 B) populated at the
+    /// tail of `round_graph_sample` (drafts | q_rows | conf_probs | l0_cand_tok/q | top4_cand_tok/q).
+    sample_host_pack: CudaSlice<u32>,
+    walk_seeds: CudaSlice<u32>,    // [L + 4] per-position selector draw seeds + sampling params
     // ring-vs-linear attention control surfaces (probe-only; layer 0)
     ctl_attn_ref: CudaSlice<bf16>, // ring kernel's layer-0 attention output (re-run copy)
     ctl_attn: CudaSlice<bf16>,     // S3F linear kernel's layer-0 attention on the dual cache
@@ -319,6 +438,30 @@ pub struct Df2Round {
     /// S5F: the captured draft-round CUDA graph (embed -> 5 layers -> norm -> head -> top16 ->
     /// hp -> walk), replayed with per-step (anchor, nprev) written to device buffers.
     pub round_graph: Option<crate::gpu::CudaGraph>,
+    /// Wave 2: CUDA-graph captured sampled draft round (`dflash2-rq` / `draft_round_dev_sample`),
+    /// reading per-step `seeds[0..levels]` + `temperature` float bits at `walk_seeds[levels]`.
+    pub round_graph_sample: Option<crate::gpu::CudaGraph>,
+    /// Wave 2 (#4): Conditional `edit_proj` twin graphs for full `block()` (greedy & sampled):
+    /// `round_graph` / `round_graph_sample` skip `carry_emb` + `edit_proj` on cold steps;
+    /// `round_graph_edit` / `round_graph_sample_edit` run Carry-Over Draft Edit only when active.
+    pub round_graph_edit: Option<crate::gpu::CudaGraph>,
+    pub round_graph_sample_edit: Option<crate::gpu::CudaGraph>,
+    /// Wave 2 (#4): Dual-Block Dynamic `B=8` draft graphs when loaded at `block() >= 16`
+    /// (50% smaller TP ARs + 7-row `lm_head`, dynamically promoting to `B=16` on high-conf bursts).
+    pub round_graph_b8: Option<crate::gpu::CudaGraph>,
+    pub round_graph_b8_edit: Option<crate::gpu::CudaGraph>,
+    pub round_graph_sample_b8: Option<crate::gpu::CudaGraph>,
+    pub round_graph_sample_b8_edit: Option<crate::gpu::CudaGraph>,
+    /// Wave 2 (#7): Real Pass-2 tiny `B=4` Pivot-Tree Branch-B graphs (`[anchor, B1, MASK, MASK]`
+    /// with `commit_embed` on slot 1, 2 `lm_head` rows -> exact DWarp-v2 Branch-B `B2, B3`).
+    pub round_graph_b4_greedy: Option<crate::gpu::CudaGraph>,
+    pub round_graph_b4_sample: Option<crate::gpu::CudaGraph>,
+    /// Wave 4A: Tiny `B=4` (`3` drafts) Pass-1 graphs for 4-lane packed DWarp (`m_cap = 4`),
+    /// cutting `c=4` draft `lm_head`/top-64/MLP work by >2× vs `B=8`!
+    pub round_graph_b4_packed: Option<crate::gpu::CudaGraph>,
+    pub round_graph_b4_packed_edit: Option<crate::gpu::CudaGraph>,
+    pub round_graph_sample_b4_packed: Option<crate::gpu::CudaGraph>,
+    pub round_graph_sample_b4_packed_edit: Option<crate::gpu::CudaGraph>,
     /// E0: captured ring-injection graphs, one per inject width m in 1..=BLOCK. `inject_dev`'s
     /// launch sequence is width-CONTINGENT (several grids are functions of m), so each m gets its
     /// own graph — the eager call at a fresh m doubles as the pool/warmup pass, then the capture
@@ -335,9 +478,133 @@ pub struct Df2Round {
     /// pre-P2 replicated round, byte-identical to the S9F/S10R behavior.
     ar: Option<Df2ArCtx>,
     /// P2: the rank-local GEMM widths (the full constants when unsharded).
-    nq_l: usize,      // local q heads  (num_heads() / world)
-    nkv_l: usize,     // local kv heads (num_kv_heads() / world)
-    ni_l: usize,      // local MLP intermediate (inter() / world)
+    nq_l: usize,      // local q heads
+    nkv_l: usize,     // local kv heads
+    ni_l: usize,      // local MLP intermediate
+    /// Wave 2: vocab-parallel borrowed LM head + 1-RTT top-K gather stage (`[world][levels][sel_k]` u64).
+    vocab_tp: Option<Df2VocabTp>,
+    tp_top16_stage: Option<CudaSlice<u64>>,
+    /// Qwen4-35B-A3B DWarp-v1 device weights & persistent graph-safe scratch (None for stock DFlash2).
+    dwarp: Option<DwarpDev>,
+}
+
+pub struct SavedSlotRing {
+    pub(super) k_ring: Vec<CudaSlice<bf16>>,
+    pub(super) v_ring: Vec<CudaSlice<bf16>>,
+    pub(super) delta_ring: Option<CudaSlice<bf16>>,
+    pub(super) ring_len: usize,
+}
+
+impl SavedSlotRing {
+    /// Committed prefix frontier (`nprev`) stored in this snapshot.
+    pub fn ring_len(&self) -> usize { self.ring_len }
+    /// Total GPU device bytes owned by this DWarp ring snapshot.
+    pub fn bytes(&self) -> u64 {
+        use cudarc::driver::DeviceSlice;
+        let kv: u64 = self.k_ring.iter().chain(self.v_ring.iter()).map(|s| (s.len() * 2) as u64).sum();
+        let dr: u64 = self.delta_ring.as_ref().map_or(0, |s| (s.len() * 2) as u64);
+        kv + dr
+    }
+}
+
+pub(super) const PENDING_TAP_CAP: usize = 256;
+
+pub(super) struct PendingTaps {
+    pub(super) buf: CudaSlice<bf16>,
+    pub(super) start_pos: usize,
+    pub(super) len: usize,
+}
+
+pub(super) struct DwarpDev {
+    // Device weights (all BF16, 11.1 MB total)
+    pub(super) slot_pos_embed: CudaSlice<bf16>, // [max_block_size, hidden]
+    pub(super) commit_embed: CudaSlice<bf16>,   // [hidden]
+    pub(super) edit_gate_tanh: CudaSlice<bf16>, // [hidden] precomputed tanh(bf16(edit_gate))
+    pub(super) edit_proj: CudaSlice<bf16>,      // [hidden, hidden]
+    pub(super) delta_down: CudaSlice<bf16>,     // [delta_rank, hidden]
+    pub(super) pg_w_h: CudaSlice<bf16>,         // [selector_rank, hidden]
+    pub(super) pg_w_d: CudaSlice<bf16>,         // [selector_rank, delta_rank]
+    pub(super) pg_w_s: CudaSlice<bf16>,         // [selector_rank, 16]
+    pub(super) pg_bias: CudaSlice<bf16>,        // [selector_rank]
+    pub(super) conf_fc1_w_dev: CudaSlice<bf16>, // [64, hidden + selector_rank + delta_rank + 16]
+    pub(super) conf_meta_dev: CudaSlice<bf16>,  // [144]: fc1_b(64)|fc2_w(64)|fc2_b(1)|pad|hdr_i32(5)
+    pub(super) conf_probs: CudaSlice<f32>,      // [levels()] calibrated Leviathan accept probs
+    // Host-side tiny sampler MLP + conf_head weights (360 KB)
+    pub(super) samp_fc1_w: Vec<f32>,            // [32, 4]
+    pub(super) samp_fc1_b: Vec<f32>,            // [32]
+    pub(super) samp_fc2_w: Vec<f32>,            // [16, 32]
+    pub(super) samp_fc2_b: Vec<f32>,            // [16]
+    pub(super) samp_to_h: Vec<f32>,             // [hidden, 16]
+    // Persistent graph-safe device scratch
+    pub(super) delta_ring: CudaSlice<bf16>,     // [ring(), delta_rank]
+    pub(super) delta_raw: CudaSlice<bf16>,      // [hidden, block()]
+    pub(super) delta_tmp: CudaSlice<bf16>,      // [delta_rank, block()]
+    pub(super) carry_toks: CudaSlice<i32>,      // [block()]
+    pub(super) is_carry: CudaSlice<i32>,        // [block()]
+    pub(super) pass2_is_carry: CudaSlice<i32>,  // [4] constant [0, 2, 0, 0] for Pass-2 commit_embed
+    pub(super) carry_emb: CudaSlice<bf16>,      // [hidden, block()]
+    pub(super) edit_proj_out: CudaSlice<bf16>,  // [hidden, block()]
+    pub(super) s16: CudaSlice<bf16>,            // [16]
+    pub(super) samp_h: CudaSlice<bf16>,         // [hidden]
+    pub(super) pg_h: CudaSlice<bf16>,           // [selector_rank, block()]
+    // Host staging + sampler cache
+    pub(super) last_samp_key: Option<(u32, u32)>,
+    pub(super) host_s16: Vec<bf16>,
+    pub(super) host_samp_h: Vec<bf16>,
+    pub(super) host_carry_toks: Vec<i32>,
+    pub(super) host_is_carry: Vec<i32>,
+}
+
+impl DwarpDev {
+    /// Exact BF16 port of `Qwen4DWarpV1.encode_sampler` + `samp_to_h` (`qwen4_dwarp_model.py:325-362`).
+    /// Returns true if `(temp, top_p)` changed and device `s16`/`samp_h` need upload.
+    pub(super) fn encode_sampler_host(&mut self, temp: f32, top_p: f32) -> bool {
+        let t = temp.clamp(0.0, 2.0);
+        let p = top_p.clamp(0.0, 1.0);
+        let key = (t.to_bits(), p.to_bits());
+        if self.last_samp_key == Some(key) {
+            return false;
+        }
+        let is_g = if t <= 1e-4 { 1.0f32 } else { 0.0f32 };
+        let feat = [
+            bf16::from_f32(t).to_f32(),
+            bf16::from_f32((1.0f32 + t).ln()).to_f32(),
+            bf16::from_f32(p).to_f32(),
+            bf16::from_f32(is_g).to_f32(),
+        ];
+        let mut h1 = [0.0f32; 32];
+        for i in 0..32 {
+            let mut s = self.samp_fc1_b[i];
+            for j in 0..4 {
+                s += self.samp_fc1_w[i * 4 + j] * feat[j];
+            }
+            let x = bf16::from_f32(s).to_f32();
+            let silu = x / (1.0f32 + (-x).exp());
+            h1[i] = bf16::from_f32(silu).to_f32();
+        }
+        self.host_s16.clear();
+        let mut s16_f = [0.0f32; 16];
+        for i in 0..16 {
+            let mut s = self.samp_fc2_b[i];
+            for j in 0..32 {
+                s += self.samp_fc2_w[i * 32 + j] * h1[j];
+            }
+            let b = bf16::from_f32(s);
+            self.host_s16.push(b);
+            s16_f[i] = b.to_f32();
+        }
+        let h_dim = self.samp_to_h.len() / 16;
+        self.host_samp_h.clear();
+        for d_i in 0..h_dim {
+            let mut s = 0.0f32;
+            for j in 0..16 {
+                s += self.samp_to_h[d_i * 16 + j] * s16_f[j];
+            }
+            self.host_samp_h.push(bf16::from_f32(s));
+        }
+        self.last_samp_key = Some(key);
+        true
+    }
 }
 
 struct BlkScratch {
@@ -374,4 +641,38 @@ mod state;
 mod inject;
 mod draft;
 mod dumps;
+
+#[cfg(test)]
+mod shard_span_tests {
+    use super::{df2_attn_span, df2_inter_span};
+
+    #[test]
+    fn df2_spans_cover_all_five_multibox_worlds() {
+        // Qwen4-35B-A3B DFlash2 geometry: nh=16, nkv=2, inter=6144
+        for world in [2usize, 3, 4, 6, 8] {
+            let mut q_cov = vec![false; 16];
+            let mut ni_cov = vec![false; 6144];
+            for rank in 0..world {
+                let ((q0, nq), (kv0, nkv)) = df2_attn_span(16, 2, rank, world)
+                    .unwrap_or_else(|| panic!("df2_attn_span None at world={world} rank={rank}"));
+                assert!(nq > 0 && nkv > 0, "empty head span at world={world} rank={rank}");
+                assert!(kv0 + nkv <= 2);
+                for q in q0..q0 + nq {
+                    assert!(!q_cov[q], "duplicate q head {q} at world={world}");
+                    q_cov[q] = true;
+                }
+                let (i0, ni) = df2_inter_span(6144, rank, world)
+                    .unwrap_or_else(|| panic!("df2_inter_span None at world={world} rank={rank}"));
+                assert!(ni > 0 && i0 % 16 == 0 && ni % 16 == 0,
+                    "unaligned inter span ({i0}, {ni}) at world={world} rank={rank}");
+                for i in i0..i0 + ni {
+                    assert!(!ni_cov[i], "duplicate inter row {i} at world={world}");
+                    ni_cov[i] = true;
+                }
+            }
+            assert!(q_cov.iter().all(|&b| b), "uncovered q heads at world={world}");
+            assert!(ni_cov.iter().all(|&b| b), "uncovered inter rows at world={world}");
+        }
+    }
+}
 

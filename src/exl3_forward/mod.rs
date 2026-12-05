@@ -291,6 +291,7 @@ pub use self::sampling::*;
 mod scratch;
 pub use self::scratch::*;
 mod slot_state;
+mod stage;
 mod spec_pass;
 pub(crate) use self::spec_pass::*;
 mod tensors;
@@ -675,8 +676,8 @@ pub struct FwdModel {
     qsa_pool: Vec<CudaSlice<u16>>,
     qsa_cos: CudaSlice<f32>,
     qsa_sin: CudaSlice<f32>,
-    // S-A3-f Item 1b: one captured decode-step graph per width (replay = one launch).
-    graphs: std::sync::Mutex<std::collections::HashMap<usize, crate::gpu::CudaGraph>>,
+    // S-A3-f Item 1b: bounded LRU captured decode/verify/pack graph cache (prevents unbounded UMA growth).
+    graphs: std::sync::Mutex<crate::cuda_graph::BoundedGraphMap<usize, crate::gpu::CudaGraph>>,
     // S-A3-f-f ITEM 1: total co-resident block capacity for xq_hc_fuse at block=256,
     // from cuOccupancyMaxActiveBlocksPerMultiprocessor x SM count (0 = probe failed or
     // kernel missing -> fused path disabled for ALL m; the old 3-kernel path is used
@@ -1005,6 +1006,11 @@ pub struct Scratch {
     rq_live: bool,
     rq_dctr: i32,
     rq_draft_i: Option<usize>,
+    /// Batched packed-draft staging (n <= 4 lanes, graph-capturable): per-lane draft sampler blocks [4*8],
+    /// per-lane metas [4*4] ({b, p, slot, dctr}), and drafted tokens [MTP_MAX_K * 4].
+    pack_dsamp: CudaSlice<u32>,
+    pack_dmeta: CudaSlice<i32>,
+    pack_d_all: CudaSlice<i32>,
     /// FP4L --fp4l-plain exact: the stored-bf16 GEMMs' split-K slabs / fixup counters (router, n-gram
     /// projections, hc mixer fallbacks: three disjoint sets, because the WP27 PLE fork runs the n-gram
     /// projections beside layer 0's routed branch) and the shared-gate channels xg [w][h]. None otherwise.
@@ -1189,6 +1195,7 @@ struct LtPlan {
 }
 
 /// S-B9-CF-PACK4: one request's drafted chain awaiting the packed verify (`FwdModel::pack_draft`).
+#[derive(Clone)]
 pub struct PackDraft {
     pub slot: usize,
     /// the bonus token at position `p`

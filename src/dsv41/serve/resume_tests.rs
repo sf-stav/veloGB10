@@ -246,7 +246,7 @@ impl Forward for CStub {
 
 fn job(prompt: Vec<u32>) -> (Job, tokio::sync::mpsc::UnboundedReceiver<Out>) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    (Job { prompt, max_new: 64, min_tokens: 0, sampling: Sampling::default(), seed: 1, ignore_eos: false, starts_in_think: false, think_budget: None,
+    (Job { prompt, max_new: 64, min_tokens: 0, sampling: Sampling::default(), seed: 1, ignore_eos: false, starts_in_think: false, think_budget: None, schema: None,
            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)), tx, score: false,
            vl_types: Vec::new(), vl_images: Vec::new(), image_spans: Vec::new() }, rx)
 }

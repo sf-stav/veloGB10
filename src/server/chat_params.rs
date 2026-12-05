@@ -51,13 +51,25 @@ pub(super) fn resolve_reasoning_effort(tokenizer: &QwenTokenizer, req_effort: Op
                             server_default: Option<&str>) -> Option<String> {
     let (_, think_close_tag, _) = tokenizer.think_tags();
     let hy_family = think_close_tag != "</think>";
+    let q4_vocab = tokenizer.qwen4_effort_vocab;
     req_effort.or(server_default).map(|e| {
-        let n = match (e, hy_family) {
-            ("high", true) | ("medium", true) | ("xhigh", true) | ("max", true) => "high",
-            ("high", false) | ("xhigh", false) | ("max", false) => "xhigh",
-            ("low", _) | ("medium", false) => e,
-            ("no_think", _) | ("none", _) | ("minimal", _) | ("off", _) | ("", _) => "no_think",
-            (other, _) => other,
+        let n = if q4_vocab {
+            // Qwen4 native template vocabulary: ('xhigh', 'high', 'low', 'off').
+            match e {
+                "xhigh" | "max" => "xhigh",
+                "high" | "medium" => "high",
+                "low" => "low",
+                "no_think" | "none" | "minimal" | "off" | "" => "off",
+                other => other,
+            }
+        } else {
+            match (e, hy_family) {
+                ("high", true) | ("medium", true) | ("xhigh", true) | ("max", true) => "high",
+                ("high", false) | ("xhigh", false) | ("max", false) => "xhigh",
+                ("low", _) | ("medium", false) => e,
+                ("no_think", _) | ("none", _) | ("minimal", _) | ("off", _) | ("", _) => "no_think",
+                (other, _) => other,
+            }
         };
         if n != e {
             crate::reprintln!("[req] reasoning_effort '{e}' normalized to '{n}' for this model family");

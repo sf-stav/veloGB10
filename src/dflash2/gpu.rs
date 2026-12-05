@@ -510,7 +510,8 @@ impl Df2Gpu {
         let smem = crate::dflash2::band_smem(band_window, ntot);
         let nh_packed = ((num_heads() << 20) | (head_dim() << 10) | num_kv_heads()) as i32;
         let ntot_stride = ((ntot as u64) << 16) | (self.caches_n as u64);
-        let window_b = ((band_window << crate::dflash2::DF2_WB_SHIFT) | block()) as i32;
+        let causal_bit = if crate::dflash2::is_causal() { crate::dflash2::DF2_WB_CAUSAL } else { 0 };
+        let window_b = (causal_bit | (band_window << crate::dflash2::DF2_WB_SHIFT) | block()) as i32;
         klaunch!(self, "gqa_attn_band_b", ((block() * num_heads()) as u32, 1, 1), (head_dim() as u32, 1, 1), smem as u32,
             (d(&blk.attn), d(&blk.q), d(&self.k_cache[li]), d(&self.v_cache[li]),
              d(&self.pos_block), ntot_stride, nh_packed, window_b, fbits(scale)));

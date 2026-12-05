@@ -59,6 +59,11 @@ impl FwdModel {
     /// unreachable here BY CONSTRUCTION; m is asserted <= MTP_MAX_K+1 <= 16.
     pub(super) fn verify_kernels(&self, l: &Launcher, sc: &mut Scratch, m: usize, qsa: bool, slot: usize,
                       seg_k: usize) -> Result<()> {
+        self.verify_kernels_md(l, sc, m, qsa, slot, seg_k, 0)
+    }
+
+    pub(super) fn verify_kernels_md(&self, l: &Launcher, sc: &mut Scratch, m: usize, qsa: bool, slot: usize,
+                      seg_k: usize, md: usize) -> Result<()> {
         anyhow::ensure!(m >= 2 && m <= 16 && (m <= sc.vrows || seg_k > 0),
                         "verify width {m} out of range (seg_k {seg_k}, scratch verify rows {})", sc.vrows);
         if seg_k > 0 { anyhow::ensure!(seg_k <= PACK_SEG_MAX && m <= 16, "packed: k_seg {seg_k} m {m}"); }
@@ -355,6 +360,19 @@ impl FwdModel {
                         // EVERY packed verify at a qsa-live context and broke --probe-exl3-pack2 /
                         // --probe-exl3-packstate ("packed verify (seg_k 2): ... single-slot").
                         self.qsa_attn_step(l, sc, a, att_i, m, idx_pre, seg_k == 0)?;
+                        if md > 0 {
+                            // Mixed-regime packed verify: leading rows 0..md are dense (<= qsa_limit),
+                            // trailing rows md..m are sparse (> qsa_limit). Mirrors forward_step.rs:446-458:
+                            // qsa_attn_step already appended indexer keys and wrote K/V for all m rows;
+                            // dense_attn_v3 / splitk overwrites sc.normed[0..md] bit-identically to dense.
+                            if self.dense_v3_ok(a) {
+                                self.dense_attn_v3(l, sc, a, (*self.k_cache[att_i].device_ptr()) as u64, md, true, att_i)?;
+                            } else if self.dense_splitk_ok(cfg.num_heads, cfg.num_kv_heads, cfg.head_dim) {
+                                self.dense_attn_splitk(l, sc, a, (*self.k_cache[att_i].device_ptr()) as u64, md, nh_p, hd_p, eps, false)?;
+                            } else {
+                                anyhow::bail!("mixed-regime packed verify (md {md}) requires dense_v3 or dense_splitk");
+                            }
+                        }
                     } else {
                     self.qsa_keys_append_dense(l, sc, a, att_i, m, idx_pre)?;
                     if self.dense_v3_ok(a) {

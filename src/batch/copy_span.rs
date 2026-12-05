@@ -123,7 +123,8 @@ impl BatchScheduler {
             }
         };
         let mine = [0xC0B2_7001u32, w, h as u32, (h >> 32) as u32];
-        match crate::net::exchange_u32s_all(&mine, 4) {
+        // Hub envelope requires >= 8 B tail headroom past payload (`mine.len() + 2 <= wire_u32s`).
+        match crate::net::exchange_u32s_all(&mine, 8) {
             Ok(all) if all.iter().all(|f| f.len() >= 4 && f[..4] == mine) => {
                 if p.is_some() { crate::exl3_serve::copy_span_count_tp_agreed(); }
                 p
@@ -158,10 +159,10 @@ impl BatchScheduler {
         let snapshot = self.mtp_snapshot_slot;
         let kv_stride = self.kv_stride;
         let (phys, committed_tok, main_pos, generated, max_new, ignore_eos, min_new, greedy,
-             temperature, top_k, top_p, rep_pen, presence_pen, freq_pen, has_penalty, step_key) = {
+             temperature, top_k, top_p, min_p, rep_pen, presence_pen, freq_pen, has_penalty, step_key) = {
             let l = self.lanes[i].as_ref().unwrap();
             (l.phys, l.last_tok, l.pos, l.generated, l.max_new, l.ignore_eos, l.min_new, l.greedy,
-             l.temperature, l.top_k, l.top_p, l.rep_penalty, l.presence_penalty, l.frequency_penalty,
+             l.temperature, l.top_k, l.top_p, l.min_p, l.rep_penalty, l.presence_penalty, l.frequency_penalty,
              l.has_penalty(), l.seed)
         };
         let eos = self.eos.clone();
@@ -195,7 +196,7 @@ impl BatchScheduler {
             let qprobs = vec![1.0f32; n - 1];   // a copied token is a point-mass proposal
             let (vs, vout) = self.gpu.verify_forward_sample(
                 &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
-                Some(snapshot), penalty, &drafts, &qprobs, temperature, top_k, top_p, &seeds, None);
+                Some(snapshot), penalty, &drafts, &qprobs, temperature, top_k, top_p, min_p, &seeds, None);
             let mut nacc = 0usize;
             let mut e: Vec<u32> = Vec::with_capacity(n);
             let mut rejected = false;
@@ -288,8 +289,12 @@ impl BatchScheduler {
             if !finished {
                 lane.pos = main_pos + nacc + 1;
                 if mode == CopyMode::Mtp { lane.mtp_pos = main_pos + nacc; }
+                lane.df2_carry_tail.clear();
+                lane.df2_burst_b16 = nacc >= 5;
             } else {
                 lane.pos = main_pos + emit_count;
+                lane.df2_carry_tail.clear();
+                lane.df2_burst_b16 = false;
             }
             if mode == CopyMode::Mtp && lane.df2_primed && !lane.df2_stale {
                 // the DFlash2 ring did not see this round's taps (the MTP-fallback rule)

@@ -33,6 +33,9 @@ pub struct SchemaMask {
     /// think-close token): a request whose prompt opens a reasoning block reasons freely, and
     /// only the answer after the block is constrained. `None` = constrained from the first token.
     pub(super) defer_until: Option<u32>,
+    /// Original OpenAI `response_format` JSON payload (enables TP ranks to rebuild the identical
+    /// deterministic FSM locally with zero per-step network overhead).
+    pub(super) source_rf: Option<Value>,
 }
 
 /// A model vocabulary prepared for constrained decoding: token id -> raw output bytes plus the
@@ -240,6 +243,11 @@ impl SchemaMask {
         self.defer_until
     }
 
+    /// Original OpenAI `response_format` JSON payload, if built via [`compile_response_format`].
+    pub fn source_rf(&self) -> Option<&Value> {
+        self.source_rf.as_ref()
+    }
+
     /// A bitset with every token disallowed EXCEPT the model's end-of-generation tokens: when the
     /// document is complete, generation must stop rather than run on. End tokens are deliberately
     /// never produced by `allowed()`.
@@ -287,5 +295,366 @@ impl SchemaMask {
             cached,
             vocab,
         )
+    }
+}
+
+/// Result of advancing a [`SchemaTracker`] by one emitted token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchemaStep {
+    /// Constraint remains active (or waiting for its `defer_until` token).
+    Continue,
+    /// The JSON document is complete; the server should end the turn with finish reason `stop`.
+    Complete,
+    /// Token was refused or left zero valid continuations; abort the turn cleanly.
+    Invalid,
+}
+
+/// Per-request / per-lane JSON-schema constrained decoding state shared by all 6 model families.
+#[derive(Clone, Debug)]
+pub struct SchemaTracker {
+    mask: Arc<SchemaMask>,
+    state: u32,
+    armed: bool,
+}
+
+impl SchemaTracker {
+    /// Create a fresh tracker for `mask` (immediately armed unless `mask.defer_until()` is set).
+    pub fn new(mask: Arc<SchemaMask>) -> Self {
+        let state = mask.start_state();
+        let armed = mask.defer_until().is_none();
+        Self { mask, state, armed }
+    }
+
+    /// True once the constraint is actively masking tokens (false while still inside a deferred
+    /// reasoning block).
+    pub fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    /// Allowed-token bitset for the current state, or `None` while deferred.
+    pub fn allowed_bitset(&self) -> Option<Arc<Vec<u32>>> {
+        if !self.armed {
+            return None;
+        }
+        Some(self.mask.allowed(self.state))
+    }
+
+    /// Mask an FP32 logit slice covering global token ids `v0 .. v0 + logits.len()` in-place:
+    /// every disallowed token becomes `-inf` (works identically for `T == 0` and `T > 0`).
+    /// No-op while deferred.
+    pub fn mask_f32_slice(&self, logits: &mut [f32], v0: usize) {
+        let Some(bits) = self.allowed_bitset() else { return };
+        for (i, lg) in logits.iter_mut().enumerate() {
+            let t = v0 + i;
+            let w = t >> 5;
+            let allowed = bits.get(w).map_or(false, |&word| ((word >> (t & 31)) & 1) != 0);
+            if !allowed {
+                *lg = f32::NEG_INFINITY;
+            }
+        }
+    }
+
+    /// Advance the FSM by one emitted token.
+    pub fn step(&mut self, tok: u32) -> SchemaStep {
+        if !self.armed {
+            if self.mask.defer_until() == Some(tok) {
+                self.armed = true;
+            }
+            return SchemaStep::Continue;
+        }
+        match self.mask.step(self.state, tok) {
+            None => SchemaStep::Invalid,
+            Some(ns) => {
+                self.state = ns;
+                if self.mask.is_complete(ns) {
+                    SchemaStep::Complete
+                } else if self.mask.allowed(ns).iter().all(|&w| w == 0) {
+                    SchemaStep::Invalid
+                } else {
+                    SchemaStep::Continue
+                }
+            }
+        }
+    }
+}
+
+/// Prepared `response_format` outcome for an HTTP request.
+#[derive(Clone, Debug, Default)]
+pub struct RequestSchema {
+    /// Compiled + vocabulary-bound mask when enforcement is active for this request.
+    pub mask: Option<Arc<SchemaMask>>,
+    /// Human-readable reason when a `response_format` schema was requested but served unconstrained.
+    pub unenforced: Option<String>,
+}
+
+impl RequestSchema {
+    pub fn enforced(&self) -> bool {
+        self.mask.is_some()
+    }
+    pub fn is_unenforced(&self) -> bool {
+        self.unenforced.is_some()
+    }
+}
+
+/// Shared per-tokenizer [`VocabTable`] cache (built once per distinct tokenizer; O(1) lookup).
+pub fn vocab_table_for(tok: &crate::tokenizer::QwenTokenizer) -> VocabTable {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<(usize, String), VocabTable>>> = std::sync::OnceLock::new();
+    let sample_ids: [u32; 12] = [0, 1, 2, 3, 7, 13, 31, 63, 127, 255, 511, 1024];
+    let probe: Vec<u32> = sample_ids.iter().copied().filter(|&id| (id as usize) < tok.vocab_size()).collect();
+    let sig = tok.decode(&probe, false).unwrap_or_default();
+    let key = (tok.vocab_size(), sig);
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = lock(map).get(&key).cloned() {
+        return hit;
+    }
+    let t0 = std::time::Instant::now();
+    let table = VocabTable::build(tok.vocab_pieces());
+    crate::dreprintln!(
+        "[schema] vocabulary table built: {} ids ({:.0} ms, cached per tokenizer)",
+        table.len(),
+        t0.elapsed().as_secs_f64() * 1e3
+    );
+    lock(map).insert(key, table.clone());
+    table
+}
+
+/// Compile and arm an OpenAI `response_format` payload respecting `--json-schema-enforce`.
+///
+/// Mirrors the trunk contract across all 6 families:
+/// - Absent / `null` / `{"type":"text"}` -> neither enforced nor unenforced.
+/// - `--json-schema-enforce on` + supported V1 schema -> `mask = Some(...)` (`x-json-schema-enforced: full`).
+/// - `--json-schema-enforce off` or unsupported keyword or undeferrable thinking turn ->
+///   served unconstrained with `unenforced = Some(...)` (`x-json-schema-enforced: none`).
+pub fn compile_request_schema(
+    rf: Option<&Value>,
+    tok: &crate::tokenizer::QwenTokenizer,
+    thinking_on: bool,
+    defer_tok: Option<u32>,
+) -> RequestSchema {
+    compile_request_schema_with(
+        rf,
+        tok,
+        thinking_on,
+        defer_tok,
+        crate::opts::on(crate::opt!("json-schema-enforce")),
+    )
+}
+
+/// Deterministic variant of [`compile_request_schema`] taking an explicit `enforce_enabled` flag
+/// (used by unit tests without mutating global CLI options).
+pub fn compile_request_schema_with(
+    rf: Option<&Value>,
+    tok: &crate::tokenizer::QwenTokenizer,
+    thinking_on: bool,
+    defer_tok: Option<u32>,
+    enforce_enabled: bool,
+) -> RequestSchema {
+    let Some(rf) = rf else { return RequestSchema::default() };
+    let out = match compile_response_format(rf) {
+        Ok(None) => return RequestSchema::default(),
+        Ok(Some(mut m)) if enforce_enabled => {
+            if thinking_on {
+                match defer_tok {
+                    Some(id) => m.set_defer_until(Some(id)),
+                    None => {
+                        let why = "thinking is enabled and the think-close marker is not a single token".to_string();
+                        crate::metrics::schema_request(false);
+                        return RequestSchema { mask: None, unenforced: Some(why) };
+                    }
+                }
+            }
+            m.set_vocab_table(&vocab_table_for(tok));
+            crate::metrics::schema_request(true);
+            RequestSchema { mask: Some(Arc::new(m)), unenforced: None }
+        }
+        Ok(Some(m)) => {
+            crate::metrics::schema_request(false);
+            RequestSchema {
+                mask: None,
+                unenforced: Some(format!(
+                    "schema compiled ({}) but --json-schema-enforce is off",
+                    m.summary()
+                )),
+            }
+        }
+        Err(e) => {
+            crate::metrics::schema_request(false);
+            RequestSchema { mask: None, unenforced: Some(format!("schema not compiled: {e}")) }
+        }
+    };
+    out
+}
+
+/// Tokenizer-agnostic variant of [`compile_request_schema`] taking a prebuilt [`VocabTable`]
+/// (used by families with native tiktoken/custom tokenizers such as Kimi-K3.1).
+pub fn compile_request_schema_for_vocab(
+    rf: Option<&Value>,
+    vocab: &VocabTable,
+    thinking_on: bool,
+    defer_tok: Option<u32>,
+) -> RequestSchema {
+    compile_request_schema_for_vocab_with(
+        rf,
+        vocab,
+        thinking_on,
+        defer_tok,
+        crate::opts::on(crate::opt!("json-schema-enforce")),
+    )
+}
+
+/// Deterministic variant of [`compile_request_schema_for_vocab`] taking an explicit `enforce_enabled` flag.
+pub fn compile_request_schema_for_vocab_with(
+    rf: Option<&Value>,
+    vocab: &VocabTable,
+    thinking_on: bool,
+    defer_tok: Option<u32>,
+    enforce_enabled: bool,
+) -> RequestSchema {
+    let Some(rf) = rf else { return RequestSchema::default() };
+    match compile_response_format(rf) {
+        Ok(None) => RequestSchema::default(),
+        Ok(Some(mut m)) if enforce_enabled => {
+            if thinking_on {
+                if let Some(id) = defer_tok {
+                    m.set_defer_until(Some(id));
+                }
+            }
+            m.set_vocab_table(vocab);
+            crate::metrics::schema_request(true);
+            RequestSchema { mask: Some(Arc::new(m)), unenforced: None }
+        }
+        Ok(Some(m)) => {
+            crate::metrics::schema_request(false);
+            RequestSchema {
+                mask: None,
+                unenforced: Some(format!(
+                    "schema compiled ({}) but --json-schema-enforce is off",
+                    m.summary()
+                )),
+            }
+        }
+        Err(e) => {
+            crate::metrics::schema_request(false);
+            RequestSchema { mask: None, unenforced: Some(format!("schema not compiled: {e}")) }
+        }
+    }
+}
+
+/// Reconstruct an identical [`SchemaTracker`] on a TP worker rank from `(source_rf, defer_until)`.
+pub fn rebuild_tp_tracker(
+    spec: Option<&(Value, Option<u32>)>,
+    tok: &crate::tokenizer::QwenTokenizer,
+) -> Option<SchemaTracker> {
+    let (rf, defer_tok) = spec?;
+    let mut m = compile_response_format(rf).ok()??;
+    m.set_vocab_table(&vocab_table_for(tok));
+    m.set_defer_until(*defer_tok);
+    Some(SchemaTracker::new(Arc::new(m)))
+}
+
+/// Attach `x-json-schema-enforced: full|none` to an HTTP response when `response_format` asked
+/// for JSON/schema output. No-op for plain text requests.
+pub fn attach_schema_header(resp: &mut axum::response::Response, enforced: bool, unenforced: bool) {
+    let val = if enforced {
+        "full"
+    } else if unenforced {
+        "none"
+    } else {
+        return;
+    };
+    if let Ok(v) = axum::http::HeaderValue::from_str(val) {
+        resp.headers_mut().insert("x-json-schema-enforced", v);
+    }
+}
+
+/// Pack per-row allowed-token bitsets for a batched GPU mask kernel (`[rows * nw]` words + `[rows]` flags).
+/// Returns `None` when every row is unmasked (zero GPU work, zero kernel launch).
+pub fn pack_row_bitsets(
+    masks: &[Option<Arc<Vec<u32>>>],
+    vocab: usize,
+) -> Option<(Vec<u32>, Vec<i32>, usize)> {
+    if !masks.iter().any(|m| m.is_some()) {
+        return None;
+    }
+    let nw = vocab_words(vocab);
+    let rows = masks.len();
+    let mut words = vec![0u32; rows * nw];
+    let mut flags = vec![0i32; rows];
+    for (r, m) in masks.iter().enumerate() {
+        if let Some(bits) = m {
+            let take = bits.len().min(nw);
+            words[r * nw..r * nw + take].copy_from_slice(&bits[..take]);
+            flags[r] = 1;
+        }
+    }
+    Some((words, flags, nw))
+}
+
+#[cfg(test)]
+mod tracker_tests {
+    use super::*;
+
+    fn tiny_vocab() -> Vec<(u32, Vec<u8>)> {
+        vec![
+            (0, b"{".to_vec()),
+            (1, b"}".to_vec()),
+            (2, b"\"".to_vec()),
+            (3, b"a".to_vec()),
+            (4, b":".to_vec()),
+            (5, b"1".to_vec()),
+            (6, b"hello".to_vec()),
+            (7, b"</think>".to_vec()),
+        ]
+    }
+
+    #[test]
+    fn tracker_masks_both_greedy_and_sampled_and_defers_past_think() {
+        let rf = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "tiny",
+                "schema": {
+                    "type": "object",
+                    "properties": { "a": { "type": "integer" } },
+                    "required": ["a"],
+                    "additionalProperties": false
+                }
+            }
+        });
+        let mut mask = compile_response_format(&rf).unwrap().unwrap();
+        assert_eq!(mask.source_rf(), Some(&rf));
+        mask.set_vocab(tiny_vocab());
+        mask.set_defer_until(Some(7));
+
+        let mut tr = SchemaTracker::new(Arc::new(mask));
+        // While deferred (thinking), nothing is masked and non-JSON tokens pass freely.
+        assert!(!tr.is_armed());
+        let mut lg = vec![1.0f32; 8];
+        tr.mask_f32_slice(&mut lg, 0);
+        assert!(lg.iter().all(|x| x.is_finite()));
+        assert_eq!(tr.step(6), SchemaStep::Continue); // "hello" during thinking
+        assert!(!tr.is_armed());
+        assert_eq!(tr.step(7), SchemaStep::Continue); // </think> arms the schema!
+        assert!(tr.is_armed());
+
+        // Now armed: only '{' (id 0) can start the JSON object!
+        let mut lg_shard0 = vec![0.5f32; 4];
+        let mut lg_shard1 = vec![0.5f32; 4];
+        tr.mask_f32_slice(&mut lg_shard0, 0);
+        tr.mask_f32_slice(&mut lg_shard1, 4);
+        assert!(lg_shard0[0].is_finite(), "token 0 ('{{') must be allowed");
+        assert!(lg_shard0[1..].iter().all(|x| *x == f32::NEG_INFINITY));
+        assert!(lg_shard1.iter().all(|x| *x == f32::NEG_INFINITY));
+
+        // Walk {"a":1} to completion and verify pack_row_bitsets works cleanly.
+        let packed = pack_row_bitsets(&[tr.allowed_bitset(), None], 8).unwrap();
+        assert_eq!(packed.1, vec![1, 0]);
+        assert_eq!(packed.2, 1);
+        assert!(pack_row_bitsets(&[None, None], 8).is_none());
+
+        for &tok in &[0u32, 2, 3, 2, 4, 5] {
+            assert_eq!(tr.step(tok), SchemaStep::Continue, "tok {tok}");
+        }
+        assert_eq!(tr.step(1), SchemaStep::Complete);
     }
 }

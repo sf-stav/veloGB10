@@ -106,19 +106,21 @@ int net_exchange(NetCtx* c, int nbytes) {
     {
         volatile uint64_t* tailp = (volatile uint64_t*)(xchg_recv_slot_ptr(c, g) + nbytes - TP_TAIL_BYTES);
         uint64_t tw = now_ns();
-        while (*tailp != g) {
+        while (1) {
+            uint64_t cur = *tailp;
+            if (cur == g) break;
             if (c->aborted) return -2;
             uint64_t dt = now_ns() - tw;
             if (dt > TP_TAIL_WAIT_NS) {
                 LOGE("exchange: recv payload tail for gen %llu never landed (tail=%llu, waited %llums)"
                      " — placement visibility violated; aborting",
-                     (unsigned long long)g, (unsigned long long)*tailp,
+                     (unsigned long long)g, (unsigned long long)cur,
                      (unsigned long long)(TP_TAIL_WAIT_NS / 1000000ull));
                 c->tail_fires++;
                 tp_set_abort(c, 2);
                 return -3;
             }
-            tp_host_backoff(dt);
+            tp_host_wait_line(tailp, cur, dt);
         }
         __atomic_thread_fence(__ATOMIC_SEQ_CST);   // payload reads ordered behind the tag read
     }
@@ -159,7 +161,7 @@ uint64_t net_agree_dl(NetCtx* c, uint64_t val, uint64_t step_mask, uint64_t step
             tp_set_abort(c, 7);
             return 0;
         }
-        tp_host_backoff(dt);
+        tp_host_wait_line(flagp(c, TP_F_AGREE_IN), in, dt);
     }
 }
 

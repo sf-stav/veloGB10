@@ -445,6 +445,7 @@ impl BatchScheduler {
         let temperature = self.lanes[i].as_ref().unwrap().temperature;
         let top_k = self.lanes[i].as_ref().unwrap().top_k;
         let top_p = self.lanes[i].as_ref().unwrap().top_p;
+        let min_p = self.lanes[i].as_ref().unwrap().min_p;
         let (rep_pen, presence_pen, freq_pen, has_penalty) = {
             let l = self.lanes[i].as_ref().unwrap();
             (l.rep_penalty, l.presence_penalty, l.frequency_penalty, l.has_penalty())
@@ -507,7 +508,7 @@ impl BatchScheduler {
         let (vsample, vout) = self.gpu.verify_forward_sample(
             &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
             Some(snapshot), verify_penalty,
-            &drafts, &qprobs, temperature, top_k, top_p, &verify_seeds,
+            &drafts, &qprobs, temperature, top_k, top_p, min_p, &verify_seeds,
             if cov_on { Some(&mut cov_t20) } else { None });
         let verify_ms = verify_t0.elapsed().as_secs_f32() * 1e3;
 

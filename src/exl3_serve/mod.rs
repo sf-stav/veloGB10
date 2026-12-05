@@ -717,7 +717,7 @@ struct SchedTrace {
 
 /// PACKPF: prefill_cached's decisions for one prompt (prefill_plan).
 #[derive(Clone, Debug)]
-struct PfPlan { from: usize, end: usize, tracked: bool, tail: Option<usize>, realign: bool, q: usize, snapshot: bool }
+struct PfPlan { from: usize, end: usize, tracked: bool, tail: Option<usize>, realign: bool, q: usize, snapshot: bool, sys_split: Option<usize> }
 
 /// PACKPF: a prompt a packed prefill finished, waiting for its admit (which then skips the prefill).
 struct PfDone { key: Vec<u32>, resume: (usize, usize), end: usize }

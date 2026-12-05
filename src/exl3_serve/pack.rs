@@ -87,15 +87,13 @@ velogb10_lane_pack_skip_total{{reason=\"{}\"}})", why.text(), self.pack_logs, wh
     pub(super) fn step_packed(&mut self, slots: &[usize], plan: crate::lane_pack::Plan) -> Result<()> {
         let mut plain: Vec<usize> = Vec::new();
         for &s in slots {
-            match plan.pair_of(s) {
-                Some([a, b]) => {
-                    if s == a { // b ran with a (slots ascend, a < b)
-                        if let Err(e) = self.step_pair(a, b) {
-                            // PACK4-REVIEW A3: an error out of the PACKED part of the round leaves
-                            // the arm off for the rest of the boot (the caller still fails every
-                            // live lane, as for any decode-step error); the control-cadence
-                            // fallback's serial rounds are the lone path's own and do not.
-                            if std::mem::take(&mut self.pack_stats.in_round) { self.pack_disable(a, b, &e); }
+            match plan.group_of(s) {
+                Some(g) => {
+                    // Run the group once when visiting its lowest slot (group itself is ordered dense-first).
+                    if s == *g.iter().min().unwrap() {
+                        let group = g.to_vec();
+                        if let Err(e) = self.step_group(&group) {
+                            if std::mem::take(&mut self.pack_stats.in_round) { self.pack_disable(group[0], group[1], &e); }
                             return Err(e);
                         }
                     }
@@ -319,137 +317,148 @@ every busy lane of this step fails with it, and every later round runs the seria
 /metrics velogb10_lane_pack_disabled 1). Restart the server to re-enable packing");
     }
 
-    fn step_pair(&mut self, sa: usize, sb: usize) -> Result<()> {
-        use crate::lane_pack::{ctrl_period, lane_share_ms, pair_owes_control, PostLane, PreSeg, SegSamp, Skip};
+    fn step_group(&mut self, group: &[usize]) -> Result<()> {
+        use crate::lane_pack::{ctrl_period, group_owes_control, lane_share_ms, pack_depth_cap, PostLane, PreSeg, SegSamp, Skip};
+        let n = group.len();
         let k = self.mtp_k;
         let af = crate::exl3_forward::a_flags();
-        // (slot, bonus token, position, tap row, depth, cost) of each lane, before the round
-        let pre: Vec<(usize, i32, usize, usize, usize, f64)> = [sa, sb].iter().map(|&s| {
+        let cap = pack_depth_cap(n); // n=2 -> 7 (8+8=16), n=3 -> 4 (5+5+5=15 <= 16)
+        // (slot, bonus token, position, tap row, depth, cost) of each lane, in dense-first group order
+        let pre: Vec<(usize, i32, usize, usize, usize, f64)> = group.iter().map(|&s| {
             let l = self.lanes[s].as_ref().unwrap();
             let (_, kd) = self.round_depth(l.pos, l.max_new.saturating_sub(l.generated), l.think_room());
-            let kd = kd.min(crate::lane_pack::PACK_DEPTH_MAX); // PACK4-REVIEW A4: the plan's own depth
+            let kd = kd.min(cap);
             (s, l.last_tok as i32, l.pos, l.mtp.unwrap(), kd,
              if l.ema_tok > 0.0 { l.ema_ms / l.ema_tok } else { 0.0 })
         }).collect();
-        // The control cadence is the serial arm's, count for count: the pair would consume the
-        // counter values ctrl_round + 1 and + 2; if either is a control round for its lane, the
-        // two lanes run serial this step (the control round itself is step_mtp's).
-        let (per_a, per_b) = (ctrl_period(af.ctrl == 0, self.ema_plain, pre[0].5), ctrl_period(af.ctrl == 0, self.ema_plain, pre[1].5));
-        if af.ctrl != 3 && pair_owes_control(self.ctrl_round, per_a, per_b) {
-            self.note_skip(sa, Skip::Control);
-            self.note_skip(sb, Skip::Control);
-            self.step_mtp(sa, false)?; // pair control: two lanes in this step
-            return self.step_mtp(sb, false);
+        let periods: Vec<usize> = pre.iter().map(|x| ctrl_period(af.ctrl == 0, self.ema_plain, x.5)).collect();
+        if af.ctrl != 3 && group_owes_control(self.ctrl_round, &periods) {
+            for &s in group { self.note_skip(s, Skip::Control); }
+            for &s in group { self.step_mtp(s, false)?; }
+            return Ok(());
         }
         self.pack_stats.in_round = true; // PACK4-REVIEW A3: cleared when the round completes
         let xcheck = crate::exl3_forward::a_xcheck_on();
         if xcheck {
             for &(s, _, _, tap_row, _, _) in &pre { self.model.tap_xcheck_verify(&self.sc, s, tap_row)?; }
         }
-        self.ctrl_round += 2;
+        self.ctrl_round += n;
         let head = self.model.mtp.as_ref().unwrap();
         let t0 = std::time::Instant::now();
         let g0 = self.model.graph_count(); // a round that captures a graph is not cost-fit
-        // 1. draft: per request, sequential — the lone round's draft half, under the lone
-        // round's own staging of the served scratch (which may still carry another lane's):
-        // the lane's sampler rows and, for a real-q lane, its draft sampler (the draft tail and
-        // the pass-graph keys read these), and no penalties (a penalized lane does not pack).
-        let dds = self.draft_conf > 0.0;
-        let mut drafts: Vec<crate::exl3_forward::PackDraft> = Vec::with_capacity(2);
-        let mut at = 0usize; // the next segment's first row in the packed verify
-        for &(s, b, p, tap_row, kd, _) in &pre {
-            let (rows, rq) = (self.lanes[s].as_ref().unwrap().samp_rows(k + 1), self.rq_stage(s));
-            let seg = SegSamp { samp: rows[0], ratio: rq.map_or(false, |r| r.mode == 2) };
-            self.model.set_spec_sampling(&mut self.sc, &rows, rq)?;
-            self.model.set_penalties(&mut self.sc, &vec![None; k + 1])?;
-            let d = if dds {
-                let target = {
-                    let lane = self.lanes[s].as_mut().unwrap();
-                    let t = wp23_target(self.draft_conf, wp23_guard_on(k), lane.mtp_rounds,
-                                        lane.wp23.fit.slope(), lane.ema_tok, lane.ema_ms);
-                    lane.wp23.target = t;
-                    t
-                };
-                let cal = &self.cal;
-                let mut reach = 1.0f64;
-                let mut keep = |i: usize, c: f32| { reach *= cal.estimate_at(i, c); reach >= target };
-                self.model.pack_draft(&mut self.sc, head, s, kd, b, p, tap_row, Some(&mut keep), seg, rq)?
+        let batched = crate::lane_pack::draft_batched();
+        let dds = self.draft_conf > 0.0 && !batched;
+        let drafts: Vec<crate::exl3_forward::PackDraft> = if batched {
+            // Batched CUDA-graphed MTP drafting across all n lanes (greedy AND real-q T>0).
+            // Adaptive pair depth from replicated ema_tok: high-acc structured/tool-call pairs (>=3.6 tok/round)
+            // draft 5 (R=12), lower-acc prose/reasoning pairs draft 4 (R=10, saves 2 draft passes + 4 verify rows).
+            // Triple depth capped at 4 (5+5+5=15 <= 16).
+            let k_cap = if n == 2 {
+                let avg_tok = pre.iter().map(|&(s, ..)| self.lanes[s].as_ref().unwrap().ema_tok).sum::<f64>() / 2.0;
+                (if avg_tok >= 3.6 { 5 } else { 4 }).min(cap)
             } else {
-                // --draft-confidence 0: the fixed-depth chain of the round's depth (the lone mtp_round's)
-                self.model.pack_draft(&mut self.sc, head, s, kd, b, p, tap_row, None, seg, rq)?
+                cap
             };
-            // the real-q list hand-off, issued BEFORE the next lane drafts: both chains write
-            // the served list rows 0..w (no-op for a greedy or match-rule lane)
+            let lanes: Vec<crate::exl3_forward::WideLane> = pre.iter().map(|&(s, b, p, tap_row, kd, _)| {
+                let (rows, rq) = (self.lanes[s].as_ref().unwrap().samp_rows(1), self.rq_stage(s));
+                let ratio = rq.map_or(false, |r| r.mode == 2);
+                crate::exl3_forward::WideLane {
+                    slot: s, b, p, tap_row, k: kd.min(k_cap).max(1),
+                    samp: SegSamp { samp: rows[0], ratio },
+                    rq: rq.filter(|r| r.mode == 2),
+                }
+            }).collect();
             let scp = self.scp.as_mut().context("lane-pack: the packed scratch is missing")?;
-            self.model.pack_list_handoff(&self.sc, scp, at, &d)?;
-            at += d.drafts.len() + 1;
-            drafts.push(d);
-        }
-        // S-B9-CF-PACK5 (TP): the pack's ONE pre-verify lockstep point — after BOTH lanes drafted,
-        // before the packed verify launches (the verify's R-keyed barrier sequence needs every rank
-        // to have built the same pack). The pack was decided by `pack_plan` from replicated lane
-        // state, so a divergence here is a bug (or a fault drill), never a legitimate difference.
-        // `--exl3-tp-preverify=0` (diagnostic) skips it, as it skips the lone round's.
+            self.model.pack_draft_batch(&mut self.sc, scp, &lanes)?
+        } else {
+            let mut ds = Vec::with_capacity(n);
+            let mut at = 0usize;
+            for &(s, b, p, tap_row, kd, _) in &pre {
+                let (rows, rq) = (self.lanes[s].as_ref().unwrap().samp_rows(k + 1), self.rq_stage(s));
+                let seg = SegSamp { samp: rows[0], ratio: rq.map_or(false, |r| r.mode == 2) };
+                self.model.set_spec_sampling(&mut self.sc, &rows, rq)?;
+                self.model.set_penalties(&mut self.sc, &vec![None; k + 1])?;
+                let d = if dds {
+                    let target = {
+                        let lane = self.lanes[s].as_mut().unwrap();
+                        let t = wp23_target(self.draft_conf, wp23_guard_on(k), lane.mtp_rounds,
+                                            lane.wp23.fit.slope(), lane.ema_tok, lane.ema_ms);
+                        lane.wp23.target = t;
+                        t
+                    };
+                    let cal = &self.cal;
+                    let mut reach = 1.0f64;
+                    let mut keep = |i: usize, c: f32| { reach *= cal.estimate_at(i, c); reach >= target };
+                    self.model.pack_draft(&mut self.sc, head, s, kd, b, p, tap_row, Some(&mut keep), seg, rq)?
+                } else {
+                    self.model.pack_draft(&mut self.sc, head, s, kd, b, p, tap_row, None, seg, rq)?
+                };
+                let scp = self.scp.as_mut().context("lane-pack: the packed scratch is missing")?;
+                self.model.pack_list_handoff(&self.sc, scp, at, &d)?;
+                at += d.drafts.len() + 1;
+                ds.push(d);
+            }
+            ds
+        };
+        // S-B9-CF-PACK5 (TP): ONE pre-verify lockstep point over all n segments before launching the packed verify.
         let tpre0 = std::time::Instant::now();
         if self.tp.is_some() && tp_preverify_on() {
-            self.model.pack_drain_wasted(&drafts)?;
-            let segs = [PreSeg::of(drafts[0].slot, drafts[0].p, drafts[0].b, &drafts[0].drafts, &drafts[0].samp, drafts[0].launched, drafts[0].wasted),
-                        PreSeg::of(drafts[1].slot, drafts[1].p, drafts[1].b, &drafts[1].drafts, &drafts[1].samp, drafts[1].launched, drafts[1].wasted)];
+            if batched {
+                self.model.tp_drain_before_exchange()?;
+            } else {
+                self.model.pack_drain_wasted(&drafts)?;
+            }
+            let segs: Vec<PreSeg> = drafts.iter()
+                .map(|d| PreSeg::of(d.slot, d.p, d.b, &d.drafts, &d.samp, d.launched, d.wasted))
+                .collect();
             let words = crate::lane_pack::pre_words(&segs);
             let r = crate::lane_pack::pack_rows_total(&segs);
-            let launched = drafts[0].launched + drafts[1].launched;
+            let launched: usize = drafts.iter().map(|d| d.launched).sum();
             let t = self.tp.as_mut().context("lane-pack: TP state missing")?;
             t.pre_verify_pack(r, segs[0].drafts.len() + 1, &words, launched)?;
             self.pack_stats.ms_pre += tpre0.elapsed().as_secs_f64() * 1e3;
         }
-        // S-B9-CF-PACK5: the decision trace of a packed round, on EVERY rank (head and node print the
-        // same line: slots, rows, the combined pack hash, head passes, wasted passes), so a divergence
-        // is a `diff` of two logs. The first 16 rounds, then every 4096th.
         {
-            let n = self.pack_stats.rounds + 1;
-            if n <= 16 || n % 4096 == 0 {
-                let segs = [PreSeg::of(drafts[0].slot, drafts[0].p, drafts[0].b, &drafts[0].drafts, &drafts[0].samp, drafts[0].launched, drafts[0].wasted),
-                            PreSeg::of(drafts[1].slot, drafts[1].p, drafts[1].b, &drafts[1].drafts, &drafts[1].samp, drafts[1].launched, drafts[1].wasted)];
+            let rn = self.pack_stats.rounds + 1;
+            if rn <= 16 || rn % 4096 == 0 {
+                let segs: Vec<PreSeg> = drafts.iter()
+                    .map(|d| PreSeg::of(d.slot, d.p, d.b, &d.drafts, &d.samp, d.launched, d.wasted))
+                    .collect();
                 let h = fnv32(0x5EED, crate::lane_pack::pre_words(&segs).iter().map(|&d| d as u32));
-                crate::drprintln!("[exl3-serve] lane-pack: round #{n}{}: slots {}+{} rows {}+{}={} pack hash {h:08x} head passes {}+{} wasted {}+{}",
+                let sl_s: Vec<String> = drafts.iter().map(|d| d.slot.to_string()).collect();
+                let rw_s: Vec<String> = drafts.iter().map(|d| (d.drafts.len() + 1).to_string()).collect();
+                let hp_s: Vec<String> = drafts.iter().map(|d| d.launched.to_string()).collect();
+                crate::drprintln!("[exl3-serve] lane-pack: round #{rn}{}: slots {} rows {}={} pack hash {h:08x} head passes {} (batched={batched})",
                                  self.tp.as_ref().map_or(String::new(), |t| format!(" (TP rank {})", t.rank)),
-                                 drafts[0].slot, drafts[1].slot, drafts[0].drafts.len() + 1, drafts[1].drafts.len() + 1,
-                                 crate::lane_pack::pack_rows_total(&segs), drafts[0].launched, drafts[1].launched,
-                                 drafts[0].wasted as u8, drafts[1].wasted as u8);
+                                 sl_s.join("+"), rw_s.join("+"), crate::lane_pack::pack_rows_total(&segs), hp_s.join("+"));
             }
         }
         let t1 = std::time::Instant::now();
-        // 2. ONE packed verify: stage, replay, taps into the served windows, one readback
+        // 2. ONE packed verify for all n segments
         let scp = self.scp.as_mut().context("lane-pack: the packed scratch is missing")?;
-        let (outs, pvm) = self.model.pack_verify(&mut self.sc, scp, &drafts[0], &drafts[1])?;
+        let (outs, pvm) = self.model.pack_verify_group(&mut self.sc, scp, &drafts)?;
         let t2 = std::time::Instant::now();
-        // 3. per request: the head re-prime from the taps the verify left in its window
-        for j in 0..2 {
-            self.model.pack_finish(&mut self.sc, head, &drafts[j], &outs[j])?;
-        }
+        // 3. batched CUDA-graphed head re-prime across all n lanes from the taps the verify left in their windows
+        self.model.pack_finish_batch(&mut self.sc, head, &drafts, &outs)?;
         let t3 = std::time::Instant::now();
         let captured_local = self.model.graph_count() != g0;
         let ms_of = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e3;
-        // (--wp24-xcheck's host re-derivation is not round cost: the lone round's `diag_ms` rule)
         let ms_local = (ms_of(t0, t3) - pvm.diag).max(0.0);
-        // S-B9-CF-PACK5 (TP): the packed round's POST-verify lockstep point, `tp_round` as the lone
-        // round runs it: agree the pair's outcome (per lane the accept count, rows, emitted ids,
-        // drafts and draft confidences; the total row count R as the width) and TAKE THE HEAD's
-        // round ms and capture flag. `step_pair` fed its LOCAL clock to the cost model before; under
-        // TP that would let the EMAs, the DDS fit and the section 6 control diverge between ranks.
         let tpost0 = std::time::Instant::now();
+        let total_rows: usize = drafts.iter().map(|d| d.drafts.len() + 1).sum();
+        let total_acc: usize = outs.iter().map(|o| o.a).sum();
+        let total_toks: usize = total_acc + n;
         let (ms_round, _plain_ms, captured) = if self.tp.is_some() {
-            let lanes: Vec<PostLane> = (0..2).map(|j| PostLane {
+            let lanes: Vec<PostLane> = (0..n).map(|j| PostLane {
                 accepted: outs[j].a, rows: drafts[j].drafts.len() + 1,
                 emitted: &outs[j].emitted, drafts: &outs[j].drafts, confs: &drafts[j].confs }).collect();
             let w = crate::lane_pack::post_words(&lanes);
-            let r = lanes.iter().map(|l| l.rows).sum::<usize>();
-            self.tp_round("pack-round", outs[0].a + outs[1].a, r, &w, ms_local, 0.0, captured_local, true)?
+            self.tp_round("pack-round", total_acc, total_rows, &w, ms_local, 0.0, captured_local, true)?
         } else {
             (ms_local, 0.0, captured_local)
         };
         if self.tp.is_some() { self.pack_stats.ms_post += tpost0.elapsed().as_secs_f64() * 1e3; }
-        let ms_lane = lane_share_ms(ms_round, 2);
+        let ms_lane = lane_share_ms(ms_round, n);
         crate::metrics::lane_pack_round(0); // arm = packed
         {
             let st = &mut self.pack_stats;
@@ -460,36 +469,31 @@ every busy lane of this step fails with it, and every later round runs the seria
                 match kind { 0 => st.lanes_rq += 1, 1 => st.lanes_match += 1, _ => st.lanes_greedy += 1 }
             }
             st.rounds += 1;
-            st.rows += (drafts[0].drafts.len() + drafts[1].drafts.len() + 2) as u64;
-            st.toks += (outs[0].a + outs[1].a + 2) as u64;
+            st.rows += total_rows as u64;
+            st.toks += total_toks as u64;
             st.ms_draft += ms_of(t0, t1);
             st.ms_verify += ms_of(t1, t2);
             st.ms_finish += ms_of(t2, t3);
             st.ms_stage += pvm.stage;
             st.ms_graph += pvm.graph;
             st.ms_read += pvm.read;
-            let r = (drafts[0].drafts.len() + drafts[1].drafts.len() + 2).min(16);
+            let r = total_rows.min(16);
             st.by_r[r].0 += 1;
             st.by_r[r].1 += pvm.graph;
-            st.by_r[r].2 += (outs[0].a + outs[1].a + 2) as u64;
+            st.by_r[r].2 += total_toks as u64;
         }
-        // every verified position labels the calibrator (the lone round's rule, per request;
-        // a fixed-depth chain has no confidences and labels nothing, as in the lone mtp_round)
-        for j in 0..2 {
+        for j in 0..n {
             for (i, &c) in drafts[j].confs.iter().enumerate() {
                 if i < outs[j].a { self.cal.add_label(i, c, true); } else { self.cal.add_label(i, c, false); break; }
             }
             if dds { self.cal.decay_step(); }
         }
-        // 4. per request: the serial arm's bookkeeping and emit loop. A lane that finishes here
-        // (stop / length / loop / a gone client) frees its slot; its partner's round is complete
-        // on the device and in `outs`, so it is accounted and emitted regardless.
-        let row0 = [0usize, drafts[0].drafts.len() + 1];
-        for j in 0..2 {
+        let mut row0 = 0usize;
+        for j in 0..n {
             let s = pre[j].0;
-            // the lane's real-q flag: ctr advances by k + 1 and (real-q) dctr by k, as in its lone round
             self.round_account(s, &outs[j], ms_lane, 0.0, captured, false, false, drafts[j].samp.ratio, xcheck, true, false)?;
-            self.round_emit(s, &outs[j], Some(row0[j]))?;
+            self.round_emit(s, &outs[j], Some(row0))?;
+            row0 += drafts[j].drafts.len() + 1;
         }
         self.pack_stats.in_round = false;
         Ok(())

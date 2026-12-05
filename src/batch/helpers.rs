@@ -82,6 +82,9 @@ pub(super) fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
 pub(super) fn df2_carry_ok(enabled: bool, is_df2_src: bool, reuse: usize, plen: usize,
                 phys: usize, ring_slot: Option<usize>, ring_len: usize,
                 len_only: bool) -> bool {
+    // When `ring_len <= ring()` (2048), the modulo ring has never wrapped a single row, so every
+    // position in `[0, reuse)` is guaranteed intact even when `plen < ring_len` (short retries).
+    let unwrapped = ring_len <= crate::dflash2::round::ring();
     enabled
         && is_df2_src
         && reuse > 0
@@ -90,7 +93,7 @@ pub(super) fn df2_carry_ok(enabled: bool, is_df2_src: bool, reuse: usize, plen: 
         // `len_only` is a DIAGNOSTICS-ONLY instrument (--df2-carry-len-only=1): it drops the
         // frontier term, reproducing DSpark's length-only shape so SPEC §7 gate 7 can force a
         // known-bad carry and confirm the measurement catches it. Never a serving option.
-        && (len_only || ring_len <= plen)
+        && (len_only || ring_len <= plen || unwrapped)
 }
 
 /// An image's content identity inside a slot's cached sequence: the token-span start plus a hash

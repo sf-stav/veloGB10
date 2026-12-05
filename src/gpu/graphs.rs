@@ -212,7 +212,7 @@ impl GpuModel {
     /// The captured region is kernel-only: params expansion, embed, layers, logits, penalty,
     /// argmax into sc_tok. Returns None to stay eager if capture is unsupported.
     pub(super) fn capture_verify_graph(&self, pool: &mut Pool, state: &mut BatchGpuState, slot: usize,
-                            kv_stride: usize, pos_start: usize, n: usize, ckpt_slot: Option<usize>,
+                            kv_stride: usize, pos_start: usize, n: usize, tree2_a_len: usize, ckpt_slot: Option<usize>,
                             penalty: Option<VerifyPenalty>) -> Option<CudaGraph> {
         let _xchain_guard = XchainCaptureGuard::new();
         use cudarc::driver::sys;
@@ -259,12 +259,20 @@ impl GpuModel {
         pool.capturing.set(true);
 
         // The capture pass: kernels are RECORDED, nothing executes (state untouched by design).
-        let (logits, discard) = self.verify_forward_core_topo(
-            pool, &vec![0u32; n], state, slot, kv_stride, pos_start, ckpt_slot, None, true, true);
+        let allow_local = self.can_dist_vocab_tail(n, self.cfg.lm_head_fp32, false);
+        let (logits, discard) = self.verify_forward_core_topo_int(
+            pool, &vec![0u32; n], state, slot, kv_stride, pos_start, ckpt_slot, None, true, true, allow_local, tree2_a_len);
         pool.release_bf16(discard, 1);
         let vocab = self.cfg.vocab_size;
         match logits {
-            VerifyLogits::B16(lg) => {
+            VerifyLogitsInt::LocalB16 { buf: lg, v_off, v_local } => {
+                if let Some(p) = penalty {
+                    self.pen_apply_local_verify(&p, d(&lg), v_off, v_local, n);
+                }
+                self.dist_argmax_bf16(*self.sc_tok.device_ptr() as u64, d(&lg), v_off, v_local, n);
+                pool.release_bf16(lg, v_local * n);
+            }
+            VerifyLogitsInt::Full(VerifyLogits::B16(lg)) => {
                 if let Some(p) = penalty {
                     self.pen_apply_verify(&p, d(&lg), false, n);
                 }
@@ -273,7 +281,7 @@ impl GpuModel {
                     (*self.sc_tok.device_ptr() as u64, d(&lg), vocab as i32, n as i32));
                 pool.release_bf16(lg, vocab*n);
             }
-            VerifyLogits::F32(lg) => {
+            VerifyLogitsInt::Full(VerifyLogits::F32(lg)) => {
                 if let Some(p) = penalty {
                     self.pen_apply_verify(&p, d(&lg), true, n);
                 }
@@ -307,8 +315,8 @@ impl GpuModel {
     /// outputs land in `sv_p`, `sv_r`, and `verify_resid`. Eliminates eager host launch jitter on sampled DFlash2 & MTP.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn capture_verify_sample_graph(&self, pool: &mut Pool, state: &mut BatchGpuState, slot: usize,
-                                              kv_stride: usize, pos_start: usize, n: usize, ckpt_slot: Option<usize>,
-                                              penalty: Option<&VerifyPenalty>, is_rq: bool) -> Option<CudaGraph> {
+                                              kv_stride: usize, pos_start: usize, n: usize, tree2_a_len: usize, ckpt_slot: Option<usize>,
+                                              penalty: Option<&VerifyPenalty>, rq_cand_k: usize) -> Option<CudaGraph> {
         let _xchain_guard = XchainCaptureGuard::new();
         use cudarc::driver::sys;
         let stream = self.stream.stream;
@@ -335,15 +343,17 @@ impl GpuModel {
         }
         pool.capturing.set(true);
 
-        let (logits, discard) = self.verify_forward_core_topo(
-            pool, &vec![0u32; n], state, slot, kv_stride, pos_start, ckpt_slot, None, self.cfg.lm_head_fp32, true);
+        let allow_local = self.can_dist_vocab_tail(n, self.cfg.lm_head_fp32, false);
+        let (logits, discard) = self.verify_forward_core_topo_int(
+            pool, &vec![0u32; n], state, slot, kv_stride, pos_start, ckpt_slot, None, self.cfg.lm_head_fp32, true, allow_local, tree2_a_len);
         pool.release_bf16(discard, 1);
 
         let vocab = self.cfg.vocab_size;
         if let Some(p) = penalty {
             match &logits {
-                VerifyLogits::F32(l) => self.pen_apply_verify(p, d(l), true, n),
-                VerifyLogits::B16(l) => self.pen_apply_verify(p, d(l), false, n),
+                VerifyLogitsInt::LocalB16 { buf: l, v_off, v_local } => self.pen_apply_local_verify(p, d(l), *v_off, *v_local, n),
+                VerifyLogitsInt::Full(VerifyLogits::F32(l)) => self.pen_apply_verify(p, d(l), true, n),
+                VerifyLogitsInt::Full(VerifyLogits::B16(l)) => self.pen_apply_verify(p, d(l), false, n),
             }
         }
         let dptr = |s: &cudarc::driver::CudaSlice<f32>| *s.device_ptr() as u64;
@@ -354,10 +364,15 @@ impl GpuModel {
         let topk_ptr   = dtok_ptr + (MAX_VERIFY * 4) as u64;
         let cand_ptr   = *self.sv_cand.device_ptr() as u64;
         let smem = ((2 * 64usize + 2 * 256usize) * 4) as u32;
+        let is_tree2 = tree2_a_len > 0 && tree2_a_len != VERIFY_MODE_FOREST;
 
         match logits {
-            VerifyLogits::F32(l) => {
-                assert!(!is_rq, "capture_verify_sample_graph: f32 rq not wired");
+            VerifyLogitsInt::LocalB16 { buf: l, v_off, v_local } => {
+                self.dist_spec_verify_bf16(d(&l), v_off, v_local, dtok_ptr, qprob_ptr, cand_ptr, temps_ptr, topk_ptr, topp_ptr, n, rq_cand_k, is_tree2);
+                pool.release_bf16(l, v_local * n);
+            }
+            VerifyLogitsInt::Full(VerifyLogits::F32(l)) => {
+                assert!(rq_cand_k == 0, "capture_verify_sample_graph: f32 rq not wired");
                 blaunch!(self, "spec_verify_f32_b", (n as u32,1,1), (256,1,1), smem,
                     (*self.sv_p.device_ptr() as u64, *self.sv_r.device_ptr() as u64,
                      d(&l), dtok_ptr, qprob_ptr,
@@ -365,13 +380,15 @@ impl GpuModel {
                      vocab as i32, n as i32));
                 pool.release(l, vocab * n);
             }
-            VerifyLogits::B16(l) => {
-                if is_rq {
+            VerifyLogitsInt::Full(VerifyLogits::B16(l)) => {
+                if rq_cand_k > 0 {
+                    let mut depth_packed = if rq_cand_k == 16 { n as i32 } else { ((rq_cand_k as i32) << 16) | (n as i32) };
+                    if is_tree2 { depth_packed |= 1 << 30; }
                     blaunch!(self, "spec_verify_realq_b", (n as u32,1,1), (256,1,1), smem,
                         (*self.sv_p.device_ptr() as u64, *self.sv_r.device_ptr() as u64,
                          d(&l), dtok_ptr, qprob_ptr, cand_ptr,
                          temps_ptr, topk_ptr, topp_ptr, *self.sv_sd.device_ptr() as u64,
-                         vocab as i32, n as i32));
+                         vocab as i32, depth_packed));
                 } else {
                     blaunch!(self, "spec_verify_b", (n as u32,1,1), (256,1,1), smem,
                         (*self.sv_p.device_ptr() as u64, *self.sv_r.device_ptr() as u64,
@@ -454,8 +471,7 @@ impl GpuModel {
                 let ss = nd.iter().map(|x| { let v = x.to_f32(); v * v }).sum::<f32>();
                 eprintln!("  capdbg layer {li}: |normed| absmax={am:.4} rms={:.6}", (ss / nd.len() as f32).sqrt());
             }
-            let kc_ptr = *state.k_cache[li].as_ref().unwrap().device_ptr();
-            let vc_ptr = *state.v_cache[li].as_ref().unwrap().device_ptr();
+            let (kc_ptr, vc_ptr) = state.kv_ptrs(li);
             // full_attn_batch with prefill_pos_start=Some(0) launches the identical sequence the
             // prefill_batch inline mixer does: (fused|split) qkv GEMM, per-head qk norm, rope,
             // write_kv_prefill, tiled-or-scalar causal prefill attention, o_proj GEMM.

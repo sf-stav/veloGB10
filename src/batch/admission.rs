@@ -106,6 +106,125 @@ without them (this line prints once per boot)"));
         Some(req)
     }
 
+    /// Wave 4C: Archive a free physical slot's cached prompt checkpoint (and verbatim end-of-gen
+    /// live state when longer) into `self.prefix_pool` BEFORE the slot is overwritten by another
+    /// conversation. Captures KV + QSA + GDN + PLE + DWarp ring snapshot so later turns hitting
+    /// the pool restore onto ANY free slot with full DWarp carry (`mtp = 0`).
+    fn archive_slot_to_pool(&mut self, phys: usize, protect_id: Option<u64>) {
+        if !self.prefix_cache || !self.prefix_pool.on() { return; }
+        const MIN_POOL_TOKS: usize = 64;
+        // Build up to 2 deduplicated candidates:
+        //   1) prompt-end checkpoint (`slot_ckpt_seq[phys]`): hits even when clients strip `<think>`
+        //      or re-render tool turns; matches `prompt_rings[phys]` at ANY length.
+        //   2) verbatim live frontier (`slot_cache[phys]`): hits when clients replay replies verbatim.
+        let mut cands: Vec<(Vec<u32>, Vec<ImageIdentity>, usize)> = Vec::with_capacity(2);
+        if self.slot_ckpt_seq[phys].len() >= MIN_POOL_TOKS {
+            cands.push((
+                self.slot_ckpt_seq[phys].clone(),
+                self.slot_ckpt_images[phys].clone(),
+                self.prompt_ckpt_slot + phys,
+            ));
+        }
+        if self.slot_cache[phys].len() >= MIN_POOL_TOKS
+            && self.slot_cache[phys] != self.slot_ckpt_seq[phys]
+        {
+            cands.push((
+                self.slot_cache[phys].clone(),
+                self.slot_cache_images[phys].clone(),
+                phys,
+            ));
+        }
+        if cands.is_empty() { return; }
+
+        let df2_ring_est: u64 = self.df2.as_ref().map_or(0, |d| d.pool_ring_bytes());
+
+        for (toks, imgs, state_slot) in cands {
+            if self.prefix_pool.contains(&toks) {
+                crate::metrics::pfx_pool_skip();
+                continue;
+            }
+            let est_bytes = self.gpu.estimate_prefix_snap_bytes(&self.state, phys, toks.len())
+                .saturating_add(df2_ring_est);
+            if !self.prefix_pool.fits(est_bytes) {
+                crate::metrics::pfx_pool_refused();
+                continue;
+            }
+            // Never evict the entry we are about to restore during a pool-hit victim archive!
+            if protect_id.is_some()
+                && self.prefix_pool.bytes().saturating_add(est_bytes) > self.prefix_pool.cap_bytes()
+            {
+                crate::metrics::pfx_pool_refused();
+                continue;
+            }
+            // TP=1 UMA safety floor: proactively reclaim LRU entries before approaching host OOM.
+            // (TP>1 uses the deterministic `--prefix-pool-gb` cap so all ranks evict in strict lockstep.)
+            if self.gpu.tp_world() <= 1 {
+                let floor = self.prefix_pool_floor_bytes.max(
+                    crate::memwatch::watchdog_floor_bytes()
+                        .saturating_add(crate::prefix_pool::UMA_PRESSURE_MARGIN_BYTES),
+                );
+                if let Some(mut avail) = crate::memwatch::mem_available_bytes() {
+                    while avail < floor.saturating_add(est_bytes) && !self.prefix_pool.is_empty() {
+                        if protect_id.is_some() && self.prefix_pool.lru() == protect_id {
+                            break;
+                        }
+                        let evicted = self.prefix_pool.pop_lru();
+                        if evicted.is_empty() { break; }
+                        let freed: u64 = evicted.iter().map(|e| e.bytes).sum();
+                        crate::metrics::pfx_pool_emergency(evicted.len() as u64);
+                        avail = avail.saturating_add(freed);
+                    }
+                    if avail < floor.saturating_add(est_bytes) {
+                        crate::metrics::pfx_pool_refused();
+                        crate::metrics::pfx_pool_state(
+                            self.prefix_pool.cap_bytes(),
+                            self.prefix_pool.bytes(),
+                            self.prefix_pool.len() as u64,
+                        );
+                        continue;
+                    }
+                }
+            }
+
+            let Some(evicted) = self.prefix_pool.make_room(est_bytes, toks.len()) else {
+                crate::metrics::pfx_pool_refused();
+                continue;
+            };
+            if !evicted.is_empty() {
+                crate::metrics::pfx_pool_evict(evicted.len() as u64);
+            }
+
+            let t0 = std::time::Instant::now();
+            let snap = match self.gpu.capture_slot_prefix_snap(
+                &self.state, phys, state_slot, self.kv_stride, toks.len(),
+            ) {
+                Ok(s) => s,
+                Err(_) => {
+                    crate::metrics::pfx_pool_refused();
+                    continue;
+                }
+            };
+            let df2_ring = if let Some(df2) = self.df2.as_mut() {
+                self.gpu.record_df2_pack_and_wait_on(df2.stream_raw());
+                df2.clone_slot_ring_for_pool(phys, toks.len())
+            } else {
+                None
+            };
+            let real_bytes = snap.bytes().saturating_add(df2_ring.as_ref().map_or(0, |r| r.bytes()));
+            let _replaced = self.prefix_pool.insert(
+                toks,
+                real_bytes,
+                BatchPoolEntry { snap, df2_ring, imgs },
+            );
+            crate::metrics::pfx_pool_capture(t0.elapsed().as_micros() as u64);
+            crate::metrics::pfx_pool_state(
+                self.prefix_pool.cap_bytes(),
+                self.prefix_pool.bytes(),
+                self.prefix_pool.len() as u64,
+            );
+        }
+    }
+
     pub(super) fn admit(&mut self, req: BatchRequest) {
         crate::think_budget::note_unsupported(req.thinking_budget, "NVFP4"); // THINKBUDGET1: the EXL3 server enforces it
         let Some(req) = Self::refuse_logprobs(req) else { return };
@@ -126,7 +245,7 @@ without them (this line prints once per boot)"));
         // sits immediately after its last token, so we need at least one token left to prefill and we
         // cannot resume from a point the state never occupied. Prefer the longer.
         #[derive(Clone, Copy, PartialEq)]
-        enum From_ { Live, Ckpt, Ring(usize) }
+        enum From_ { Live, Ckpt, Ring(usize), Pool }
         // Image-content identities for this request (empty for text-only). A prefix candidate whose
         // reused range includes a DIFFERENT image is discarded below, so the visual content of the
         // shared prefix is never replayed from a stale image.
@@ -185,21 +304,95 @@ without them (this line prints once per boot)"));
             }
         };
 
-        let (phys, reuse, from, live_at_admit) = match best {
-            Some((idx, sl, l, f, live)) => { self.free_slots.remove(idx); (sl, l, Some(f), live) }
-            None => match pick_miss_slot(&mut self.free_slots, &self.slot_cache, self.prefix_cache) {
-                Some(s) => (s, 0, None, common_prefix_len(&self.slot_cache[s], &req.prompt)),
-                None => {
-                    // NO SILENT DROPS (P10 lesson): dropping a BatchRequest drops its `tx`, which
-                    // closes the client's SSE stream with no tokens and no error — the same
-                    // client-visible symptom as the pf8 OOB class. Capacity is the CALLER's job, so
-                    // reaching here means the caller's accounting and the slot table disagree;
-                    // say so, and tell the client instead of hanging it.
-                    crate::reprintln!("[req] DROPPED: no free physical slot (free_slots=0) — caller capacity                                accounting disagrees with the slot table");
-                    let _ = req.tx.send(TokEvent::Finish { reason: "capacity".to_string() });
-                    return;
+        // Wave 4C: Also search `self.prefix_pool` for a strictly deeper archived prefix across
+        // previously evicted conversations (compatible images, strict prefix `< req.prompt.len()`).
+        let slot_reuse_best = best.map_or(0, |(_, _, l, _, _)| l);
+        let pool_hit: Option<(usize, u64, usize)> = if self.prefix_cache && self.prefix_pool.on() {
+            let max_end = req.prompt.len().saturating_sub(1);
+            let mut best_p: Option<(usize, u64, usize)> = None;
+            for i in 0..self.prefix_pool.len() {
+                if let Some(e) = self.prefix_pool.get(i) {
+                    let n = e.toks.len();
+                    if n > slot_reuse_best && n <= max_end
+                        && req.prompt[..n] == e.toks[..]
+                        && images_compatible(&e.buf.imgs, &req_imgs, n)
+                    {
+                        if best_p.map_or(true, |(_, _, b)| n > b) {
+                            best_p = Some((i, e.id, n));
+                        }
+                    }
                 }
-            },
+            }
+            best_p
+        } else {
+            None
+        };
+
+        let (phys, reuse, from, live_at_admit) = if let Some((pidx, pid, pat)) = pool_hit {
+            let Some(s) = pick_miss_slot(&mut self.free_slots, &self.slot_cache, self.prefix_cache) else {
+                crate::reprintln!("[req] DROPPED: no free physical slot (free_slots=0) — caller capacity accounting disagrees with the slot table");
+                let _ = req.tx.send(TokEvent::Finish { reason: "capacity".to_string() });
+                return;
+            };
+            self.prefix_pool.touch(pidx);
+            // Archive victim `s` before overwriting it (protecting `pid` from eviction).
+            self.archive_slot_to_pool(s, Some(pid));
+            if let Some(cur_idx) = self.prefix_pool.index_of(pid) {
+                let t_res = std::time::Instant::now();
+                let (toks_restored, imgs_restored, restored_ok) = {
+                    let e = self.prefix_pool.get(cur_idx).unwrap();
+                    let ok = self.gpu.restore_slot_prefix_snap(
+                        &mut self.state, s, s, self.kv_stride, &e.buf.snap,
+                    ).is_ok();
+                    if ok {
+                        if let (Some(df2), Some(ring_snap)) = (self.df2.as_mut(), e.buf.df2_ring.as_ref()) {
+                            df2.restore_pool_ring_into_slot(s, ring_snap, pat);
+                        }
+                    }
+                    (e.toks.clone(), e.buf.imgs.clone(), ok)
+                };
+                if restored_ok {
+                    self.gpu.copy_gdn_slot(&self.state, s, self.prompt_ckpt_slot + s);
+                    self.slot_cache[s] = toks_restored.clone();
+                    self.slot_cache_images[s] = imgs_restored.clone();
+                    self.slot_ckpt_seq[s] = toks_restored;
+                    self.slot_ckpt_images[s] = imgs_restored;
+                    self.slot_ring_len[s].fill(0);
+                    self.ring_cursor[s] = 0;
+                    self.slot_dspark_len[s] = 0;
+                    crate::metrics::pfx_pool_hit(pat as u64, t_res.elapsed().as_micros() as u64);
+                    (s, pat, Some(From_::Pool), pat)
+                } else {
+                    (s, 0, None, 0)
+                }
+            } else {
+                (s, 0, None, 0)
+            }
+        } else {
+            match best {
+                Some((idx, sl, l, f, live)) => { self.free_slots.remove(idx); (sl, l, Some(f), live) }
+                None => match pick_miss_slot(&mut self.free_slots, &self.slot_cache, self.prefix_cache) {
+                    Some(s) => {
+                        let live = common_prefix_len(&self.slot_cache[s], &req.prompt);
+                        // Archive outgoing victim slot `s` into `prefix_pool` before overwriting it!
+                        self.archive_slot_to_pool(s, None);
+                        if self.prefix_pool.on() && !self.prefix_pool.is_empty() {
+                            crate::metrics::pfx_pool_miss();
+                        }
+                        (s, 0, None, live)
+                    }
+                    None => {
+                        // NO SILENT DROPS (P10 lesson): dropping a BatchRequest drops its `tx`, which
+                        // closes the client's SSE stream with no tokens and no error — the same
+                        // client-visible symptom as the pf8 OOB class. Capacity is the CALLER's job, so
+                        // reaching here means the caller's accounting and the slot table disagree;
+                        // say so, and tell the client instead of hanging it.
+                        crate::reprintln!("[req] DROPPED: no free physical slot (free_slots=0) — caller capacity                                accounting disagrees with the slot table");
+                        let _ = req.tx.send(TokEvent::Finish { reason: "capacity".to_string() });
+                        return;
+                    }
+                },
+            }
         };
 
         // Resuming from the checkpoint (or a ring entry) means winding the slot's GDN state BACK
@@ -269,6 +462,7 @@ without them (this line prints once per boot)"));
         let temperature = req.temperature;
         let top_p = req.top_p;
         let top_k = req.top_k;
+        let min_p = req.min_p;
         // TOPKM1 (PR #29 follow-up): on the batched GPU samplers a request's top_k 0 ("no top-k
         // truncation", also what the server maps a negative top_k to) and any top_k above their
         // candidate limit are served as top-64 (crate::sampler::gpu_top_k). Count it and say so once
@@ -314,34 +508,24 @@ without them (this line prints once per boot)"));
         // Capture the ring state BEFORE any invalidation below: the log must report the guard's
         // INPUTS, not the state it leaves behind (reading it after made a refused carry print as
         // if the ring had never been bound).
-        let (ring_slot_in, ring_len_in) = self.df2.as_ref()
-            .map(|d| (d.ring_slot(), d.ring_len())).unwrap_or((None, 0));
+        let (ring_slot_in, ring_len_in, use_prompt_snap) = self.df2.as_ref()
+            .map(|d| d.select_carry_ring_for_slot(phys, reuse, plen)).unwrap_or((None, 0, false));
         let df2_carry = self.df2.is_some() && df2_carry_ok(
             self.df2_carry_enabled, is_df2_src(src), reuse, plen, phys,
             ring_slot_in, ring_len_in, crate::opts::var(crate::opt!("df2-carry-len-only")).is_ok());
         // Does the ring's claim on THIS slot survive this admit?
-        //
-        // The claim is "rows [N-RING, N) hold the k/v of tokens [0, N) of this slot's cached
-        // sequence". This admit replaces that cached sequence with the new prompt, so the claim
-        // holds afterwards exactly when the new prompt still agrees with the sequence the ring was
-        // built from over the whole range the claim covers — [0, min(N, plen)). `live_at_admit` is
-        // the match length against the OLD cached sequence, so the test is `live >= min(N, plen)`.
-        //
-        // Dropping the claim whenever we simply do not carry is WRONG, and measurably so: a
-        // shorter follow-up turn (plen < N — e.g. a retry, or a sub-agent re-sending only the
-        // shared preamble) fails the frontier test for its own legitimate reason, and the blunt
-        // rule then killed the claim for the rest of the session, pinning every later turn to MTP.
-        // The refusal is per-request; the claim is about identity, and identity usually survives.
         let ring_claim_survives = ring_len_in > 0 && live_at_admit >= ring_len_in.min(plen);
-        if !df2_carry && !ring_claim_survives
-            && self.df2.as_ref().is_some_and(|d| d.ring_slot() == Some(phys)) {
-            if let Some(d) = self.df2.as_mut() { d.invalidate_ring(); }
+        if !df2_carry {
+            if let Some(d) = self.df2.as_mut() {
+                d.invalidate_slot_ring_if_diverged(phys, live_at_admit, plen);
+            }
         }
         if reuse > 0 {
             let kind = match from {
                 Some(From_::Live) => "live",
                 Some(From_::Ckpt) => "ckpt",
                 Some(From_::Ring(j)) => "ring",
+                Some(From_::Pool) => "pool",
                 None => unreachable!(),
             };
             // DF2_CARRY telemetry (spec §6.7): print the guard's own INPUTS, so a refusal is
@@ -360,8 +544,14 @@ without them (this line prints once per boot)"));
         }
         // W2: the DFlash2 round is not schema-masked in this release — a schema request keeps the
         // plain decode path instead of an unmasked draft/verify round.
+        // Wave 3 (#3) + Wave 4D: with the per-slot ring bank enabled, prime DWarp for any live lane
+        // up to `max_batch` — lanes `b = 2..4` run packed DWarp immediately, while lanes admitted
+        // during a `b >= 5` burst lazily stage Phase-B taps and seamlessly engage DWarp once `b <= 4`!
+        let live_count = self.lanes.iter().filter(|l| l.is_some()).count();
+        let df2_bank_on = self.df2.as_ref().is_some_and(|d| d.slot_ring_bank_enabled());
         let will_use_df2 = will_use_mtp && is_df2_src(src)
             && self.df2.is_some() && self.df2_prime.is_some()
+            && (live_count == 0 || (df2_bank_on && live_count < self.max_batch && !self.cov_trace && self.step_dump.is_none()))
             && (reuse == 0 || df2_carry) && req_schema.is_none();
         // WI1: the DSpark twin of will_use_df2. A6 softens the prefix carve-out: a prefix-hit
         // lane whose slot carries a valid DSpark ring for the reused range (dspark_carry) keeps
@@ -555,7 +745,7 @@ without them (this line prints once per boot)"));
         // ONE shared ring, and the reset/rewind below hands it to THIS request. A live lane still
         // drafting from it would read this request's prime as its own frontier; it goes stale here
         // and takes the MTP fallback (the standing degrade path, never a panic).
-        if will_use_df2 || will_use_dspark || will_use_dflash {
+        if (will_use_df2 && !df2_bank_on) || will_use_dspark || will_use_dflash {
             let mut taken = 0usize;
             for l in self.lanes.iter_mut().flatten() {
                 if l.df2_primed && !l.df2_stale { l.df2_stale = true; taken += 1; }
@@ -572,7 +762,11 @@ without them (this line prints once per boot)"));
                 // halves tile the band exactly. Cold start: full reset (which also drops the
                 // identity claim). The window loop below already starts at w0 = reuse, and
                 // prime_window sets nprev absolutely, so nothing else needs to change.
-                if df2_carry { df2.rewind(reuse); } else { df2.reset(); }
+                if df2_carry {
+                    df2.activate_slot_ring_ex(phys, reuse, use_prompt_snap);
+                } else {
+                    df2.prepare_cold_slot(phys);
+                }
             }
             if let Some(ps) = self.df2_prime.as_ref() {
                 self.gpu.set_df2_prime_sink(ps.clone());
@@ -636,7 +830,7 @@ without them (this line prints once per boot)"));
             will_use_mtp, will_use_df2, will_use_dspark, df2_carry, dspark_carry,
             first_tok: 0, first_sent: false, pf_hash_str: String::new(),
             df2_primed_ok: true, dspark_primed_ok: true,
-            tx, greedy, domain, temperature, top_p, top_k, max_new, min_new, ignore_eos,
+            tx, greedy, domain, temperature, top_p, top_k, min_p, max_new, min_new, ignore_eos,
             rep_penalty, presence_penalty, frequency_penalty, seed, received_at,
             trace_pf, admit_t0, t_memsets, t_prefill, t_prime, vision,
             prompt,
@@ -672,7 +866,12 @@ without them (this line prints once per boot)"));
             self.pf_finish(*c);
             return;
         }
-        let mut w1 = (w0 + PREFILL_CHUNK).min(plen);
+        let chunk_cap = if !self.prefix_cache && self.lanes.iter().any(|l| l.is_some()) {
+            PREFILL_CHUNK_CONC
+        } else {
+            PREFILL_CHUNK
+        };
+        let mut w1 = (w0 + chunk_cap).min(plen);
         if !c.grid_reuse || plen <= RING_CKPT_STRIDE {
             // Token-exact reuse or short prompt (<= 512 tokens, where no ring checkpoint can fire):
             // honour the message boundary by splitting a window at `c` so Turn 2 (including
@@ -785,10 +984,18 @@ without them (this line prints once per boot)"));
                 }
             }
         }
-        if c.will_use_df2 {
-            // S5F: prime the DFlash2 ring with THIS window's taps. prefill_batch synced at its
-            // tail, so the window's capture D2Ds are complete before the round reads them.
+        if c.will_use_df2 && c.df2_primed_ok {
+            // S5F + Wave 3 (#3): prime the DFlash2 ring with THIS window's taps. Under chunked
+            // prefill interleaved with concurrent decode steps, another lane may have swapped into
+            // the active ring between windows — restore `phys`'s partial ring first, then bind it.
             if let (Some(df2), Some(ps)) = (self.df2.as_mut(), self.df2_prime.as_ref()) {
+                if df2.ring_slot() != Some(phys) || df2.nprev() != w0 {
+                    if w0 == 0 {
+                        df2.prepare_cold_slot(phys);
+                    } else {
+                        df2.activate_slot_ring_ex(phys, w0, false);
+                    }
+                }
                 if let Err(e) = df2.prime_window(&ps.taps, w1 - w0, w0) {
                     crate::reprintln!("[df2] prompt prime window {w0}..{w1} FAILED ({e:#}) — this lane \
                                will NOT take the DFlash2 path (falls back to MTP/batched)");
@@ -796,7 +1003,9 @@ without them (this line prints once per boot)"));
                     // DF2_CARRY: a failed prime can leave the ring half-overwritten, so the
                     // identity claim is no longer true — drop it rather than let a later
                     // request carry a partially primed ring.
-                    df2.invalidate_ring();
+                    df2.invalidate_slot_ring(phys);
+                } else {
+                    df2.note_ring(phys);
                 }
             }
         }
@@ -865,7 +1074,20 @@ without them (this line prints once per boot)"));
         self.slot_cache_images[phys] = c.req_imgs.clone();
         // S5F: the DFlash2 prime is done — the prefill capture must not run for later lanes or
         // requests (it is a per-admit arm, disarmed here regardless of success).
-        if c.will_use_df2 { self.gpu.set_df2_prime_off(); }
+        if c.will_use_df2 {
+            self.gpu.set_df2_prime_off();
+            if c.df2_primed_ok {
+                if let Some(df2) = self.df2.as_mut() {
+                    if df2.ring_slot() != Some(phys) || df2.nprev() != c.plen {
+                        df2.activate_slot_ring_ex(phys, c.plen, false);
+                    }
+                    df2.note_ring(phys);
+                    if self.prefix_cache && self.df2_carry_enabled {
+                        df2.snapshot_prompt_ring(phys);
+                    }
+                }
+            }
+        }
 
         let slot = self.num_active();
         if !c.first_sent {
@@ -895,6 +1117,7 @@ without them (this line prints once per boot)"));
                 self.cov_req_n += 1;
                 let tag = format!("req{:04}", self.cov_req_n);
                 d.job_start(&tag, &c.prompt, self.gpu.dev());
+                d.job_prime(c.plen, self.df2_prime.as_ref(), self.gpu.dev());
             }
         }
         // LOOPFIX: a penalized lane starts its slot's whole-output penalty state from scratch —
@@ -910,7 +1133,7 @@ without them (this line prints once per boot)"));
             // W2: a schema lane emitted nothing yet (its prefill token is internal) — count from 0.
             generated: if c.schema.is_some() { 0 } else { 1 },
             greedy: c.greedy, domain: c.domain, temperature: c.temperature,
-            top_p: c.top_p, top_k: c.top_k,
+            top_p: c.top_p, top_k: c.top_k, min_p: c.min_p,
             rep_penalty: c.rep_penalty, presence_penalty: c.presence_penalty,
             frequency_penalty: c.frequency_penalty, min_new: c.min_new, ignore_eos: c.ignore_eos,
             history: vec![c.first_tok], tx: c.tx,
@@ -923,6 +1146,8 @@ without them (this line prints once per boot)"));
             mtp_stale: false,
             df2_primed: (c.will_use_df2 && c.df2_primed_ok) || (c.will_use_dspark && c.dspark_primed_ok),
             df2_stale: false,
+            df2_carry_tail: Vec::new(),
+            df2_burst_b16: false,
             seed: c.seed,
             tp_cancelled: false,
             copy: None,

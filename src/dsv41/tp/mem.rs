@@ -161,59 +161,28 @@ pub fn scratch_need(layers: &[Option<TpLayer>], head: Option<&(DenseWeight, Back
 // ---------------------------------------------------------------------------------------------------------------------
 
 /// `/proc/meminfo` MemAvailable in bytes.
-pub fn avail() -> Option<u64> { crate::memwatch::mem_available_bytes() }
+pub fn avail() -> Option<u64> { crate::uma_mem::avail() }
 
 /// One `/proc/meminfo` field in bytes.
-pub fn meminfo(key: &str) -> Option<u64> {
-    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let l = s.lines().find(|l| l.starts_with(key) && l[key.len()..].starts_with(':'))?;
-    l.split_whitespace().nth(1)?.parse::<u64>().ok().map(|kb| kb * 1024)
-}
+pub fn meminfo(key: &str) -> Option<u64> { crate::uma_mem::meminfo(key) }
 
 /// The memwatch floor in bytes (`--mem-watchdog-gb`, default 5; 0 = the watchdog is off: no floor).
-pub fn floor() -> u64 {
-    let gb: f64 = crate::opts::var(crate::opt!("mem-watchdog-gb")).ok().and_then(|v| v.parse().ok()).unwrap_or(5.0);
-    (gb.max(0.0) * 1e9) as u64
-}
+pub fn floor() -> u64 { crate::uma_mem::floor() }
 
 /// What the kernel can give a new process besides MemAvailable: half of the box's anonymous and shared pages, as far as
 /// the free swap holds them (other processes' idle pages move to swap when the weights load; GR's boot moved ~6 GB).
-pub fn swap_reclaimable() -> u64 {
-    let (sf, an, sh) = (meminfo("SwapFree").unwrap_or(0), meminfo("AnonPages").unwrap_or(0), meminfo("Shmem").unwrap_or(0));
-    sf.min((an + sh) / 2)
-}
+pub fn swap_reclaimable() -> u64 { crate::uma_mem::swap_reclaimable() }
 
 /// This process's resident host memory: (anonymous, shared) bytes (`/proc/self/status`).
-pub fn rss() -> (u64, u64) {
-    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let f = |k: &str| s.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * 1024;
-    (f("RssAnon:"), f("RssShmem:"))
-}
+pub fn rss() -> (u64, u64) { crate::uma_mem::rss() }
 
 /// The default memory pool of the device: (reserved, used) bytes (`cuMemPoolGetAttribute`).
-pub fn pool_mem(dev: &cudarc::driver::CudaDevice) -> (u64, u64) {
-    use cudarc::driver::sys;
-    let mut pool: sys::CUmemoryPool = std::ptr::null_mut();
-    unsafe {
-        if sys::cuDeviceGetDefaultMemPool(&mut pool, *dev.cu_device()) != sys::CUresult::CUDA_SUCCESS { return (0, 0); }
-        let (mut r, mut u) = (0u64, 0u64);
-        sys::cuMemPoolGetAttribute(pool, sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT, &mut r as *mut u64 as *mut std::ffi::c_void);
-        sys::cuMemPoolGetAttribute(pool, sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_CURRENT, &mut u as *mut u64 as *mut std::ffi::c_void);
-        (r, u)
-    }
-}
+pub fn pool_mem(dev: &cudarc::driver::CudaDevice) -> (u64, u64) { crate::uma_mem::pool_mem(dev) }
 
 /// Freed memory back to the box: the device synchronised, the default pool trimmed to what is in use, the host heap's
 /// free pages returned (`malloc_trim`). Never fails the caller (the trims are an optimisation).
 pub fn trim(dev: &cudarc::driver::CudaDevice) {
-    use cudarc::driver::sys;
-    if dev.bind_to_thread().is_err() { return; }
-    unsafe {
-        sys::cuCtxSynchronize();
-        let mut pool: sys::CUmemoryPool = std::ptr::null_mut();
-        if sys::cuDeviceGetDefaultMemPool(&mut pool, *dev.cu_device()) == sys::CUresult::CUDA_SUCCESS { sys::cuMemPoolTrimTo(pool, 0); }
-        libc::malloc_trim(0);
-    }
+    crate::uma_mem::trim(dev);
     TRIMS.fetch_add(1, Relaxed);
 }
 

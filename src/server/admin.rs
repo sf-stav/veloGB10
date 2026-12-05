@@ -10,8 +10,7 @@ use super::*;
 /// from wall-clock tokens. `status` stays "ok" so existing liveness probes are unaffected.
 /// Prometheus text exposition (CF-P1b). Cheap to scrape: atomics read, one string built.
 pub(super) async fn metrics() -> Response {
-    ([(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
-     crate::metrics::render(engine_ok())).into_response()
+    metrics_response(crate::metrics::render(engine_ok()))
 }
 
 /// COPYREC1: `GET /v1/copy-record` — the record's state, size and landing rates (atomics; never touches a step).
@@ -30,11 +29,6 @@ pub(super) async fn copy_record_delete() -> Response {
 }
 
 pub(super) async fn health() -> Response {
-    // WP02: a DEAD engine answers 503 (a supervisor / load balancer acts on it)
-    if !engine_ok() {
-        return (StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({"status": "dead", "telemetry": crate::tel::snapshot_json()}))).into_response();
-    }
-    Json(serde_json::json!({"status": "ok", "telemetry": crate::tel::snapshot_json()})).into_response()
+    health_response(engine_ok())
 }
 

@@ -210,7 +210,7 @@ impl FwdModel {
             let t0 = std::time::Instant::now();
             let host: Vec<half::bf16> = self.dtoh(b).ok()?;
             crate::quant::set_repack_threading(true);
-            let t = crate::quant::quantize_nvfp4(&host, nn, kk);
+            let t = crate::quant::quantize_nvfp4_46mse_bf16(&host, nn, kk);
             drop(host);
             let (wt, st) = crate::quant::repack_nvfp4_mma(&t.qweight, &t.scales, nn, kk);
             let inv_gs = 1.0 / t.global_scale;

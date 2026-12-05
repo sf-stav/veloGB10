@@ -70,44 +70,51 @@ extern "C" __global__ void __launch_bounds__(256) g4_rmsnorm(
     if ((dim & 3) == 0 && dim <= 6144) {
         const int d4 = dim >> 2;
         const float4* x4 = reinterpret_cast<const float4*>(xr);
+        // Constant-indexed #pragma unroll keeps reg[6] purely in registers (0 B .local spill).
         float4 reg[6];
-        int nr = 0;
         float ss = 0.f;
-        for (int j = threadIdx.x; j < d4; j += 256) {
-            const float4 v = x4[j];
-            reg[nr++] = v;
-            ss = __fmaf_rn(v.x, v.x, ss);
-            ss = __fmaf_rn(v.y, v.y, ss);
-            ss = __fmaf_rn(v.z, v.z, ss);
-            ss = __fmaf_rn(v.w, v.w, ss);
+        #pragma unroll
+        for (int k = 0; k < 6; ++k) {
+            const int j = (int)threadIdx.x + k * 256;
+            if (j < d4) {
+                const float4 v = x4[j];
+                reg[k] = v;
+                ss = __fmaf_rn(v.x, v.x, ss);
+                ss = __fmaf_rn(v.y, v.y, ss);
+                ss = __fmaf_rn(v.z, v.z, ss);
+                ss = __fmaf_rn(v.w, v.w, ss);
+            }
         }
         const float inv = rsqrtf(__fadd_rn(__fdiv_rn(g4_block_sum256(ss), (float)dim), eps));
         const uint2* w4 = w ? reinterpret_cast<const uint2*>(w) : nullptr;
         uint2* yb4 = y_bf16 ? reinterpret_cast<uint2*>(y_bf16 + (size_t)row * dim) : nullptr;
         float4* yf4 = y_f32 ? reinterpret_cast<float4*>(y_f32 + (size_t)row * dim) : nullptr;
-        nr = 0;
-        for (int j = threadIdx.x; j < d4; j += 256) {
-            const float4 v = reg[nr++];
-            float g0 = 1.f, g1 = 1.f, g2 = 1.f, g3 = 1.f;
-            if (w4) {
-                const uint2 wu = w4[j];
-                const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.x));
-                const float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.y));
-                g0 = f01.x; g1 = f01.y; g2 = f23.x; g3 = f23.y;
+        #pragma unroll
+        for (int k = 0; k < 6; ++k) {
+            const int j = (int)threadIdx.x + k * 256;
+            if (j < d4) {
+                const float4 v = reg[k];
+                float g0 = 1.f, g1 = 1.f, g2 = 1.f, g3 = 1.f;
+                if (w4) {
+                    const uint2 wu = w4[j];
+                    const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.x));
+                    const float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.y));
+                    g0 = f01.x; g1 = f01.y; g2 = f23.x; g3 = f23.y;
+                }
+                const float o0 = __fmul_rn(__fmul_rn(v.x, inv), g0);
+                const float o1 = __fmul_rn(__fmul_rn(v.y, inv), g1);
+                const float o2 = __fmul_rn(__fmul_rn(v.z, inv), g2);
+                const float o3 = __fmul_rn(__fmul_rn(v.w, inv), g3);
+                if (yb4) {
+                    const __nv_bfloat162 b01 = __float22bfloat162_rn(make_float2(o0, o1));
+                    const __nv_bfloat162 b23 = __float22bfloat162_rn(make_float2(o2, o3));
+                    uint2 u;
+                    u.x = *reinterpret_cast<const unsigned*>(&b01);
+                    u.y = *reinterpret_cast<const unsigned*>(&b23);
+                    yb4[j] = u;
+                }
+                if (yf4) yf4[j] = make_float4(o0, o1, o2, o3);
             }
-            const float o0 = __fmul_rn(__fmul_rn(v.x, inv), g0);
-            const float o1 = __fmul_rn(__fmul_rn(v.y, inv), g1);
-            const float o2 = __fmul_rn(__fmul_rn(v.z, inv), g2);
-            const float o3 = __fmul_rn(__fmul_rn(v.w, inv), g3);
-            if (yb4) {
-                const __nv_bfloat162 b01 = __float22bfloat162_rn(make_float2(o0, o1));
-                const __nv_bfloat162 b23 = __float22bfloat162_rn(make_float2(o2, o3));
-                uint2 u;
-                u.x = *reinterpret_cast<const unsigned*>(&b01);
-                u.y = *reinterpret_cast<const unsigned*>(&b23);
-                yb4[j] = u;
-            }
-            if (yf4) yf4[j] = make_float4(o0, o1, o2, o3);
         }
         return;
     }
@@ -1016,6 +1023,7 @@ extern "C" __global__ void __launch_bounds__(512) g4_topk_topp_sample_ag(
     const uint32_t* __restrict__ rec_u32,
     const float* __restrict__ temps,
     const float* __restrict__ top_ps,
+    const float* __restrict__ min_ps,
     const int* __restrict__ top_ks,
     const uint64_t* __restrict__ seeds,
     uint32_t* __restrict__ out_ids,
@@ -1072,6 +1080,7 @@ extern "C" __global__ void __launch_bounds__(512) g4_topk_topp_sample_ag(
         }
         const int req_k = top_ks[row];
         const float top_p = top_ps[row];
+        const float min_p = min_ps ? min_ps[row] : 0.f;
         const uint64_t seed = seeds[row];
         int eff_k = (req_k > 0 && req_k < total) ? req_k : total;
         int valid = 0;
@@ -1082,6 +1091,17 @@ extern "C" __global__ void __launch_bounds__(512) g4_topk_topp_sample_ag(
         }
         const float inv_t = 1.0f / temp;
         const float max_v = s_v[0];
+        if (min_p > 0.f) {
+            int m_keep = 1;
+            for (int m = 1; m < valid; ++m) {
+                if (expf(__fmul_rn(__fsub_rn(s_v[m], max_v), inv_t)) >= min_p) {
+                    m_keep = m + 1;
+                } else {
+                    break;
+                }
+            }
+            valid = m_keep;
+        }
         float sum_p = 0.f;
         for (int m = 0; m < valid; ++m) {
             sum_p += expf(__fmul_rn(__fsub_rn(s_v[m], max_v), inv_t));
@@ -1104,5 +1124,56 @@ extern "C" __global__ void __launch_bounds__(512) g4_topk_topp_sample_ag(
             if (g > best_g || (g == best_g && gid < best_id)) { best_g = g; best_id = gid; }
         }
         out_ids[row] = best_id;
+    }
+}
+
+// Sparse in-place OpenAI repetition / frequency / presence penalty kernel on local shard logits [rows, vn].
+// Called ONLY when at least one row has active penalties (0 ns overhead when default).
+extern "C" __global__ void __launch_bounds__(256) g4_apply_penalties_sparse(
+    float* __restrict__ logits,
+    const uint32_t* __restrict__ rows,
+    const uint32_t* __restrict__ cols,
+    const uint32_t* __restrict__ counts,
+    const float* __restrict__ rep_ps,
+    const float* __restrict__ freq_ps,
+    const float* __restrict__ pres_ps,
+    int n_entries, int vn
+) {
+    G4_PDL_ENTRY();
+    const int i = (int)blockIdx.x * 256 + threadIdx.x;
+    if (i >= n_entries) return;
+    const uint32_t r = rows[i];
+    const uint32_t c = cols[i];
+    const float cnt = (float)counts[i];
+    const float rep = rep_ps[r];
+    const float freq = freq_ps[r];
+    const float pres = pres_ps[r];
+    const size_t idx = (size_t)r * (size_t)vn + (size_t)c;
+    float l = logits[idx];
+    if (rep != 1.0f) {
+        l = (l > 0.0f) ? (l / rep) : (l * rep);
+    }
+    l -= freq * cnt + pres;
+    logits[idx] = l;
+}
+
+// JSON-schema constrained decoding: mask local shard f32 logits [rows, vn] (global ids v0 + i).
+// Launched ONLY when at least one row carries an armed schema mask (0 ns overhead otherwise).
+extern "C" __global__ void __launch_bounds__(256) g4_apply_schema_mask(
+    float* __restrict__ logits,
+    const uint32_t* __restrict__ words,
+    const int* __restrict__ flags,
+    int nw, int vn, int v0
+) {
+    G4_PDL_ENTRY();
+    const int row = (int)blockIdx.y;
+    if (flags[row] == 0) return;
+    const int i = (int)blockIdx.x * 256 + threadIdx.x;
+    if (i >= vn) return;
+    const int t = v0 + i;
+    const int w = t >> 5;
+    const uint32_t* W = words + (size_t)row * (size_t)nw;
+    if (w >= nw || ((W[w] >> (t & 31)) & 1u) == 0u) {
+        logits[(size_t)row * (size_t)vn + (size_t)i] = -__int_as_float(0x7f800000);
     }
 }

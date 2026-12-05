@@ -392,7 +392,7 @@ pub(crate) const MODULE_FNS: &[&str] = &[
     // HOST / RO-5(a): head-row save/restore around a speculative draft pass
     "xq_spec_rows",
     // S-A3-p: graphed draft chain setup
-    "xq_draft_setup",
+    "xq_draft_setup", "xq_pack_draft_setup", "xq_pack_draft_store",
     // REPRIME (w2): fixed-width graphed head re-prime (device stage, masked key write, device-meta KV)
     "xq_reprime_stage",
     "xq_qsa_key_write_dn",

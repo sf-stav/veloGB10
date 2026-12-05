@@ -168,6 +168,22 @@ impl GpuModel {
 
         // Find and load all safetensors shards
         let dir = std::path::Path::new(model_dir);
+        let is_tfq5 = crate::tfq5::is_asym_tfq5_dir(dir);
+        let is_modelopt = dir.join("hf_quant_config.json").is_file();
+        let dense_dtype_opt = crate::opts::var(crate::opt!("dense-dtype")).unwrap_or_else(|_| "auto".to_string());
+        let dense_mode: &str = match dense_dtype_opt.as_str() {
+            "bf16" => "bf16",
+            "nvfp4" => "nvfp4",
+            "fp8-gdn" => "fp8-gdn",
+            _ => if is_tfq5 || is_modelopt { "fp8-gdn" } else { "bf16" },
+        };
+        if is_tfq5 || is_modelopt || dense_mode != "bf16" {
+            println!("  Load format: {} | dense-dtype={} (requested={})",
+                     if is_tfq5 { "Asym-TFQ5 (TFP5 v5 MoE + BF16 non-MoE)" }
+                     else if is_modelopt { "ModelOpt NVFP4/FP8 (per-expert NVFP4 + FP8 PLE + BF16 dense)" }
+                     else { "BF16/Safetensors" },
+                     dense_mode, dense_dtype_opt);
+        }
         let index_path = dir.join("model.safetensors.index.json");
         let safetensors_files: Vec<std::path::PathBuf> = if index_path.exists() {
             let index_raw = std::fs::read_to_string(&index_path)
@@ -247,7 +263,7 @@ impl GpuModel {
         let sc_i1b = dev.alloc_zeros::<i32>(1).unwrap();
         let sv_pf = dev.alloc_zeros::<f32>(3 * MAX_VERIFY).unwrap();
         let sv_ki = dev.alloc_zeros::<i32>(2 * MAX_VERIFY).unwrap();
-        let sv_cand = dev.alloc_zeros::<u64>(MAX_VERIFY * 16).unwrap();
+        let sv_cand = dev.alloc_zeros::<u64>(MAX_VERIFY * 64).unwrap();
         let sv_sd = dev.alloc_zeros::<u32>(MAX_VERIFY).unwrap();
         let sv_p  = dev.alloc_zeros::<f32>(MAX_VERIFY).unwrap();
         let sv_r  = dev.alloc_zeros::<i32>(MAX_VERIFY).unwrap();
@@ -263,6 +279,7 @@ impl GpuModel {
         // R9 (world>2): fp32 upcast scratch for the no-rounding all-reduce. Sized for the widest
         // single-slot reduction (TP_SLOT_BYTES/4 fp32 elems = the whole ring slot in fp32).
         let tp_f32_scratch = dev.alloc_zeros::<f32>(crate::tp::TP_SLOT_BYTES / 2).unwrap();
+        let tp_topk_stage = dev.alloc_zeros::<u64>(8 * 32 * 64).unwrap();
         dev.synchronize().unwrap();
 
         let mut gpu_bf16: std::collections::HashMap<String, B> = std::collections::HashMap::new();
@@ -295,6 +312,34 @@ impl GpuModel {
             (name.contains("norm") && name.ends_with(".weight")) ||
             name.ends_with("conv1d.weight") ||
             name.ends_with("expert_bias")   // hy_v3 router bias: fp32 semantics (kept fp32 by the reference)
+        }
+        // Load-time dense precision selector (`--dense-dtype auto|bf16|nvfp4|fp8-gdn`):
+        // returns target variant (1 = 4/6-MSE NVFP4, 2 = per-row FP8, 3 = lossless BF16) for a
+        // 2D BF16 weight matrix `[m, k]`. Keeps embeddings, routers, norms, conv1d, M<16 gates,
+        // vision tower, PLE shards, and routed experts untouched.
+        fn dense_target_variant(name: &str, m: usize, k: usize, dense_mode: &str, allow_q: bool) -> u8 {
+            if !allow_q || dense_mode == "bf16" { return 3; }
+            if !name.ends_with(".weight") || m < 16 || k < 16 || m % 16 != 0 || k % 16 != 0 { return 3; }
+            if needs_f32(name)
+                || name.starts_with("model.visual.")
+                || name.contains(".ple.ple_embedding.")
+                || name.contains(".mlp.experts.")
+                || name.ends_with("embed_tokens.weight")
+                || name.ends_with(".mlp.gate.weight")
+                || name.ends_with(".mlp.router.gate.weight")
+                || name.ends_with(".mlp.shared_expert_gate.weight")
+                || name.ends_with("block_inject_weight.weight")
+                || name.contains(".indexer.")
+            {
+                return 3;
+            }
+            if name == "lm_head.weight" {
+                return 2; // FP8 per-row: halves bandwidth & enables vocab-parallel TP with negligible KL
+            }
+            if dense_mode == "fp8-gdn" && (name.contains(".linear_attn.") || name.contains("hyper_connection")) {
+                return 2; // FP8 per-row on GDN projections & 4-stream HC residual mixers
+            }
+            1 // 4/6-MSE NVFP4 (fuses AttnIn / GdnIn & runs SM121a MMA)
         }
 
         // A quantized artifact stores each quantized tensor as a GROUP of entries rather than one
@@ -390,11 +435,25 @@ impl GpuModel {
                         "tensor \"{name}\" in {} declares a corrupt shape {shape:?} (zero or implausibly large dims)",
                         sf_path.display())));
                 }
+                if name.starts_with("model.visual.") || name.contains(".ple.ple_embedding.") {
+                    recognized += 1;
+                    continue;
+                }
+                if is_tfq5 && name.contains(".mlp.experts.") {
+                    recognized += 1;
+                    continue;
+                }
                 let (m, k) = (shape.first().copied().unwrap_or(0) as usize,
                               shape.get(1).copied().unwrap_or(0) as usize);
                 if name.ends_with(".weight_packed") {
                     // packed [M, K/2] + E4M3 scales [M, K/16]
                     variants.insert(format!("{}.weight", name.trim_end_matches(".weight_packed")), 1);
+                    n_dq4 += 1;
+                    recognized += 1;
+                    q4_bytes += m * k + m * (k / 8);
+                } else if name.ends_with(".weight") && dtype == "U8" {
+                    // NVIDIA ModelOpt NVFP4: weight U8 [M, K/2] + weight_scale F8_E4M3 [M, K/16] + weight_scale_2 F32
+                    variants.insert(name.clone(), 1);
                     n_dq4 += 1;
                     recognized += 1;
                     q4_bytes += m * k + m * (k / 8);
@@ -404,9 +463,39 @@ impl GpuModel {
                     recognized += 1;
                     q8_bytes += m * k + m * 4;
                 } else if name.ends_with(".weight") && (dtype == "BF16" || dtype == "F16") {
-                    variants.insert(name.clone(), 3);
+                    let allow_q = !dequant_at_load && fq.is_none() && shape.len() == 2;
+                    let dv = dense_target_variant(name, m, k, dense_mode, allow_q);
+                    variants.insert(name.clone(), dv);
                     recognized += 1;
-                    bf16_bytes += m * k * 2;
+                    if dv == 1 {
+                        n_dq4 += 1;
+                        q4_bytes += m * (k / 2) + m * (k / 16);
+                    } else if dv == 2 {
+                        n_dq8 += 1;
+                        q8_bytes += m * k + m * 4;
+                    } else {
+                        bf16_bytes += m * k * 2;
+                    }
+                } else if (name.ends_with(".experts.gate_up_proj") || name.ends_with(".experts.down_proj"))
+                    && (dtype == "BF16" || dtype == "F16")
+                {
+                    // Stacked 3D BF16 MoE expert tensors (raw HF BF16 checkpoints & ModelOpt MTP head).
+                    // Quantize stacked BF16 MTP experts on-the-fly to NVFP4 when dense_mode != "bf16"
+                    // (moves ModelOpt's BF16 MTP head off the 25 ms scalar moe_experts_b onto SM121a MMA).
+                    let quant_mtp_e = name.starts_with("mtp.") && dense_mode != "bf16"
+                        && !dequant_at_load && fq.is_none()
+                        && shape.len() == 3 && (shape[0] * shape[1]) % 16 == 0 && shape[2] % 16 == 0;
+                    if quant_mtp_e {
+                        let (m_e, k_e) = ((shape[0] * shape[1]) as usize, shape[2] as usize);
+                        variants.insert(name.clone(), 1);
+                        n_dq4 += 1;
+                        recognized += 1;
+                        q4_bytes += m_e * (k_e / 2) + m_e * (k_e / 16);
+                    } else {
+                        variants.insert(name.clone(), 3);
+                        recognized += 1;
+                        bf16_bytes += (elems as usize) * 2;
+                    }
                 }
             }
         }
@@ -468,54 +557,42 @@ impl GpuModel {
                 * 2 * kv_slots * 2;
             // Single-node estimate: device layouts + KV + the streaming raw transient
             // (q4/3 rule of thumb) + a 16 GB margin for base/page-cache/other processes.
-            // qwen4_exp: the device-resident PLE table (96-B records) is outside the safetensors.
+            // qwen4_exp: the device-resident PLE table (NVFP4 records or raw BF16 shards) is outside the main weights.
             let ple_resident: usize = if cfg.is_q4() && !Self::ple_offload_ssd() {
-                crate::ple::PleTableMeta::load(std::path::Path::new(model_dir))
-                    .map(|m| m.total_rows * m.record_bytes).unwrap_or(0)
+                if let Ok(m) = crate::ple::PleTableMeta::load(dir) {
+                    m.total_rows * m.record_bytes
+                } else if let Some(pl) = cfg.ple_layer {
+                    crate::ple::PleBf16Meta::discover(dir, pl).ok().flatten()
+                        .map(|m| m.total_rows * m.record_bytes).unwrap_or(0)
+                } else { 0 }
             } else { 0 };
-            // Single node, MEASURED accounting (owner 2026-11-07, "how can an NVFP4 pack of the 122B not fit in
-            // ~115 GB?"): the streaming raw transient is ~1 read-ahead shard plus its parts (posix_fadvise DONTNEED
-            // drops each shard after its parts drain — the same J9 measurement the TP branch below uses), NOT q4/3 of
-            // the whole model, and MemAvailable already excludes the OS and every other process, so one 8 GB margin
-            // is the buffer. The old `q4/3 + 16 GB + 8 GB` refused the 122B NVFP4 at 117.8 + 8 > 124.3 GB available
-            // while the forced load ran at ~106 GB used / 19.3 GB free on .12 (TP=1, the runner's 2026-11-07 case).
+            let tfq5_bytes = if is_tfq5 { crate::tfq5::total_tfq5_bytes(dir) } else { 0 };
             let nshards1 = safetensors_files.len().max(1);
             let raw_transient1 = 2 * (q4_bytes / nshards1).max(2 << 30);
-            let mut est = fp4_resident + q8_bytes + bf16_bytes + kv_bytes + (4 << 30)
+            let mut est = fp4_resident + q8_bytes + bf16_bytes + tfq5_bytes + kv_bytes + (4 << 30)
                 + raw_transient1 + (8 << 30) + ple_resident;
             let mut extra = 0;   // the 8 GB margin above is the buffer
             if cfg.is_q4() && sal.is_none() {
-                // qwen4_exp, MEASURED accounting (2026-08-28): the load-time transient is the
-                // largest raw shard (read whole) + a copy of its parts + the pipeline cap + the
-                // next shard's read-ahead cache; steady state adds KV/pools (~6 GB) and the PLE
-                // table when resident. Margin: 6 GB for the OS/page cache/other processes.
                 let max_shard = safetensors_files.iter()
                     .map(|p| std::fs::metadata(p).map(|m| m.len() as usize).unwrap_or(0)).max().unwrap_or(0);
                 let transient = max_shard * 3 + PIPE_CAP_BYTES;
-                let steady = fp4_resident + q8_bytes + bf16_bytes + kv_bytes + ple_resident + (6 << 30);
-                est = steady.max(fp4_resident + q8_bytes + bf16_bytes + transient);
+                let steady = fp4_resident + q8_bytes + bf16_bytes + tfq5_bytes + kv_bytes + ple_resident + (6 << 30);
+                est = steady.max(fp4_resident + q8_bytes + bf16_bytes + tfq5_bytes + transient);
                 extra = 6 << 30;
                 if crate::boot_report::debug() {
-                eprintln!("[mem] qwen4_exp footprint: device {:.1} GB (+PLE {:.1} GB resident) | load transient ~{:.1} GB \
+                eprintln!("[mem] qwen4_exp footprint: device {:.1} GB (+TFQ5 {:.1} GB +PLE {:.1} GB resident) | load transient ~{:.1} GB \
                            (shard {:.1} GB x3 + pipeline {:.1} GB) | steady ~{:.1} GB | peak ~{:.1} GB",
-                          (fp4_resident + q8_bytes + bf16_bytes) as f64 / 1e9, ple_resident as f64 / 1e9,
+                          (fp4_resident + q8_bytes + bf16_bytes) as f64 / 1e9, tfq5_bytes as f64 / 1e9, ple_resident as f64 / 1e9,
                           transient as f64 / 1e9, max_shard as f64 / 1e9, PIPE_CAP_BYTES as f64 / 1e9,
                           steady as f64 / 1e9, est as f64 / 1e9);
                 }
             }
             if sal.is_some() {
-                // Rank-local TP=2, computed DIRECTLY (not est/2). Device fp4/fp8 halve; bf16
-                // (embed/lm_head/router/norms) is replicated → full; KV halves by head. The
-                // streaming raw transient is ~1 read-ahead shard (posix_fadvise DONTNEED drops
-                // each shard after its parts drain — measured 5-19 GB, J9), NOT q4/3 of the whole
-                // model. The old `est/2 + q4/3 + 8G` DOUBLE-counted the raw term (once inside est
-                // halved, once outside) and predicted ~186 GB for hy3 vs the ~102 GB measured
-                // peak — forcing --load-force on every hy3 load. This matches the measured
-                // rank-local peak (hy3: ~108 GB estimate, ~102 GB actual; 122B-mixed ~48 vs ~45).
+                let w_div = world.max(2) as usize;
                 let nshards = safetensors_files.len().max(1);
                 let raw_transient = (q4_bytes / nshards).max(2 << 30);
-                est = fp4_resident / 2 + q8_bytes / 2 + bf16_bytes + kv_bytes / 2
-                    + raw_transient + (8 << 30);
+                est = fp4_resident / w_div + q8_bytes / w_div + tfq5_bytes / w_div + bf16_bytes + kv_bytes / w_div
+                    + ple_resident + raw_transient + (8 << 30);
                 extra = 0;   // the 8 GB margin above is the buffer; no double-margin for TP
             }
             let avail = std::fs::read_to_string("/proc/meminfo").ok()
@@ -564,10 +641,11 @@ impl GpuModel {
         } else {
             variants.contains_key("mtp.fc.weight")
         };
-        let mtp_moe_ok = !mtp_present || !cfg.is_moe || {
+        let mtp_moe_ok = !mtp_present || !cfg.is_moe || (is_tfq5 && crate::tfq5::tfq5_mtp_path(dir).is_file()) || {
             let k = if is_hy3 { format!("{hy3_mtp_prefix}.mlp.experts.gate_up_proj") }
                     else { "mtp.layers.0.mlp.experts.gate_up_proj".to_string() };
             variants.keys().any(|n| n.starts_with(&k[..]))
+                || variants.contains_key("mtp.layers.0.mlp.experts.0.gate_proj.weight")
         };
         let has_mtp = mtp_present && mtp_moe_ok;
         if mtp_present && !mtp_moe_ok {
@@ -799,6 +877,15 @@ impl GpuModel {
                             }
                             _ => None,
                         });
+                        let hy3_exp_sharded = experts_shard_factor_for(&cfg, world.max(1) as usize, true) > 1
+                            && sal.is_some() && lp != &hy3_mtp_prefix;
+                        let hy3_span = if hy3_exp_sharded {
+                            cfg.num_experts / experts_shard_factor_for(&cfg, world.max(1) as usize, true)
+                        } else { cfg.num_experts };
+                        let hy3_base = if hy3_exp_sharded { sal.unwrap_or(0) * hy3_span } else { 0 };
+                        let hy3_si_local = if shared_sharded {
+                            shared_expert_span_for(&cfg, sal.unwrap_or(0), world.max(1) as usize, true).1
+                        } else { cfg.shared_expert_intermediate_size };
                         return Ffn::Moe(GpuMoe {
                             router:      gwn(&[format!("{}.mlp.router.gate.weight", lp)]),
                             gate_up:     gwn(&[format!("{}.mlp.experts.gate_up_proj{}", lp, esuf)]),
@@ -812,32 +899,108 @@ impl GpuModel {
                             // shard-at-load; the qwen TP path still flips it in `tp_shard_weights`.
                             // Requires the expert band to actually be divisible by world, so the flag
                             // agrees with what the slicer did.
-                            experts_sharded: experts_shard_factor_for(&cfg, world.max(1) as usize, true) > 1
-                                && sal.is_some() && lp != &hy3_mtp_prefix,
+                            experts_sharded: hy3_exp_sharded,
                             shared_sharded,
                             shared_slot_desc,
+                            tfq5: None,
+                            e_base: hy3_base as i32,
+                            e_span: hy3_span as i32,
+                            mi_local: cfg.moe_intermediate_size,
+                            si_local: hy3_si_local,
                         });
                     }
+                    let w_u = world.max(1) as usize;
+                    let sal_main = sal.is_some() && !lp.starts_with("mtp.");
+                    let rank_u = sal.unwrap_or(0);
+                    let (ep_w, it_w, (e0_2d, e1_2d), (ni0_2d, ni1_2d)) = moe_2d_span_for(
+                        cfg.num_experts, cfg.moe_intermediate_size, 128, rank_u, w_u, sal_main,
+                    );
+                    let mo_per_expert = !is_tfq5
+                        && (variants.contains_key(&format!("{lp}.mlp.experts.{e0_2d}.gate_proj.weight"))
+                            || variants.contains_key(&format!("{lp}.mlp.experts.0.gate_proj.weight")));
+                    let (gate_up, down, exp_sharded, e_base_i, e_span_i, mi_local) = if is_tfq5 {
+                        let sh = sal_main && ep_w * it_w > 1;
+                        (W::Bf16(dev.alloc_zeros::<half::bf16>(1).unwrap()),
+                         W::Bf16(dev.alloc_zeros::<half::bf16>(1).unwrap()),
+                         sh, e0_2d as i32, (e1_2d - e0_2d) as i32, ni1_2d - ni0_2d)
+                    } else if mo_per_expert {
+                        // NVIDIA ModelOpt per-expert NVFP4 (`experts.{e}.{gate,up,down}_proj.weight`):
+                        // fuse `[e0..e1)` along M into stacked `[ne_local*2*ni_local, H]` and `[ne_local*H, ni_local]`
+                        // NVFP4 weights (preserving each expert's own `weight_scale_2` per 16-row tile).
+                        // 2D Inner-TP × EP across ALL Velo-Fabric worlds {2, 3, 4, 6, 8}!
+                        let sh = sal_main && ep_w * it_w > 1;
+                        let (e0, e1, ni_l) = if sh { (e0_2d, e1_2d, ni1_2d - ni0_2d) } else { (0, cfg.num_experts, cfg.moe_intermediate_size) };
+                        let mut gu_names = Vec::with_capacity((e1 - e0) * 2);
+                        let mut dn_names = Vec::with_capacity(e1 - e0);
+                        for e in e0..e1 {
+                            gu_names.push(format!("{lp}.mlp.experts.{e}.gate_proj.weight"));
+                            gu_names.push(format!("{lp}.mlp.experts.{e}.up_proj.weight"));
+                            dn_names.push(format!("{lp}.mlp.experts.{e}.down_proj.weight"));
+                        }
+                        (gwn(&gu_names), gwn(&dn_names), sh, e0 as i32, (e1 - e0) as i32, ni_l)
+                    } else {
+                        let gu_key = if variants.contains_key(&format!("{lp}.mlp.experts.gate_up_proj.weight")) {
+                            format!("{lp}.mlp.experts.gate_up_proj.weight")
+                        } else {
+                            format!("{lp}.mlp.experts.gate_up_proj")
+                        };
+                        let dn_key = if variants.contains_key(&format!("{lp}.mlp.experts.down_proj.weight")) {
+                            format!("{lp}.mlp.experts.down_proj.weight")
+                        } else {
+                            format!("{lp}.mlp.experts.down_proj")
+                        };
+                        let sh = experts_shard_factor_for(&cfg, w_u, true) > 1 && sal_main;
+                        let span = if sh { cfg.num_experts / w_u } else { cfg.num_experts };
+                        let base = if sh { rank_u * span } else { 0 };
+                        (gwn(&[gu_key]), gwn(&[dn_key]), sh, base as i32, span as i32, cfg.moe_intermediate_size)
+                    };
+                    // Fuse Qwen shared_expert gate+up when quantized + same variant (cuts 40 launches at TP=1
+                    // AND enables E8 paired-ColSlices + RowSlice sharding across ALL worlds {2,3,4,6,8}!).
+                    let sg_name = format!("{lp}.mlp.shared_expert.gate_proj.weight");
+                    let su_name = format!("{lp}.mlp.shared_expert.up_proj.weight");
+                    let sd_name = format!("{lp}.mlp.shared_expert.down_proj.weight");
+                    let s_fuse_q = !dequant_at_load
+                        && matches!(variants.get(&sg_name).copied(), Some(1) | Some(2))
+                        && variants.get(&sg_name) == variants.get(&su_name)
+                        && matches!(variants.get(&sd_name).copied(), Some(1) | Some(2));
+                    let (smlp, sgu) = if s_fuse_q {
+                        (GpuMlp {
+                            gate: W::Bf16(dev.alloc_zeros::<half::bf16>(1).unwrap()),
+                            up:   W::Bf16(dev.alloc_zeros::<half::bf16>(1).unwrap()),
+                            down: gwn(&[sd_name]),
+                        },
+                        Some(gwn(&[sg_name, su_name])))
+                    } else {
+                        (GpuMlp {
+                            gate: gwn(&[sg_name]),
+                            up:   gwn(&[su_name]),
+                            down: gwn(&[sd_name]),
+                        }, None)
+                    };
+                    let e8_on = crate::opts::var(crate::opt!("e8-no-shard")).map_or(true, |v| v != "1");
+                    let shared_sharded = e8_on && sgu.is_some() && sal_main
+                        && shared_expert_shard_factor_for(&cfg, w_u, true) > 1;
+                    let si_local = if shared_sharded {
+                        shared_expert_span_for(&cfg, rank_u, w_u, true).1
+                    } else {
+                        cfg.shared_expert_intermediate_size
+                    };
                     Ffn::Moe(GpuMoe {
                         router:      gwn(&[format!("{}.mlp.gate.weight", lp)]),
-                        gate_up:     gwn(&[format!("{}.mlp.experts.gate_up_proj{}", lp, esuf)]),
-                        down:        gwn(&[format!("{}.mlp.experts.down_proj{}", lp, esuf)]),
-                        shared: GpuMlp {
-                            gate: gwn(&[format!("{}.mlp.shared_expert.gate_proj.weight", lp)]),
-                            up:   gwn(&[format!("{}.mlp.shared_expert.up_proj.weight", lp)]),
-                            down: gwn(&[format!("{}.mlp.shared_expert.down_proj.weight", lp)]),
-                        },
+                        gate_up,
+                        down,
+                        shared: smlp,
                         shared_gate: Some(gwn(&[format!("{}.mlp.shared_expert_gate.weight", lp)])),
-                        shared_gate_up: None,
-                        shared_sharded: false,   // E8: flipped by tp_shard_weights at attach (qwen)
+                        shared_gate_up: sgu,
+                        shared_sharded,
                         expert_bias: None,
-                        // TP shard-at-load: the experts are sliced to the rank's band — the expert
-                        // all-reduce (moe_batch) must run — only when the band is divisible by world.
-                        experts_sharded: experts_shard_factor_for(&cfg, world.max(1) as usize, true) > 1
-                            && sal.is_some(),
-                        // E12: qwen's shared gate/up are separate tensors (no fused gate_up) → the
-                        // fold never fires → no descriptor.
+                        experts_sharded: exp_sharded,
                         shared_slot_desc: None,
+                        tfq5: None,
+                        e_base: e_base_i,
+                        e_span: e_span_i,
+                        mi_local,
+                        si_local,
                     })
                 } else {
                     Ffn::Dense(GpuMlp {
@@ -931,6 +1094,8 @@ impl GpuModel {
                         let pp = format!("{lpref}.ple");
                         let hash = crate::ple::PleHash::new(&cfg);
                         let heads = hash.ngram_heads();
+                        let phead_dim = cfg.ple_head_dim().max(16);
+                        let init_rb = crate::quant::ple_nvfp4_rec_bytes(phead_dim);
                         Some(GpuPle {
                             key_proj: gwn(&[format!("{pp}.key_proj.weight")]),
                             value_proj: gwn(&[format!("{pp}.value_proj.weight")]),
@@ -940,11 +1105,13 @@ impl GpuModel {
                             conv1d: gf(&format!("{pp}.conv1d.weight")),
                             hash_tab: dev.htod_sync_copy(&hash.device_table()).unwrap(),
                             hash,
-                            table: PleTable::Device(dev.alloc_zeros::<u8>(crate::quant::PLE_REC_BYTES).unwrap()),
+                            table: PleTable::Device(dev.alloc_zeros::<u8>(init_rb).unwrap()),
                             gs: dev.alloc_zeros::<f32>(1).unwrap(),
                             rows_per_shard: 1,
+                            dim: phead_dim,
+                            rec_bytes: init_rb,
                             stage_rows: PLE_STAGE_ROWS,
-                            stage: dev.alloc_zeros::<u8>(PLE_STAGE_ROWS * heads * crate::quant::PLE_REC_BYTES).unwrap(),
+                            stage: dev.alloc_zeros::<u8>(4).unwrap(),
                             ids: dev.alloc_zeros::<i64>(PLE_STAGE_ROWS * heads).unwrap(),
                         })
                     } else { None };
@@ -1057,6 +1224,10 @@ impl GpuModel {
             let mut rec_gf = |_: &str| -> S { dev.alloc_zeros::<f32>(1).unwrap() };
             drop(assemble(&mut rec_gwn, &mut rec_gf));
         }
+        // Set of all tensor names actually needed by this rank's recorded assembly jobs (so under TP
+        // shard-at-load, per-expert ModelOpt NVFP4 remote experts are skipped without copying).
+        let needed_names: std::collections::HashSet<String> = recorded.iter()
+            .flat_map(|v| v.iter().cloned()).collect();
 
         // 2) Jobs: the recorded name-groups (+ shard op + an in-flight-bytes estimate). Parts stay
         //    in the host maps until a worker picks the job up — pulling them ALL out here would
@@ -1209,6 +1380,8 @@ impl GpuModel {
         // the pipeline as the round's full-head borrow (the shard-at-load twin of the attach_tp
         // capture; the two paths are mutually exclusive).
         let df2_full_head_raw: std::sync::Arc<std::sync::Mutex<Option<(Vec<u8>, Vec<u8>, Vec<f32>, usize, usize)>>>
+            = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let df2_full_head_raw_q8: std::sync::Arc<std::sync::Mutex<Option<(Vec<u8>, Vec<f32>, usize, usize)>>>
             = std::sync::Arc::new(std::sync::Mutex::new(None));
         // Workers pull their job's parts out of these (one short lock per job) — see (2).
         let host_q4 = std::sync::Mutex::new(host_q4);
@@ -1430,6 +1603,7 @@ impl GpuModel {
                     let world_w = world_c;
                     let t_omma_w = t_omma.clone();
                     let df2_full_head_raw_w = df2_full_head_raw.clone();
+                    let df2_full_head_raw_q8_w = df2_full_head_raw_q8.clone();
                     handles.push(s.spawn(move || -> (std::time::Duration, std::time::Duration, std::time::Duration) {
                         // The pool is the parallelism — no nested repack threads (see quant.rs).
                         crate::quant::set_repack_threading(false);
@@ -1529,6 +1703,13 @@ impl GpuModel {
                                     let t = std::time::Instant::now();
                                     let (qw, rs) = crate::quant::fuse_fp8_len(&refs, k, nb_k);
                                     tf += t.elapsed();
+                                    if crate::opts::var(crate::opt!("df2-tp")).is_ok()
+                                        && nb_k == 0
+                                        && names.len() == 1
+                                        && names[0] == "lm_head.weight"
+                                    {
+                                        *df2_full_head_raw_q8_w.lock().unwrap() = Some((qw.clone(), rs.clone(), m, k));
+                                    }
                                     // Shard-at-load: slice the fused RAW fp8 to rank r's shard.
                                     let (qw, rs, m, k, nb_k) = if let Some(op) = &shard_op {
                                         if nb_k > 0 {
@@ -1700,9 +1881,46 @@ impl GpuModel {
 
             }
 
+            // --- NVIDIA ModelOpt NVFP4 groups (`*.weight` U8 + `*.weight_scale` E4M3 + `*.weight_scale_2` F32) ---
+            // Unlike compressed-tensors (which divides by `weight_global_scale`), ModelOpt's `weight_scale_2`
+            // is ALREADY the multiplier (`w = e2m1(q) * e4m3(weight_scale) * weight_scale_2`).
+            let mo_nvfp4: Vec<String> = st.names().iter()
+                .filter(|n| n.ends_with(".weight"))
+                .filter(|n| !n.starts_with("model.visual.") && !n.contains(".ple.ple_embedding."))
+                .filter(|n| !(is_tfq5 && n.contains(".mlp.experts.")))
+                .filter(|n| st.tensor(n).map(|t| t.dtype() == Dtype::U8).unwrap_or(false))
+                .map(|n| n.to_string()).collect();
+            for wname in &mo_nvfp4 {
+                if !needed_names.contains(wname) { continue; }
+                let stem = wname.trim_end_matches(".weight");
+                let pv = st.tensor(wname)?;
+                let sv = st.tensor(&format!("{}.weight_scale", stem))?;
+                let gv = st.tensor(&format!("{}.weight_scale_2", stem))?;
+                let (m, k) = (pv.shape()[0], pv.shape()[1] * 2);
+                let s2 = f32::from_le_bytes(gv.data()[..4].try_into().unwrap());
+                if dequant_at_load {
+                    let q = crate::quant::Nvfp4Tensor {
+                        qweight: pv.data().to_vec(), scales: sv.data().to_vec(),
+                        global_scale: 1.0f32 / s2, m, k };
+                    let bv = crate::quant::dequantize_nvfp4(&q);
+                    let t = std::time::Instant::now();
+                    gpu_bf16.insert(wname.clone(), dev.htod_sync_copy(&bv).unwrap());
+                    t_up_shard += t.elapsed();
+                } else {
+                    host_q4.lock().unwrap().insert(wname.clone(), (
+                        pv.data().to_vec(), sv.data().to_vec(),
+                        s2, // ModelOpt weight_scale_2 is already the multiplier
+                        m, k));
+                    if !draft_rows.is_empty() && wname == &head_name && draft_parts_q4.is_none() {
+                        draft_parts_q4 = Some((pv.data().to_vec(), sv.data().to_vec(), s2, m, k));
+                    }
+                }
+            }
+
             // --- FP8 tensors (dtype F8_E4M3 + an f32 row-scale sibling) ---
             let fp8: Vec<String> = st.names().iter()
                 .filter(|n| n.ends_with(".weight"))
+                .filter(|n| !n.starts_with("model.visual.") && !n.contains(".ple.ple_embedding."))
                 .filter(|n| st.tensor(n).map(|t| t.dtype() == Dtype::F8_E4M3).unwrap_or(false))
                 .map(|n| n.to_string()).collect();
             for wname in &fp8 {
@@ -1752,10 +1970,13 @@ impl GpuModel {
             }
 
             for (name, view) in st.tensors() {
-                // Skip anything already handled as part of a quantized group.
+                // Skip anything already handled as part of a quantized group, or owned by separate loaders.
                 if name.ends_with(".weight_packed") || name.ends_with(".weight_scale")
+                    || name.ends_with(".weight_scale_2") || name.ends_with(".input_scale")
                     || name.ends_with(".weight_global_scale") || name.ends_with(".input_global_scale") { continue; }
-                if view.dtype() == Dtype::F8_E4M3 { continue; }
+                if name.starts_with("model.visual.") || name.contains(".ple.ple_embedding.") { continue; }
+                if is_tfq5 && name.contains(".mlp.experts.") { continue; }
+                if view.dtype() == Dtype::F8_E4M3 || view.dtype() == Dtype::U8 { continue; }
                 let dt = match view.dtype() { Dtype::BF16 => "BF16", Dtype::F16 => "F16", Dtype::F32 => "F32", _ => "OTHER" };
                 let data = view.data();
                 if needs_f32(&name) {
@@ -1825,22 +2046,40 @@ impl GpuModel {
                     // K = in_features = the reduction dim, which is the axis blocks run along.
                     // Per-layer overrides (S5F2 L1a/L1b) win over the group map.
                     let shape = view.shape();
-                    let fmt = fq.as_ref().map_or(crate::quant::Fmt::Bf16,
-                                                 |m| crate::quant::fmt_for_layer(m, &fq_layers, &name));
-                    let in_scope = fmt != crate::quant::Fmt::Bf16;
-                    if in_scope && shape.len() == 2 && shape[1] % crate::quant::BLOCK == 0 {
+                    let target_v = variants.get(&name).copied().unwrap_or(3);
+                    if target_v == 1 && (shape.len() == 2 || (shape.len() == 3 && name.starts_with("mtp."))) {
+                        let (m, k) = if shape.len() == 3 { (shape[0] * shape[1], shape[2]) } else { (shape[0], shape[1]) };
+                        let q = crate::quant::quantize_nvfp4_46mse_bf16(bv, m, k);
+                        let inv_gs = 1.0f32 / q.global_scale;
+                        if !draft_rows.is_empty() && name == head_name && draft_parts_q4.is_none() {
+                            draft_parts_q4 = Some((q.qweight.clone(), q.scales.clone(), inv_gs, m, k));
+                        }
+                        host_q4.lock().unwrap().insert(name, (q.qweight, q.scales, inv_gs, m, k));
+                    } else if target_v == 2 && shape.len() == 2 {
                         let (m, k) = (shape[0], shape[1]);
-                        let mut q = bv.to_vec();
-                        crate::quant::fake_quant(&mut q, m, k, fmt);
-                        let (rel, mx) = crate::quant::roundtrip_error(bv, &q);
-                        fq_stats.push((name.clone(), rel, mx));
-                        let t = std::time::Instant::now();
-                        gpu_bf16.insert(name, dev.htod_sync_copy(&q).unwrap());
-                        t_up_shard += t.elapsed();
+                        let q = crate::quant::quantize_fp8(bv, m, k);
+                        if !draft_rows.is_empty() && name == head_name && draft_parts_q8.is_none() {
+                            draft_parts_q8 = Some((q.qweight.clone(), q.row_scale.clone(), m, k));
+                        }
+                        host_q8.lock().unwrap().insert(name, (q.qweight, q.row_scale, m, k, 0usize));
                     } else {
-                        let t = std::time::Instant::now();
-                        gpu_bf16.insert(name, dev.htod_sync_copy(bv).unwrap());
-                        t_up_shard += t.elapsed();
+                        let fmt = fq.as_ref().map_or(crate::quant::Fmt::Bf16,
+                                                     |m| crate::quant::fmt_for_layer(m, &fq_layers, &name));
+                        let in_scope = fmt != crate::quant::Fmt::Bf16;
+                        if in_scope && shape.len() == 2 && shape[1] % crate::quant::BLOCK == 0 {
+                            let (m, k) = (shape[0], shape[1]);
+                            let mut q = bv.to_vec();
+                            crate::quant::fake_quant(&mut q, m, k, fmt);
+                            let (rel, mx) = crate::quant::roundtrip_error(bv, &q);
+                            fq_stats.push((name.clone(), rel, mx));
+                            let t = std::time::Instant::now();
+                            gpu_bf16.insert(name, dev.htod_sync_copy(&q).unwrap());
+                            t_up_shard += t.elapsed();
+                        } else {
+                            let t = std::time::Instant::now();
+                            gpu_bf16.insert(name, dev.htod_sync_copy(bv).unwrap());
+                            t_up_shard += t.elapsed();
+                        }
                     }
                 }
             }
@@ -2005,12 +2244,117 @@ impl GpuModel {
             w
         };
         let mut gf = |n: &str| -> S { gpu_f32.remove(n).unwrap_or_else(|| panic!("missing f32 tensor: {}", n)) };
-        let (embed, final_norm, mut lm_head, mut layers, mtp, hc_mixer) = assemble(&mut gwn, &mut gf);
-        // qwen4_exp: attach the PLE n-gram table (device-resident, or the SSD reader).
+        let (embed, final_norm, mut lm_head, mut layers, mut mtp, hc_mixer) = assemble(&mut gwn, &mut gf);
+        // Asymmetric TFQ5 (`PWV5` v5 + `TFP5` v5) MoE loader: load LUT + preallocate graph-safe
+        // decode/verify scratch + stream-verify & upload per-layer EP slices `[e0..e1)` (and MTP).
+        let (tfq5_lut, tfq5_scratch) = if is_tfq5 {
+            let t_tfq0 = std::time::Instant::now();
+            // Warm up E11 raw driver module BEFORE any CUDA graph capture can run!
+            assert!(e11_raw_kernels().is_some(), "Asym-TFQ5 requires e11_raw_kernels module");
+            let pw = crate::tfq5::PwV5Tables::load(dir)?;
+            let lut = dev.htod_sync_copy(&pw.lut_fp16)?;
+            let upload_tfq5 = |h: crate::tfq5::Tfq5SwigluLayerHost| -> anyhow::Result<GpuTfq5Moe> {
+                Ok(GpuTfq5Moe {
+                    e_local: h.e_local,
+                    hidden: h.hidden,
+                    moe_ni: h.moe_ni,
+                    gt_rx2: h.gt_rx2,
+                    up_rx2: h.up_rx2,
+                    dn_rx2: h.dn_rx2,
+                    gt_w_stride: h.gt_words_per_e as u64,
+                    up_w_stride: h.up_words_per_e as u64,
+                    dn_w_stride: h.dn_words_per_e as u64,
+                    gt_w: dev.htod_sync_copy(&h.gt_w)?,
+                    up_w: dev.htod_sync_copy(&h.up_w)?,
+                    dn_w: dev.htod_sync_copy(&h.dn_w)?,
+                    gt_sc: dev.htod_sync_copy(&h.gt_sc)?,
+                    up_sc: dev.htod_sync_copy(&h.up_sc)?,
+                    dn_sc: dev.htod_sync_copy(&h.dn_sc)?,
+                    gt_su: dev.htod_sync_copy(&h.gt_su)?,
+                    gt_sv: dev.htod_sync_copy(&h.gt_sv)?,
+                    up_su: dev.htod_sync_copy(&h.up_su)?,
+                    up_sv: dev.htod_sync_copy(&h.up_sv)?,
+                    dn_su: dev.htod_sync_copy(&h.dn_su)?,
+                    dn_sv: dev.htod_sync_copy(&h.dn_sv)?,
+                })
+            };
+            let w_u = world.max(1) as usize;
+            let rank_u = sal.unwrap_or(0);
+            let mut n_tfq_layers = 0usize;
+            let mut n_tfq_bytes = 0usize;
+            let mut rate_summary = (0u32, 0u32, 0u32);
+            let mut layout_summary = (1usize, 1usize, cfg.num_experts, cfg.moe_intermediate_size);
+            for (li, layer) in layers.iter_mut().enumerate() {
+                if let Ffn::Moe(ref mut moe) = layer.mlp {
+                    let (ep_w, it_w, (e0, e1), (ni0, ni1)) = if moe.experts_sharded {
+                        moe_2d_span_for(cfg.num_experts, cfg.moe_intermediate_size, 128, rank_u, w_u, true)
+                    } else {
+                        (1, 1, (0, cfg.num_experts), (0, cfg.moe_intermediate_size))
+                    };
+                    moe.e_base = e0 as i32;
+                    moe.e_span = (e1 - e0) as i32;
+                    moe.mi_local = ni1 - ni0;
+                    layout_summary = (ep_w, it_w, e1 - e0, ni1 - ni0);
+                    let path = crate::tfq5::tfq5_layer_path(dir, li);
+                    let host = crate::tfq5::Tfq5SwigluLayerHost::load_2d_slice(
+                        &path, e0, e1, ni0, ni1, cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size,
+                    )?;
+                    n_tfq_bytes += (host.gt_w.len() + host.up_w.len() + host.dn_w.len()) * 4
+                        + (host.gt_sc.len() + host.up_sc.len() + host.dn_sc.len()
+                           + host.gt_su.len() + host.gt_sv.len()
+                           + host.up_su.len() + host.up_sv.len()
+                           + host.dn_su.len() + host.dn_sv.len()) * 2;
+                    rate_summary = (host.gt_rx2, host.up_rx2, host.dn_rx2);
+                    moe.tfq5 = Some(upload_tfq5(host)?);
+                    n_tfq_layers += 1;
+                }
+            }
+            let mut mtp_loaded = false;
+            if let Some(ref mut mtp_l) = mtp {
+                if let Ffn::Moe(ref mut moe) = mtp_l.mlp {
+                    let mpath = crate::tfq5::tfq5_mtp_path(dir);
+                    if mpath.is_file() {
+                        let host = crate::tfq5::Tfq5SwigluLayerHost::load_ep_slice(
+                            &mpath, 0, cfg.num_experts, cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size,
+                        )?;
+                        n_tfq_bytes += (host.gt_w.len() + host.up_w.len() + host.dn_w.len()) * 4;
+                        moe.tfq5 = Some(upload_tfq5(host)?);
+                        mtp_loaded = true;
+                    }
+                }
+            }
+            let max_p = MAX_VERIFY * cfg.num_experts_per_tok.max(1);
+            let max_t = max_p.max(1);
+            let sk_max = 4usize;
+            let scratch = Tfq5Scratch {
+                max_m: MAX_VERIFY,
+                max_tiles: max_t,
+                sk_max,
+                sorted_tok: dev.alloc_zeros::<i32>(max_p)?,
+                pair_pos: dev.alloc_zeros::<i32>(max_p)?,
+                tile_e: dev.alloc_zeros::<i32>(max_t)?,
+                tile_off: dev.alloc_zeros::<i32>(max_t)?,
+                tile_cnt: dev.alloc_zeros::<i32>(max_t)?,
+                total_tiles: dev.alloc_zeros::<i32>(1)?,
+                gu_part: dev.alloc_zeros::<f32>(max_p * 2 * sk_max * cfg.moe_intermediate_size)?,
+                act_rot: dev.alloc_zeros::<u16>(max_p * cfg.moe_intermediate_size)?,
+                act_sc: dev.alloc_zeros::<f32>(max_p * (cfg.moe_intermediate_size / 128).max(1))?,
+                moe_yf: dev.alloc_zeros::<f32>(max_p * cfg.hidden_size)?,
+            };
+            println!("  Asym-TFQ5 MoE: {} trunk layers{} loaded & XXH64-verified ({:.2} GB, rx2={}/{}/{}, 2D={}xEP x {}xIT -> e={} ni={}) in {:.1}s",
+                     n_tfq_layers, if mtp_loaded { " + MTP" } else { "" },
+                     n_tfq_bytes as f64 / 1e9, rate_summary.0, rate_summary.1, rate_summary.2,
+                     layout_summary.0, layout_summary.1, layout_summary.2, layout_summary.3,
+                     t_tfq0.elapsed().as_secs_f32());
+            (Some(lut), Some(scratch))
+        } else {
+            (None, None)
+        };
+        // qwen4_exp: attach the PLE n-gram table (NVFP4 records or raw BF16 shards; device-resident or SSD).
         if q4 {
             if let Some(pl) = cfg.ple_layer {
                 let ple = layers[pl].ple.as_mut().expect("qwen4_exp: PLE layer not assembled");
-                Self::attach_ple_table(&dev, ple, std::path::Path::new(model_dir))?;
+                Self::attach_ple_table(&dev, ple, std::path::Path::new(model_dir), pl)?;
             }
         }
 
@@ -2032,6 +2376,13 @@ impl GpuModel {
                 crate::deprintln!("[tp] rank {} — DFlash2 full lm_head kept for the round (at-load, {} x {} rows)",
                           sal.unwrap_or(0), m, cfg.hidden_size);
                 df2_full_head_lc = Some(W::Nvfp4 { qweight, scales, gs, m, k });
+            } else if let Some((qw, rs, m, k)) = df2_full_head_raw_q8.lock().unwrap().take() {
+                let wt = crate::quant::repack_fp8_mma(&qw, m, k);
+                let data = dev.htod_sync_copy(&wt)?;
+                let row_scale = dev.htod_sync_copy(&rs)?;
+                crate::deprintln!("[tp] rank {} — DFlash2 full FP8 lm_head kept for the round (at-load, {} x {} rows)",
+                          sal.unwrap_or(0), m, cfg.hidden_size);
+                df2_full_head_lc = Some(W::Fp8 { data, row_scale, m, k });
             }
         }
 
@@ -2138,10 +2489,10 @@ impl GpuModel {
         dev.synchronize()?;
         let moe_g = new_moe_grouped_scratch(&dev, &cfg, MAX_VERIFY * cfg.num_experts_per_tok);
         let moe_g_pf = new_moe_grouped_scratch(&dev, &cfg, crate::batch::PREFILL_CHUNK * cfg.num_experts_per_tok);
-        let verify_params = dev.alloc_zeros::<i32>(4).unwrap();
+        let verify_params = dev.alloc_zeros::<i32>(5).unwrap();
         let verify_resid = dev.alloc_zeros::<half::bf16>(cfg.resid_width() * MAX_VERIFY).unwrap();
-        let verify_graphs = std::sync::Mutex::new(std::collections::HashMap::new());
-        let verify_sample_graphs = std::sync::Mutex::new(std::collections::HashMap::new());
+        let verify_graphs = std::sync::Mutex::new(crate::cuda_graph::BoundedGraphMap::default());
+        let verify_sample_graphs = std::sync::Mutex::new(crate::cuda_graph::BoundedGraphMap::default());
         let gdn_slot_tables = std::sync::Mutex::new(std::collections::HashMap::new());
 
         // [load] summary — every phase accounted (Phase-0 instrumentation of the load-speed
@@ -2166,7 +2517,12 @@ impl GpuModel {
 
         mem_probe("post-pipeline");
         let mxfp4 = crate::mxfp4::Mxfp4State::build(mxfp4_mode, omma_map, allow_bf16, mixer4, &dev, &cfg)?;
-        let (kv_quant, kv_tq, kv_tq_b3, kv_k8v4, kv_k8v8) = Self::kv_modes_from_opts();
+        let (kv_quant, kv_tq, kv_tq_b3, kv_k8v4, kv_k8v8, kv_sealkv, kv_sealkv_k2v2) = Self::kv_modes_from_opts();
+        let sealkv_lut_f16 = if kv_sealkv {
+            assert!(cfg.head_dim % 128 == 0 && cfg.head_dim <= 512,
+                    "SealKV requires head_dim % 128 == 0 and <= 512 (got {})", cfg.head_dim);
+            Some(dev.htod_sync_copy(&crate::ergo::model::kv::build_sealkv_lut1024_f16())?)
+        } else { None };
         let tq_tables = Self::build_tq_tables(&dev)?;
         mem_probe("post-mxfp4-build");
         // `input_global_scale.json` (written by --calib-igs) overrides / supplements the tensors.
@@ -2182,6 +2538,6 @@ impl GpuModel {
         // tq_tables..Ok region; restored verbatim from dev's load_from_dir_impl.)
         let vmask_words = dev.htod_sync_copy(&vec![0u32; mask_words_for(cfg.vocab_size) * MAX_VERIFY]).unwrap();
         let vmask_flags = dev.htod_sync_copy(&vec![0i32; MAX_VERIFY]).unwrap();
-        Ok((Self { dev, blas, stream, cfg: cfg.clone(), embed, lm_head, final_norm, layers, mtp, k, bk, cos_table, sin_table, sc_pos, sc_rope, sc_slot, sc_winsrc, sc_parent, sc_path, sc_tok, sc_pstart, moe_ids, moe_wts, moe_g, moe_g_pf, sc_i1a, sc_i1b, sv_pf, sv_ki, sv_sd, sv_cand, sv_p, sv_r, mr_tok, mr_pos, verify_params, verify_resid, verify_graphs, verify_sample_graphs, gdn_slot_tables, sv_t20: std::sync::OnceLock::new(), sv_t20_scratch: std::sync::OnceLock::new(), vmask_words, vmask_flags, vmask_words_ptr: std::sync::atomic::AtomicU64::new(0), vmask_flags_ptr: std::sync::atomic::AtomicU64::new(0), deq_scratch, fp8e_map, fp8e_scratch, splitk_partials, tp_f32_scratch, mtp_sids, draft_head, draft_ids, lm_head_sharded: lm_head_sharded_lc, gdn_chunk_raw_fn: gdn_chunk_load_raw_fn(), gdn_chunk_tc_raw_fn: gdn_chunk_tc_load_raw_fn(), tp_sharded_at_load: sal.is_some(), kv_quant, kv_tq, kv_tq_b3, kv_k8v4, kv_k8v8, tq_tables, mxfp4, hc_mixer, tp_rank: 0, tp_world: world, tp_ctx_dptr: 0, tp_fabric: None, head_visits: None, dflash_tap: dflash_tap_out, df2_capture: df2_capture_out, df2_capture_tree: None, df2_prime: None, dspark_capture: None, dspark_capture_tree: None, dspark_prime: None, dflash_lm_head: dflash_full_lm_head, df2_full_head: df2_full_head_lc, df2_q_head: std::sync::OnceLock::new(), gptq_tap: std::sync::Mutex::new(None), rotated: Default::default(), rot_small: parking_lot::Mutex::new(None), w4a4: None, igs_by_name, igs_tap: std::sync::Mutex::new(None) }, cfg))
+        Ok((Self { dev, blas, stream, cfg: cfg.clone(), embed, lm_head, final_norm, layers, mtp, k, bk, cos_table, sin_table, sc_pos, sc_rope, sc_slot, sc_winsrc, sc_parent, sc_path, sc_tok, sc_pstart, moe_ids, moe_wts, moe_g, moe_g_pf, sc_i1a, sc_i1b, sv_pf, sv_ki, sv_sd, sv_cand, sv_p, sv_r, mr_tok, mr_pos, verify_params, verify_resid, verify_graphs, verify_sample_graphs, gdn_slot_tables, sv_t20: std::sync::OnceLock::new(), sv_t20_scratch: std::sync::OnceLock::new(), vmask_words, vmask_flags, vmask_words_ptr: std::sync::atomic::AtomicU64::new(0), vmask_flags_ptr: std::sync::atomic::AtomicU64::new(0), deq_scratch, fp8e_map, fp8e_scratch, splitk_partials, tp_f32_scratch, tp_topk_stage, mtp_sids, draft_head, draft_ids, lm_head_sharded: lm_head_sharded_lc, gdn_chunk_raw_fn: gdn_chunk_load_raw_fn(), gdn_chunk_tc_raw_fn: gdn_chunk_tc_load_raw_fn(), tp_sharded_at_load: sal.is_some(), kv_quant, kv_tq, kv_tq_b3, kv_k8v4, kv_k8v8, kv_sealkv, kv_sealkv_k2v2, sealkv_lut_f16, tq_tables, mxfp4, hc_mixer, tp_rank: 0, tp_world: world, tp_ctx_dptr: 0, tp_fabric: None, head_visits: None, dflash_tap: dflash_tap_out, df2_capture: df2_capture_out, df2_capture_tree: None, df2_prime: None, dspark_capture: None, dspark_capture_tree: None, dspark_prime: None, dflash_lm_head: dflash_full_lm_head, df2_full_head: df2_full_head_lc, df2_q_head: std::sync::OnceLock::new(), tfq5_lut, tfq5_scratch, tfq5_pf_scratch: std::sync::Mutex::new(None), moe_pf_router: std::sync::Mutex::new(None), df2_pack_ev: std::sync::OnceLock::new(), gptq_tap: std::sync::Mutex::new(None), rotated: Default::default(), rot_small: parking_lot::Mutex::new(None), w4a4: None, igs_by_name, igs_tap: std::sync::Mutex::new(None) }, cfg))
     }
 }

@@ -117,6 +117,8 @@ pub trait Forward {
     }
     /// The lane is free; its state may be dropped.
     fn release(&mut self, lane: usize);
+    /// JSON-schema constrained decoding bitset for `lane` (`bits = None` while deferred/unmasked; `nospec` disables speculation).
+    fn set_schema_mask(&mut self, _lane: usize, _bits: Option<&[u32]>, _nospec: bool) -> Result<()> { Ok(()) }
     // ---- the round-based forward (leg SE): speculation draws its own tokens ----
     /// True when the forward samples inside its own rounds (DSpark under TP): the lane loop then calls `start` once
     /// per request and `round` per iteration instead of `step` + the host sampler.

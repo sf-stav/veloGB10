@@ -73,6 +73,10 @@ impl GpuModel {
     /// be bit-equal); the mixer site is not (its norm kernel is always the fused flavor-S one).
     /// Both ranks resolve from the same shipped config (SPMD). DEFAULT OFF until the §12 battery.
     pub(super) fn tp_reduce_fuse_on(&self) -> bool {
+        // qwen4_exp uses 4-stream hyper-connection post-inject (`hc_post`), not `add_residual + rmsnorm`.
+        if self.cfg.is_q4() {
+            return false;
+        }
         static R: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
             if let Ok(v) = crate::opts::var(crate::opt!("tp-reduce-fuse")) {
                 let s = v.trim().to_ascii_lowercase();

@@ -337,6 +337,48 @@ impl GpuModel {
                 pool.release_bf16(kdq, nkv*npos*hd); pool.release_bf16(vdq, nkv*npos*hd);
                 return attn;
             }
+            KVCacheMode::SealKvK4v2 | KVCacheMode::SealKvK2v2 => {
+                // SealKV one-shot prefill (capture_prefill): write rotated sub-chunks (<= 1024),
+                // seal newly ready blocks, dequantize [0, npos) to BF16 scratch, then run prefill attn.
+                let nsub = hd / 128;
+                let mut cur_seal_end = SEALKV_SINK_CAP;
+                for off in (0..batch).step_by(1024) {
+                    let sub_n = (batch - off).min(1024);
+                    let sub_ps = ps + off;
+                    let kp = d(k) + (off * nkv * hd * 2) as u64;
+                    let vp = d(v) + (off * nkv * hd * 2) as u64;
+                    blaunch!(self, "write_kv_prefill_sealkv_b", ((sub_n * nkv * nsub) as u32, 1, 1), (32, 1, 1), 0,
+                        (kc_ptr, kp, vp, 0i32, nkv as i32, hd as i32, sub_n as i32, sub_ps as i32));
+                    let next_end = sealkv_target_end(sub_ps + sub_n);
+                    if next_end > cur_seal_end {
+                        let first_blk = (cur_seal_end - SEALKV_SINK_CAP) / SEALKV_BLK_TOKENS;
+                        let num_new = (next_end - cur_seal_end) / SEALKV_BLK_TOKENS;
+                        self.sealkv_seal_layer_range(kc_ptr, 0, first_blk, num_new);
+                        cur_seal_end = next_end;
+                    }
+                }
+                let npos = ps + batch;
+                let mut kdq = pool.get_bf16(nkv * npos * hd);
+                let mut vdq = pool.get_bf16(nkv * npos * hd);
+                let dq_k = if kv_mode.is_sealkv_k2v2() { "dequant_kv_sealkv_k2v2_b" } else { "dequant_kv_sealkv_k4v2_b" };
+                blaunch!(self, dq_k, ((npos.div_ceil(4) * nkv * nsub) as u32, 1, 1), (128, 1, 1), 0,
+                    (d(&kdq), d(&vdq), kc_ptr, 0i32, nkv as i32, hd as i32, npos as i32, 0i32, npos as i32, cur_seal_end as i32));
+                let (kqs, vqs) = (d(&kdq), d(&vdq));
+                let mut attn = pool.get_bf16(nh * hd * batch);
+                if let Some((sel_ptr, pos_sel_ptr)) = qsa_sel {
+                    self.qsa_attn_prefill_ptrs(&mut attn, q, kqs, vqs, npos, nh, nkv, hd, scale, batch, sel_ptr, pos_sel_ptr);
+                } else if batch >= PF_MIN && !prefill_scalar() {
+                    self.attn_prefill_tiled(pool, q, kqs, vqs, npos, nh, nkv, batch, ps, &mut attn);
+                } else {
+                    let qt = (hd / 32).max(1);
+                    let ntile = batch.div_ceil(qt);
+                    blaunch!(self, "gqa_attn_prefill", ((ntile * nh) as u32, 1, 1), (hd as u32, 1, 1), 0,
+                        (d(&attn), d(q), kqs, vqs, npos as i32, nh as i32, nkv as i32, hd as i32,
+                         fbits(scale), batch as i32, ps as i32));
+                }
+                pool.release_bf16(kdq, nkv * npos * hd); pool.release_bf16(vdq, nkv * npos * hd);
+                return attn;
+            }
             KVCacheMode::Bf16 => {
             blaunch!(self, "write_kv_prefill", grid(batch*nkv*hd), (256,1,1), 0,
                 (kc_ptr, vc_ptr, d(k), d(v), stride as i32, nkv as i32, hd as i32, batch as i32, ps as i32));
@@ -365,6 +407,7 @@ impl GpuModel {
         // TQ: the rotate-once query buffer (qr = Pi·q, qs = S·q, interleaved f32), produced by
         // rotate_q_tq and consumed by the splitk kernels below (kept alive across the dispatch).
         let mut tq_qrqs: Option<S> = None;
+        let mut sealkv_qrot: Option<S> = None;
         if !kv_prewritten {
         match kv_mode {
         KVCacheMode::Q4 => {
@@ -389,6 +432,15 @@ impl GpuModel {
             blaunch!(self, "rotate_q_tq", ((batch*nh) as u32,1,1), (128,1,1), TQ_ROTATE_SMEM_BYTES,
                 (d(&qrqs), d(q), d(&self.tq_tables), nh as i32, hd as i32, batch as i32, q_pitch as i32));
             tq_qrqs = Some(qrqs);
+        }
+        KVCacheMode::SealKvK4v2 | KVCacheMode::SealKvK2v2 => {
+            let nsub = hd / 128;
+            blaunch!(self, "write_kv_sealkv_b", ((batch * nkv * nsub) as u32, 1, 1), (32, 1, 1), 0,
+                (kc_ptr, d(k), d(v), pos_ptr, nkv as i32, hd as i32, batch as i32, slot_ids_ptr));
+            let qrot = pool.get(batch * nh * hd);
+            blaunch!(self, "rotate_q_sealkv_b", ((batch * nh * nsub) as u32, 1, 1), (32, 1, 1), 0,
+                (d(&qrot), d(q), nh as i32, hd as i32, batch as i32, q_pitch as i32));
+            sealkv_qrot = Some(qrot);
         }
         KVCacheMode::Bf16 => {
             blaunch!(self, "write_kv_b", grid(batch*nkv*hd), (256,1,1), 0,
@@ -437,7 +489,7 @@ impl GpuModel {
         // to MAX_VERIFY columns via a row-group grid dimension (grid.z = ceil(NQ/48)), so the
         // gate is the contract width.
         debug_assert_eq!(MAX_VERIFY, 16, "gpu_batch.cu GVE_MAX_VERIFY must match gpu.rs MAX_VERIFY");
-        let use_e = chain_ok && matches!(kv_mode, KVCacheMode::Bf16 | KVCacheMode::K8v8)
+        let use_e = chain_ok && qsa_sel.is_none() && matches!(kv_mode, KVCacheMode::Bf16 | KVCacheMode::K8v8)
             && (hd == 128 || hd == 256)
             && batch >= 1 && batch <= MAX_VERIFY
             && crate::opts::var(crate::opt!("no-attn-e")).is_err();
@@ -569,6 +621,38 @@ impl GpuModel {
                  logical_ptr, bs_packed, nh_packed, slot_ids_ptr, path_ptr));
             }
         }
+        KVCacheMode::SealKvK4v2 | KVCacheMode::SealKvK2v2 => {
+            // SealKV split-K: reads rotated FP32 Q + SealKvDesc (sink/sealed/tail with dynamic
+            // device seal_end), outputs rotated-domain partials merged + unrotated by
+            // gqa_attn_reduce_sealkv_b. Supports both dense and QSA sparse attention + GQA packing.
+            let qrot_ptr = d(sealkv_qrot.as_ref().expect("SealKV dispatch requires q_rot"));
+            let is_k2v2 = kv_mode.is_sealkv_k2v2();
+            let sealkv_smem = smem + 2048; // + 2 KiB s_lut[1024]
+            let use_gq = (hd == 128 || hd == 256) && (2..=8).contains(&gqa_ratio) && !no_gqpack;
+            if let Some((sel_ptr, pos_sel_ptr)) = qsa_sel {
+                if use_gq {
+                    let kn = if is_k2v2 { "gqa_attn_sel_splitk_sealkv_k2v2_gq" } else { "gqa_attn_sel_splitk_sealkv_k4v2_gq" };
+                    blaunch!(self, kn, ((batch * nkv * ns_grid) as u32, 1, 1), (hd as u32, 1, 1), sealkv_smem,
+                        (d(&pm), d(&pl), d(&pa), qrot_ptr, kc_ptr,
+                         pos_sel_ptr, bs_packed, nh_packed, slot_ids_ptr, sel_ptr, self.qsa_limit() as i32));
+                } else {
+                    let kn = if is_k2v2 { "gqa_attn_sel_splitk_sealkv_k2v2" } else { "gqa_attn_sel_splitk_sealkv_k4v2" };
+                    blaunch!(self, kn, ((batch * nh * ns_grid) as u32, 1, 1), (hd as u32, 1, 1), sealkv_smem,
+                        (d(&pm), d(&pl), d(&pa), qrot_ptr, kc_ptr,
+                         pos_sel_ptr, bs_packed, nh_packed, slot_ids_ptr, sel_ptr, self.qsa_limit() as i32));
+                }
+            } else if use_gq {
+                let kn = if is_k2v2 { "gqa_attn_splitk_sealkv_k2v2_gq" } else { "gqa_attn_splitk_sealkv_k4v2_gq" };
+                blaunch!(self, kn, ((batch * nkv * ns_grid) as u32, 1, 1), (hd as u32, 1, 1), sealkv_smem,
+                    (d(&pm), d(&pl), d(&pa), qrot_ptr, kc_ptr,
+                     logical_ptr, bs_packed, nh_packed, slot_ids_ptr, path_ptr, col_pos_start_ptr));
+            } else {
+                let kn = if is_k2v2 { "gqa_attn_splitk_sealkv_k2v2" } else { "gqa_attn_splitk_sealkv_k4v2" };
+                blaunch!(self, kn, ((batch * nh * ns_grid) as u32, 1, 1), (hd as u32, 1, 1), sealkv_smem,
+                    (d(&pm), d(&pl), d(&pa), qrot_ptr, kc_ptr,
+                     logical_ptr, bs_packed, nh_packed, slot_ids_ptr, path_ptr, col_pos_start_ptr));
+            }
+        }
         KVCacheMode::Bf16 => {
             // F8/C: the tensor-core lane (ring_e pattern; see gqa_attn_verify_e). Runs both
             // matmuls on mma.sync bf16 with Q row-fragments persistent in registers; partials
@@ -609,8 +693,15 @@ impl GpuModel {
         // column would reduce _e partials with pos_sel — wrong attention, no error.
         // TRAP-2: the (Bf16|K8v4, Some) arm is the ONLY sparse arm; qsa_enabled() asserts
         // kv_quant/kv_tq/kv_k8v8 so the fallthrough (_ => logical_ptr) is unreachable for QSA.
-        let reduce_pos_ptr = match (kv_mode, qsa_sel) { (KVCacheMode::Bf16 | KVCacheMode::K8v4, Some((_, p))) => p, _ => logical_ptr };
-        if use_e_lane && qsa_sel.is_none() {
+        let reduce_pos_ptr = match (kv_mode, qsa_sel) {
+            (KVCacheMode::Bf16 | KVCacheMode::K8v4 | KVCacheMode::SealKvK4v2 | KVCacheMode::SealKvK2v2, Some((_, p))) => p,
+            _ => logical_ptr,
+        };
+        if kv_mode.is_sealkv() {
+            let nsub = hd / 128;
+            blaunch!(self, "gqa_attn_reduce_sealkv_b", ((batch * nh) as u32, 1, 1), ((32 * nsub) as u32, 1, 1), 0,
+                (d(&attn), d(&pm), d(&pl), d(&pa), reduce_pos_ptr, ns_grid as i32, batch as i32, nh_packed));
+        } else if use_e_lane && qsa_sel.is_none() {
             // _e twin: the partial count is ns_grid (== SEG) by construction — no sk_nsplits
             // recompute (the splitk reduce would read a different split count than we wrote).
             blaunch!(self, "gqa_attn_reduce_e", ((batch*nh) as u32,1,1), (hd as u32,1,1), 0,
@@ -620,6 +711,7 @@ impl GpuModel {
             (d(&attn), d(&pm), d(&pl), d(&pa), reduce_pos_ptr, ns_grid as i32, batch as i32, nh_packed));
         }
         if let Some(qrqs) = tq_qrqs { pool.release(qrqs, batch * nh * 2 * hd); }
+        if let Some(qrot) = sealkv_qrot { pool.release(qrot, batch * nh * hd); }
         pool.release(pm, n_partial);
         pool.release(pl, n_partial);
         pool.release(pa, n_partial * hd);
@@ -664,7 +756,7 @@ impl GpuModel {
         let old_pipeline = prefill_pos_start.is_some()
             || crate::opts::var(crate::opt!("no-qkv-view")).is_ok()
             || crate::opts::var(crate::opt!("no-fused-perhead-rope")).is_ok()
-            || matches!(kv_mode, KVCacheMode::Tq | KVCacheMode::K8v4 | KVCacheMode::K8v8);
+            || matches!(kv_mode, KVCacheMode::Tq | KVCacheMode::K8v4 | KVCacheMode::K8v8 | KVCacheMode::SealKvK4v2 | KVCacheMode::SealKvK2v2);
         let mut qg: Option<B> = None;            // packed q(|gate) — old pipeline / split weights
         let mut k: Option<B> = None;             // packed k — old pipeline / split weights
         let mut v: Option<B> = None;             // packed v — old pipeline / split weights

@@ -78,6 +78,13 @@ static inline uint64_t tp_spin_budget_ns(void) {
         v = TP_SPIN_DEFAULT_NS;
         if (us >= 1) v = (uint64_t)us * 1000ull;
         __atomic_store_n(&g_tp_spin_ns, v, __ATOMIC_RELAXED);
+#if defined(__aarch64__)
+        int wfxt = (getauxval(AT_HWCAP2) & (1UL << 31)) != 0;
+        if (wfxt)
+            fprintf(stderr, "[net] TP-E host wait policy: spin 5 us, WFET <= 10 us up to %llu us, then 1 ms sleeps%s\n",
+                    (unsigned long long)(v / 1000ull), us >= 1 ? " (--tp-spin-us)" : " (default)");
+        else
+#endif
         fprintf(stderr, "[net] TP-E host wait policy: spin %llu us, then 1 ms sleeps%s\n",
                 (unsigned long long)(v / 1000ull), us >= 1 ? " (--tp-spin-us)" : " (default)");
     }
@@ -89,6 +96,72 @@ static inline void tp_host_backoff(uint64_t dt) {
         __atomic_fetch_add(&g_tp_wait_sleeps, 1, __ATOMIC_RELAXED);   // host counter, not a flag line (I6 n/a)
         struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000 }; nanosleep(&ts, NULL);
     } else cpu_relax();
+}
+// Clock-gated host wait on a single NIC-written 64-bit line (`*p != cur` wakes immediately via LDXR+WFET
+// on aarch64 FEAT_WFxT after 5 us spin, eliminating core-9 active spin on inter-rank skew).
+static inline void tp_host_wait_line(volatile uint64_t* p, uint64_t cur, uint64_t dt) {
+    if (dt >= tp_spin_budget_ns()) {
+        __atomic_fetch_add(&g_tp_wait_sleeps, 1, __ATOMIC_RELAXED);
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000 }; nanosleep(&ts, NULL);
+        return;
+    }
+#if defined(__aarch64__)
+    static int s_wfxt = -1;
+    static uint64_t s_park_ticks = 0;
+    if (__builtin_expect(s_wfxt < 0, 0)) {
+        int has = (getauxval(AT_HWCAP2) & (1UL << 31)) != 0;
+        if (has) {
+            uint64_t f; __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(f));
+            uint64_t t = f * 10000ull / 1000000000ull; /* 10 us */
+            s_park_ticks = t ? t : 1;
+        }
+        __atomic_store_n(&s_wfxt, has, __ATOMIC_RELEASE);
+    }
+    if (dt >= 5000ull && __atomic_load_n(&s_wfxt, __ATOMIC_RELAXED) > 0) {
+        uintptr_t addr = (uintptr_t)p;
+        if ((addr & 7u) == 0) {
+            uint64_t now; __asm__ __volatile__("isb\n\tmrs %0, cntvct_el0" : "=r"(now) :: "memory");
+            uint64_t dl = now + s_park_ticks;
+            uint64_t tmp;
+            __asm__ __volatile__("mov x9, %[dl]\n\t"
+                                 "sevl\n\t"
+                                 "wfe\n\t"
+                                 "ldxr %[tmp], %[v]\n\t"
+                                 "cmp %[tmp], %[cur]\n\t"
+                                 "b.ne 1f\n\t"
+                                 ".inst 0xd5031009\n"    /* wfet x9 */
+                                 "1:"
+                                 : [tmp] "=&r"(tmp)
+                                 : [v] "Q"(*p), [cur] "r"(cur), [dl] "r"(dl)
+                                 : "x9", "cc", "memory");
+            (void)tmp;
+            return;
+        } else if ((addr & 3u) == 0) {
+            /* 4-byte-aligned tail (e.g. odd u32-word exchange): 32-bit ldxr arms the same 64 B monitor. */
+            volatile uint32_t* p32 = (volatile uint32_t*)p;
+            uint32_t cur_lo = (uint32_t)cur;
+            uint64_t now; __asm__ __volatile__("isb\n\tmrs %0, cntvct_el0" : "=r"(now) :: "memory");
+            uint64_t dl = now + s_park_ticks;
+            uint32_t tmp32;
+            __asm__ __volatile__("mov x9, %[dl]\n\t"
+                                 "sevl\n\t"
+                                 "wfe\n\t"
+                                 "ldxr %w[tmp], %[v]\n\t"
+                                 "cmp %w[tmp], %w[cur]\n\t"
+                                 "b.ne 1f\n\t"
+                                 ".inst 0xd5031009\n"    /* wfet x9 */
+                                 "1:"
+                                 : [tmp] "=&r"(tmp32)
+                                 : [v] "Q"(*p32), [cur] "r"(cur_lo), [dl] "r"(dl)
+                                 : "x9", "cc", "memory");
+            (void)tmp32;
+            return;
+        }
+    }
+#else
+    (void)p; (void)cur;
+#endif
+    cpu_relax();
 }
 uint64_t net_wait_sleeps(void) { return __atomic_load_n(&g_tp_wait_sleeps, __ATOMIC_RELAXED); }
 

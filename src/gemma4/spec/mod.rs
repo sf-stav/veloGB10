@@ -475,21 +475,13 @@ impl DFlashKvPool {
 /// CUDA Graph cache for pure-PTX batched DFlash / DFlash2 draft passes (keyed by `(n_lanes, block_size)`).
 #[derive(Default)]
 pub struct DFlashGraphs {
-    map: HashMap<(usize, usize), sys::CUgraphExec>,
+    map: crate::cuda_graph::GraphCache<(usize, usize)>,
     seen: HashSet<(usize, usize)>,
     pub captures: u64,
     pub replays: u64,
     pub failed: Option<String>,
 }
 unsafe impl Send for DFlashGraphs {}
-
-impl Drop for DFlashGraphs {
-    fn drop(&mut self) {
-        for (_, exec) in self.map.drain() {
-            unsafe { sys::cuGraphExecDestroy(exec); }
-        }
-    }
-}
 
 /// Reusable GPU scratch workspace for DFlash / DFlash2 draft & tap-ingest passes (max `total_rows <= 32`).
 pub struct DFlashWork {
@@ -1162,6 +1154,7 @@ impl DFlashDrafter {
                 all_params.push(SampleParams {
                     temperature: samp.temperature,
                     top_p: samp.top_p,
+                    min_p: samp.min_p,
                     top_k: samp.top_k,
                     seed: samp.seed.wrapping_add((j - 1) as u64),
                 });
@@ -1178,7 +1171,7 @@ impl DFlashDrafter {
         let st = self.k.stream.get();
         let mut launched_graph = false;
         if dws.graphs.failed.is_none() {
-            if let Some(&exec) = dws.graphs.map.get(&key) {
+            if let Some((exec, _)) = dws.graphs.map.get_for_replay(&key) {
                 let r = unsafe { sys::cuGraphLaunch(exec, st) };
                 ensure!(r == sys::CUresult::CUDA_SUCCESS, "gemma4 dflash cuGraphLaunch: {r:?}");
                 dws.graphs.replays += 1;
@@ -1201,7 +1194,7 @@ impl DFlashDrafter {
                     let ri = unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0) };
                     unsafe { sys::cuGraphDestroy(graph); }
                     if ri == sys::CUresult::CUDA_SUCCESS {
-                        dws.graphs.map.insert(key, exec);
+                        dws.graphs.map.insert(key, exec, (), 0);
                         dws.graphs.captures += 1;
                         let rl = unsafe { sys::cuGraphLaunch(exec, st) };
                         ensure!(rl == sys::CUresult::CUDA_SUCCESS, "gemma4 dflash cuGraphLaunch: {rl:?}");

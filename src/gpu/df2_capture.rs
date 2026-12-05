@@ -93,6 +93,10 @@ impl GpuModel {
                     scales: *scales.device_ptr() as u64,
                     gs: *gs.device_ptr() as u64,
                 })),
+                W::Fp8 { data, row_scale, .. } => Some(BorrowedW::Fp8 {
+                    data: *data.device_ptr() as u64,
+                    row_scale: *row_scale.device_ptr() as u64,
+                }),
                 W::Bf16(b) => Some(BorrowedW::Bf16 { ptr: *b.device_ptr() as u64 }),
                 _ => None,
             }
@@ -171,7 +175,7 @@ impl GpuModel {
         let t0 = std::time::Instant::now();
         let host: Vec<half::bf16> = self.dev.dtoh_sync_copy(b).ok()?;
         crate::quant::set_repack_threading(true);
-        let t = crate::quant::quantize_nvfp4(&host, m, k);
+        let t = crate::quant::quantize_nvfp4_46mse_bf16(&host, m, k);
         drop(host);
         let (wt, st) = crate::quant::repack_nvfp4_mma(&t.qweight, &t.scales, m, k);
         let inv_gs = 1.0 / t.global_scale; // kernel convention: gs = 1/global_scale per 16-row tile
@@ -229,11 +233,69 @@ impl GpuModel {
     /// handle stays valid across the round's CUDA-graph capture/replays. None when TP is not
     /// attached or world <= 2 (the round shard engages only at world > 2 — the quad target;
     /// TP=2 qwen+DF2 is not a shipped configuration).
+    /// Wave 2: Borrow trunk `lm_head` + `embed` for `Df2Round`, preferring the trunk's ALREADY-SHARDED
+    /// `lm_head` (`Df2VocabTp`) whenever Velo-Fabric is attached and `lm_head` is vocab-sharded!
+    /// Drops full-vocab 248K DFlash2 head GEMM from 2.16 ms -> 0.28 ms at TP=8 (1-RTT 896 B top-16 gather).
+    pub fn df2_borrow_for_round(
+        &self,
+    ) -> Option<(crate::dflash2::round::BorrowedW, crate::dflash2::round::BorrowedW, Option<crate::dflash2::round::Df2VocabTp>)> {
+        use crate::dflash2::round::{BorrowedW, Df2VocabTp, Nvfp4Ptrs};
+        if let Some(fab) = &self.tp_fabric {
+            if self.tp_world > 1 && self.lm_head_sharded && self.vocab_shard_factor() > 1 {
+                if let Some(w) = &self.lm_head {
+                    let head_sh = match w {
+                        W::Nvfp4 { qweight, scales, gs, .. } => Some(BorrowedW::Nvfp4(Nvfp4Ptrs {
+                            qweight: *qweight.device_ptr() as u64,
+                            scales: *scales.device_ptr() as u64,
+                            gs: *gs.device_ptr() as u64,
+                        })),
+                        W::Fp8 { data, row_scale, .. } => Some(BorrowedW::Fp8 {
+                            data: *data.device_ptr() as u64,
+                            row_scale: *row_scale.device_ptr() as u64,
+                        }),
+                        W::Bf16(b) => Some(BorrowedW::Bf16 { ptr: *b.device_ptr() as u64 }),
+                        _ => None,
+                    };
+                    if let Some(head_sh) = head_sh {
+                        let embed = match &self.embed {
+                            W::Nvfp4 { qweight, scales, gs, .. } => Some(BorrowedW::Nvfp4(Nvfp4Ptrs {
+                                qweight: *qweight.device_ptr() as u64,
+                                scales: *scales.device_ptr() as u64,
+                                gs: *gs.device_ptr() as u64,
+                            })),
+                            W::Fp8 { data, row_scale, .. } => Some(BorrowedW::Fp8 {
+                                data: *data.device_ptr() as u64,
+                                row_scale: *row_scale.device_ptr() as u64,
+                            }),
+                            W::Bf16(b) => Some(BorrowedW::Bf16 { ptr: *b.device_ptr() as u64 }),
+                            _ => None,
+                        }?;
+                        let rank = self.tp_rank.max(0) as usize;
+                        let world = self.tp_world as usize;
+                        let (v_off, v_local) = self.vocab_span_for_rank(rank);
+                        let vt = Df2VocabTp { fabric: fab.clone(), world, rank, v_off, v_local };
+                        return Some((head_sh, embed, Some(vt)));
+                    }
+                }
+            }
+        }
+        let (h, e) = self.df2_borrow()?;
+        Some((h, e, None))
+    }
+
     pub fn df2_ar_ctx(&self) -> Option<crate::dflash2::round::Df2ArCtx> {
-        if self.tp_world <= 2 || self.tp_ctx_dptr == 0 {
+        if self.tp_world <= 1 || self.tp_ctx_dptr == 0 {
             return None;
         }
-        if self.tp_fabric.is_none() && !(self.tp_world as usize).is_power_of_two() {
+        // Legacy non-fabric transport keeps world > 2 power-of-two gate; Velo-Fabric supports ALL {2,3,4,6,8}!
+        if self.tp_fabric.is_none() && (self.tp_world <= 2 || !(self.tp_world as usize).is_power_of_two()) {
+            return None;
+        }
+        let w = self.tp_world as usize;
+        let r = self.tp_rank.max(0) as usize;
+        if crate::dflash2::round::df2_attn_span(crate::dflash2::num_heads(), crate::dflash2::num_kv_heads(), r, w).is_none()
+            || crate::dflash2::round::df2_inter_span(crate::dflash2::inter(), r, w).is_none()
+        {
             return None;
         }
         Some(crate::dflash2::round::Df2ArCtx {

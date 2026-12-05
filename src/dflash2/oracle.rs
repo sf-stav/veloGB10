@@ -267,7 +267,28 @@ pub struct LayerWeights {
     pub mlp_conv: ConvWeights,
 }
 
-/// The full draft-model weight set (the 81 tensors, minus the target-borrowed embed/head).
+/// The 16 DWarp-v1 extension weights (`Qwen4-35B-A3B-DotH-DWarp-v1`).
+#[derive(Clone, Default)]
+pub struct DwarpV1Weights {
+    pub slot_pos_embed: Vec<f32>, // [max_block_size, hidden]
+    pub commit_embed: Vec<f32>,   // [hidden]
+    pub edit_gate: Vec<f32>,      // [hidden]
+    pub edit_proj: Vec<f32>,      // [hidden, hidden]
+    pub samp_fc1_w: Vec<f32>,     // [32, 4]
+    pub samp_fc1_b: Vec<f32>,     // [32]
+    pub samp_fc2_w: Vec<f32>,     // [16, 32]
+    pub samp_fc2_b: Vec<f32>,     // [16]
+    pub samp_to_h: Vec<f32>,      // [hidden, 16]
+    pub delta_down: Vec<f32>,     // [delta_rank, hidden]
+    pub pair_gate_w: Vec<f32>,    // [selector_rank, hidden + delta_rank + 16]
+    pub pair_gate_b: Vec<f32>,    // [selector_rank]
+    pub conf_fc1_w: Vec<f32>,     // [64, hidden + selector_rank + delta_rank + 16]
+    pub conf_fc1_b: Vec<f32>,     // [64]
+    pub conf_fc2_w: Vec<f32>,     // [1, 64]
+    pub conf_fc2_b: Vec<f32>,     // [1]
+}
+
+/// The full draft-model weight set (the 81 tensors, or 97 for DWarp-v1, minus the target-borrowed embed/head).
 #[derive(Clone)]
 pub struct Dflash2Weights {
     pub layers: Vec<LayerWeights>, // n_layers
@@ -277,6 +298,7 @@ pub struct Dflash2Weights {
     pub hidden_projection: Vec<f32>,    // [selector_rank, hidden]
     pub predecessor_codebook: Vec<f32>, // [vocab, selector_rank]
     pub successor_codebook: Vec<f32>,   // [vocab, selector_rank]
+    pub dwarp: Option<DwarpV1Weights>,
 }
 
 // ---------------------------------------------------------------------------

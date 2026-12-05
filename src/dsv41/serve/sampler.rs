@@ -21,6 +21,8 @@ pub struct Sampling {
     pub top_p: f32,
     /// 0 = off
     pub top_k: usize,
+    /// 0.0 = off; keeps tokens with p_i >= min_p * p_max (applied before top_p, after top_k)
+    pub min_p: f32,
     pub presence_penalty: f32,
     pub frequency_penalty: f32,
     /// 1.0 = off
@@ -28,9 +30,9 @@ pub struct Sampling {
 }
 
 impl Default for Sampling {
-    /// DeepSeek's: temperature 1.0, top_p 1.0, no top-k, no penalties.
+    /// DeepSeek's: temperature 1.0, top_p 1.0, no top-k, no min-p, no penalties.
     fn default() -> Self {
-        Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, presence_penalty: 0.0, frequency_penalty: 0.0, repetition_penalty: 1.0 }
+        Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, min_p: 0.0, presence_penalty: 0.0, frequency_penalty: 0.0, repetition_penalty: 1.0 }
     }
 }
 
@@ -99,6 +101,15 @@ pub fn kept_set(logits: &[f32], s: &Sampling, exclude: &[u32]) -> Vec<(u32, f64)
     cand.sort_unstable_by(by);
     let mx = cand[0].1 as f64;
     let mut probs: Vec<f64> = cand.iter().map(|&(_, l)| ((l as f64 - mx) / t).exp()).collect();
+    if s.min_p > 0.0 {
+        let floor = s.min_p as f64;
+        let mut keep = 1usize;
+        for (i, &w) in probs.iter().enumerate().skip(1) {
+            if w >= floor { keep = i + 1; } else { break; }
+        }
+        cand.truncate(keep);
+        probs.truncate(keep);
+    }
     let z: f64 = probs.iter().sum();
     for p in probs.iter_mut() { *p /= z; }
     if s.top_p < 1.0 {
@@ -192,6 +203,11 @@ mod tests {
         // joint: top-k 3 then top-p 0.3 -> still the two lowest ids
         let s = Sampling { top_k: 3, top_p: 0.3, ..Default::default() };
         assert_eq!(kept_set(&[3.0, 3.0, 3.0, 3.0], &s, &[]).len(), 1, "three tokens of 1/3 each: the first already passes 0.3");
+        // min_p: exp(l - mx) >= min_p keeps tokens within ln(min_p) of max
+        let l = [10.0f32, 9.5, 8.0, 5.0];
+        let s = Sampling { temperature: 1.0, min_p: 0.5, ..Default::default() };
+        // exp(0)=1.0, exp(-0.5)=0.6065 >= 0.5, exp(-2.0)=0.135 < 0.5
+        assert_eq!(kept_set(&l, &s, &[]).iter().map(|x| x.0).collect::<Vec<_>>(), vec![0, 1]);
     }
 
     #[test]

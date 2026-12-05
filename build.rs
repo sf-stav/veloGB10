@@ -92,6 +92,14 @@ fn main() {
         ("gpu_gemma4.cu", "gpu_gemma4.ptx", "sm_121a"),
         // LING32: inclusionAI/Ling-3.2-air (`bailing_moe_v3_vl`) module (ModelOpt MXFP8+NVFP4 + Stock FP8-b128 + KDA + Gated MLA).
         ("gpu_ling32.cu", "gpu_ling32.ptx", "sm_121a"),
+        // ERGO: Amazon-FMR/Ergo (1.1T / 55B MXFP4 MoE) + Amazon-FMR/Ergo-dspark (3.24B block-8 DSpark) module.
+        ("gpu_ergo.cu", "gpu_ergo.ptx", "sm_121a"),
+        // MINICPM5: openbmb/MiniCPM5-15B-A2.5B (Asym-TFQ5 + Raw BF16) + DotH-DWarp-v1 (block-16 Markov/Conf/Edit/Tree) module.
+        ("gpu_minicpm5.cu", "gpu_minicpm5.ptx", "sm_121a"),
+        // FLINT: RecursiveSI/flint-v1.1 & flint-v1.1-nvfp4 (`model_type: "flint"`, ModelOpt NVFP4 + Lossless BF12/BF16 + SWA/Full + Sinks).
+        ("gpu_flint.cu", "gpu_flint.ptx", "sm_121a"),
+        // KIMI31: moonshotai/Kimi-K3.1-Pro (`kimi_k31` / `kimi_linear`) module (EXL3 MCG/MUL1 + BF16 + AttnRes + KDA + DSA + BF12 + SiTU + MoonViT + DSpark).
+        ("gpu_kimi31.cu", "gpu_kimi31.ptx", "sm_121a"),
     ];
 
     for (src_name, _, _) in &kernels {

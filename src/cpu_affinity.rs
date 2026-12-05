@@ -243,6 +243,7 @@ mod tests {
 /// prefill PLE row workers of a TP rank would all serialize on the launch core. Unset (TP=1) =
 /// `pin_worker` is a no-op and workers keep the inherited mask, exactly as before.
 static WORKER_MASK: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+static AFFINITY_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_worker_mask(cpus: Vec<usize>) {
     let _ = WORKER_MASK.set(cpus);
@@ -252,5 +253,43 @@ pub fn set_worker_mask(cpus: Vec<usize>) {
 pub fn pin_worker() {
     if let Some(m) = WORKER_MASK.get() {
         let _ = pin_current_thread(m);
+    }
+}
+
+fn filter_excluded(cpus: Vec<usize>, exclude: &[usize]) -> Vec<usize> {
+    let kept: Vec<usize> = cpus.iter().copied().filter(|c| !exclude.contains(c)).collect();
+    if kept.is_empty() { cpus } else { kept }
+}
+
+/// Cross-family serving helper: resolve `--cpu-affinity <auto|off>`, record the worker mask
+/// (excluding dedicated GPU-launch / RDMA-proxy cores so spawned workers & HTTP threads stay
+/// on the remaining big Cortex-X925 cores), and pin the calling thread (HTTP runtime).
+pub fn apply_for_serve(args: &[String], exclude: &[usize], tag: &str) -> Result<Option<Vec<usize>>> {
+    let mode = AffinityMode::parse(crate::arg_value(args, "--cpu-affinity"))?;
+    if mode == AffinityMode::Off {
+        AFFINITY_DISABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let (cpus, note) = resolve(mode)?;
+    crate::drprintln!("[{tag}] {note}");
+    let Some(raw) = cpus else {
+        return Ok(None);
+    };
+    let mask = filter_excluded(raw, exclude);
+    set_worker_mask(mask.clone());
+    if let Err(e) = pin_current_thread(&mask) {
+        crate::reprintln!("[{tag}] cpu affinity: pinning FAILED ({e:#}) — threads left to the OS scheduler");
+        return Ok(None);
+    }
+    Ok(Some(mask))
+}
+
+/// Populate `WORKER_MASK` on worker nodes / boot paths where `apply_for_serve` was not already
+/// called (no-op if `--cpu-affinity off` was requested or the mask is already set).
+pub fn ensure_worker_mask(exclude: &[usize]) {
+    if AFFINITY_DISABLED.load(std::sync::atomic::Ordering::Relaxed) || WORKER_MASK.get().is_some() {
+        return;
+    }
+    if let Ok((Some(raw), _)) = resolve(AffinityMode::Auto) {
+        set_worker_mask(filter_excluded(raw, exclude));
     }
 }

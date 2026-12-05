@@ -26,6 +26,8 @@ use std::sync::Arc;
 pub struct SampleParams {
     pub temperature: f32,
     pub top_p: f32,
+    #[serde(default)]
+    pub min_p: f32,
     pub top_k: usize,
     pub seed: u64,
 }
@@ -33,7 +35,7 @@ pub struct SampleParams {
 impl SampleParams {
     #[inline]
     pub const fn greedy() -> Self {
-        Self { temperature: 0.0, top_p: 1.0, top_k: 0, seed: 0 }
+        Self { temperature: 0.0, top_p: 1.0, min_p: 0.0, top_k: 0, seed: 0 }
     }
 }
 
@@ -64,6 +66,21 @@ pub enum Op {
     Sample {
         params: Vec<SampleParams>,
         check: Vec<u32>,
+    },
+    /// Sparse in-place OpenAI repetition / frequency / presence penalties on local shard logits [rows, vn].
+    ApplyPenalties {
+        rows: usize,
+        entries: Vec<(u16, u32, u32)>,
+        rep: Vec<f32>,
+        freq: Vec<f32>,
+        pres: Vec<f32>,
+    },
+    /// JSON-schema constrained decoding bitsets on `ws.logits` before `Op::Sample`.
+    ApplySchemaMask {
+        rows: usize,
+        words: Vec<u32>,
+        nw: usize,
+        flags: Vec<i32>,
     },
     /// Gather full-vocabulary logits to host (for CPU `top_p`/`top_k`/logprobs lanes).
     Logits { n: usize },
@@ -113,9 +130,10 @@ pub enum Op {
         block_size: usize,
         check: Vec<u32>,
     },
-    /// Prefix-cache snapshot save / restore on every rank (keyed by prompt prefix hash).
+    /// Prefix-cache snapshot save / restore / evict on every rank (keyed by prompt+VL prefix hash).
     SnapSave { lane: usize, key: u64 },
     SnapRestore { lane: usize, key: u64 },
+    SnapEvict { keys: Vec<u64> },
     Shutdown,
 }
 

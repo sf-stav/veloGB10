@@ -103,6 +103,12 @@ pub(super) fn psc_rows(c: usize, tp: bool) -> usize {
     } else { c }
 }
 
+/// `--prefix-pool-sys on|off` (default on): capture shared leading message boundaries (e.g. system + tools)
+/// into the prefix pool on fresh prefills so later sessions with the same system prompt hit the pool.
+pub(super) fn sys_pool_on() -> bool {
+    !matches!(crate::opts::var(crate::opt!("prefix-pool-sys")).as_deref(), Ok("off") | Ok("0") | Ok("false"))
+}
+
 /// FNV-1a over the prompt ids — a replay key for the [loop] log (not a security hash).
 pub(super) fn prompt_hash(p: &[u32]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -203,11 +209,19 @@ impl Exl3Scheduler {
     /// for text.
     fn prefill_range(&mut self, slot: usize, prompt: &[u32], key: &[u32], from: usize, to: usize,
                      tx: Option<&crate::server::TokTx>, aligned: bool,
-                     tail: Option<usize>, realign: bool) -> Result<bool> {
+                     tail: Option<usize>, realign: bool, sys_split: Option<usize>) -> Result<bool> {
         let tp = std::time::Instant::now();
-        let c = self.chunk.max(1);
+        let base_c = self.chunk.max(1);
+        let n_dec = self.lanes.iter().filter(|l| l.is_some()).count();
+        let c = crate::kelly_sched::prefill_chunk_size(
+            crate::kelly_sched::chunked_prefill_mode(),
+            base_c,
+            base_c,
+            n_dec,
+        );
+        let aligned = aligned && c == base_c;
         if self.psc.is_none() {
-            self.psc = Some(self.model.prefill_scratch(psc_alloc_rows(c, self.tp.is_some()))?);
+            self.psc = Some(self.model.prefill_scratch(psc_alloc_rows(base_c, self.tp.is_some()))?);
         }
         let mut pos = from;
         let n = to.min(prompt.len().saturating_sub(1)); // the seam token is a decode step
@@ -223,7 +237,17 @@ impl Exl3Scheduler {
         // C1 v2 (knob on == realign): merge away the chunk the split / realign would add (psc holds
         // 2C - 1 rows then, see run())
         let absorb = crate::exl3_forward::absorb_rmin();
-        let grid = crate::exl3_forward::plan_grid(from, n, c, realign, tail, psc_rows(c, self.tp.is_some()), absorb, aligned);
+        let cap = psc_rows(c, self.tp.is_some());
+        let sys_split = sys_split.filter(|&se| se > from && se < n);
+        let grid = if let Some(se) = sys_split {
+            let mut g1 = crate::exl3_forward::plan_grid(from, se, c, realign, None, cap, absorb, aligned);
+            let aligned_after = aligned && (se % c == 0 || realign);
+            let mut g2 = crate::exl3_forward::plan_grid(se, n, c, realign, tail.filter(|&t| t > se), cap, absorb, aligned_after);
+            g1.append(&mut g2);
+            g1
+        } else {
+            crate::exl3_forward::plan_grid(from, n, c, realign, tail, cap, absorb, aligned)
+        };
         let nchunks = grid.len();
         if absorb.is_some() || c > 2048 {
             // TP-4X1 receipts: the grid actually run (only with the new options on; default logs unchanged)
@@ -268,7 +292,7 @@ impl Exl3Scheduler {
             if let Some(round) = self.df2.as_mut() {
                 self.model.df2_prime_window(round, pos, end - pos)?;
             }
-            if aligned {
+            if aligned && sys_split.map_or(true, |se| end <= se || se % c == 0 || realign) {
                 if let Some(st) = self.wp16.as_mut() {
                     st.extend(slot, &key[pos..end]);
                     if crate::exl3_forward::wp16_due(end, n, c) || tail == Some(end) {
@@ -291,6 +315,10 @@ impl Exl3Scheduler {
                         }
                     }
                 }
+            }
+            if sys_split == Some(end) {
+                self.model.snapshot_slot(slot, self.psc.as_ref().unwrap())?;
+                let _ = self.pool_capture_slot(slot, &key[..end])?;
             }
             pos = end;
             if tx.is_some() {
@@ -462,9 +490,9 @@ impl Exl3Scheduler {
         if let Some(r) = self.pf_take_done(slot, key) { return r; }
         let pl = self.prefill_plan(slot, prompt, key, ckpt_at, tx)?;
         if !pl.snapshot {
-            return self.prefill_range(slot, prompt, key, pl.from, pl.end, Some(tx), false, None, false);
+            return self.prefill_range(slot, prompt, key, pl.from, pl.end, Some(tx), false, None, false, None);
         }
-        match self.prefill_range(slot, prompt, key, pl.from, pl.end, Some(tx), pl.tracked, pl.tail, pl.realign) {
+        match self.prefill_range(slot, prompt, key, pl.from, pl.end, Some(tx), pl.tracked, pl.tail, pl.realign, pl.sys_split) {
             Ok(true) => {}
             // WP02: cancelled mid-prefill — no snapshot, cache stays None. WP16: the checkpoints
             // taken so far stay (they describe prompt[..pos], rows this run did write).
@@ -501,7 +529,7 @@ impl Exl3Scheduler {
             // PFX1 (b): the chunked prefill below head-fills rows 0..plen-2 (no head-KV memset)
             self.model.reset_slot_for_prefill(slot)?;
             self.cache[slot] = None;
-            return Ok(PfPlan { from: 0, end, tracked: false, tail: None, realign: false, q: 0, snapshot: false });
+            return Ok(PfPlan { from: 0, end, tracked: false, tail: None, realign: false, q: 0, snapshot: false, sys_split: None });
         }
         let tail_on = self.wp16.is_some() && crate::exl3_forward::tail_ckpt_on();
         // LANERES2: this slot is being taken over by a different conversation when its cache
@@ -629,7 +657,17 @@ impl Exl3Scheduler {
             let _ = tx.send(TokEvent::Admitted { cached_tokens: from as u32 });
         }
         let tail = if tail_on && tracked { crate::exl3_forward::tail_point(ckpt_at, from, end, c, crate::exl3_forward::tail_ckpt_extra_chunk()) } else { None };
-        Ok(PfPlan { from, end, tracked, tail, realign: tail_on && tracked, q, snapshot: true })
+        let sys_split = if from == 0 && self.pool.on() && !self.wp16_xcheck && sys_pool_on() {
+            key[..end].iter().position(|t| self.eos.contains(t))
+                .map(|p| p + 1)
+                .filter(|&se| se >= POOL_MIN_TOKENS
+                    && se + 4 <= end
+                    && key[se..end].iter().any(|t| self.eos.contains(t))
+                    && !self.pool.contains(&key[..se]))
+        } else {
+            None
+        };
+        Ok(PfPlan { from, end, tracked, tail, realign: tail_on && tracked, q, snapshot: true, sys_split })
     }
 
     /// Hand the server's rendered next-turn prefixes to their lanes: the free lane whose prompt-end key is the longest
@@ -785,7 +823,7 @@ impl Exl3Scheduler {
         crate::dprintln!("[wp16-xcheck] slot={slot} resumed at {q}: fresh reference prefill 0..{end} into {} slot {x}",
                  if x != slot { "scratch" } else { "the same (no free lane)" });
         model.reset_slot_for_prefill(x)?;
-        self.prefill_range(x, prompt, prompt, 0, end, None, false, None, false)?;
+        self.prefill_range(x, prompt, prompt, 0, end, None, false, None, false, None)?;
         self.segs_set(x, None, end); // PFXPOOL2: rewritten by a fresh prefill
         let mut f = model.ckpt_alloc()?;
         model.ckpt_save(x, self.psc.as_ref().unwrap(), &mut f)?;

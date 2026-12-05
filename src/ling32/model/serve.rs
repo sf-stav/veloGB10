@@ -37,8 +37,14 @@ struct WorkItem {
     max_new: usize,
     temperature: f32,
     top_p: f32,
+    min_p: f32,
     top_k: usize,
+    repetition_penalty: f32,
+    frequency_penalty: f32,
+    presence_penalty: f32,
     seed: u64,
+    think_budget: Option<crate::think_budget::ThinkBudget>,
+    schema: Option<std::sync::Arc<crate::json_schema::SchemaMask>>,
     arrived: std::time::Instant,
     tx: mpsc::Sender<WorkerMsg>,
 }
@@ -55,6 +61,8 @@ struct ActiveSlot {
     stats: SpecStats,
     copy_span: Option<CopySpan>,
     gen_toks: Vec<u32>,
+    think_budget: Option<crate::think_budget::ThinkBudget>,
+    schema: Option<crate::json_schema::SchemaTracker>,
 }
 
 fn flush_slot_copy_rec(slot: &mut ActiveSlot, copy_rec: Option<&mut crate::copy_record::CopyRecord>) {
@@ -83,6 +91,14 @@ pub struct GpuForward {
     tx: mpsc::Sender<WorkItem>,
     vision: Option<std::sync::Arc<std::sync::Mutex<GpuLing32VisionTower>>>,
     has_mtp: bool,
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct AliveGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl GpuForward {
@@ -161,10 +177,14 @@ impl GpuForward {
             None
         };
         let n_lanes = lanes.max(1);
+        crate::uma_mem::trim(&model.dev);
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let alive_t = alive.clone();
         let (tx, rx) = mpsc::channel::<WorkItem>();
         std::thread::Builder::new()
             .name("ling32-gpu-worker".into())
             .spawn(move || {
+                let _alive_guard = AliveGuard(alive_t);
                 if let Err(e) = worker_loop(
                     &mut model, n_lanes, max_seq_len, prefix_on, mtp_depth,
                     copy_span_on, suffix_drafter_on, copy_rec, rx,
@@ -172,7 +192,7 @@ impl GpuForward {
                     crate::boot_report::error(&format!("ling32 worker died: {e:#}"));
                 }
             })?;
-        Ok(Self { tx, vision, has_mtp })
+        Ok(Self { tx, vision, has_mtp, alive })
     }
 }
 
@@ -200,18 +220,17 @@ fn admit_to_lane(
         rec.add_prompt(&item.prompt);
     }
 
+    let img_digest = super::prefix::hash_vis_splices(&item.vis_splices);
     let mut start_pos = 0usize;
-    if item.vis_splices.is_empty() {
-        if let Some(pc) = prefix_cache.as_mut() {
-            if let Some((slot, pos)) = pc.lookup(&item.prompt) {
-                if let Some(sn) = pc.get(slot) {
-                    if let Some(tp) = g.tp.as_mut() {
-                        tp.broadcast(&Op::SnapRestore { lane: lane_idx, slot, pos })?;
-                    }
-                    g.snap_restore(lane, sn, pos)?;
-                    start_pos = pos;
-                    m::add(&m::PREFIX_HITS, 1);
+    if let Some(pc) = prefix_cache.as_mut() {
+        if let Some((slot, pos)) = pc.lookup(&item.prompt, img_digest) {
+            if let Some(sn) = pc.get(slot) {
+                if let Some(tp) = g.tp.as_mut() {
+                    tp.broadcast(&Op::SnapRestore { lane: lane_idx, slot, pos })?;
                 }
+                g.snap_restore(lane, sn, pos)?;
+                start_pos = pos;
+                m::add(&m::PREFIX_HITS, 1);
             }
         }
     }
@@ -221,6 +240,8 @@ fn admit_to_lane(
     }
     lane.mrope_delta = item.mrope_delta;
 
+    let think_budget = item.think_budget.clone();
+    let schema = item.schema.clone().map(crate::json_schema::SchemaTracker::new);
     Ok(ActiveSlot {
         item,
         phase: SlotPhase::Prefill { at: start_pos },
@@ -228,6 +249,8 @@ fn admit_to_lane(
         stats: SpecStats::default(),
         copy_span,
         gen_toks: Vec::new(),
+        think_budget,
+        schema,
     })
 }
 
@@ -270,7 +293,7 @@ fn step_prefill(
                 chunk_img.push((ov_a - at, emb[lo..hi].to_vec()));
             }
         }
-        let lazy_greedy = is_last && slot.item.temperature <= 1e-5;
+        let lazy_greedy = is_last && slot.item.temperature <= 1e-5 && slot.schema.is_none();
         // Pace multi-chunk prefill via half-chunk event + hybrid sleep-then-poll BEFORE broadcasting the next
         // chunk so `ling32-gpu-work` sleeps at ~1% CPU instead of overflowing the CUDA stream into driver spin,
         // while keeping the GPU 100% saturated back-to-back with zero inter-chunk bubble.
@@ -296,39 +319,58 @@ fn step_prefill(
     }
 
     // Last prefill chunk -> sample first token BEFORE saving prefix snapshot (zero TTFT tax!)
+    if let Some(st) = slot.schema.as_ref() {
+        if let Some((words, flags, nw)) = crate::json_schema::pack_row_bitsets(&[st.allowed_bitset()], g.cfg.vocab_size) {
+            if let Some(tp) = g.tp.as_mut() {
+                tp.broadcast(&Op::ApplySchemaMask { rows: 1, words: words.clone(), nw, flags: flags.clone() })?;
+            }
+            g.apply_schema_mask(ws, 1, &words, nw, &flags)?;
+        }
+    }
     if let Some(tp) = g.tp.as_mut() {
         tp.broadcast(&Op::Sample {
             temperature: slot.item.temperature,
             top_p: slot.item.top_p,
+            min_p: slot.item.min_p,
             top_k: slot.item.top_k,
             seed: slot.item.seed,
             pos0: plen,
             prev_check: prev_tokens.clone(),
         })?;
     }
-    let tok = g.sample_last_row(ws, slot.item.temperature, slot.item.top_p, slot.item.top_k, slot.item.seed, plen)?;
-    *prev_tokens = vec![tok];
+    let tok_raw = g.sample_last_row(ws, slot.item.temperature, slot.item.top_p, slot.item.min_p, slot.item.top_k, slot.item.seed, plen)?;
+    // Record the raw sampled token for TP lockstep (`Op::Sample.prev_check`) BEFORE head-only
+    // `think_budget::filter_tok` substitution; peer ranks receive the filtered token explicitly
+    // in the next step's `Op::Decode` / `Op::VerifyAndCommit`.
+    *prev_tokens = vec![tok_raw];
+    let tok = crate::think_budget::filter_tok(&mut slot.think_budget, tok_raw);
+    let schema_done = slot.schema.as_mut().map_or(false, |st| {
+        !matches!(st.step(tok), crate::json_schema::SchemaStep::Continue)
+    });
     slot.gen_toks.push(tok);
     if let Some(cs) = slot.copy_span.as_mut() {
         cs.commit(None, 0, &[tok]);
     }
     let client_gone = slot.item.tx.send(WorkerMsg::Token(tok)).is_err();
 
-    // Save prompt prefix snapshot into multi-entry LRU pool AFTER emitting first token (skip if exact cache hit)!
-    if !exact_hit && slot.item.vis_splices.is_empty() && plen < max_seq_len {
+    // Save prompt prefix snapshot into cost-weighted VL-safe pool AFTER emitting first token (skip if exact hit)!
+    if !exact_hit && plen < max_seq_len {
+        let img_digest = super::prefix::hash_vis_splices(&slot.item.vis_splices);
         if let Some(pc) = prefix_cache.as_mut() {
-            let cache_slot = pc.pick_slot(&slot.item.prompt);
-            let sn = pc.ensure_slot(cache_slot, &g.dev, lane)?;
-            if let Some(tp) = g.tp.as_mut() {
-                tp.broadcast(&Op::SnapSave { lane: lane_idx, slot: cache_slot, pos: plen })?;
+            if let Some(cache_slot) = pc.pick_slot(&slot.item.prompt, img_digest) {
+                let sn = pc.ensure_slot(cache_slot, &g.dev, lane)?;
+                if let Some(tp) = g.tp.as_mut() {
+                    tp.broadcast(&Op::SnapSave { lane: lane_idx, slot: cache_slot, pos: plen })?;
+                }
+                g.snap_save(lane, sn)?;
+                sn.tokens = slot.item.prompt.clone();
+                sn.img_digest = img_digest;
             }
-            g.snap_save(lane, sn)?;
-            sn.tokens = slot.item.prompt.clone();
         }
     }
 
     slot.gen += 1;
-    if client_gone || eos.contains(&tok) || slot.gen >= slot.item.max_new || lane.pos + 1 >= max_seq_len {
+    if client_gone || schema_done || eos.contains(&tok) || slot.gen >= slot.item.max_new || lane.pos + 1 >= max_seq_len {
         let _ = slot.item.tx.send(WorkerMsg::Done(slot.stats));
         return Ok(true);
     }
@@ -365,13 +407,23 @@ fn step_single_decode(
     let pos_3d = [rope_p, rope_p, rope_p];
     let rem_new = slot.item.max_new - slot.gen;
     let rem_ctx = max_seq_len.saturating_sub(p0 + 2);
+    let spec_cap = if slot.schema.is_some() {
+        0
+    } else {
+        crate::think_budget::clamp_drafts(rem_new.saturating_sub(1).min(rem_ctx), slot.think_budget.as_ref())
+    };
     let cs_max_w = MAX_VERIFY - 1;
 
+    let pen_active = crate::sampler::penalties_active(
+        slot.item.repetition_penalty,
+        slot.item.frequency_penalty,
+        slot.item.presence_penalty,
+    );
     // Priority 1: Copy-Span Tier 2 (`COPYPF`, 64..=256 verified rows) when armed on a sustained copy cursor
-    let prop_max_w = if *copypf_armed && rem_new >= 64 && rem_ctx >= 64 {
-        (MAX_COPYPF - 1).min(rem_new).min(rem_ctx)
+    let prop_max_w = if *copypf_armed && !pen_active && spec_cap >= 64 {
+        (MAX_COPYPF - 1).min(spec_cap)
     } else {
-        cs_max_w.min(rem_new).min(rem_ctx)
+        cs_max_w.min(spec_cap)
     };
     let cs_prop = if prop_max_w >= 1 {
         slot.copy_span.as_mut().and_then(|cs| cs.propose_with(prop_max_w, copy_rec.as_deref_mut()))
@@ -381,7 +433,7 @@ fn step_single_decode(
 
     // Dispatch Copy-Span Tier 2 (`COPYPF`) if we have >= 63 drafted tokens (`v_ids.len() >= 64`)
     if let Some(prop) = &cs_prop {
-        if prop.tokens.len() >= 63 && prop.tokens.len() < MAX_COPYPF {
+        if !pen_active && prop.tokens.len() >= 63 && prop.tokens.len() < MAX_COPYPF {
             let mut v_ids = Vec::with_capacity(1 + prop.tokens.len());
             v_ids.push(cur_tok);
             v_ids.extend_from_slice(&prop.tokens);
@@ -397,6 +449,7 @@ fn step_single_decode(
                     pos_3d: v_pos.clone(),
                     temperature: slot.item.temperature,
                     top_p: slot.item.top_p,
+                    min_p: slot.item.min_p,
                     top_k: slot.item.top_k,
                     seed: slot.item.seed,
                     pos0: p0 + 1,
@@ -404,7 +457,7 @@ fn step_single_decode(
             }
             let verified = g.forward_copypf_verify(
                 ws, lane, &v_ids, &v_pos,
-                slot.item.temperature, slot.item.top_p, slot.item.top_k, slot.item.seed, p0 + 1,
+                slot.item.temperature, slot.item.top_p, slot.item.min_p, slot.item.top_k, slot.item.seed, p0 + 1,
             )?;
 
             let mut accepted = 0usize;
@@ -435,6 +488,7 @@ fn step_single_decode(
             m::add(&m::COPYPF_DRAFTED, drafted as u64);
             m::add(&m::COPYPF_ACCEPTED, accepted as u64);
             *copypf_armed = accepted >= 63;
+            for &t in &emitted { let _ = crate::think_budget::filter_tok(&mut slot.think_budget, t); }
             slot.gen_toks.extend_from_slice(&emitted);
             if let Some(cs) = slot.copy_span.as_mut() {
                 cs.commit(cs_prop.as_ref(), accepted, &emitted);
@@ -477,13 +531,14 @@ fn step_single_decode(
     //   - Greedy rounds with `suffix_drafter_on` run `Op::MtpDraftDds` -> C5 Grace-CPU suffix extension
     //     -> fused `Op::VerifyAndCommit` (2 RPCs instead of 3, preserving C5 lossless suffix extension).
     if cs_prop.is_none()
+        && !pen_active
         && use_mtp
         && mtp_depth > 0
-        && rem_ctx >= 1
+        && spec_cap >= 1
         && !(suffix_drafter_on && slot.item.temperature <= 1e-5)
     {
         *copypf_armed = false;
-        let max_steps = mtp_depth.min(rem_new).min(rem_ctx).min(super::MAX_MTP_STEPS);
+        let max_steps = mtp_depth.min(spec_cap).min(super::MAX_MTP_STEPS);
         if let Some(tp) = g.tp.as_mut() {
             tp.broadcast(&Op::MtpRound {
                 lane: lane_idx,
@@ -493,6 +548,7 @@ fn step_single_decode(
                 pos_3d,
                 temperature: slot.item.temperature,
                 top_p: slot.item.top_p,
+                min_p: slot.item.min_p,
                 top_k: slot.item.top_k,
                 seed: slot.item.seed,
                 rem_new,
@@ -500,7 +556,7 @@ fn step_single_decode(
         }
         let out = g.mtp_round_fused(
             ws, lane, p0, cur_tok, max_steps, pos_3d,
-            slot.item.temperature, slot.item.top_p, slot.item.top_k, slot.item.seed, rem_new,
+            slot.item.temperature, slot.item.top_p, slot.item.min_p, slot.item.top_k, slot.item.seed, rem_new,
         )?;
         let mut client_gone = false;
         for &t_out in &out.emitted {
@@ -516,6 +572,7 @@ fn step_single_decode(
         m::add(&m::MTP_ROUNDS, 1);
         m::add(&m::MTP_DRAFTED, out.drafted as u64);
         m::add(&m::MTP_ACCEPTED, out.accepted as u64);
+        for &t in &out.emitted { let _ = crate::think_budget::filter_tok(&mut slot.think_budget, t); }
         slot.gen_toks.extend_from_slice(&out.emitted);
         if let Some(cs) = slot.copy_span.as_mut() {
             cs.commit(None, out.accepted, &out.emitted);
@@ -530,11 +587,11 @@ fn step_single_decode(
     }
 
     let (drafts, is_neural, mtp_confs) = if let Some(prop) = &cs_prop {
-        let cap = prop.tokens.len().min(cs_max_w);
+        let cap = prop.tokens.len().min(cs_max_w).min(spec_cap);
         (prop.tokens[..cap].to_vec(), false, Vec::new())
-    } else if use_mtp && mtp_depth > 0 && rem_ctx >= 1 {
+    } else if use_mtp && mtp_depth > 0 && spec_cap >= 1 {
         *copypf_armed = false;
-        let max_steps = mtp_depth.min(rem_new).min(rem_ctx).min(super::MAX_MTP_STEPS);
+        let max_steps = mtp_depth.min(spec_cap).min(super::MAX_MTP_STEPS);
         if let Some(tp) = g.tp.as_mut() {
             tp.broadcast(&Op::MtpDraftDds {
                 lane: lane_idx,
@@ -544,19 +601,19 @@ fn step_single_decode(
                 pos_3d,
                 temperature: slot.item.temperature,
                 top_p: slot.item.top_p,
+                min_p: slot.item.min_p,
                 top_k: slot.item.top_k,
                 seed: slot.item.seed,
             })?;
         }
         let (mut d, confs) = g.mtp_draft_dds(
             ws, lane, p0, cur_tok, max_steps, pos_3d,
-            slot.item.temperature, slot.item.top_p, slot.item.top_k, slot.item.seed,
+            slot.item.temperature, slot.item.top_p, slot.item.min_p, slot.item.top_k, slot.item.seed,
         )?;
-        // Wave 6 (C5): Free Grace-CPU suffix extension on greedy MTP drafts inside ONE 16-row MMA tile (100% lossless!)
-        if suffix_drafter_on && slot.item.temperature <= 1e-5 && !d.is_empty() && d.len() < 15 {
+        // Wave 6 (C5): Free Grace-CPU suffix extension on MTP drafts inside ONE 16-row MMA tile (100% lossless via coupled Gumbel-Max!)
+        if suffix_drafter_on && !d.is_empty() && d.len() < 15 {
             let max_ext = (15 - d.len())
-                .min(rem_new.saturating_sub(d.len()))
-                .min(rem_ctx.saturating_sub(d.len()))
+                .min(spec_cap.saturating_sub(d.len()))
                 .min(8);
             if max_ext > 0 {
                 let ctx_tail = build_ctx_tail(&slot.item.prompt, &slot.gen_toks, cur_tok);
@@ -567,10 +624,10 @@ fn step_single_decode(
             }
         }
         (d, true, confs)
-    } else if suffix_drafter_on && slot.item.temperature <= 1e-5 && rem_new >= 1 && rem_ctx >= 1 {
-        // Wave 6 (C5): Standalone Grace-CPU suffix drafter (6-gram local + 8-gram CopyRecord) when MTP is off!
+    } else if suffix_drafter_on && spec_cap >= 1 {
+        // Wave 6 (C5): Standalone Grace-CPU suffix drafter (6-gram local + 8-gram CopyRecord) when MTP is off (lossless at both T == 0 and T > 0!)
         *copypf_armed = false;
-        let max_ext = 8usize.min(rem_new).min(rem_ctx);
+        let max_ext = 8usize.min(spec_cap);
         let ctx_tail = build_ctx_tail(&slot.item.prompt, &slot.gen_toks, cur_tok);
         let q_start = ctx_tail.len().saturating_sub(crate::suffix_draft::MAX_SUFFIX_N);
         let mut ext = crate::suffix_draft::extend_from_ctx(
@@ -600,6 +657,17 @@ fn step_single_decode(
         let v_pos: Vec<[i32; 3]> = (0..v_ids.len())
             .map(|i| [rope_p + i as i32, rope_p + i as i32, rope_p + i as i32])
             .collect();
+        let pen = if pen_active {
+            crate::sampler::build_sparse_penalties(&[(
+                &slot.gen_toks,
+                &v_ids,
+                slot.item.repetition_penalty,
+                slot.item.frequency_penalty,
+                slot.item.presence_penalty,
+            )])
+        } else {
+            None
+        };
         if let Some(tp) = g.tp.as_mut() {
             tp.broadcast(&Op::VerifyAndCommit {
                 lane: lane_idx,
@@ -608,16 +676,18 @@ fn step_single_decode(
                 pos_3d: v_pos.clone(),
                 temperature: slot.item.temperature,
                 top_p: slot.item.top_p,
+                min_p: slot.item.min_p,
                 top_k: slot.item.top_k,
                 seed: slot.item.seed,
                 pos0: p0 + 1,
                 rem_new,
                 mtp_confs: mtp_confs.clone(),
+                pen: pen.clone(),
             })?;
         }
         let out = g.verify_and_commit(
             ws, lane, p0, &v_ids, &v_pos,
-            slot.item.temperature, slot.item.top_p, slot.item.top_k, slot.item.seed, p0 + 1, rem_new, &mtp_confs,
+            slot.item.temperature, slot.item.top_p, slot.item.min_p, slot.item.top_k, slot.item.seed, p0 + 1, rem_new, &mtp_confs, pen.as_ref(),
         )?;
 
         let mut client_gone = false;
@@ -642,6 +712,7 @@ fn step_single_decode(
             // Arm Copy-Span Tier 2 (`COPYPF`) once Tier 1 CopySpan fills a complete 31-token copy round!
             *copypf_armed = cs_prop.is_some() && out.accepted >= cs_max_w;
         }
+        for &t in &out.emitted { let _ = crate::think_budget::filter_tok(&mut slot.think_budget, t); }
         slot.gen_toks.extend_from_slice(&out.emitted);
         if let Some(cs) = slot.copy_span.as_mut() {
             cs.commit(cs_prop.as_ref(), out.accepted, &out.emitted);
@@ -656,7 +727,18 @@ fn step_single_decode(
         }
         Ok(false)
     } else {
-        let lazy_greedy = slot.item.temperature <= 1e-5;
+        let pen = if pen_active {
+            crate::sampler::build_sparse_penalties(&[(
+                &slot.gen_toks,
+                &[cur_tok],
+                slot.item.repetition_penalty,
+                slot.item.frequency_penalty,
+                slot.item.presence_penalty,
+            )])
+        } else {
+            None
+        };
+        let lazy_greedy = slot.item.temperature <= 1e-5 && pen.is_none() && slot.schema.is_none();
         if let Some(tp) = g.tp.as_mut() {
             tp.broadcast(&Op::Forward {
                 lane: lane_idx,
@@ -669,18 +751,37 @@ fn step_single_decode(
             })?;
         }
         g.forward_tokens(ws, lane, &[cur_tok], &[pos_3d], &[], true, false, lazy_greedy)?;
+        if let Some(sp) = pen {
+            if let Some(tp) = g.tp.as_mut() {
+                tp.broadcast(&Op::ApplyPenalties(sp.clone()))?;
+            }
+            g.apply_penalties_sparse(ws, &sp)?;
+        }
+        if let Some(st) = slot.schema.as_ref() {
+            if let Some((words, flags, nw)) = crate::json_schema::pack_row_bitsets(&[st.allowed_bitset()], g.cfg.vocab_size) {
+                if let Some(tp) = g.tp.as_mut() {
+                    tp.broadcast(&Op::ApplySchemaMask { rows: 1, words: words.clone(), nw, flags: flags.clone() })?;
+                }
+                g.apply_schema_mask(ws, 1, &words, nw, &flags)?;
+            }
+        }
         if let Some(tp) = g.tp.as_mut() {
             tp.broadcast(&Op::Sample {
                 temperature: slot.item.temperature,
                 top_p: slot.item.top_p,
+                min_p: slot.item.min_p,
                 top_k: slot.item.top_k,
                 seed: slot.item.seed,
                 pos0: p0 + 1,
                 prev_check: prev_tokens.clone(),
             })?;
         }
-        let next_tok = g.sample_last_row(ws, slot.item.temperature, slot.item.top_p, slot.item.top_k, slot.item.seed, p0 + 1)?;
-        *prev_tokens = vec![next_tok];
+        let next_raw = g.sample_last_row(ws, slot.item.temperature, slot.item.top_p, slot.item.min_p, slot.item.top_k, slot.item.seed, p0 + 1)?;
+        *prev_tokens = vec![next_raw];
+        let next_tok = crate::think_budget::filter_tok(&mut slot.think_budget, next_raw);
+        let schema_done = slot.schema.as_mut().map_or(false, |st| {
+            !matches!(st.step(next_tok), crate::json_schema::SchemaStep::Continue)
+        });
         slot.gen_toks.push(next_tok);
         if let Some(cs) = slot.copy_span.as_mut() {
             cs.commit(None, 0, &[next_tok]);
@@ -688,7 +789,7 @@ fn step_single_decode(
         let client_gone = slot.item.tx.send(WorkerMsg::Token(next_tok)).is_err();
         slot.gen += 1;
         *tok = next_tok;
-        if client_gone || eos.contains(&next_tok) || slot.gen >= slot.item.max_new || lane.pos + 1 >= max_seq_len {
+        if client_gone || schema_done || eos.contains(&next_tok) || slot.gen >= slot.item.max_new || lane.pos + 1 >= max_seq_len {
             let _ = slot.item.tx.send(WorkerMsg::Done(slot.stats));
             return Ok(true);
         }
@@ -711,6 +812,9 @@ fn worker_loop(
     // Pin GPU worker to Cluster 0 Cortex-X925 (core 5): fast launch latency, completely off hot Cluster 1
     // X925 (cores 15..19, zone0 thermal sensor) and off A725 RDMA proxies (cores 3, 4, 13, 14).
     let _ = crate::net::pin_thread(5);
+    if g.tp.is_some() {
+        crate::kv_vmm::note_tp_role();
+    }
     let mut ws = g.new_work(max_seq_len)?;
     let mut lanes: Vec<Lane> = Vec::with_capacity(n_lanes);
     for _ in 0..n_lanes {
@@ -741,6 +845,19 @@ fn worker_loop(
                 Ok(item) => pending.push_back(item),
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => { closed = true; break; }
+            }
+        }
+        crate::thermal::pace();
+        if let Some(pc) = prefix_cache.as_mut().filter(|p| !p.is_empty()) {
+            let deficit = crate::prefix_pool::uma_pressure_deficit_live();
+            if deficit > 0 {
+                let ev = pc.evict_for_pressure(deficit);
+                if !ev.is_empty() {
+                    if let Some(tp) = g.tp.as_mut() {
+                        let _ = tp.broadcast(&Op::SnapEvict { slots: ev });
+                    }
+                    crate::uma_mem::trim(&g.dev);
+                }
             }
         }
 
@@ -830,17 +947,19 @@ fn worker_loop(
                 break;
             }
 
-            if dec_lids.len() == 1 {
-                // Single decoding lane: full speculative decode (Copy-Span Tier 2 / Tier 1 / MTP + C5 Suffix / CUDA-Graph M=1)
-                let lid = dec_lids[0];
-                let mut slot = slots[lid].take().unwrap();
-                match step_single_decode(
-                    g, &mut ws, lid, &mut lanes[lid], &mut slot, max_seq_len,
-                    use_mtp, mtp_depth, suffix_drafter_on, copy_rec.as_mut(), &eos, &mut prev_tokens,
-                ) {
-                    Ok(true) => flush_slot_copy_rec(&mut slot, copy_rec.as_mut()),
-                    Ok(false) => slots[lid] = Some(slot),
-                    Err(e) => { let _ = slot.item.tx.send(WorkerMsg::Err(e)); }
+            let any_schema = dec_lids.iter().any(|&lid| slots[lid].as_ref().is_some_and(|s| s.schema.is_some()));
+            if dec_lids.len() == 1 || any_schema {
+                // Single decoding lane (or schema-constrained lane): step via full solo decode path
+                for &lid in &dec_lids {
+                    let mut slot = slots[lid].take().unwrap();
+                    match step_single_decode(
+                        g, &mut ws, lid, &mut lanes[lid], &mut slot, max_seq_len,
+                        use_mtp, mtp_depth, suffix_drafter_on, copy_rec.as_mut(), &eos, &mut prev_tokens,
+                    ) {
+                        Ok(true) => flush_slot_copy_rec(&mut slot, copy_rec.as_mut()),
+                        Ok(false) => slots[lid] = Some(slot),
+                        Err(e) => { let _ = slot.item.tx.send(WorkerMsg::Err(e)); }
+                    }
                 }
             } else {
                 // Multi-lane continuous batched decode: run ALL active decoding lanes in ONE batched 42-layer pass!
@@ -850,8 +969,10 @@ fn worker_loop(
                 let mut pos_3d = Vec::with_capacity(b);
                 let mut temps = Vec::with_capacity(b);
                 let mut top_ps = Vec::with_capacity(b);
+                let mut min_ps = Vec::with_capacity(b);
                 let mut top_ks = Vec::with_capacity(b);
                 let mut seeds = Vec::with_capacity(b);
+                let mut any_pen = false;
                 for &lid in &dec_lids {
                     let s = slots[lid].as_ref().unwrap();
                     let SlotPhase::Decode { tok, .. } = s.phase else { unreachable!() };
@@ -862,9 +983,27 @@ fn worker_loop(
                     pos_3d.push([rp, rp, rp]);
                     temps.push(s.item.temperature);
                     top_ps.push(s.item.top_p);
+                    min_ps.push(s.item.min_p);
                     top_ks.push(s.item.top_k);
                     seeds.push(s.item.seed);
+                    if crate::sampler::penalties_active(s.item.repetition_penalty, s.item.frequency_penalty, s.item.presence_penalty) {
+                        any_pen = true;
+                    }
                 }
+                let batch_pen = if any_pen {
+                    let single_toks: Vec<[u32; 1]> = ids.iter().map(|&t| [t]).collect();
+                    let segs: Vec<(&[u32], &[u32], f32, f32, f32)> = dec_lids
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, &lid)| {
+                            let s = slots[lid].as_ref().unwrap();
+                            (s.gen_toks.as_slice(), &single_toks[idx][..], s.item.repetition_penalty, s.item.frequency_penalty, s.item.presence_penalty)
+                        })
+                        .collect();
+                    crate::sampler::build_sparse_penalties(&segs)
+                } else {
+                    None
+                };
                 let shared_prefix = if g.hydragen_attn && dec_lids.len() >= 2 {
                     let first_s = slots[dec_lids[0]].as_ref().unwrap();
                     let first_delta = lanes[dec_lids[0]].mrope_delta;
@@ -903,19 +1042,22 @@ fn worker_loop(
                             pos_3d: pos_3d.clone(),
                             temps: temps.clone(),
                             top_ps: top_ps.clone(),
+                            min_ps: min_ps.clone(),
                             top_ks: top_ks.clone(),
                             seeds: seeds.clone(),
                             shared_prefix,
+                            pen: batch_pen.clone(),
                         })?;
                     }
                     g.forward_lanes_batched_hydragen(
-                        &mut ws, &mut lanes, &dec_lids, &ids, &pos_3d, &temps, &top_ps, &top_ks, &seeds, shared_prefix,
+                        &mut ws, &mut lanes, &dec_lids, &ids, &pos_3d, &temps, &top_ps, &min_ps, &top_ks, &seeds, shared_prefix, batch_pen.as_ref(),
                     )
                 })();
                 match batch_res {
                     Ok(next_toks) => {
                         for (&lid, next_tok) in dec_lids.iter().zip(next_toks) {
                             let mut slot = slots[lid].take().unwrap();
+                            let next_tok = crate::think_budget::filter_tok(&mut slot.think_budget, next_tok);
                             slot.gen_toks.push(next_tok);
                             if let Some(cs) = slot.copy_span.as_mut() {
                                 cs.commit(None, 0, &[next_tok]);
@@ -957,6 +1099,9 @@ impl Forward for GpuForward {
     fn name(&self) -> &'static str {
         if self.has_mtp { "ling32-gpu-mtp" } else { "ling32-gpu" }
     }
+    fn alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
     fn vision(&self) -> bool {
         self.vision.is_some()
     }
@@ -988,13 +1133,19 @@ impl Forward for GpuForward {
                 max_new: job.max_new,
                 temperature: job.temperature,
                 top_p: job.top_p,
+                min_p: job.min_p,
                 top_k: job.top_k,
+                repetition_penalty: job.repetition_penalty,
+                frequency_penalty: job.frequency_penalty,
+                presence_penalty: job.presence_penalty,
                 seed: job.seed.unwrap_or_else(|| {
                     let t = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(42u64, |d| d.as_nanos() as u64);
                     t ^ SEED_SEQ.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)
                 }),
+                think_budget: job.think_budget.clone(),
+                schema: job.schema.clone(),
                 arrived: std::time::Instant::now(),
                 tx,
             })

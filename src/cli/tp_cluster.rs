@@ -302,6 +302,20 @@ fn run_cluster_node_once(port: u16, udp: u16) {
         }
         return;
     }
+    if tpc.exl3_mode.starts_with(gb10_inference::minicpm5::tp::launch::SERVE_PREFIX) {
+        if let Err(e) = gb10_inference::minicpm5::tp::launch::run_node(&tpc, &dir, head_ip, stream) {
+            gb10_inference::boot_report::error(&format!("node minicpm5 tp error: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
+    if tpc.exl3_mode.starts_with("ergo-") {
+        if let Err(e) = gb10_inference::ergo::tp::launch::run_node(&tpc, &dir, head_ip, stream) {
+            gb10_inference::boot_report::error(&format!("node ergo tp error: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
     if tpc.exl3_mode.starts_with("gemma4-") {
         // GEMMA4: Velo-Fabric TP2/3/4/6/8 node replay loop on the shipped pack
         if let Err(e) = gb10_inference::gemma4::tp::launch::run_node(&tpc, &dir, head_ip, stream) {
@@ -312,6 +326,20 @@ fn run_cluster_node_once(port: u16, udp: u16) {
     if tpc.exl3_mode.starts_with("ling32-") {
         if let Err(e) = gb10_inference::ling32::tp::launch::run_node(&tpc, &dir, head_ip, stream) {
             gb10_inference::boot_report::error(&format!("node ling32 tp error: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
+    if tpc.exl3_mode.starts_with("flint-") {
+        if let Err(e) = gb10_inference::flint::tp::launch::run_node(&tpc, &dir, head_ip, stream) {
+            gb10_inference::boot_report::error(&format!("node flint tp error: {e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
+        }
+        return;
+    }
+    if tpc.exl3_mode.starts_with("kimi31-") {
+        if let Err(e) = gb10_inference::kimi31::tp::launch::run_node(&tpc, &dir, head_ip, stream) {
+            gb10_inference::boot_report::error(&format!("node kimi31 tp error: {e:#}"));
             gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 1);
         }
         return;
@@ -454,6 +482,8 @@ pub(super) fn mem_budget_report(model_dir: &str, cfg: &gb10_inference::qwen::Con
             let row = if gb10_inference::opts::var(gb10_inference::opt!("kv-tq")).ok().as_deref() == Some("3") { 118.0 } else { 102.0 };
             (row / (2.0 * hd as f64), true)
         }
+        KM::SealKvK4v2 => (118.0 / 256.0, true), // 1888 B / 16 tok / 256 (K+V) elems = 0.4609 B/elem (3.69 bpw)
+        KM::SealKvK2v2 => (86.0 / 256.0, true),  // 1376 B / 16 tok / 256 (K+V) elems = 0.3359 B/elem (2.69 bpw)
     };
     let kv_per_slot = fa_layers as f64 * 2.0 * nkv as f64 * hd as f64 * elem_b;
     let slots = (max_batch as u64 + 1).max(1);
@@ -481,7 +511,7 @@ pub(super) fn mem_budget_report(model_dir: &str, cfg: &gb10_inference::qwen::Con
             .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()))
         .map(|kb| kb * 1024).unwrap_or(0);
     let fmt = |b: f64| format!("{b:.1}");
-    let kv_label = match kv_mode { KM::Bf16 => "bf16", KM::Q4 => "q4", KM::Tq => "tq", KM::K8v4 => "k8v4", KM::K8v8 => "k8v8" };
+    let kv_label = match kv_mode { KM::Bf16 => "bf16", KM::Q4 => "q4", KM::Tq => "tq", KM::K8v4 => "k8v4", KM::K8v8 => "k8v8", KM::SealKvK4v2 => "sealkv-k4v2", KM::SealKvK2v2 => "sealkv-k2v2" };
     let dbg_mb = gb10_inference::boot_report::debug();
     if dbg_mb {
     eprintln!("[mem-budget] {} ({}), max-seq-len {max_seq_len}, batch {max_batch}, kv-cache {}",

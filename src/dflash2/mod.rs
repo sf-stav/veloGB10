@@ -38,6 +38,7 @@ pub use geom::{
     rope_theta, rms_eps, max_positions, sliding_window, is_causal, conv_kernel, conv_group,
     conv_groups, selector_rank, selector_top_k, n_taps, tap_layers, tap_concat_dim,
     n_tensors, n_params, num_target_layers, max_ctx_safe, inventory_geom, reconcile_params_geom,
+    is_dwarp_v1, delta_rank, max_block_size, is_dwarp_v1_dir, is_dwarp_v2_dir,
 };
 
 // ---------------------------------------------------------------------------
@@ -63,10 +64,13 @@ pub const N_LAYERS: usize = 5;
 /// This is the DEFAULT; the live value is [`block()`] (see `--df2-block 8|16`).
 pub const BLOCK: usize = 8;
 /// Bit layout of the packed `window_B` launch word shared with `gpu_kernels.cu`'s
-/// `DF2_WB_SHIFT`/`DF2_WB_MASK`: `(window << SHIFT) | block`. The field MUST be wide enough for
-/// the block (16 needs 5 bits) or a block-16 launch decodes B=0 and the band attention breaks.
-/// Keep this in lockstep with the `#define`s at the top of kernels/gpu_kernels.cu.
+/// `DF2_WB_SHIFT`/`DF2_WB_MASK`/`DF2_WB_CAUSAL`: `(causal << 30) | (window << SHIFT) | block`.
+/// The low field MUST be wide enough for the block (16 needs 5 bits) or a block-16 launch
+/// decodes B=0 and the band attention breaks. Bit 30 marks causal in-block masking
+/// (`is_causal = true`, e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`). Keep in lockstep with the
+/// `#define`s at the top of kernels/gpu_kernels.cu.
 pub const DF2_WB_SHIFT: usize = 5;
+pub const DF2_WB_CAUSAL: usize = 1 << 30;
 
 /// The largest draft block this build supports. 16 is the verify ceiling (`gpu::MAX_VERIFY`):
 /// a block-16 round emits anchor + 15 MASK and verifies 16 columns, which is exactly MAX_VERIFY.
@@ -227,8 +231,113 @@ pub const FLASHNEXT_SHA256: &str =
 
 pub const ORNITH_SHA256: &str =
     "448fed97ee07d1bd2ab2550231ceeb6272f7c846903bac46060757757227b05f";
-pub const KNOWN_SHA256: [&str; 4] =
-    [REAL_SHA256, RTNCAL_SHA256, ORNITH_SHA256, FLASHNEXT_SHA256];
+/// `RadixArk/Qwen4-35B-A3B-Dflash2` — the Qwen4-35B-A3B causal block-8 drafter
+/// (395,158,784 params BF16, 81 tensors, taps [19,23,27,31,35], hidden 2048, heads 16/2,
+/// inter 6144, rope 1e7, mask 248077, is_causal=true). Header-verified 2026-12-04.
+pub const QWEN4_35B_SHA256: &str =
+    "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d";
+/// `Qwen4-35B-A3B-DotH-DWarp-v1` — the Qwen4-35B-A3B causal block-16 DWarp-v1 drafter
+/// (400,706,865 params BF16, 97 tensors, taps [19,23,27,31,35], hidden 2048, heads 16/2,
+/// inter 6144, rope 1e7, mask 248077, is_causal=true, top-64 shortlist, sampler conditioning,
+/// Carry-Over Draft Edit, late-depth pair-gate, calibrated conf_head). Header-verified 2026-12-04.
+pub const QWEN4_35B_DWARP_V1_SHA256: &str =
+    "c593f27da6d88b184003b49014606107d931485b778571d8722eb9e142da6a76";
+/// `doth4580/Qwen4-35B-A3B-DotH-DWarp-v2` — the Qwen4-35B-A3B causal block-16 DWarp-v2 drafter
+/// (400,706,865 params BF16, exact 97-tensor `qwen4-dwarp-v1` contract; 200M 6-regime corpus,
+/// real-rejection Carry-Over Edit, Branch-B Pivot-Tree supervision, ECE=0.021 conf_head).
+/// Header-verified 2026-12-05.
+pub const QWEN4_35B_DWARP_V2_SHA256: &str =
+    "10fcdc13743424d216e887d6ed11a2cea6712ccddac36023b98ff452d3e8459d";
+pub const KNOWN_SHA256: [&str; 7] = [
+    REAL_SHA256,
+    RTNCAL_SHA256,
+    ORNITH_SHA256,
+    FLASHNEXT_SHA256,
+    QWEN4_35B_SHA256,
+    QWEN4_35B_DWARP_V1_SHA256,
+    QWEN4_35B_DWARP_V2_SHA256,
+];
+
+/// DWarp-v1 Carry-Over Draft Edit mode:
+/// - `Off` (0, default): skips carry gather + 2048x2048 `edit_proj` GEMM (~0.5 ms/r saved).
+/// - `Auto` (1): shortlist-gated carry-over (only carries `drafts[nacc+1..]` when `bonus` was in
+///   the drafter's Top-4 shortlist at the rejected slot, filtering stale off-branch tails).
+/// - `On` (2): unconditional carry-over of `drafts[nacc+1..]` on every partial rejection.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DwarpEditMode {
+    Off = 0,
+    Auto = 1,
+    On = 2,
+}
+
+static DWARP_EDIT_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Global switch for DWarp-v1 per-step `conf_head` Adaptive Verify Depth (`--df2-adapt on|off`).
+static DWARP_ADAPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Global switch for DWarp-v1 Adaptive 2-Branch Pivot-Tree (`--df2-tree-adapt on|off`, Tree-6 / Tree-8).
+static DWARP_TREE_ADAPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Global switch for DWarp Pass-2 tiny `B=4` Pivot-Tree Branch B (`[anchor, B1, MASK, MASK]` + `commit_embed`).
+static DWARP_TREE_PASS2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Global switch for Dual-Block Dynamic `B=8`/`B=16` draft graphs when `--df2-block 16` (default ON for DWarp).
+static DWARP_DUAL_BLOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+#[inline]
+pub fn dwarp_edit_mode() -> DwarpEditMode {
+    match DWARP_EDIT_MODE.load(Ordering::Relaxed) {
+        1 => DwarpEditMode::Auto,
+        2 => DwarpEditMode::On,
+        _ => DwarpEditMode::Off,
+    }
+}
+
+#[inline]
+pub fn dwarp_edit_enabled() -> bool {
+    dwarp_edit_mode() != DwarpEditMode::Off
+}
+
+pub fn set_dwarp_edit_mode(m: DwarpEditMode) {
+    DWARP_EDIT_MODE.store(m as u8, Ordering::Relaxed);
+}
+
+pub fn set_dwarp_edit(on: bool) {
+    set_dwarp_edit_mode(if on { DwarpEditMode::On } else { DwarpEditMode::Off });
+}
+
+#[inline]
+pub fn dwarp_adapt_enabled() -> bool {
+    DWARP_ADAPT.load(Ordering::Relaxed)
+}
+
+pub fn set_dwarp_adapt(on: bool) {
+    DWARP_ADAPT.store(on, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn dwarp_tree_adapt_enabled() -> bool {
+    DWARP_TREE_ADAPT.load(Ordering::Relaxed)
+}
+
+pub fn set_dwarp_tree_adapt(on: bool) {
+    DWARP_TREE_ADAPT.store(on, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn dwarp_tree_pass2_enabled() -> bool {
+    DWARP_TREE_PASS2.load(Ordering::Relaxed)
+}
+
+pub fn set_dwarp_tree_pass2(on: bool) {
+    DWARP_TREE_PASS2.store(on, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn dwarp_dual_block_enabled() -> bool {
+    DWARP_DUAL_BLOCK.load(Ordering::Relaxed)
+}
+
+pub fn set_dwarp_dual_block(on: bool) {
+    DWARP_DUAL_BLOCK.store(on, Ordering::Relaxed);
+}
 
 /// The REAL artifact directory is USER-SUPPLIED (`--draft-dir`, mandatory on every DFlash2
 /// path; owner rule 2026-08-23: no default, no fallback constant, a bad path stops the app).

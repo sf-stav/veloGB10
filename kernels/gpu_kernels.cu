@@ -7,8 +7,10 @@
 // DF2 block-16: window_B packs the sliding window and the draft block length. The low bits
 // MUST hold BLOCK (8 today, 16 with --df2-block 16), so the field is 5 bits wide — at 4 bits
 // BLOCK=16 would be truncated to 0 and every band-attention launch would read B=0.
-#define DF2_WB_SHIFT 5
-#define DF2_WB_MASK  0x1F
+#define DF2_WB_SHIFT  5
+#define DF2_WB_MASK   0x1F
+#define DF2_WB_CAUSAL (1 << 30)
+#define DF2_WB_WMASK  0x3FFFFFFF
 
 // ---- Build-ID stamp: makes a stale PTX impossible to run silently ----
 // build.rs hashes the .cu bytes and passes the result as -DKERNEL_BUILD_ID. GpuModel::load reads this
@@ -571,7 +573,8 @@ extern "C" __global__ void __launch_bounds__(128) gqa_attn_band_b(
     const int nkv = nh_packed & 0x3FF;
     const int ntot   = (int)(ntot_stride >> 16);
     const int stride = (int)(ntot_stride & 0xFFFF);
-    const int window = window_B >> DF2_WB_SHIFT;
+    const int causal = (window_B >> 30) & 1;
+    const int window = (window_B & DF2_WB_WMASK) >> DF2_WB_SHIFT;
     // VOLATILE smem is LOAD-BEARING: ptxas -O2/-O3 (CUDA 13.0.88, sm_121) miscompiles this
     // kernel's barrier-ordered scores/red pattern — sporadically reorders a shared access
     // across bar.sync, so one block reads stale smem and emits a whole-block wrong output
@@ -588,6 +591,8 @@ extern "C" __global__ void __launch_bounds__(128) gqa_attn_band_b(
     if (lo < 0) lo = 0;
 
     const int B = window_B & DF2_WB_MASK;             // S10R: unpacked (scores bound; see ring twin)
+    const int C = ntot - B;
+    const int j_end = causal ? (C + b + 1) : ntot;
     volatile float* qs = sm;              // [hd]
     // S10R — WINDOW-BOUNDED scores region, relative index j - lo (same bound + proof as
     // gqa_attn_band_ring_b; PLAN/B8_S10R_DISSECTION.md §4): min(window+B, ntot) slots.
@@ -600,9 +605,9 @@ extern "C" __global__ void __launch_bounds__(128) gqa_attn_band_b(
     const __nv_bfloat16* kbase = k_cache + (long long)kvh * (long long)stride * hd;
     const __nv_bfloat16* vbase = v_cache + (long long)kvh * (long long)stride * hd;
 
-    // pass 1: scores + block max over [lo, ntot) — thread d owns keys j == lo+d (mod hd).
+    // pass 1: scores + block max over [lo, j_end) — thread d owns keys j == lo+d (mod hd).
     float mx = -1e30f;
-    for (int j = lo + d; j < ntot; j += hd) {
+    for (int j = lo + d; j < j_end; j += hd) {
         const __nv_bfloat16* kr = kbase + (long long)j * hd;
         float s = 0.f;
         for (int dd = 0; dd < hd; ++dd) s = fmaf(qs[dd], __bfloat162float(kr[dd]), s);
@@ -625,10 +630,10 @@ extern "C" __global__ void __launch_bounds__(128) gqa_attn_band_b(
     __syncthreads();
     mx = red[0];
 
-    // pass 2: exp + sum over [lo, ntot). The accurate expf (~2 ulp) keeps the softmax close to
+    // pass 2: exp + sum over [lo, j_end). The accurate expf (~2 ulp) keeps the softmax close to
     // the oracle's correctly-rounded exp (the fast __expf is ~2+floor(1.16|x|) ulp).
     float l = 0.f;
-    for (int j = lo + d; j < ntot; j += hd) { const float e = expf(scores[j - lo] - mx); scores[j - lo] = e; l += e; }
+    for (int j = lo + d; j < j_end; j += hd) { const float e = expf(scores[j - lo] - mx); scores[j - lo] = e; l += e; }
     for (int off = 16; off; off >>= 1) l += __shfl_xor_sync(0xffffffffu, l, off);
     if ((d & 31) == 0) red[d >> 5] = l;
     __syncthreads();
@@ -641,9 +646,9 @@ extern "C" __global__ void __launch_bounds__(128) gqa_attn_band_b(
     __syncthreads();
     const float inv = 1.0f / red[0];
 
-    // pass 3: PV, ascending over [lo, ntot) — thread d reads every score, accumulates out[d].
+    // pass 3: PV, ascending over [lo, j_end) — thread d reads every score, accumulates out[d].
     float acc = 0.f;
-    for (int j = lo; j < ntot; ++j)
+    for (int j = lo; j < j_end; ++j)
         acc = fmaf(scores[j - lo] * inv, __bfloat162float(vbase[(long long)j * hd + d]), acc);
     out[(long long)b * (nh * hd) + (long long)qh * hd + d] = __float2bfloat16(acc);
 }
@@ -682,7 +687,8 @@ extern "C" __global__ void __launch_bounds__(128) gqa_attn_band_ring_b(
     const int ntot    = ntot_dev ? *ntot_dev : (int)(ntot_stride >> 32);
     const int C_ring  = (int)((ntot_stride >> 16) & 0xFFFF);
     const int stride  = (int)(ntot_stride & 0xFFFF);
-    const int window  = window_B >> DF2_WB_SHIFT;
+    const int causal  = (window_B >> 30) & 1;
+    const int window  = (window_B & DF2_WB_WMASK) >> DF2_WB_SHIFT;
     const int B       = window_B & DF2_WB_MASK;
     const int C = ntot - B;                    // committed ctx rows
     // VOLATILE smem is LOAD-BEARING: ptxas -O2/-O3 (CUDA 13.0.88, sm_121) miscompiles this
@@ -699,6 +705,7 @@ extern "C" __global__ void __launch_bounds__(128) gqa_attn_band_ring_b(
     const int qp = pos[b];
     int lo = qp - (window - 1);
     if (lo < 0) lo = 0;
+    const int j_end = causal ? (C + b + 1) : ntot;
 
     volatile float* qs = sm;              // [hd]
     // S10R — the scores region is WINDOW-BOUNDED, indexed RELATIVELY (scores[j - lo]): the
@@ -718,7 +725,7 @@ extern "C" __global__ void __launch_bounds__(128) gqa_attn_band_ring_b(
 
     // pass 1: scores + band max, ascending key index (same schedule as gqa_attn_band_b).
     float mx = -1e30f;
-    for (int j = lo + d; j < ntot; j += hd) {
+    for (int j = lo + d; j < j_end; j += hd) {
         const int rj = (j < C) ? (j % C_ring) : (C_ring + (j - C));
         const __nv_bfloat16* kr = kbase + (long long)rj * hd;
         float s = 0.f;
@@ -742,7 +749,7 @@ extern "C" __global__ void __launch_bounds__(128) gqa_attn_band_ring_b(
 
     // pass 2: exp + sum (accurate expf, ~2 ulp — the documented S3F tail).
     float l = 0.f;
-    for (int j = lo + d; j < ntot; j += hd) { const float e = expf(scores[j - lo] - mx); scores[j - lo] = e; l += e; }
+    for (int j = lo + d; j < j_end; j += hd) { const float e = expf(scores[j - lo] - mx); scores[j - lo] = e; l += e; }
     for (int off = 16; off; off >>= 1) l += __shfl_xor_sync(0xffffffffu, l, off);
     if ((d & 31) == 0) red[d >> 5] = l;
     __syncthreads();
@@ -757,7 +764,7 @@ extern "C" __global__ void __launch_bounds__(128) gqa_attn_band_ring_b(
 
     // pass 3: PV, ascending over the band.
     float acc = 0.f;
-    for (int j = lo; j < ntot; ++j) {
+    for (int j = lo; j < j_end; ++j) {
         const int rj = (j < C) ? (j % C_ring) : (C_ring + (j - C));
         acc = fmaf(scores[j - lo] * inv, __bfloat162float(vbase[(long long)rj * hd + d]), acc);
     }
@@ -920,6 +927,165 @@ extern "C" __global__ void __launch_bounds__(256) top16_b(
             out_vals[row * TOP16_K + k] = df2_key_to_f32(vk[k]);
             out_ids[row * TOP16_K + k] = id[k];
         }
+    }
+}
+
+// ---- Wave 2: Zero-spill Vocab-Parallel DFlash2 Top-16 Pack + Merge -----------
+// Packs `(key16 << 32) | (0xFFFFFFFFu - global_id)` descending u64s so a single unsigned
+// comparison implements exact `(logit DESC, global_id ASC)`. Zero local arrays (0 spills!).
+__device__ __forceinline__ unsigned df2_okey16_canon(unsigned short bits) {
+    if ((bits & 0x7FFFu) > 0x7F80u) return 0u;
+    if (bits == 0x8000u) bits = 0x0000u;
+    return (unsigned)((bits & 0x8000u) ? ((~bits) & 0xFFFFu) : (bits | 0x8000u));
+}
+__device__ __forceinline__ unsigned long long df2_pack_key(unsigned okey, unsigned global_id) {
+    return ((unsigned long long)okey << 32) | (unsigned long long)(0xFFFFFFFFu - global_id);
+}
+template <int N>
+__device__ __forceinline__ void df2_bitonic_desc_u64(unsigned long long* arr) {
+    const int tid = threadIdx.x;
+    for (int k = 2; k <= N; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < N; i += blockDim.x) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const bool asc = ((i & k) != 0);
+                    const unsigned long long a = arr[i], b = arr[ixj];
+                    if ((!asc && a < b) || (asc && a > b)) { arr[i] = b; arr[ixj] = a; }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Local top-16 over rank's vocab shard `[0..v_local)` with global ID offset `v_off`.
+// Writes `out_packed[row * 16 + k]` (`rows * 16 * 8` bytes, 16-B aligned for all-gather).
+// Grid: (rows, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256) top16_pack_local_b(
+    unsigned long long* __restrict__ out_packed,
+    const __nv_bfloat16* __restrict__ logits, int v_local, int v_off, int rows) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const __nv_bfloat16* lg = logits + (long long)row * v_local;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int eff_k = (v_local < TOP16_K) ? v_local : TOP16_K;
+
+    __shared__ unsigned hist[256];
+    __shared__ unsigned sub_hist[256];
+    __shared__ unsigned long long cands[TOP16_K];
+    __shared__ unsigned sh_wcnt[8];
+    __shared__ int sh_tbin, sh_tsub, sh_cnt, sh_need_eq, sh_eq_got;
+
+    hist[tid] = 0u;
+    __syncthreads();
+    for (int i = tid; i < v_local; i += 256) {
+        const unsigned ok = df2_okey16_canon(*reinterpret_cast<const unsigned short*>(lg + i));
+        atomicAdd(&hist[ok >> 8], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int cum = 0, tb = 0;
+        for (int b = 255; b >= 0; --b) {
+            cum += (int)hist[b];
+            if (cum >= eff_k) { tb = b; break; }
+        }
+        sh_tbin = tb;
+        sh_cnt = 0;
+    }
+    sub_hist[tid] = 0u;
+    __syncthreads();
+    const int tbin = sh_tbin;
+
+    for (int i = tid; i < v_local; i += 256) {
+        const unsigned ok = df2_okey16_canon(*reinterpret_cast<const unsigned short*>(lg + i));
+        const int hi = (int)(ok >> 8);
+        if (hi > tbin) {
+            const int p = atomicAdd(&sh_cnt, 1);
+            if (p < eff_k) cands[p] = df2_pack_key(ok, (unsigned)(v_off + i));
+        } else if (hi == tbin) {
+            atomicAdd(&sub_hist[ok & 0xFFu], 1u);
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int cum = sh_cnt, ts = 0, neq = 0;
+        for (int s = 255; s >= 0; --s) {
+            const int c = (int)sub_hist[s];
+            if (cum + c >= eff_k) { ts = s; neq = eff_k - cum; break; }
+            cum += c;
+        }
+        sh_tsub = ts;
+        sh_need_eq = neq;
+        sh_eq_got = 0;
+    }
+    __syncthreads();
+    const int tsub = sh_tsub;
+    const int need_eq = sh_need_eq;
+    const int eq_start = eff_k - need_eq;
+    const unsigned thr_key = ((unsigned)tbin << 8) | (unsigned)tsub;
+
+    for (int base = 0; base < v_local; base += 256) {
+        const int i = base + tid;
+        unsigned ok = 0u;
+        bool is_gt = false, is_eq = false;
+        if (i < v_local) {
+            ok = df2_okey16_canon(*reinterpret_cast<const unsigned short*>(lg + i));
+            is_gt = ((int)(ok >> 8) == tbin) && ((int)(ok & 0xFFu) > tsub);
+            is_eq = (ok == thr_key);
+        }
+        if (is_gt) {
+            const int p = atomicAdd(&sh_cnt, 1);
+            if (p < eq_start) cands[p] = df2_pack_key(ok, (unsigned)(v_off + i));
+        }
+        const int got = sh_eq_got;
+        if (got < need_eq && __syncthreads_or(is_eq)) {
+            const unsigned mask = __ballot_sync(0xFFFFFFFFu, is_eq);
+            if (lane == 0) sh_wcnt[warp] = (unsigned)__popc(mask);
+            __syncthreads();
+            if (is_eq) {
+                int off = got;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) if (w < warp) off += (int)sh_wcnt[w];
+                off += __popc(mask & ((1u << lane) - 1u));
+                if (off < need_eq) cands[eq_start + off] = df2_pack_key(ok, (unsigned)(v_off + i));
+            }
+            __syncthreads();
+            if (tid == 0) {
+                int tot = got;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) tot += (int)sh_wcnt[w];
+                sh_eq_got = tot;
+            }
+            __syncthreads();
+        }
+    }
+    if (tid >= eff_k && tid < TOP16_K) cands[tid] = 0ULL;
+    __syncthreads();
+    df2_bitonic_desc_u64<TOP16_K>(cands);
+    if (tid < TOP16_K) out_packed[(long long)row * TOP16_K + tid] = cands[tid];
+}
+
+// Merge `world` ranks' `[rows][16]` packed top-16 candidates into global bit-exact `out_vals`/`out_ids`.
+// `gathered` layout: `[rank][row][16]` (rank r at `r * rows * 16 + row * 16 + k`), world <= 8.
+// Grid: (rows, 1, 1), Block: (128, 1, 1).
+extern "C" __global__ void __launch_bounds__(128) df2_merge_top16_b(
+    float* __restrict__ out_vals, unsigned* __restrict__ out_ids,
+    const unsigned long long* __restrict__ gathered, int world, int rows) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+    __shared__ unsigned long long pool[128];
+    const int r = tid >> 4, k = tid & 15;
+    pool[tid] = (r < world) ? gathered[((long long)r * rows + row) * TOP16_K + k] : 0ULL;
+    __syncthreads();
+    df2_bitonic_desc_u64<128>(pool);
+    if (tid < TOP16_K) {
+        const unsigned long long pk = pool[tid];
+        const unsigned key16 = (unsigned)(pk >> 32);
+        const unsigned gid = 0xFFFFFFFFu - (unsigned)(pk & 0xFFFFFFFFu);
+        out_vals[(long long)row * TOP16_K + tid] = df2_key_to_f32(key16);
+        out_ids[(long long)row * TOP16_K + tid] = gid;
     }
 }
 
@@ -1099,7 +1265,9 @@ extern "C" __global__ void __launch_bounds__(256) df2_sel_walk_sample_b(
     const int tid = threadIdx.x;
     const int R = rank;                        // 256
     unsigned prev = anchor_dev ? *anchor_dev : anchor;
-    float inv_t = (temperature > 0.f) ? (1.0f / temperature) : 1.0f;
+    // Graph-capture support: negative `temperature` reads float bits from `seeds[nlevels]`.
+    float temp_val = (temperature < 0.0f) ? __uint_as_float(seeds[nlevels]) : temperature;
+    float inv_t = (temp_val > 0.f) ? (1.0f / temp_val) : 1.0f;
     // DF2 block-16: nlevels = block-1 (7 today, 15 at block 16). The output layout keeps the
     // `[nlevels]` drawn-token/q prefix and the `[nlevels + 16p + k]` candidate tables, so the
     // host-side strides are nlevels-derived rather than the constant 7.
@@ -1155,6 +1323,636 @@ extern "C" __global__ void __launch_bounds__(256) df2_sel_walk_sample_b(
             out_q[p] = out_q[nlevels + p * 16 + chosen];
             for (int k = 0; k < 16; ++k) out_tok[nlevels + p * 16 + k] = cand[p * 16 + k];
             sh_prev = tok;
+        }
+        __syncthreads();
+        prev = sh_prev;
+        __syncthreads();
+    }
+}
+
+// ============================================================================
+// Qwen4-35B-A3B DWarp-v1 Kernels (Zero-Spill, CUDA-Graph-Safe, Top-64)
+// Exact op-for-op match to qwen4_dwarp_model.py + eval_qwen4_dwarp.py.
+// ============================================================================
+
+// 1. Block input adapter: Carry-Over Edit blend (is_carry==1), Pass-2 commit_embed (is_carry==2),
+//    slot_pos_embed, and samp_to_h(s16).
+//    h / carry_emb / edit_proj_out: col-major [hidden, block]; slot_pos_embed: [max_block, hidden].
+extern "C" __global__ void __launch_bounds__(256) dwarp_block_in_b(
+    __nv_bfloat16* __restrict__ h,
+    const __nv_bfloat16* __restrict__ carry_emb,
+    const __nv_bfloat16* __restrict__ edit_proj_out,
+    const __nv_bfloat16* __restrict__ edit_gate_tanh,
+    const __nv_bfloat16* __restrict__ slot_pos_embed,
+    const __nv_bfloat16* __restrict__ samp_h,
+    const __nv_bfloat16* __restrict__ commit_embed,
+    const int* __restrict__ is_carry,
+    int hidden, int block) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= hidden * block) return;
+    const int b = idx / hidden;
+    const int d = idx - b * hidden;
+    __nv_bfloat16 hv = h[idx];
+    const int ic = is_carry ? is_carry[b] : 0;
+    if (ic == 1) {
+        const float hvf = __bfloat162float(hv);
+        const float cef = __bfloat162float(carry_emb[idx]);
+        const float gf  = __bfloat162float(edit_gate_tanh[d]);
+        const float epf = __bfloat162float(edit_proj_out[idx]);
+        const float diff = __bfloat162float(__float2bfloat16(cef - hvf));
+        const float term = __bfloat162float(__float2bfloat16(gf * diff));
+        const float b1   = __bfloat162float(__float2bfloat16(hvf + term));
+        hv = __float2bfloat16(b1 + epf);
+    } else if (ic == 2 && commit_embed) {
+        hv = __float2bfloat16(__bfloat162float(hv) + __bfloat162float(commit_embed[d]));
+    }
+    hv = __float2bfloat16(__bfloat162float(hv) + __bfloat162float(slot_pos_embed[idx]));
+    hv = __float2bfloat16(__bfloat162float(hv) + __bfloat162float(samp_h[d]));
+    h[idx] = hv;
+}
+
+// 2. Late-depth convergence delta: delta_raw[:, c] = rmsnorm_no_weight(tap[last] - tap[0], eps).
+//    Grid: (m, 1, 1), Block: (256, 1, 1). Zero spills.
+extern "C" __global__ void __launch_bounds__(256) dwarp_tap_delta_norm_b(
+    __nv_bfloat16* __restrict__ delta_raw,
+    const __nv_bfloat16* __restrict__ taps,
+    int hidden, int tap_concat, int n_taps, int m, float eps) {
+    const int col = blockIdx.x;
+    if (col >= m) return;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const __nv_bfloat16* t0 = taps + (long long)col * tap_concat;
+    const __nv_bfloat16* tL = t0 + (long long)(n_taps - 1) * hidden;
+    __nv_bfloat16* out = delta_raw + (long long)col * hidden;
+    float ss = 0.0f;
+    for (int d = tid; d < hidden; d += 256) {
+        const float df = __bfloat162float(__float2bfloat16(__bfloat162float(tL[d]) - __bfloat162float(t0[d])));
+        ss += df * df;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xFFFFFFFFu, ss, off);
+    __shared__ float sh_w[8];
+    if (lane == 0) sh_w[warp] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += sh_w[w];
+        sh_w[0] = rsqrtf(tot / (float)hidden + eps);
+    }
+    __syncthreads();
+    const float inv = sh_w[0];
+    for (int d = tid; d < hidden; d += 256) {
+        const float df = __bfloat162float(__float2bfloat16(__bfloat162float(tL[d]) - __bfloat162float(t0[d])));
+        out[d] = __float2bfloat16(df * inv);
+    }
+}
+
+// 3. Scatter projected delta_256 columns [delta_rank, m] into delta_ring[wrow[c], :].
+extern "C" __global__ void __launch_bounds__(256) dwarp_delta_scatter_b(
+    __nv_bfloat16* __restrict__ delta_ring,
+    const __nv_bfloat16* __restrict__ src,
+    const int* __restrict__ wrow,
+    int delta_rank, int m) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= m * delta_rank) return;
+    const int c = idx / delta_rank;
+    const int r = idx - c * delta_rank;
+    delta_ring[(long long)wrow[c] * delta_rank + r] = src[(long long)c * delta_rank + r];
+}
+
+// 4. Context/delta/sampler-modulated hidden projection:
+//      hp_mod[k, r] = hp_bf16[k, r] * (1 + tanh(pg_h[k, r] + dot(pg_w_d[r], delta_256) + dot(pg_w_s[r], s16) + pg_bias[r]))
+//    Reads anchor_prev = (ntot - B - 1) % C_ring from delta_ring (100% CUDA-graph safe!).
+//    Grid: (rank, 1, 1), Block: (32, 1, 1). 12 args. Zero spills.
+extern "C" __global__ void __launch_bounds__(32) dwarp_pair_gate_mod_b(
+    float* __restrict__ hp_f32,
+    const __nv_bfloat16* __restrict__ hp_bf16,
+    const __nv_bfloat16* __restrict__ pg_h,
+    const __nv_bfloat16* __restrict__ pg_w_d,
+    const __nv_bfloat16* __restrict__ pg_w_s,
+    const __nv_bfloat16* __restrict__ pg_bias,
+    const __nv_bfloat16* __restrict__ delta_ring,
+    const __nv_bfloat16* __restrict__ s16,
+    const int* __restrict__ ntot_dev,
+    unsigned long long ntot_ring_b,
+    int rank_dr, int levels) {
+    const int R  = rank_dr >> 16;
+    const int DR = rank_dr & 0xFFFF;
+    const int r  = blockIdx.x;
+    if (r >= R) return;
+    const int lane = threadIdx.x;
+
+    const int ntot   = ntot_dev ? *ntot_dev : (int)(ntot_ring_b >> 32);
+    const int C_ring = (int)((ntot_ring_b >> 16) & 0xFFFF);
+    const int B      = (int)(ntot_ring_b & 0xFFFF);
+    int anchor_prev  = ntot - B - 1;
+    if (anchor_prev < 0) anchor_prev = 0;
+    const int drow   = anchor_prev % C_ring;
+
+    const __nv_bfloat16* dvec = delta_ring + (long long)drow * DR;
+    const __nv_bfloat16* wd   = pg_w_d + (long long)r * DR;
+    const __nv_bfloat16* ws   = pg_w_s + (long long)r * 16;
+
+    float acc = 0.0f;
+    for (int j = lane; j < DR; j += 32) {
+        acc += __bfloat162float(wd[j]) * __bfloat162float(dvec[j]);
+    }
+    if (lane < 16) {
+        acc += __bfloat162float(ws[lane]) * __bfloat162float(s16[lane]);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    const float ds_bias = __shfl_sync(0xFFFFFFFFu, acc + __bfloat162float(pg_bias[r]), 0);
+
+    if (lane < levels) {
+        const long long off = (long long)lane * R + r;
+        const float pre  = __bfloat162float(__float2bfloat16(__bfloat162float(pg_h[off]) + ds_bias));
+        const float gate = __bfloat162float(__float2bfloat16(tanhf(pre)));
+        const float hpv  = __bfloat162float(hp_bf16[off]);
+        const float hpm  = __bfloat162float(__float2bfloat16(hpv * __bfloat162float(__float2bfloat16(1.0f + gate))));
+        hp_f32[off] = hpm;
+    }
+}
+
+// 4b. DWarp-v1 calibrated Leviathan confidence head (`conf_head`):
+//     For each level j in [0..levels), computes:
+//       x = [fin_pred[j] (hidden), a_vec[j] (R), delta_256 (DR), s16 (16)]
+//       conf_probs[j] = sigmoid(conf_fc2(silu(conf_fc1(x))))
+//     `conf_meta` packs: [0..64] fc1_b, [64..128] fc2_w, [128] fc2_b,
+//     and at bf16 offset 130 (byte 260, 4-byte aligned): int32[5] = {hidden, R, DR, C_ring, B}.
+//     Grid: (levels, 1, 1), Block: (256, 1, 1). Zero spills, graph-capture safe.
+extern "C" __global__ void __launch_bounds__(256) dwarp_conf_head_b(
+    float* __restrict__ conf_probs,
+    const __nv_bfloat16* __restrict__ fin_pred,
+    const float* __restrict__ hp_f32,
+    const __nv_bfloat16* __restrict__ pred_cb,
+    const __nv_bfloat16* __restrict__ delta_ring,
+    const __nv_bfloat16* __restrict__ s16,
+    const __nv_bfloat16* __restrict__ fc1_w,
+    const __nv_bfloat16* __restrict__ conf_meta,
+    const unsigned int* __restrict__ draft_toks,
+    const unsigned int* __restrict__ anchor_dev,
+    const int* __restrict__ ntot_dev,
+    unsigned long long imm_anchor_ntot) {
+    const int j = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int* hdr = reinterpret_cast<const int*>(conf_meta + 130);
+    const int hidden = hdr[0];
+    const int R      = hdr[1];
+    const int DR     = hdr[2];
+    const int C_ring = hdr[3];
+    const int imm_hi = (int)(imm_anchor_ntot >> 32);
+    // In graph_mode (ntot_dev != nullptr), imm_hi carries eff_block (8 or 16) so dual-block
+    // B=8/B=16 graphs resolve exact `anchor_prev = ntot - eff_block - 1 = nprev - 1`.
+    const int B      = (ntot_dev && imm_hi > 0) ? imm_hi : hdr[4];
+
+    const int ntot = ntot_dev ? *ntot_dev : imm_hi;
+    const unsigned int anchor = anchor_dev ? *anchor_dev : (unsigned int)(imm_anchor_ntot & 0xFFFFFFFFull);
+    const unsigned int prev_tok = (j == 0) ? anchor : draft_toks[j - 1];
+
+    int anchor_prev = ntot - B - 1;
+    if (anchor_prev < 0) anchor_prev = 0;
+    const int drow = anchor_prev % C_ring;
+
+    __shared__ float sh_a[256];
+    __shared__ float sh_d[256];
+    __shared__ float sh_s[16];
+    __shared__ float sh_out[64];
+
+    if (tid < R) {
+        const float pv = __bfloat162float(pred_cb[(long long)prev_tok * R + tid]);
+        const float hv = hp_f32[(long long)j * R + tid];
+        sh_a[tid] = __bfloat162float(__float2bfloat16(pv * hv));
+    }
+    if (tid < DR) {
+        sh_d[tid] = __bfloat162float(delta_ring[(long long)drow * DR + tid]);
+    }
+    if (tid < 16) {
+        sh_s[tid] = __bfloat162float(s16[tid]);
+    }
+    __syncthreads();
+
+    const int in_dim = hidden + R + DR + 16;
+    const __nv_bfloat16* fp = fin_pred + (long long)j * hidden;
+    for (int r = warp; r < 64; r += 8) {
+        const __nv_bfloat16* wrow = fc1_w + (long long)r * in_dim;
+        float acc = 0.0f;
+        for (int d = lane; d < hidden; d += 32) {
+            acc += __bfloat162float(wrow[d]) * __bfloat162float(fp[d]);
+        }
+        const __nv_bfloat16* wa = wrow + hidden;
+        for (int d = lane; d < R; d += 32) {
+            acc += __bfloat162float(wa[d]) * sh_a[d];
+        }
+        const __nv_bfloat16* wd = wa + R;
+        for (int d = lane; d < DR; d += 32) {
+            acc += __bfloat162float(wd[d]) * sh_d[d];
+        }
+        if (lane < 16) {
+            acc += __bfloat162float(wd[DR + lane]) * sh_s[lane];
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+        if (lane == 0) {
+            const float pre = __bfloat162float(__float2bfloat16(acc + __bfloat162float(conf_meta[r])));
+            const float act = __bfloat162float(__float2bfloat16(pre / (1.0f + expf(-pre))));
+            sh_out[r] = act * __bfloat162float(conf_meta[64 + r]);
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float v = sh_out[lane] + sh_out[lane + 32];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0) {
+            const float logit = v + __bfloat162float(conf_meta[128]);
+            conf_probs[j] = 1.0f / (1.0f + expf(-logit));
+        }
+    }
+}
+
+// 4b. Coalesced tiny host readback pack at tail of round_graph_sample (<= 1,172 B single D2H):
+//     [0..L)             = drafts[0..L]
+//     [L..2*L)           = q_rows[0..L] (f32 bits)
+//     [2*L..3*L)         = conf_probs[0..L] (f32 bits; 0 if conf_probs == nullptr)
+//     [3*L..3*L+K)       = l0_cand_tok[0..K]
+//     [3*L+K..3*L+2*K)   = l0_cand_q[0..K] (f32 bits)
+//     [3*L+2*K..7*L+2*K) = top4_tok[j*4 + k] (j in 0..L, k in 0..4)
+//     [7*L+2*K..11*L+2*K)= top4_q[j*4 + k]   (f32 bits)
+extern "C" __global__ void __launch_bounds__(256) dwarp_pack_sample_host_b(
+    unsigned int* __restrict__ out,
+    const unsigned int* __restrict__ walk_out_tok,
+    const float* __restrict__ walk_out_q,
+    const float* __restrict__ conf_probs,
+    int L, int K) {
+    const int tid = threadIdx.x;
+    const int total = 11 * L + 2 * K;
+    for (int idx = tid; idx < total; idx += blockDim.x) {
+        unsigned int v = 0u;
+        if (idx < L) {
+            v = walk_out_tok[idx];
+        } else if (idx < 2 * L) {
+            v = __float_as_uint(walk_out_q[idx - L]);
+        } else if (idx < 3 * L) {
+            v = conf_probs ? __float_as_uint(conf_probs[idx - 2 * L]) : 0u;
+        } else if (idx < 3 * L + K) {
+            v = walk_out_tok[L + (idx - 3 * L)];
+        } else if (idx < 3 * L + 2 * K) {
+            v = __float_as_uint(walk_out_q[L + (idx - 3 * L - K)]);
+        } else if (idx < 7 * L + 2 * K) {
+            const int t = idx - (3 * L + 2 * K);
+            const int j = t >> 2;
+            const int k = t & 3;
+            v = (k < K) ? walk_out_tok[L + j * K + k] : 0u;
+        } else {
+            const int t = idx - (7 * L + 2 * K);
+            const int j = t >> 2;
+            const int k = t & 3;
+            v = (k < K) ? __float_as_uint(walk_out_q[L + j * K + k]) : 0u;
+        }
+        out[idx] = v;
+    }
+}
+
+// 5. Zero-spill deterministic radix Top-64 (single-GPU + vocab-parallel pack/merge).
+#define TOP64_K 64
+__device__ __forceinline__ void df2_radix_top64_sh(
+    const __nv_bfloat16* __restrict__ lg, int v_len, int v_off,
+    unsigned long long* cands,
+    unsigned* hist, unsigned* sub_hist,
+    unsigned* sh_wcnt, int* sh_meta) {
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int eff_k = (v_len < TOP64_K) ? v_len : TOP64_K;
+
+    hist[tid] = 0u;
+    __syncthreads();
+    for (int i = tid; i < v_len; i += 256) {
+        const unsigned ok = df2_okey16_canon(*reinterpret_cast<const unsigned short*>(lg + i));
+        atomicAdd(&hist[ok >> 8], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int cum = 0, tb = 0;
+        for (int b = 255; b >= 0; --b) {
+            cum += (int)hist[b];
+            if (cum >= eff_k) { tb = b; break; }
+        }
+        sh_meta[0] = tb;
+        sh_meta[2] = 0;
+    }
+    sub_hist[tid] = 0u;
+    __syncthreads();
+    const int tbin = sh_meta[0];
+
+    for (int i = tid; i < v_len; i += 256) {
+        const unsigned ok = df2_okey16_canon(*reinterpret_cast<const unsigned short*>(lg + i));
+        const int hi = (int)(ok >> 8);
+        if (hi > tbin) {
+            const int p = atomicAdd(&sh_meta[2], 1);
+            if (p < eff_k) cands[p] = df2_pack_key(ok, (unsigned)(v_off + i));
+        } else if (hi == tbin) {
+            atomicAdd(&sub_hist[ok & 0xFFu], 1u);
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int cum = sh_meta[2], ts = 0, neq = 0;
+        for (int s = 255; s >= 0; --s) {
+            const int c = (int)sub_hist[s];
+            if (cum + c >= eff_k) { ts = s; neq = eff_k - cum; break; }
+            cum += c;
+        }
+        sh_meta[1] = ts;
+        sh_meta[3] = neq;
+        sh_meta[4] = 0;
+    }
+    __syncthreads();
+    const int tsub     = sh_meta[1];
+    const int need_eq  = sh_meta[3];
+    const int eq_start = eff_k - need_eq;
+    const unsigned thr_key = ((unsigned)tbin << 8) | (unsigned)tsub;
+
+    for (int base = 0; base < v_len; base += 256) {
+        const int i = base + tid;
+        unsigned ok = 0u;
+        bool is_gt = false, is_eq = false;
+        if (i < v_len) {
+            ok = df2_okey16_canon(*reinterpret_cast<const unsigned short*>(lg + i));
+            is_gt = ((int)(ok >> 8) == tbin) && ((int)(ok & 0xFFu) > tsub);
+            is_eq = (ok == thr_key);
+        }
+        if (is_gt) {
+            const int p = atomicAdd(&sh_meta[2], 1);
+            if (p < eq_start) cands[p] = df2_pack_key(ok, (unsigned)(v_off + i));
+        }
+        const int got = sh_meta[4];
+        if (got < need_eq && __syncthreads_or(is_eq)) {
+            const unsigned mask = __ballot_sync(0xFFFFFFFFu, is_eq);
+            if (lane == 0) sh_wcnt[warp] = (unsigned)__popc(mask);
+            __syncthreads();
+            if (is_eq) {
+                int off = got;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) if (w < warp) off += (int)sh_wcnt[w];
+                off += __popc(mask & ((1u << lane) - 1u));
+                if (off < need_eq) cands[eq_start + off] = df2_pack_key(ok, (unsigned)(v_off + i));
+            }
+            __syncthreads();
+            if (tid == 0) {
+                int tot = got;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) tot += (int)sh_wcnt[w];
+                sh_meta[4] = tot;
+            }
+            __syncthreads();
+        }
+    }
+    if (tid >= eff_k && tid < TOP64_K) cands[tid] = 0ULL;
+    __syncthreads();
+    df2_bitonic_desc_u64<TOP64_K>(cands);
+}
+
+extern "C" __global__ void __launch_bounds__(256) top64_b(
+    float* __restrict__ out_vals, unsigned* __restrict__ out_ids,
+    const __nv_bfloat16* __restrict__ logits, int vocab, int rows) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const __nv_bfloat16* lg = logits + (long long)row * vocab;
+    __shared__ unsigned hist[256];
+    __shared__ unsigned sub_hist[256];
+    __shared__ unsigned long long cands[TOP64_K];
+    __shared__ unsigned sh_wcnt[8];
+    __shared__ int sh_meta[5];
+    df2_radix_top64_sh(lg, vocab, 0, cands, hist, sub_hist, sh_wcnt, sh_meta);
+    const int tid = threadIdx.x;
+    if (tid < TOP64_K) {
+        const unsigned long long pk = cands[tid];
+        out_vals[(long long)row * TOP64_K + tid] = df2_key_to_f32((unsigned)(pk >> 32));
+        out_ids[(long long)row * TOP64_K + tid]  = 0xFFFFFFFFu - (unsigned)(pk & 0xFFFFFFFFu);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) top64_pack_local_b(
+    unsigned long long* __restrict__ out_packed,
+    const __nv_bfloat16* __restrict__ logits, int v_local, int v_off, int rows) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const __nv_bfloat16* lg = logits + (long long)row * v_local;
+    __shared__ unsigned hist[256];
+    __shared__ unsigned sub_hist[256];
+    __shared__ unsigned long long cands[TOP64_K];
+    __shared__ unsigned sh_wcnt[8];
+    __shared__ int sh_meta[5];
+    df2_radix_top64_sh(lg, v_local, v_off, cands, hist, sub_hist, sh_wcnt, sh_meta);
+    const int tid = threadIdx.x;
+    if (tid < TOP64_K) out_packed[(long long)row * TOP64_K + tid] = cands[tid];
+}
+
+extern "C" __global__ void __launch_bounds__(256) df2_merge_top64_b(
+    float* __restrict__ out_vals, unsigned* __restrict__ out_ids,
+    const unsigned long long* __restrict__ gathered, int world, int rows) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+    __shared__ unsigned long long pool[512];
+    for (int i = tid; i < 512; i += 256) {
+        const int r = i >> 6, k = i & 63;
+        pool[i] = (r < world) ? gathered[((long long)r * rows + row) * TOP64_K + k] : 0ULL;
+    }
+    __syncthreads();
+    df2_bitonic_desc_u64<512>(pool);
+    if (tid < TOP64_K) {
+        const unsigned long long pk = pool[tid];
+        out_vals[(long long)row * TOP64_K + tid] = df2_key_to_f32((unsigned)(pk >> 32));
+        out_ids[(long long)row * TOP64_K + tid]  = 0xFFFFFFFFu - (unsigned)(pk & 0xFFFFFFFFu);
+    }
+}
+
+// 6. Zero-spill Top-64 selector walks (greedy & exact nucleus-truncated sampled).
+//    8 warps evaluate 8 candidates in parallel (each warp dots 256-dim in 8 FMAs + 5 shuffles).
+__device__ __forceinline__ unsigned df2_f32_to_okey32(float f) {
+    unsigned u = __float_as_uint(f);
+    return (u & 0x80000000u) ? (~u) : (u | 0x80000000u);
+}
+
+extern "C" __global__ void __launch_bounds__(256) df2_sel_walk64_b(
+    unsigned* __restrict__ tokens, float* __restrict__ scores_out,
+    const float* __restrict__ hp, const unsigned* __restrict__ cand,
+    const float* __restrict__ unary,
+    const __nv_bfloat16* __restrict__ pred_codebook, const __nv_bfloat16* __restrict__ succ_codebook,
+    unsigned anchor, const unsigned* anchor_dev, int rank, int nlevels) {
+    __shared__ float sh_a[256];
+    __shared__ float sh_sc[TOP64_K];
+    __shared__ unsigned sh_prev;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int R = rank; // 256
+    unsigned prev = anchor_dev ? *anchor_dev : anchor;
+
+    for (int p = 0; p < nlevels; ++p) {
+        // Exact BF16 a_vec rounding matching qwen4_dwarp_model.py:276
+        const float af = __bfloat162float(pred_codebook[(long long)prev * R + tid]) * hp[p * R + tid];
+        sh_a[tid] = __bfloat162float(__float2bfloat16(af));
+        __syncthreads();
+
+        for (int k = warp; k < TOP64_K; k += 8) {
+            const unsigned cid = cand[p * TOP64_K + k];
+            const __nv_bfloat16* srow = succ_codebook + (long long)cid * R;
+            float acc = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int d = lane + i * 32;
+                acc += sh_a[d] * __bfloat162float(srow[d]);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+            if (lane == 0) sh_sc[k] = unary[p * TOP64_K + k] + acc;
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            float best = sh_sc[0];
+            int bi = 0;
+            for (int k = 1; k < TOP64_K; ++k) {
+                if (sh_sc[k] > best) { best = sh_sc[k]; bi = k; }
+            }
+            const unsigned tok = cand[p * TOP64_K + bi];
+            tokens[p] = tok;
+            sh_prev = tok;
+        }
+        if (tid < TOP64_K) {
+            scores_out[p * TOP64_K + tid] = sh_sc[tid];
+        }
+        __syncthreads();
+        prev = sh_prev;
+        __syncthreads();
+    }
+}
+
+// Sampled Top-64 selector walk with exact target-matched (temp, top_k, top_p, min_p) truncation!
+//   seeds[0..nlevels-1]  = per-position RNG seeds
+//   seeds[nlevels + 0]   = temperature.to_bits()
+//   seeds[nlevels + 1]   = top_k (clamped 1..=64; 0 -> 64)
+//   seeds[nlevels + 2]   = top_p.to_bits()
+//   seeds[nlevels + 3]   = min_p.to_bits()
+// Outputs:
+//   out_tok[0..nlevels)             = drawn draft tokens
+//   out_tok[nlevels + p*64 + s]     = sorted candidate token ids
+//   out_q[0..nlevels)               = drawn token probability q
+//   out_q[nlevels + p*64 + s]       = normalized q (sums to 1.0 over nucleus, 0 outside)
+extern "C" __global__ void __launch_bounds__(256) df2_sel_walk64_sample_b(
+    unsigned* __restrict__ out_tok, float* __restrict__ out_q,
+    const float* __restrict__ hp, const unsigned* __restrict__ cand,
+    const float* __restrict__ unary,
+    const __nv_bfloat16* __restrict__ pred_codebook, const __nv_bfloat16* __restrict__ succ_codebook,
+    unsigned anchor, const unsigned* anchor_dev,
+    const unsigned int* seeds, float temperature, int rank_nlevels) {
+    const int R       = rank_nlevels >> 8;
+    const int nlevels = rank_nlevels & 0xFF;
+    __shared__ float sh_a[256];
+    __shared__ float sh_sc[TOP64_K];
+    __shared__ unsigned long long sh_ord[TOP64_K];
+    __shared__ float sh_probs[TOP64_K];
+    __shared__ unsigned sh_prev;
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    unsigned prev = anchor_dev ? *anchor_dev : anchor;
+
+    const float temp_val = (temperature < 0.0f) ? __uint_as_float(seeds[nlevels]) : temperature;
+    const float inv_t    = (temp_val > 1e-6f) ? (1.0f / temp_val) : 1.0f;
+    int top_k_use        = (int)seeds[nlevels + 1];
+    if (top_k_use <= 0 || top_k_use > TOP64_K) top_k_use = TOP64_K;
+    const float top_p    = __uint_as_float(seeds[nlevels + 2]);
+    const float min_p    = __uint_as_float(seeds[nlevels + 3]);
+
+    for (int p = 0; p < nlevels; ++p) {
+        const float af = __bfloat162float(pred_codebook[(long long)prev * R + tid]) * hp[p * R + tid];
+        sh_a[tid] = __bfloat162float(__float2bfloat16(af));
+        __syncthreads();
+
+        for (int k = warp; k < TOP64_K; k += 8) {
+            const unsigned cid = cand[p * TOP64_K + k];
+            const __nv_bfloat16* srow = succ_codebook + (long long)cid * R;
+            float acc = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int d = lane + i * 32;
+                acc += sh_a[d] * __bfloat162float(srow[d]);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+            if (lane == 0) sh_sc[k] = unary[p * TOP64_K + k] + acc;
+        }
+        __syncthreads();
+
+        // Parallel sort of all 64 candidates by (score DESC, k ASC) — zero local spills!
+        if (tid < TOP64_K) {
+            sh_ord[tid] = ((unsigned long long)df2_f32_to_okey32(sh_sc[tid]) << 32)
+                        | (unsigned long long)(0xFFFFFFFFu - (unsigned)tid);
+        }
+        __syncthreads();
+        df2_bitonic_desc_u64<TOP64_K>(sh_ord);
+
+        if (tid == 0) {
+            const int k0 = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[0] & 0xFFFFFFFFu));
+            if (temp_val < 1e-6f) {
+                const unsigned tok0 = cand[p * TOP64_K + k0];
+                out_tok[p] = tok0;
+                out_q[p] = 1.0f;
+                for (int s = 0; s < TOP64_K; ++s) {
+                    const int ks = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[s] & 0xFFFFFFFFu));
+                    out_tok[nlevels + p * TOP64_K + s] = cand[p * TOP64_K + ks];
+                    out_q[nlevels + p * TOP64_K + s] = (s == 0) ? 1.0f : 0.0f;
+                }
+                sh_prev = tok0;
+            } else {
+                const float mx = sh_sc[k0] * inv_t;
+                for (int s = 0; s < top_k_use; ++s) {
+                    const int ks = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[s] & 0xFFFFFFFFu));
+                    sh_probs[s] = __expf(sh_sc[ks] * inv_t - mx);
+                }
+                int eff_k = top_k_use;
+                if (min_p > 0.0f) {
+                    eff_k = 1;
+                    while (eff_k < top_k_use && sh_probs[eff_k] >= min_p) eff_k++;
+                }
+                float sum = 0.0f;
+                for (int s = 0; s < eff_k; ++s) sum += sh_probs[s];
+                float cum = 0.0f;
+                int nc = eff_k - 1;
+                if (top_p > 0.0f && top_p < 1.0f) {
+                    for (int s = 0; s < eff_k; ++s) {
+                        cum += sh_probs[s];
+                        if (cum >= top_p * sum) { nc = s; break; }
+                    }
+                } else {
+                    cum = sum;
+                }
+                const float inv_cum = 1.0f / (cum > 1e-30f ? cum : 1.0f);
+                for (int s = 0; s < TOP64_K; ++s) {
+                    const int ks = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[s] & 0xFFFFFFFFu));
+                    out_tok[nlevels + p * TOP64_K + s] = cand[p * TOP64_K + ks];
+                    const float qv = (s <= nc) ? (sh_probs[s] * inv_cum) : 0.0f;
+                    out_q[nlevels + p * TOP64_K + s] = qv;
+                    sh_probs[s] = qv;
+                }
+                unsigned int sr = seeds[p];
+                sr = sr * 1664525u + 1013904223u;
+                const float ru = (sr >> 8) * (1.0f / 16777216.0f);
+                float acc = 0.0f;
+                int chosen_s = nc;
+                for (int s = 0; s <= nc; ++s) {
+                    acc += sh_probs[s];
+                    if (ru < acc) { chosen_s = s; break; }
+                }
+                const unsigned tok = out_tok[nlevels + p * TOP64_K + chosen_s];
+                out_tok[p] = tok;
+                out_q[p] = sh_probs[chosen_s];
+                sh_prev = tok;
+            }
         }
         __syncthreads();
         prev = sh_prev;

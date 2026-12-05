@@ -31,11 +31,10 @@ impl GpuModel {
         if !self.cfg.has_indexer() || kv_stride <= self.qsa_limit() { return false; }
         if crate::opts::var(crate::opt!("q4-dense-attn")).is_ok() { return false; }
         // k8v4 is served by gqa_attn_sel_splitk_k8v4 (decode/verify) and by the bf16 dequant
-        // mirror/scratch (prefill); q4 and tq have no selection-list reader yet.
-        // k8v8 (dev's dense int8 mode) has no selection-list reader either — a QSA column under
-        // k8v8 would reduce sparse positions against the dense cache (TRAP 2). Fail loud.
+        // mirror/scratch (prefill); SealKV is served by gqa_attn_sel_splitk_sealkv_{k4v2,k2v2}[_gq]
+        // (decode/verify) and by dequant_kv_sealkv_{k4v2,k2v2}_b (prefill).
         assert!(!(self.kv_quant || self.kv_tq || self.kv_k8v8),
-                "qwen4_exp QSA sparse attention reads a bf16 or k8v4 KV cache: use --kv-cache bf16|k8v4 (or --max-seq-len <= {})", self.qsa_limit());
+                "qwen4_exp QSA sparse attention reads a bf16, k8v4, or sealkv KV cache: use --kv-cache bf16|k8v4|sealkv|sealkv-k4v2|sealkv-k2v2 (or --max-seq-len <= {})", self.qsa_limit());
         true
     }
 
@@ -238,13 +237,20 @@ impl GpuModel {
         pool.release(pos_sel, n);
     }
 
-    /// Causal prefill attention over per-query selection lists (`gqa_attn_sel_prefill`); `kc/vc`
-    /// are the slot's bases, `q` packed `[n][nh*hd]`, out `attn` `[n][nh*hd]`.
+    /// Causal prefill attention over per-query selection lists (`gqa_attn_sel_prefill_tc` on BF16
+    /// Tensor Cores for `hd == 256, gqa <= 16`, with `--qsa-scalar` / `--qsa-sel-v1` escapes);
+    /// `kc/vc` are the slot's bases, `q` packed `[n][nh*hd]`, out `attn` `[n][nh*hd]`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn qsa_attn_prefill_ptrs(&self, attn: &mut B, q: &B, kc_ptr: u64, vc_ptr: u64, stride: usize,
                                         nh: usize, nkv: usize, hd: usize, scale: f32, n: usize, sel_ptr: u64, pos_sel_ptr: u64) {
         let nh_packed = pack_nh(nh, hd, nkv);
-        if hd <= 256 && crate::opts::var(crate::opt!("qsa-sel-v1")).is_err() {
+        let use_tc = hd == 256 && nkv > 0 && (nh / nkv) <= 16
+            && crate::opts::var(crate::opt!("qsa-scalar")).is_err()
+            && crate::opts::var(crate::opt!("qsa-sel-v1")).is_err();
+        if use_tc {
+            blaunch!(self, "gqa_attn_sel_prefill_tc", ((n * nkv) as u32, 1, 1), (128, 1, 1), 0,
+                (d(attn), d(q), kc_ptr, vc_ptr, stride as i32, nh_packed, fbits(scale), n as i32, sel_ptr, pos_sel_ptr, self.qsa_limit() as i32));
+        } else if hd <= 256 && crate::opts::var(crate::opt!("qsa-sel-v1")).is_err() {
             // v2: K/V rows fetched once per 4-head group, 4 keys in flight (bit-identical to v1).
             let ngroups = (nh / nkv).div_ceil(4);
             blaunch!(self, "gqa_attn_sel_prefill2", ((n.div_ceil(8) * nkv * ngroups) as u32,1,1), (256,1,1), 0,

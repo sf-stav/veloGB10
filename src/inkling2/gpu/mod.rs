@@ -49,7 +49,7 @@ pub const FNS: &[&str] = &[
     "ink2_nv4_gu_dec", "ink2_nv4_dn_dec", "ink2_nv4_gu_dec_w2", "ink2_nv4_dn_dec_w2",
     "ink2_mx8_gu_dec", "ink2_mx8_dn_dec",
     "ink2_moe_pf_route", "ink2_moe_pf_route_ep", "ink2_nv4_gu_pf", "ink2_nv4_dn_pf", "ink2_mx8_gu_pf", "ink2_mx8_dn_pf",
-    "ink2_moe_combine", "ink2_moe_combine_ep", "ink2_lm_head", "ink2_head_argmax",
+    "ink2_moe_combine", "ink2_moe_combine_ep", "ink2_lm_head", "ink2_head_argmax", "ink2_apply_penalties_sparse", "ink2_apply_schema_mask",
     "ink2_head_xnorm", "ink2_lm_head_cert_scan", "ink2_lm_head_cert_scan_g", "ink2_head_cert_filter", "ink2_lm_head_cert_exact", "ink6_head32_fp8",
     "ink2_lm_head_bf12", "ink2_lm_head_g_bf12", "ink2_lm_head_cert_exact_bf12",
     // EXL3 mul1 grouped experts (Inkling-2-Small)

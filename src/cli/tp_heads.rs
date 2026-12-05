@@ -32,6 +32,8 @@ pub(super) fn node_serve_tp(dir: &std::path::Path, head_ip: std::net::IpAddr, mu
     // k8v4 KV (int8-K + q4-V) — same SPMD rule; mutually exclusive with the two above.
     if tpc.kv_k8v4 { gb10_inference::opts::set(gb10_inference::opt!("kv-k8v4"), "1"); }
     if tpc.kv_k8v8 { gb10_inference::opts::set(gb10_inference::opt!("kv-k8v8"), "1"); }
+    if tpc.kv_sealkv == 1 { gb10_inference::opts::set(gb10_inference::opt!("kv-sealkv"), "k4v2"); }
+    else if tpc.kv_sealkv == 2 { gb10_inference::opts::set(gb10_inference::opt!("kv-sealkv"), "k2v2"); }
     // FFN-epilogue fusion (E14) must match on BOTH ranks — one-sided fusion rounds the residual
     // differently and the all-reduce mixes divergent hiddens. None = default ON (both sides).
     match tpc.fuse_residual {
@@ -107,7 +109,9 @@ pub(super) fn node_serve_tp(dir: &std::path::Path, head_ip: std::net::IpAddr, mu
     {
         let cfg = gb10_inference::qwen::Config::from_config_json(
             &format!("{}/config.json", dir.to_string_lossy().trim_end_matches('/')))?;
-        let km = if tpc.kv_tq { gb10_inference::gpu::KVCacheMode::Tq }
+        let km = if tpc.kv_sealkv == 1 { gb10_inference::gpu::KVCacheMode::SealKvK4v2 }
+                 else if tpc.kv_sealkv == 2 { gb10_inference::gpu::KVCacheMode::SealKvK2v2 }
+                 else if tpc.kv_tq { gb10_inference::gpu::KVCacheMode::Tq }
                  else if tpc.kv_k8v8 { gb10_inference::gpu::KVCacheMode::K8v8 }
                  else if tpc.kv_k8v4 { gb10_inference::gpu::KVCacheMode::K8v4 }
                  else if tpc.kv_quant { gb10_inference::gpu::KVCacheMode::Q4 }

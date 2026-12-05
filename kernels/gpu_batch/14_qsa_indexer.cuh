@@ -1034,3 +1034,192 @@ extern "C" __global__ void __launch_bounds__(256) gqa_attn_sel_prefill2(__nv_bfl
     }
 }
 
+// 7c. gqa_attn_sel_prefill_tc — Wave 4B SM121a BF16 Tensor-Core QSA prefill gather (hd == 256,
+//     gqa <= 16). One 128-thread (4-warp) CTA serves ALL `G = nh / nkv` query heads of one
+//     (query t, kv head kvh) simultaneously: each selected K/V row is staged ONCE per CTA via
+//     cp.async into swizzled BF16 smem (32 keys/tile, 35.4 KiB static smem, 0 .local spills),
+//     QK^T and PV run on native BF16 mma.sync.aligned.m16n8k16 with FP32 accumulation, and
+//     online softmax runs once per 32-key tile. Eliminates 2x-8x redundant KV loads and scalar
+//     FMA/shuffle overhead of gqa_attn_sel_prefill2 across all TP worlds (TP=1..8).
+//     grid (N * nkv), block 128.
+#define QSA_TC_TE 32
+#define QSA_TC_PLD 40   // 80 B stride keeps Ps ldmatrix conflict-free
+extern "C" __global__ void __launch_bounds__(128) gqa_attn_sel_prefill_tc(
+    __nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ k_cache, const __nv_bfloat16* __restrict__ v_cache,
+    int stride, int nh_packed, float scale,
+    int N, const int* __restrict__ sel, const int* __restrict__ pos_sel, int sel_max) {
+    constexpr int HD = 256, TE = QSA_TC_TE;
+    __shared__ __align__(16) __nv_bfloat16 Ks[TE * HD];
+    __shared__ __align__(16) __nv_bfloat16 Vs[TE * HD];
+    __shared__ __align__(16) __nv_bfloat16 Ps[16 * QSA_TC_PLD];
+    __shared__ float Ss[16][TE + 1];
+    __shared__ float s_al[16];
+    __shared__ float s_l[16];
+    __shared__ int s_ok[TE];
+
+    const int nh  = nh_packed >> 20;
+    const int nkv = nh_packed & 0x3FF;
+    const int G   = nh / nkv;
+    const int blk = blockIdx.x;
+    // Schedule longest causal queries first to minimize wave-tail stragglers.
+    const int t   = (N - 1) - (blk / nkv);
+    const int kvh = blk % nkv;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, tq = lane & 3;
+    const int pc = pos_sel[t] + 1;
+    const int* selrow = sel + (long long)t * sel_max;
+
+    // Load all G <= 16 query heads of (t, kvh) into BF16 MMA A-fragments (rows >= G are zero).
+    const bool r0ok = g < G;
+    const bool r1ok = (g + 8) < G;
+    const __nv_bfloat16* q0 = q + ((long long)t * nh + (long long)kvh * G + (r0ok ? g : 0)) * HD;
+    const __nv_bfloat16* q1 = q + ((long long)t * nh + (long long)kvh * G + (r1ok ? (g + 8) : 0)) * HD;
+    unsigned qf[HD / 16][4];
+    #pragma unroll
+    for (int ks = 0; ks < HD / 16; ks++) {
+        const int doff = 16 * ks + 2 * tq;
+        qf[ks][0] = r0ok ? *reinterpret_cast<const unsigned*>(q0 + doff)     : 0u;
+        qf[ks][1] = r1ok ? *reinterpret_cast<const unsigned*>(q1 + doff)     : 0u;
+        qf[ks][2] = r0ok ? *reinterpret_cast<const unsigned*>(q0 + doff + 8) : 0u;
+        qf[ks][3] = r1ok ? *reinterpret_cast<const unsigned*>(q1 + doff + 8) : 0u;
+    }
+
+    float o[8][4];
+    #pragma unroll
+    for (int j = 0; j < 8; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
+
+    const int sh = tid >> 3, sub = tid & 7;
+    float m_h = -INFINITY, l_h = 0.0f;
+
+    const __nv_bfloat16* kb = k_cache + (long long)kvh * stride * HD;
+    const __nv_bfloat16* vb = v_cache + (long long)kvh * stride * HD;
+
+    for (int cb = 0; cb < pc; cb += TE) {
+        __syncthreads();
+        #pragma unroll
+        for (int c = tid; c < TE * (HD >> 3); c += 128) {
+            const int key = c >> 5;
+            const int chunk = c & 31;
+            const int gidx = cb + key;
+            const int tt = (gidx < pc) ? selrow[gidx] : -1;
+            const bool valid = (tt >= 0);
+            const int cs = (chunk & 24) | ((chunk & 7) ^ (key & 7));
+            __nv_bfloat16* kd = Ks + key * HD + (cs << 3);
+            __nv_bfloat16* vd = Vs + key * HD + (cs << 3);
+            const __nv_bfloat16* gkP = kb + (long long)(valid ? tt : 0) * HD + (chunk << 3);
+            const __nv_bfloat16* gvP = vb + (long long)(valid ? tt : 0) * HD + (chunk << 3);
+            fa_cp16(kd, gkP, valid);
+            fa_cp16(vd, gvP, valid);
+        }
+        if (tid < TE) {
+            const int gidx = cb + tid;
+            s_ok[tid] = (gidx < pc && selrow[gidx] >= 0) ? 1 : 0;
+        }
+        asm volatile("cp.async.commit_group;");
+        asm volatile("cp.async.wait_group 0;");
+        __syncthreads();
+
+        // ===== QK^T: warp w scores keys 8w..8w+7 across full HD=256 =====
+        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int ks = 0; ks < HD / 16; ks += 2) {
+            const int key = 8 * warp + (lane & 7);
+            const int chunk = 2 * ks + (lane >> 3);
+            const int cs = (chunk & 24) | ((chunk & 7) ^ (key & 7));
+            unsigned r0, r1, r2, r3;
+            fa_ldm_x4(r0, r1, r2, r3, (unsigned)__cvta_generic_to_shared(Ks + key * HD + (cs << 3)));
+            const unsigned b0[2] = {r0, r1}, b1[2] = {r2, r3};
+            fa_mma_m16n8k16(s, qf[ks], b0);
+            fa_mma_m16n8k16(s, qf[ks + 1], b1);
+        }
+        {
+            const int k0 = 8 * warp + 2 * tq;
+            const bool v0 = (cb + k0 < pc) && (s_ok[k0] != 0);
+            const bool v1 = (cb + k0 + 1 < pc) && (s_ok[k0 + 1] != 0);
+            Ss[g][k0]         = v0 ? s[0] * scale : -INFINITY;
+            Ss[g][k0 + 1]     = v1 ? s[1] * scale : -INFINITY;
+            Ss[g + 8][k0]     = v0 ? s[2] * scale : -INFINITY;
+            Ss[g + 8][k0 + 1] = v1 ? s[3] * scale : -INFINITY;
+        }
+        __syncthreads();
+
+        // ===== Online softmax (once per 32-key tile, 16 heads x 8 sub-threads) =====
+        {
+            float v[4], tmax = -INFINITY;
+            #pragma unroll
+            for (int i = 0; i < 4; i++) {
+                v[i] = (sh < G) ? Ss[sh][4 * sub + i] : -INFINITY;
+                tmax = fmaxf(tmax, v[i]);
+            }
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 1));
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 2));
+            tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 4));
+            const float m_new = fmaxf(m_h, tmax);
+            const float al = (m_new == -INFINITY) ? 1.0f : __expf(m_h - m_new);
+            float ps = 0.0f, p[4];
+            #pragma unroll
+            for (int i = 0; i < 4; i++) {
+                p[i] = (v[i] == -INFINITY) ? 0.0f : __expf(v[i] - m_new);
+                ps += p[i];
+            }
+            ps += __shfl_xor_sync(0xffffffffu, ps, 1);
+            ps += __shfl_xor_sync(0xffffffffu, ps, 2);
+            ps += __shfl_xor_sync(0xffffffffu, ps, 4);
+            l_h = l_h * al + ps;
+            m_h = m_new;
+            *reinterpret_cast<uint2*>(Ps + sh * QSA_TC_PLD + 4 * sub) =
+                make_uint2(fa_cvt2(p[0], p[1]), fa_cvt2(p[2], p[3]));
+            if (sub == 0) s_al[sh] = al;
+        }
+        __syncthreads();
+
+        // ===== O = O * alpha + P @ V (warp w owns 64 output dims: 64w..64w+63) =====
+        {
+            const float a0 = s_al[g], a1 = s_al[g + 8];
+            #pragma unroll
+            for (int j = 0; j < 8; j++) {
+                o[j][0] *= a0; o[j][1] *= a0;
+                o[j][2] *= a1; o[j][3] *= a1;
+            }
+        }
+        #pragma unroll
+        for (int kq = 0; kq < TE / 16; kq++) {
+            unsigned pa[4];
+            {
+                const int mi = lane >> 3, rr = (lane & 7) + 8 * (mi & 1), cc = 16 * kq + 8 * (mi >> 1);
+                fa_ldm_x4(pa[0], pa[1], pa[2], pa[3], (unsigned)__cvta_generic_to_shared(Ps + rr * QSA_TC_PLD + cc));
+            }
+            #pragma unroll
+            for (int jn = 0; jn < 4; jn++) {
+                int lkey, ldim;
+                if (lane < 8)       { lkey = 16 * kq + lane;            ldim = 64 * warp + 16 * jn; }
+                else if (lane < 16) { lkey = 16 * kq + 8 + lane - 8;    ldim = 64 * warp + 16 * jn; }
+                else if (lane < 24) { lkey = 16 * kq + lane - 16;       ldim = 64 * warp + 16 * jn + 8; }
+                else                { lkey = 16 * kq + 8 + lane - 24;   ldim = 64 * warp + 16 * jn + 8; }
+                const int chunk = ldim >> 3;
+                const int cs = (chunk & 24) | ((chunk & 7) ^ (lkey & 7));
+                unsigned r0, r1, r2, r3;
+                fa_ldm_x4_trans(r0, r1, r2, r3, (unsigned)__cvta_generic_to_shared(Vs + lkey * HD + (cs << 3)));
+                const unsigned ba[2] = {r0, r1}, bb[2] = {r2, r3};
+                fa_mma_m16n8k16(o[2 * jn], pa, ba);
+                fa_mma_m16n8k16(o[2 * jn + 1], pa, bb);
+            }
+        }
+    }
+
+    if (sub == 0 && sh < G) s_l[sh] = (l_h > 0.0f) ? (1.0f / l_h) : 0.0f;
+    __syncthreads();
+    #pragma unroll
+    for (int hh = 0; hh < 2; hh++) {
+        const int head = g + 8 * hh;
+        if (head >= G) continue;
+        const float inv = s_l[head];
+        __nv_bfloat16* orow = out + ((long long)t * nh + (long long)kvh * G + head) * HD + 64 * warp + 2 * tq;
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            *reinterpret_cast<unsigned*>(orow + 8 * j) = fa_cvt2(o[j][2 * hh] * inv, o[j][2 * hh + 1] * inv);
+        }
+    }
+}
+

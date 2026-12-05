@@ -16,15 +16,37 @@ pub struct Job<'a> {
     pub max_new: usize,
     pub temperature: f32,
     pub top_p: f32,
+    pub min_p: f32,
     pub top_k: usize,
+    pub repetition_penalty: f32,
+    pub frequency_penalty: f32,
+    pub presence_penalty: f32,
     pub seed: Option<u64>,
+    pub think_budget: Option<crate::think_budget::ThinkBudget>,
+    pub schema: Option<std::sync::Arc<crate::json_schema::SchemaMask>>,
     /// Populated by the forward on prefix-cache hit (for `usage.prompt_tokens_details.cached_tokens`).
     pub cached_tokens: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl<'a> Job<'a> {
     pub fn from_rendered(r: &'a Rendered, max_new: usize, temperature: f32, top_p: f32, top_k: usize, seed: Option<u64>) -> Self {
-        Job { prompt: &r.prompt_ids, image_splices: &r.image_splices, vision: r.vision.clone(), max_new, temperature, top_p, top_k, seed, cached_tokens: None }
+        Job {
+            prompt: &r.prompt_ids,
+            image_splices: &r.image_splices,
+            vision: r.vision.clone(),
+            max_new,
+            temperature,
+            top_p,
+            min_p: 0.0,
+            top_k,
+            repetition_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            seed,
+            think_budget: None,
+            schema: None,
+            cached_tokens: None,
+        }
     }
 }
 
@@ -40,6 +62,8 @@ impl std::error::Error for ForwardError {}
 
 pub trait Forward: Send + Sync {
     fn name(&self) -> &'static str;
+    /// True while the backing engine worker is alive (`/health` returns 503 once false).
+    fn alive(&self) -> bool { true }
     /// True when this forward runs the vision tower (the request side then expands each image placeholder).
     fn vision(&self) -> bool { false }
     /// Run `job`, calling `emit` with every committed token id (EOS included) in order; `emit` returns false to stop (client gone,

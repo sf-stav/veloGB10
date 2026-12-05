@@ -114,3 +114,38 @@
         assert_eq!(q.qweight.len(), m * k / 2);
         assert_eq!(q.scales.len(), m * k / BLOCK);
     }
+
+    #[test]
+    fn nvfp4_46mse_bf16_roundtrips_and_beats_rtn_on_gaussian_weights() {
+        let (m, k) = (32usize, 256usize);
+        let mut s = 0x517c_c1b7_2722_0a95u64;
+        let mut next_u = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((s >> 33) as f32) + 0.5) / (2f32.powi(31))
+        };
+        // Box-Muller Gaussian weights with occasional heavy-tail outliers (realistic LLM weights).
+        let mut w = Vec::with_capacity(m * k);
+        for i in 0..(m * k) {
+            let u1 = next_u().clamp(1e-6, 1.0);
+            let u2 = next_u();
+            let mut g = (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos() * 0.05;
+            if i % 16 == 0 {
+                g *= 2.5;
+            }
+            w.push(bf16::from_f32(g));
+        }
+        let q_rtn = quantize_nvfp4(&w, m, k);
+        let q_46 = quantize_nvfp4_46mse_bf16(&w, m, k);
+        assert_eq!(q_46.qweight.len(), m * k / 2);
+        assert_eq!(q_46.scales.len(), m * k / BLOCK);
+        assert!(q_46.global_scale.is_finite() && q_46.global_scale > 0.0);
+        let d_rtn = dequantize_nvfp4(&q_rtn);
+        let d_46 = dequantize_nvfp4(&q_46);
+        let (rel_rtn, _) = roundtrip_error(&w, &d_rtn);
+        let (rel_46, _) = roundtrip_error(&w, &d_46);
+        assert!(rel_46 < 0.12, "4/6-MSE relative error too large: {rel_46}");
+        assert!(
+            rel_46 < rel_rtn,
+            "4/6-MSE ({rel_46:.5}) should strictly beat plain RTN ({rel_rtn:.5}) on Gaussian/outlier weights"
+        );
+    }

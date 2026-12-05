@@ -25,9 +25,9 @@ impl GpuModel {
         unsafe { self.f(name)?.launch_on_stream(&self.stream, cfg, params) }.with_context(|| format!("launch {name}"))
     }
 
-    /// Wait for everything queued on the model's stream.
+    /// Wait for everything queued on the model's stream (honoring `--gpu-wait hybrid|spin|block`).
     pub fn sync(&self) -> Result<()> {
-        unsafe { cudarc::driver::result::stream::synchronize(self.stream.stream) }.context("stream synchronize")
+        crate::host_wait::stream_wait(self.stream.stream).map_err(|e| anyhow::anyhow!("stream synchronize: {e}"))
     }
 
     /// The dense chain for M <= 16 rows on workspace memory: xh = H(x*suh); y_raw = xh W (one pass or
@@ -99,6 +99,8 @@ impl GpuModel {
         ensure!((1..=MAX_PREFILL_ROWS).contains(&m), "chain: m {m} out of 1..{MAX_PREFILL_ROWS}");
         let (k, n) = (q.k, q.n);
         let y = ws.alloc::<u16>(m * n)?;
+        let darm = if m > MAX_ROWS { crate::dispatch_assert::ARM_PREFILL } else { crate::dispatch_assert::ARM_MMA };
+        crate::dispatch_assert::record(crate::dispatch_assert::FMT_NVFP4, m, darm, MAX_ROWS, "naive_chain_ws");
         if m > MAX_ROWS {
             // S6b wide: input pass (silu pair first when asked), the wide HMMA GEMM (mt 8), output pass
             let mut xin = x;
@@ -232,6 +234,9 @@ impl GpuModel {
         self.l("nv_embed", LaunchConfig { grid_dim: (m as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
                (x, &self.embed, ids, h as i32))?;
         for (li, l) in self.layers.iter().enumerate() {
+            if m > MAX_ROWS && li > 0 && li % crate::thermal::PASS_EVERY_LAYERS == 0 {
+                crate::thermal::pace_pass(false, || self.sync())?;
+            }
             let mark = ws.mark();
             self.layer_forward_ws(l, li, x, hbuf, pos, m, sids, ws)?;
             let dst = taps_base + ((li * tap_rows + row_off) * h * 4) as u64;
@@ -258,6 +263,9 @@ impl GpuModel {
         let mut pre_normed = false;
         let mut final_normed = false;
         for (li, l) in self.layers.iter().enumerate() {
+            if m > MAX_ROWS && li > 0 && li % crate::thermal::PASS_EVERY_LAYERS == 0 {
+                crate::thermal::pace_pass(false, || self.sync())?;
+            }
             let mark = ws.mark();
             let tapped = taps.is_some() || tap_sel.is_some_and(|(layers, _)| layers.contains(&li));
             let next_norm: Option<&CudaSlice<u16>> = if self.tp.is_some() && !tapped {

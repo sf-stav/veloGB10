@@ -161,6 +161,7 @@ struct Lane {
     temperature: f32,
     top_p: f32,
     top_k: usize,
+    min_p: f32,
     rep_penalty: f32,
     presence_penalty: f32,
     frequency_penalty: f32,
@@ -191,6 +192,12 @@ struct Lane {
     /// taps for every token decoded since, so the round can never be trusted again for this
     /// request (the mirror of `mtp_stale`, same reasoning).
     df2_stale: bool,
+    /// DWarp-v1 Carry-Over Draft Edit: unaccepted suffix tokens from the prior round (`drafts[nacc+1..]`),
+    /// shifted into slots `1..=cl` of the next DWarp-v1 block forward (SPMD-identical across TP ranks).
+    df2_carry_tail: Vec<u32>,
+    /// Wave 2 (#4): Dual-Block Dynamic `B=8`/`B=16` burst latch when loaded at `--df2-block 16`
+    /// (`false` = cheap `B=8` graph, `true` = burst `B=16` graph; updated SPMD-identically per step).
+    df2_burst_b16: bool,
     /// Set the moment this lane takes a NON-MTP step. Its MTP KV is now missing entries for every
     /// token decoded since, so the head can never be trusted again for this request.
     ///
@@ -361,6 +368,7 @@ struct PfCursor {
     temperature: f32,
     top_p: f32,
     top_k: usize,
+    min_p: f32,
     max_new: usize,
     min_new: usize,
     ignore_eos: bool,
@@ -517,18 +525,34 @@ pub fn classify_domain(prompt: &str) -> Domain {
 /// every rank). `--df2-prose-lane rq` restores the unconditional real-q walk.
 pub fn df2_effective_src(src: SpecSource, domain: Domain, prose_greedy: bool, req_greedy: bool) -> SpecSource {
     match src {
-        SpecSource::DFlash2Auto => match domain {
-            Domain::Code => SpecSource::DFlash2,
-            Domain::General => if prose_greedy && req_greedy { SpecSource::DFlash2 } else { SpecSource::DFlash2Rq },
-        },
+        SpecSource::Dwarp => {
+            if req_greedy { SpecSource::DFlash2 } else { SpecSource::DFlash2Rq }
+        }
+        SpecSource::DFlash2Auto => {
+            if crate::dflash2::is_dwarp_v1() {
+                if req_greedy { SpecSource::DFlash2 } else { SpecSource::DFlash2Rq }
+            } else {
+                match domain {
+                    Domain::Code => SpecSource::DFlash2,
+                    Domain::General => if prose_greedy && req_greedy { SpecSource::DFlash2 } else { SpecSource::DFlash2Rq },
+                }
+            }
+        }
+        SpecSource::DFlash2 => {
+            if crate::dflash2::is_dwarp_v1() && !req_greedy {
+                SpecSource::DFlash2Rq
+            } else {
+                SpecSource::DFlash2
+            }
+        }
         other => other,
     }
 }
 
-/// S8F — is this source a DFlash2 source (any of the three DF2 variants)?
+/// S8F — is this source a DFlash2-round source (including Qwen4 DWarp-v1)?
 pub fn is_df2_src(src: SpecSource) -> bool {
     matches!(src, SpecSource::DFlash2 | SpecSource::DFlash2Rq | SpecSource::DFlash2Auto
-                 | SpecSource::DFlash2Tree)
+                 | SpecSource::DFlash2Tree | SpecSource::Dwarp)
 }
 
 /// CLI surface for `--spec-source {mtp,dflash2,dflash2-rq,none}` (S5F; S6F owns the per-domain
@@ -654,6 +678,9 @@ pub fn spec_source_for(domain: &str, ctx: usize, dspark_tau_table: &[(String, us
 /// pub(crate): the grouped-MoE prefill scratch in gpu.rs sizes itself off this bound (and asserts
 /// batch×k against it at dispatch) — a window-size change must never silently overflow the scratch.
 pub const PREFILL_CHUNK: usize = 8192;
+/// Wave 4B: Smaller SPMD-deterministic prefill window when `--prefix-cache off` and co-resident
+/// lanes are actively decoding, cutting inter-token latency freezes by 4× without hurting idle TTFT.
+pub const PREFILL_CHUNK_CONC: usize = 2048;
 
 /// F8 acceptance A6/B6 (2026-09-06): block-granular GDN checkpoints. The whole-slot cache
 /// held the GDN state at exactly TWO points (live end + prompt boundary); tool-calling
@@ -697,6 +724,14 @@ struct MtpAuditCursor {
     diverged: bool,
     /// False until the first audited step ran the zero+prime shadow decode.
     primed: bool,
+}
+
+/// Wave 4C: Archived prefix state held inside `BatchScheduler::prefix_pool` — restores KV + QSA +
+/// GDN + PLE + optional DWarp ring onto ANY free physical slot.
+pub(super) struct BatchPoolEntry {
+    pub(super) snap: crate::gpu::SlotPrefixSnap,
+    pub(super) df2_ring: Option<crate::dflash2::round::SavedSlotRing>,
+    pub(super) imgs: Vec<ImageIdentity>,
 }
 
 pub struct BatchScheduler {
@@ -796,6 +831,13 @@ pub struct BatchScheduler {
     /// depending on what happened to be in the cache. Every engine with prefix caching has this
     /// property; ours states it. The snapshot/restore ITSELF is bit-exact (tests/prompt_ckpt_test.rs).
     prefix_cache: bool,
+    /// Wave 4C: Persistent cross-slot GPU prefix pool (`--prefix-pool-gb`, default 32 GiB when
+    /// `--prefix-cache on`; `0` = off). Archives evicted physical slots' KV + QSA + GDN + PLE +
+    /// DWarp ring snapshots so `> max_batch` interleaved sessions retain prefix hits AND DWarp carry.
+    prefix_pool: crate::prefix_pool::Pool<BatchPoolEntry>,
+    /// Free host/UMA memory floor (`--prefix-pool-floor-gb`, enforced on TP=1; TP>1 uses the
+    /// deterministic `--prefix-pool-gb` cap across all ranks for strict SPMD lockstep).
+    prefix_pool_floor_bytes: u64,
     /// GPU-side sampling (temp/top-k/top-p/multinomial in `sample_b`) rather than a full-logit dtoh
     /// plus a CPU sampler. Now the default — every run script already set it, and pulling a
     /// 248k-entry logit vector to the host per token is strictly worse. `--cpu-sample=1`
@@ -942,6 +984,10 @@ pub struct BatchScheduler {
     /// FIX1 #76: last df2_stat_steps handed to tel::publish_df2 (B31's watermark, applied to the
     /// DF2 chain): publish every step, log every 50. A short request must still light /metrics.
     df2_stat_published: u64,
+    /// SPMD-identical online EMA calibration of DWarp `conf_head` against the live target
+    /// (compensates BF16-trained `conf_head` for target quantization like Asym-TFQ5-3.00/2.33bpw).
+    dwarp_cal_p0: f32,
+    dwarp_cal_a0: f32,
     df2_tree_stat_steps: u64,   // df2_tree_step invocations
     df2_tree_stat_rescues: u64, // accepted path crossed into the B branch (the tree's whole point)
     df2_tree_stat_nodes: u64,   // verified tree nodes (cost side: the chain would be depth+1)

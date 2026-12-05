@@ -107,7 +107,7 @@ impl GpuModel {
             self.dev.htod_sync_copy_into(&seeds_a, &mut sd_dev).unwrap();
             self.dev.synchronize().unwrap();
             blaunch!(self, "sample_b", (CH as u32,1,1), (nthr,1,1), smem,
-                (d(&tok_out), d(&work), d(&t_dev), d(&k_dev), d(&p_dev), d(&sd_dev),
+                (d(&tok_out), d(&work), d(&t_dev), d(&k_dev), d(&p_dev), 0u64, d(&sd_dev),
                  vocab as i32, CH as i32));
             self.sync_stream();
             let ta = self.dev.dtoh_sync_copy(&tok_out).unwrap();
@@ -119,7 +119,7 @@ impl GpuModel {
             self.dev.htod_sync_copy_into(&seeds_b, &mut sd_dev).unwrap();
             self.dev.synchronize().unwrap();
             blaunch!(self, "spec_verify_b", (CH as u32,1,1), (nthr,1,1), smem,
-                (d(&p_out), d(&r_out), d(&work), d(&dt_dev), d(&dq_dev),
+                (d(&p_out), d(&r_out), d(&work), d(&dt_dev), 0u64,
                  d(&t_dev), d(&k_dev), d(&p_dev), d(&sd_dev), vocab as i32, CH as i32));
             self.sync_stream();
             let pv = self.dev.dtoh_sync_copy(&p_out).unwrap();
@@ -184,15 +184,18 @@ impl GpuModel {
                                    temp: f32, top_k: usize, top_p: f32, trials: usize,
                                    rng_base: u64) -> MtpSampleStats {
         use crate::batch::{rng_u32, rng_uniform, splitmix64, RNG_DOM_VERIFY, RNG_DOM_ACCEPT};
-        let h = self.cfg.hidden_size;
+        let mw = self.mtp_hidden_width();
         let vocab = self.cfg.vocab_size;
         let plen = prompt.len();
+        let cand_k = cand_tok.len();
+        assert!(cand_k == 16 || cand_k == 64, "bench_rejection_gate_rq cand_k must be 16 or 64 (got {cand_k})");
+        assert_eq!(cand_q.len(), cand_k);
         let copy_stream = self.stream.stream;
 
         // Verify [committed, draft] → target logits (column 0 is the judged distribution).
         let (logits, residual) = self.verify_forward_core(pool, &[a0, x_draft], state, 0, kv_stride, plen, None, false);
         let logits = logits.into_b16();
-        pool.release_bf16(residual, h * 2);
+        pool.release_bf16(residual, mw * 2);
         let mut pristine = self.dev.alloc_zeros::<half::bf16>(vocab).unwrap();
         self.dev.memset_zeros(&mut pristine).unwrap();
         self.dev.synchronize().unwrap();
@@ -227,7 +230,7 @@ impl GpuModel {
         let mut k_dev = self.dev.alloc_zeros::<i32>(CH).unwrap();
         let mut p_dev = self.dev.alloc_zeros::<f32>(CH).unwrap();
         let mut sd_dev = self.dev.alloc_zeros::<u32>(CH).unwrap();
-        let mut cand_dev = self.dev.alloc_zeros::<u64>(CH * 16).unwrap();
+        let mut cand_dev = self.dev.alloc_zeros::<u64>(CH * cand_k).unwrap();
         self.dev.memset_zeros(&mut tok_out).unwrap();
         self.dev.memset_zeros(&mut r_out).unwrap();
         self.dev.memset_zeros(&mut b_out).unwrap();
@@ -236,9 +239,9 @@ impl GpuModel {
         self.dev.htod_sync_copy_into(&vec![top_k as i32; CH], &mut k_dev).unwrap();
         self.dev.htod_sync_copy_into(&vec![top_p; CH], &mut p_dev).unwrap();
         // Packed candidate table: (q bits << 32) | tok, all CH columns identical.
-        let mut cand_packed: Vec<u64> = Vec::with_capacity(CH * 16);
+        let mut cand_packed: Vec<u64> = Vec::with_capacity(CH * cand_k);
         for _c in 0..CH {
-            for k in 0..16 {
+            for k in 0..cand_k {
                 cand_packed.push((cand_q[k].to_bits() as u64) << 32 | cand_tok[k] as u64);
             }
         }
@@ -275,7 +278,7 @@ impl GpuModel {
             self.dev.htod_sync_copy_into(&seeds_a, &mut sd_dev).unwrap();
             self.dev.synchronize().unwrap();
             blaunch!(self, "sample_b", (CH as u32,1,1), (nthr,1,1), smem,
-                (d(&tok_out), d(&work), d(&t_dev), d(&k_dev), d(&p_dev), d(&sd_dev),
+                (d(&tok_out), d(&work), d(&t_dev), d(&k_dev), d(&p_dev), 0u64, d(&sd_dev),
                  vocab as i32, CH as i32));
             self.sync_stream();
             let ta = self.dev.dtoh_sync_copy(&tok_out).unwrap();
@@ -293,14 +296,14 @@ impl GpuModel {
             let mut drafts_c: Vec<i32> = Vec::with_capacity(CH);
             let mut qs_c: Vec<f32> = Vec::with_capacity(CH);
             for c in 0..CH {
-                // multinomial draw over the 16 candidates (the walk's draw semantics).
+                // multinomial draw over the cand_k candidates (the walk's draw semantics).
                 let sd = rng_u32(keys[c], crate::batch::RNG_DOM_DF2_SEL, 0);
                 let mut sr = sd;
                 sr = sr.wrapping_mul(1664525).wrapping_add(1013904223);
                 let ru = (sr >> 8) as f32 * (1.0f32 / 16777216.0f32);
                 let mut cum = 0.0f32;
-                let mut chosen = 15usize;
-                for k in 0..16 {
+                let mut chosen = cand_k - 1;
+                for k in 0..cand_k {
                     cum += cand_q[k];
                     if ru < cum { chosen = k; break; }
                 }
@@ -312,9 +315,10 @@ impl GpuModel {
             refill(&work);
             self.dev.htod_sync_copy_into(&seeds_b, &mut sd_dev).unwrap();
             self.dev.synchronize().unwrap();
+            let depth_packed = if cand_k == 16 { CH as i32 } else { ((cand_k as i32) << 16) | (CH as i32) };
             blaunch!(self, "spec_verify_realq_b", (CH as u32,1,1), (nthr,1,1), smem,
-                (d(&p_out), d(&r_out), d(&work), d(&dt_dev), d(&dq_dev), d(&cand_dev),
-                 d(&t_dev), d(&k_dev), d(&p_dev), d(&sd_dev), vocab as i32, CH as i32));
+                (d(&p_out), d(&r_out), d(&work), d(&dt_dev), 0u64, d(&cand_dev),
+                 d(&t_dev), d(&k_dev), d(&p_dev), d(&sd_dev), vocab as i32, depth_packed));
             self.sync_stream();
             let pv = self.dev.dtoh_sync_copy(&p_out).unwrap();
             let rv = self.dev.dtoh_sync_copy(&r_out).unwrap();
@@ -342,8 +346,8 @@ impl GpuModel {
 
         // The accept-rate expectation over the draft distribution: E[min(1, p(x)/q(x))] =
         // sum_x q(x)*min(1, p(x)/q(x)) = sum_x min(p(x), q(x)) (the RS acceptance probability).
-        let p_accept_analytic: f64 = (0..16)
-            .map(|k| (pmap[cand_tok[k] as usize].min(cand_q[k] as f64)))
+        let p_accept_analytic: f64 = (0..cand_k)
+            .map(|k| pmap[cand_tok[k] as usize].min(cand_q[k] as f64))
             .sum();
         let accept_rate = n_accept as f32 / n_b.max(1) as f32;
         let pd = p_accept_analytic;

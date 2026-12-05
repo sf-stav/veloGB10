@@ -937,6 +937,41 @@ pub fn probe_census(dir: &str) -> anyhow::Result<()> {
 pub const MUL1: u32 = 0x83DCD12D;
 pub const MUL1_K_INV_BITS: u16 = 0x1EEE;
 pub const MUL1_K_BIAS_BITS: u16 = 0xC931;
+/// MCG codebook multiplier (exllamav3 codebook.cuh `decode_3inst<1>` / `wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC`).
+pub const MCG: u32 = 0xCBAC1FED;
+
+/// EXL3 trellis codebook family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Codebook {
+    /// `mul1` (`cb = 2`, multiplier `0x83DCD12D`, dp4a byte-sum + affine fp16).
+    Mul1,
+    /// `mcg` (`cb = 1`, multiplier `0xCBAC1FED`, lop3 `(x & 0x8fff8fff) ^ 0x3b603b60`, lo+hi fp16).
+    Mcg,
+}
+
+impl Codebook {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Codebook::Mul1 => "mul1",
+            Codebook::Mcg => "mcg",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mul1" => Some(Codebook::Mul1),
+            "mcg" => Some(Codebook::Mcg),
+            _ => None,
+        }
+    }
+
+    pub fn table(self) -> Vec<u16> {
+        match self {
+            Codebook::Mul1 => mul1_codebook(),
+            Codebook::Mcg => mcg_codebook(),
+        }
+    }
+}
 
 /// The 65,536-entry mul1 codebook as raw fp16 bit patterns. Matches
 /// `ngram_codec.mul1_codebook` and `decode_3inst<2>` (verified: fused vs
@@ -949,6 +984,19 @@ pub fn mul1_codebook() -> Vec<u16> {
         let prod = (s.wrapping_mul(MUL1 as u64)) & 0xFFFF_FFFF;
         let bsum = (prod & 255) + ((prod >> 8) & 255) + ((prod >> 16) & 255) + ((prod >> 24) & 255);
         cb.push(half::f16::from_f32((1024.0 + bsum as f32) * k_inv + k_bias).to_bits());
+    }
+    cb
+}
+
+/// The 65,536-entry MCG codebook as raw fp16 bit patterns. Matches ExLlamaV3
+/// `codebook.cuh::decode_3inst<1>` (`x *= 0xCBAC1FED; x = (x & 0x8fff8fff) ^ 0x3b603b60; hadd(lo, hi)`).
+pub fn mcg_codebook() -> Vec<u16> {
+    let mut cb = Vec::with_capacity(65_536);
+    for s in 0u32..65_536 {
+        let x = (s.wrapping_mul(MCG) & 0x8FFF_8FFF) ^ 0x3B60_3B60;
+        let lo = half::f16::from_bits((x & 0xFFFF) as u16).to_f32();
+        let hi = half::f16::from_bits((x >> 16) as u16).to_f32();
+        cb.push(half::f16::from_f32(lo + hi).to_bits());
     }
     cb
 }
@@ -1062,9 +1110,9 @@ fn decode_block_half(ring: &[u32], ka: usize, cb: &[u16], out: &mut [u16; 256]) 
 }
 
 /// Decode a whole trellis tensor [kb, nb, 8*k2] int16 into W [kb*16, nb*16]
-/// fp16 bit patterns (row-major). This is `ext.reconstruct` pre-suh/svh.
-pub fn decode_trellis_host(trellis: &[i16], kb: usize, nb: usize, k2: usize) -> Vec<u16> {
-    let cb = mul1_codebook();
+/// fp16 bit patterns (row-major) using the specified codebook (`Mul1` or `Mcg`).
+pub fn decode_trellis_host_cb(trellis: &[i16], kb: usize, nb: usize, k2: usize, codebook: Codebook) -> Vec<u16> {
+    let cb = codebook.table();
     let ring = trellis_to_ring(trellis, k2);
     let mut out = vec![0u16; kb * 16 * nb * 16];
     let mut block = [0u16; 256];
@@ -1082,6 +1130,12 @@ pub fn decode_trellis_host(trellis: &[i16], kb: usize, nb: usize, k2: usize) -> 
         }
     }
     out
+}
+
+/// Decode a whole trellis tensor [kb, nb, 8*k2] int16 into W [kb*16, nb*16]
+/// fp16 bit patterns (row-major). This is `ext.reconstruct` pre-suh/svh (`Mul1`).
+pub fn decode_trellis_host(trellis: &[i16], kb: usize, nb: usize, k2: usize) -> Vec<u16> {
+    decode_trellis_host_cb(trellis, kb, nb, k2, Codebook::Mul1)
 }
 
 /// reinterpret [.., 16*bits] int16 as [.., 8*bits] LE uint32 per block.
