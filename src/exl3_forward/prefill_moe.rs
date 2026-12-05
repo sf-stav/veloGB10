@@ -289,21 +289,21 @@ velogb10_exl3_frac_pf_wide_rows_total{{k2=\"{}\"}} counts the expert rows", exl3
                 // TP-4M1: only rows [0, offs_row[ne_l]) are ever read (the rest hold the ep_fill dummy mapping); the live-row
                 // twin skips the dead ones and moves 8 B per lane. Same per-element arithmetic (bitwise equal on live rows).
                 let live_end = *psc.offs_row.device_ptr() as u64 + (ne * 4) as u64;
-                let nitem = (r * 20) as u64;
+                let nitem = (r * (h / 128)) as u64;
                 let blocks = nitem.div_ceil(8 * XQ_HSL_U as u64).min(XQ_HSL_BLOCKS as u64).max(1) as u32;
                 xqlaunch!(l, XQ_HSL_KERNEL, (blocks, 1, 1), (256, 1, 1), 0,
-                         (&psc.x, &moe.suh_gu, &psc.pf_ident, &psc.row_tok, &psc.row_eidx, &mut psc.xh_e, live_end, r as i32, 2560i32))?;
+                         (&psc.x, &moe.suh_gu, &psc.pf_ident, &psc.row_tok, &psc.row_eidx, &mut psc.xh_e, live_end, r as i32, h as i32))?;
             } else {
                 // From GitHub andersc's PACK-PF: the vectorised persistent twin over ALL R rows (live_end =
                 // null) on the replicated path too — the same per-element arithmetic as xq_had_suh_rows
                 // (bitwise; see the kernel note), 8-byte lanes and 8-warp blocks instead of 1-warp blocks
                 // (their ncu: the 1-warp grid reached 19% of DRAM bandwidth).
-                let nitem = (r * 20) as u64;
+                let nitem = (r * (h / 128)) as u64;
                 let blocks = nitem.div_ceil(8 * XQ_HSL_U as u64).min(XQ_HSL_FULL_BLOCKS as u64).max(1) as u32;
                 xqlaunch!(l, XQ_HSL_KERNEL, (blocks, 1, 1), (256, 1, 1), 0,
-                         (&psc.x, &moe.suh_gu, &psc.pf_ident, &psc.row_tok, &psc.row_eidx, &mut psc.xh_e, 0u64, r as i32, 2560i32))?;
+                         (&psc.x, &moe.suh_gu, &psc.pf_ident, &psc.row_tok, &psc.row_eidx, &mut psc.xh_e, 0u64, r as i32, h as i32))?;
             }
-            let kn_gu = (2560 | ((mi * 2) << 16)) as i32;
+            let kn_gu = ((h as i32) | (((mi * 2) as i32) << 16)) as i32;
             let kn_d = (mi | (h << 16)) as i32;
             let (svh_gu, suh_d, svh_d) = (*moe.svh_gu.device_ptr() as u64, *moe.suh_d.device_ptr() as u64,
                                           *moe.svh_d.device_ptr() as u64);
@@ -321,11 +321,11 @@ velogb10_exl3_frac_pf_wide_rows_total{{k2=\"{}\"}} counts the expert rows", exl3
                 } else {
                     xqlaunch!(l, "exl3_hmma_gemm_wide_tiles", ((mi as u32) * 2 / 128, cap, 1), (256, 1, 1), 0,
                              (&moe.gu_tr, &moe.pf_offs_gu, &psc.xh_e, &mut psc.ygu_raw, tp, np,
-                              &psc.offs_row, &psc.cnt, 2560i32, (mi * 2) as i32, moe.bits as i32, gmt as i32))?;
+                              &psc.offs_row, &psc.cnt, h as i32, (mi * 2) as i32, moe.bits as i32, gmt as i32))?;
                 }
             }
             if !fold {
-                xqlaunch!(l, "xq_had_svh_rows", ((r * 10) as u32, 1, 1), (32, 1, 1), 0,
+                xqlaunch!(l, "xq_had_svh_rows", ((r * ((mi * 2) / 128)) as u32, 1, 1), (32, 1, 1), 0,
                          (&psc.ygu_raw, &moe.svh_gu, &psc.pf_ident, &psc.row_eidx, &mut psc.ygu, r as i32, (mi * 2) as i32))?;
                 xqlaunch!(l, "xq_moe_gate_mul", (((r * mi) as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
                          (&mut psc.din, &psc.ygu, mi as i64, &psc.moerows))?;
@@ -429,8 +429,8 @@ lists (the device-routed path serves 3-, 4- and 5-bit)", moe.bits);
         psc.offs_d = self.dev.htod_sync_copy(&offs_d)?;
         let msup = (c + 16 * mt - 1) / (16 * mt); // per-expert cnt <= C always
         // gate*up side
-        xqlaunch!(l, "xq_had_suh_rows", ((r * 20) as u32, 1, 1), (32, 1, 1), 0,
-                 (&psc.x, &moe.suh_gu, &psc.idxmap, &psc.row_tok, &psc.row_eidx, &mut psc.xh_e, r as i32, 2560i32))?;
+        xqlaunch!(l, "xq_had_suh_rows", ((r * (h / 128)) as u32, 1, 1), (32, 1, 1), 0,
+                 (&psc.x, &moe.suh_gu, &psc.idxmap, &psc.row_tok, &psc.row_eidx, &mut psc.xh_e, r as i32, h as i32))?;
         // S-A3-f-b: the compact grouped kernel is NOT used — its ygu_raw
         // diverges (rel ~1.7 vs the C=1 reference) while xh_e is bit-exact;
         // root cause not yet found (follow-up). Run the PROVEN wide-M kernel
@@ -452,8 +452,8 @@ lists (the device-routed path serves 3-, 4- and 5-bit)", moe.bits);
             let gu_base = *moe.gu_tr.device_ptr() as u64;
             let xh_base = *psc.xh_e.device_ptr() as u64;
             let yg_base = *psc.ygu_raw.device_ptr() as u64;
-            let xh_stride = 2560u64 * 2;
-            let yg_stride = 1280u64 * 2;
+            let xh_stride = (h as u64) * 2;
+            let yg_stride = ((mi * 2) as u64) * 2;
             for si in 0..esel {
                 // S-A3-f-b: per-SLOT count (cnt[uniq[si]]), NOT cnt[si] — cnt is
                 // raw-expert-id indexed; reading it by slot skipped/mis-sized
@@ -470,24 +470,24 @@ lists (the device-routed path serves 3-, 4- and 5-bit)", moe.bits);
                     // matrix is what its mma consumes); fp32-accumulate reduction
                     // order differs — the drift class pre-authorized by the brief.
                     exl3_reconstruct(l, gu_base + eb * moe.gu_words * 2, rb.rc, rb.ws,
-                                     2560, (mi * 2) as i32, moe.k2 as i32)?;
+                                     h as i32, (mi * 2) as i32, moe.k2 as i32)?;
                     exl3_lt_matmul(l, rb.ws, xh_base + row0 * xh_stride,
-                                   yg_base + row0 * yg_stride, 2560, (mi * 2) as usize,
+                                   yg_base + row0 * yg_stride, h as usize, (mi * 2) as usize,
                                    ce as usize, false, rb.ltws, rb.ltws_len)?;
                 } else if !grouped {
                     let ms_e = ((ce as u64) + (16 * mt - 1) as u64) / (16 * mt) as u64;
                     xqlaunch!(l, "exl3_hmma_gemm_wide", (ms_e as u32, (mi as u32) * 2 / 128, 1), (256, 1, 1), 0,
                          (gu_base + eb * moe.gu_words * 2, xh_base + row0 * xh_stride,
-                          yg_base + row0 * yg_stride, ce as i32, 2560i32, (mi * 2) as i32, moe.bits as i32, mt as i32))?;
+                          yg_base + row0 * yg_stride, ce as i32, h as i32, (mi * 2) as i32, moe.bits as i32, mt as i32))?;
                 }
             }
             if grouped && wide_msup > 0 {
                 xqlaunch!(l, "exl3_hmma_gemm_wide_grouped", (wide_msup, (mi as u32) * 2 / 128, esel as u32), (256, 1, 1), 0,
                          (&moe.gu_tr, &psc.offs_gu, &psc.xh_e, &mut psc.ygu_raw, &psc.offs_row, &psc.cnt,
-                          2560i32, (mi * 2) as i32, moe.bits as i32, mt as i32, rmin as i32))?;
+                          h as i32, (mi * 2) as i32, moe.bits as i32, mt as i32, rmin as i32))?;
             }
         }
-        xqlaunch!(l, "xq_had_svh_rows", ((r * 10) as u32, 1, 1), (32, 1, 1), 0,
+        xqlaunch!(l, "xq_had_svh_rows", ((r * ((mi * 2) / 128)) as u32, 1, 1), (32, 1, 1), 0,
                  (&psc.ygu_raw, &moe.svh_gu, &psc.idxmap, &psc.row_eidx, &mut psc.ygu, r as i32, (mi * 2) as i32))?;
         // S-A3-f-d night ROOT-CAUSE FIX (the serve-prefill blocker): this launch
         // was missing the kernel's 4th parameter. xq_moe_gate_mul is
@@ -517,7 +517,7 @@ lists (the device-routed path serves 3-, 4- and 5-bit)", moe.bits);
             let xhd_base = *psc.xhd.device_ptr() as u64;
             let yd_base = *psc.yd_raw.device_ptr() as u64;
             let d_xh_stride = (mi as u64) * 2;
-            let yd_stride = 2560u64 * 2;
+            let yd_stride = (h as u64) * 2;
             for si in 0..esel {
                 let ce = cnt_c[si]; // per-SLOT count; see gate/up loop note above
                 if ce == 0 { continue; }
@@ -527,9 +527,9 @@ lists (the device-routed path serves 3-, 4- and 5-bit)", moe.bits);
                     // S-A3-f-g: reconstruct this expert's down projection
                     // ([K=mi, N=2560]) once, then the vendor GEMM per row block.
                     exl3_reconstruct(l, d_base + eb * moe.d_words * 2, rb.rc, rb.ws,
-                                     mi as i32, 2560i32, moe.k2 as i32)?;
+                                     mi as i32, h as i32, moe.k2 as i32)?;
                     exl3_lt_matmul(l, rb.ws, xhd_base + row0 * d_xh_stride,
-                                   yd_base + row0 * yd_stride, mi as usize, 2560usize,
+                                   yd_base + row0 * yd_stride, mi as usize, h as usize,
                                    ce as usize, false, rb.ltws, rb.ltws_len)?;
                 } else if !grouped {
                     let ms_e = ((ce as u64) + (16 * mt - 1) as u64) / (16 * mt) as u64;

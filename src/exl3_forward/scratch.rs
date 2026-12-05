@@ -146,13 +146,13 @@ impl Scratch {
             am_cnt: dev.htod_sync_copy(&vec![0u32; w.max(1)])?,
             vp_keys: dev.htod_sync_copy(&vec![0u64; 16])?, // TP-H #4: explicit zero (padding rows are never written)
             vp_rows: dev.alloc_zeros::<u16>((w * xtp::vp_rows_cols()).max(1))?, // TP-H2: fully written before read
-            ple_emb: dev.alloc_zeros::<u16>(w * 2560)?,
-            ple_key16: dev.alloc_zeros::<u16>(w * 10240)?,
-            ple_val: dev.alloc_zeros::<u16>(w * 2560)?,
-            ple_kn: dev.alloc_zeros::<f32>(w * 10240)?,
-            ple_qn: dev.alloc_zeros::<f32>(w * 10240)?,
-            ple_gated: dev.alloc_zeros::<u16>(w * 10240)?,
-            ple_normed: dev.alloc_zeros::<u16>(w * 10240)?,
+            ple_emb: dev.alloc_zeros::<u16>(w * h)?,
+            ple_key16: dev.alloc_zeros::<u16>(w * rw)?,
+            ple_val: dev.alloc_zeros::<u16>(w * h)?,
+            ple_kn: dev.alloc_zeros::<f32>(w * rw)?,
+            ple_qn: dev.alloc_zeros::<f32>(w * rw)?,
+            ple_gated: dev.alloc_zeros::<u16>(w * rw)?,
+            ple_normed: dev.alloc_zeros::<u16>(w * rw)?,
             // K4 (REL v0.7.3 review): the PACKED staging (stage_packed / xq_accept_seg) uses
             // row indices to R_pad - 1 (up to 15); 10 ints truncated the staged drafts above
             // R_pad 10 and made the pack3-family identity compare partly vacuous there.
@@ -183,7 +183,7 @@ impl Scratch {
                 dev.alloc_zeros::<f32>((cfg.key_dim() * 2 + cfg.value_dim()) * cfg.conv_kernel)
             }).collect::<Result<_, _>>()?,
             // PACK1 LEG 1: x PACK_SEG_MAX planes — segment j's PLE shadow lives at plane j.
-            ple_ring_sh: dev.alloc_zeros::<u16>(10240 * 9 * PACK_SEG_MAX)?,
+            ple_ring_sh: dev.alloc_zeros::<u16>(rw * cfg.ple_conv_state_len() * PACK_SEG_MAX)?,
             // Raw pre-conv qkv rows per GDN layer for the commit replay:
             // n_gdn * SAVE_PLANE_ROWS * conv_dim u16 (PACK2/D1: the save planes are 16 rows).
             qkv_save: dev.alloc_zeros::<u16>(
@@ -248,7 +248,7 @@ impl Scratch {
             pair_xh: dev.alloc_zeros::<u16>(w * if dense { hh } else { 2560 })?,
             pair_yraw: dev.alloc_zeros::<u16>(w * if dense { kvw.max(mlpw).max(2560) } else { 2560 })?,
             pair_ws: dev.alloc_zeros::<f32>(2_000_000)?,
-            wp05: match Wp05Stage::new(dev, w) {
+            wp05: match Wp05Stage::new(dev, w, h) {
                 Ok(s) => Some(s),
                 Err(e) => { crate::dprintln!("WP05: pinned decode staging unavailable ({e:#}) — pageable path"); None }
             },

@@ -136,13 +136,13 @@ impl FwdModel {
             offs_row: dev.alloc_zeros::<i32>(cfg.num_experts + 1)?,
             cnt: dev.alloc_zeros::<i32>(cfg.num_experts)?,
             moerows: dev.alloc_zeros::<i32>(1)?,
-            ple_emb: dev.alloc_zeros::<u16>(c * 2560)?,
-            ple_key16: dev.alloc_zeros::<u16>(c * 10240)?,
-            ple_val: dev.alloc_zeros::<u16>(c * 2560)?,
-            ple_kn: dev.alloc_zeros::<f32>(c * 4 * 2560)?,
-            ple_qn: dev.alloc_zeros::<f32>(c * 4 * 2560)?,
-            ple_gated: dev.alloc_zeros::<u16>(c * 4 * 2560)?,
-            ple_normed: dev.alloc_zeros::<u16>(c * 4 * 2560)?,
+            ple_emb: dev.alloc_zeros::<u16>(c * h)?,
+            ple_key16: dev.alloc_zeros::<u16>(c * rw)?,
+            ple_val: dev.alloc_zeros::<u16>(c * h)?,
+            ple_kn: dev.alloc_zeros::<f32>(c * rw)?,
+            ple_qn: dev.alloc_zeros::<f32>(c * rw)?,
+            ple_gated: dev.alloc_zeros::<u16>(c * rw)?,
+            ple_normed: dev.alloc_zeros::<u16>(c * rw)?,
             logits: dev.alloc_zeros::<u16>(v)?,
             argmax: dev.alloc_zeros::<i32>(1)?,
             wp05: match Wp05PfStage::new(dev, c, self.ple.is_some()) {
@@ -171,10 +171,13 @@ impl FwdModel {
             None => return Ok(()),
         };
         let eps = self.cfg.rms_eps as f32;
-        let scale = 1.0f32 / (2560f32).sqrt();
+        let h = self.cfg.ple_embed_dim;
+        let hcn = self.cfg.hc_count.max(1);
+        let rw = self.cfg.resid_width();
+        let scale = 1.0f32 / (h as f32).sqrt();
         let c = toks.len();
-        let par = wp05_on("par") && psc.ple_emb.len() >= c * 2560
-            && psc.wp05.as_ref().map_or(false, |s| s.c >= c && s.pin.len >= s.off_ple() + c * 2560 * 2);
+        let par = wp05_on("par") && psc.ple_emb.len() >= c * h
+            && psc.wp05.as_ref().map_or(false, |s| s.c >= c && s.pin.len >= s.off_ple() + c * h * 2);
         if par {
             // WP05: the n-gram history chain is the only order-dependent part — build it
             // sequentially (same ring updates as below), then decode the rows on up to 8 threads
@@ -197,7 +200,7 @@ impl FwdModel {
             let st = psc.wp05.as_mut().unwrap();
             if st.inflight_ple { self.dsync()?; st.inflight_ple = false; } // only after an error path
             let off = st.off_ple();
-            let rows = st.pin.u16s(off, c * 2560);
+            let rows = st.pin.u16s(off, c * h);
             // Queue every SSD row of the chunk before the row build (same PERFFIX1 advise as the decode and
             // verify paths): the build's synchronous preads then find the pages cached instead of each
             // waiting for its own drive round trip while the GPU idles at the layer-1 boundary. Advisory
@@ -205,13 +208,13 @@ impl FwdModel {
             ple.prefetch_h3s_par(&h3s, 8);
             ple.rows_par(&h3s, rows, false)?;
             if ple_xcheck_on() {
-                let mut refr = vec![0u16; c * 2560];
+                let mut refr = vec![0u16; c * h];
                 ple.rows_par(&h3s, &mut refr, true)?;
                 let (n, first) = wp05_diff_u16(rows, &refr);
                 crate::dprintln!("PLE_XCHECK prefill slot {slot} rows {c}: {n} mismatching f16 of {} (first (idx, new, old) {first:?})",
-                         c * 2560);
+                         c * h);
             }
-            st.pin.htod(off, *psc.ple_emb.device_ptr() as u64, c * 2560 * 2)?;
+            st.pin.htod(off, *psc.ple_emb.device_ptr() as u64, c * h * 2)?;
             st.inflight_ple = true;
         } else {
             anyhow::ensure!(!multi, "PACKPF: the host PLE row build is single-segment");
@@ -221,11 +224,11 @@ impl FwdModel {
             // as the PLE pack was driven through a 1-row, width-1 prefill scratch
             // (probe_scratch(1)) or a last chunk of 1 row (§2.2 class). The decode
             // path never hits this because it passes a width-sized buffer.
-            let mut emb_buf = vec![0u16; c * 2560];
+            let mut emb_buf = vec![0u16; c * h];
             for q in 0..c {
                 let h3 = [hist[slot * 2], hist[slot * 2 + 1], toks[q]];
                 let uids = ple.ngram_uids(&h3);
-                ple.embed_row(&uids, &mut emb_buf[q * 2560..(q + 1) * 2560])?;
+                ple.embed_row(&uids, &mut emb_buf[q * h..(q + 1) * h])?;
                 hist[slot * 2] = hist[slot * 2 + 1];
                 hist[slot * 2 + 1] = toks[q];
             }
@@ -240,40 +243,40 @@ impl FwdModel {
         let dp = |p: &cudarc::driver::sys::CUdeviceptr| *p as u64;
         if ple.bf {
             // FP4L --fp4l-plain exact: the stored-bf16 projections at the chunk's rows
-            fp4l_fwd::bf_wide(l, &ple.key_w, dp(psc.ple_emb.device_ptr()), dp(psc.ple_key16.device_ptr()), 0, c, 2560, 10240)?;
+            fp4l_fwd::bf_wide(l, &ple.key_w, dp(psc.ple_emb.device_ptr()), dp(psc.ple_key16.device_ptr()), 0, c, h, rw)?;
         } else if use_lt {
             exl3_lt_matmul(l, *ple.key_w.device_ptr() as u64, *psc.ple_emb.device_ptr() as u64,
-                           *psc.ple_key16.device_ptr() as u64, 2560, 10240, c, true, rb.ltws, rb.ltws_len)?;
+                           *psc.ple_key16.device_ptr() as u64, h, rw, c, true, rb.ltws, rb.ltws_len)?;
         } else {
-            xq_gemm_f16_small!(l, &mut psc.ple_key16, &ple.key_w, &psc.ple_emb, c, 10240usize, 2560usize)?;
+            xq_gemm_f16_small!(l, &mut psc.ple_key16, &ple.key_w, &psc.ple_emb, c, rw, h)?;
         }
         self.ple_norm(l, ple, 0, dp(psc.ple_key16.device_ptr()), dp(psc.ple_kn.device_ptr()), c)?;
         if ple.bf {
-            fp4l_fwd::bf_wide(l, &ple.value_w, dp(psc.ple_emb.device_ptr()), dp(psc.ple_val.device_ptr()), 0, c, 2560, 2560)?;
+            fp4l_fwd::bf_wide(l, &ple.value_w, dp(psc.ple_emb.device_ptr()), dp(psc.ple_val.device_ptr()), 0, c, h, h)?;
         } else if use_lt {
             exl3_lt_matmul(l, *ple.value_w.device_ptr() as u64, *psc.ple_emb.device_ptr() as u64,
-                           *psc.ple_val.device_ptr() as u64, 2560, 2560, c, true, rb.ltws, rb.ltws_len)?;
+                           *psc.ple_val.device_ptr() as u64, h, h, c, true, rb.ltws, rb.ltws_len)?;
         } else {
-            xq_gemm_f16_small!(l, &mut psc.ple_val, &ple.value_w, &psc.ple_emb, c, 2560usize, 2560usize)?;
+            xq_gemm_f16_small!(l, &mut psc.ple_val, &ple.value_w, &psc.ple_emb, c, h, h)?;
         }
         self.ple_norm(l, ple, 1, dp(psc.resid.device_ptr()), dp(psc.ple_qn.device_ptr()), c)?;
-        xqlaunch!(l, "xq_ple_gate", (c as u32 * 4, 1, 1), (256, 1, 1), 0,
-                 (&psc.ple_qn, &psc.ple_kn, &psc.ple_val, &mut psc.ple_gated, scale))?;
+        xqlaunch!(l, "xq_ple_gate", (c as u32 * hcn as u32, 1, 1), (256, 1, 1), 0,
+                 (&psc.ple_qn, &psc.ple_kn, &psc.ple_val, &mut psc.ple_gated, scale, h as i32, hcn as i32))?;
         self.ple_norm(l, ple, 2, dp(psc.ple_gated.device_ptr()), dp(psc.ple_normed.device_ptr()), c)?;
         if let Some(cf) = ple.conv_f.as_ref() {
             anyhow::ensure!(!multi, "PACKPF: the FP4L PLE conv is single-segment");
             fp4l_fwd::ple_conv_chunk_f(l, dp(psc.resid.device_ptr()), dp(psc.ple_gated.device_ptr()), dp(psc.ple_normed.device_ptr()),
                                        dp(self.ple_state.device_ptr()), cf, slot, c)?;
         } else if !multi {
-        xqlaunch!(l, "xq_ple_conv_chunk", ((10240u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
-                 (&mut psc.resid, &psc.ple_gated, &psc.ple_normed, &self.ple_state, &ple.conv_w, slot as i32, c as i32))?;
+        xqlaunch!(l, "xq_ple_conv_chunk", (((rw as u32) + 255) / 256, 1, 1), (256, 1, 1), 0,
+                 (&mut psc.resid, &psc.ple_gated, &psc.ple_normed, &self.ple_state, &ple.conv_w, slot as i32, c as i32, rw as i32))?;
         } else {
             // PACKPF: each segment's rows against its own slot's conv history (row-offset pointers)
             let (rp, gp, np) = (dp(psc.resid.device_ptr()), dp(psc.ple_gated.device_ptr()), dp(psc.ple_normed.device_ptr()));
             for sg in segs {
-                let (o32, o16) = ((sg.r0 * 10240 * 4) as u64, (sg.r0 * 10240 * 2) as u64);
-                xqlaunch!(l, "xq_ple_conv_chunk", ((10240u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
-                         (rp + o32, gp + o16, np + o16, &self.ple_state, &ple.conv_w, sg.slot as i32, sg.n as i32))?;
+                let (o32, o16) = ((sg.r0 * rw * 4) as u64, (sg.r0 * rw * 2) as u64);
+                xqlaunch!(l, "xq_ple_conv_chunk", (((rw as u32) + 255) / 256, 1, 1), (256, 1, 1), 0,
+                         (rp + o32, gp + o16, np + o16, &self.ple_state, &ple.conv_w, sg.slot as i32, sg.n as i32, rw as i32))?;
             }
         }
         Ok(())

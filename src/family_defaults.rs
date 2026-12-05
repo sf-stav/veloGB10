@@ -46,12 +46,15 @@ pub struct Resolved {
 /// The options this module resolves, in the boot line's order.
 pub const FLAGS: [&str; 4] = ["copy-span", "copy-span-max-w", "exl3-dense-resident", "spec-arm-meter"];
 
-/// `model_type` (root or `text_config`) of an EXL3 pack's config.json is qwen4_exp / qwen4_exp_text.
-pub fn is_flash_next_dir(model_dir: &str) -> bool {
+/// `model_type` (root or `text_config`) of an EXL3 pack's config.json is qwen4_exp / qwen4_exp_text
+/// (Flash-Next) or qwen4_moe / qwen4_moe_text (the Qwen4 production MoE): one modeling family,
+/// so one set of measured defaults.
+pub fn is_qwen4_dir(model_dir: &str) -> bool {
     let p = std::path::Path::new(model_dir).join("config.json");
     let Ok(raw) = std::fs::read_to_string(p) else { return false };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { return false };
-    let fam = |t: &serde_json::Value| matches!(t.as_str(), Some("qwen4_exp") | Some("qwen4_exp_text"));
+    let fam = |t: &serde_json::Value| matches!(t.as_str(),
+        Some("qwen4_exp") | Some("qwen4_exp_text") | Some("qwen4_moe") | Some("qwen4_moe_text"));
     fam(&v["model_type"]) || fam(&v["text_config"]["model_type"])
 }
 
@@ -89,7 +92,7 @@ fn word(flag: &str, value: &str) -> String {
 
 /// The one boot line.
 pub fn boot_line(flash_next: bool, world: usize, rows: &[Resolved]) -> String {
-    let fam = if flash_next { "Flash-Next (qwen4_exp) EXL3 family" } else { "not the Flash-Next family" };
+    let fam = if flash_next { "Qwen4 family (qwen4_exp = Flash-Next, qwen4_moe = Qwen4-35B-A3B) EXL3" } else { "not the Flash-Next family" };
     let items: Vec<String> = rows.iter().map(|r| format!("--{} {} ({})", r.flag, word(r.flag, &r.value),
                                                           if r.auto { "auto" } else { "set" })).collect();
     let why = if flash_next {
@@ -101,11 +104,73 @@ pub fn boot_line(flash_next: bool, world: usize, rows: &[Resolved]) -> String {
 an explicit on/off always wins", items.join(", "))
 }
 
+/// `model_type` (root or `text_config`) is the Qwen4 PRODUCTION MoE (`qwen4_moe` /
+/// `qwen4_moe_text`), not the Flash-Next experimental family (`qwen4_exp*`). Same modeling
+/// code and same pack layout; a different served pack with its own measured defaults.
+pub fn is_qwen4_moe_dir(model_dir: &str) -> bool {
+    let p = std::path::Path::new(model_dir).join("config.json");
+    let Ok(raw) = std::fs::read_to_string(p) else { return false };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { return false };
+    let moe = |t: &serde_json::Value| matches!(t.as_str(), Some("qwen4_moe") | Some("qwen4_moe_text"));
+    moe(&v["model_type"]) || moe(&v["text_config"]["model_type"])
+}
+
+/// This boot runs a PLE n-gram layer: the pack declares one (`ple_layer_ids`, at either site)
+/// and `--exl3-no-ple` was not asked. Both are known before the load, which is when the
+/// family-scoped defaults resolve.
+fn ple_live(model_dir: &str) -> bool {
+    if crate::opts::var(crate::opt!("exl3-no-ple")).is_ok() { return false; }
+    let p = std::path::Path::new(model_dir).join("config.json");
+    let Ok(raw) = std::fs::read_to_string(p) else { return false };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { return false };
+    let tc = if v["text_config"].is_object() { &v["text_config"] } else { &v };
+    tc["ple_layer_ids"].as_array().map_or(false, |a| !a.is_empty())
+}
+
+/// Q4A3B-MTP: does `--mtp` resolve OFF on this boot? `auto` (and "not passed") does for a
+/// Qwen4-35B-A3B pack that runs its PLE; anything else — another family, the PLE off, or an
+/// explicit `on`/`off` — is left exactly as it was.
+///
+/// Why: speculative rounds are only lossless if a rejected draft leaves no trace, and the PLE is
+/// the one stateful path the verify rollback does not cover. Its 2-token n-gram history and
+/// 9-deep conv ring are advanced from the COMMITTED rows (xq_ple_ring_commit / _seg / the PLE
+/// block of xq_gdn_commit_all_w4), and a draft rejection moves the token cursor back without
+/// rewinding those rings, so the next round reads history a plain decode would never have.
+/// Measured on Qwen4-35B-A3B-EXL3-5.13bpw_h6_ng8: 55.4 tok/s plain vs 58.6 tok/s MTP, with the
+/// output diverging from plain decode at character 7 and duplicated-token artefacts. 3 tok/s is
+/// not worth serving different text, so `auto` means off while that gap exists; `--mtp on` still
+/// wins for an A/B, and the day the rings learn to rewind this function goes away.
+pub fn mtp_auto_off(mtp: Option<&str>, qwen4_moe: bool, ple_live: bool) -> bool {
+    qwen4_moe && ple_live && matches!(mtp, None | Some("auto"))
+}
+
+/// Q4-TOOLS: does `--tool-unwrapped` resolve ON for this boot? Only for a qwen4_moe pack, and only
+/// when the operator did not say otherwise (the flag has no `auto` value: not passed at all is the
+/// auto case, so an explicit `off` always wins).
+///
+/// Why: the pack's chat_template.jinja asks the model to wrap calls in `<tool_call>` and gives a
+/// worked example, but the model frequently emits the body alone (`<function=bash>…`). velo keys
+/// every block on `<tool_call>`, so the call was invisible: raw XML in `content`, `tool_calls`
+/// null, and in streaming the markup also went out as reasoning while the parsed call ran. vLLM
+/// never sees this because it constrains generation with the `qwen_3_coder` structural tag; velo
+/// parses after the fact, so the tolerance is the equivalent.
+pub fn tools_unwrapped_auto_on(unwrapped: Option<&str>, qwen4_moe: bool) -> bool {
+    qwen4_moe && unwrapped.is_none()
+}
+
+/// The one boot line for the resolution above.
+pub fn mtp_auto_off_line() -> String {
+    "[exl3-serve] resolved defaults: --mtp auto -> off for this pack (Qwen4-35B-A3B with the PLE live): \
+draft rejection does not rewind the PLE n-gram history / conv ring, so speculation silently changes output \
+(measured 55.4 tok/s plain vs 58.6 tok/s MTP, divergence at character 7); --mtp on overrides, --mtp off stays off"
+        .to_string()
+}
+
 static RESOLVED: Mutex<Vec<Resolved>> = Mutex::new(Vec::new());
 
 /// Boot: resolve, write the auto values to the option store, print the line, keep the rows for /metrics.
 pub fn resolve_exl3(model_dir: &str, world: usize) {
-    let fnx = is_flash_next_dir(model_dir);
+    let fnx = is_qwen4_dir(model_dir);
     let get = |f: &str| crate::opts::lookup(f).and_then(crate::opts::get);
     let d = decide(fnx, world, &get);
     for (r, write) in &d {
@@ -113,7 +178,21 @@ pub fn resolve_exl3(model_dir: &str, world: usize) {
             if let Some(id) = crate::opts::lookup(r.flag) { crate::opts::set(id, &r.value); }
         }
     }
-    let rows: Vec<Resolved> = d.into_iter().map(|(r, _)| r).collect();
+    let mut rows: Vec<Resolved> = d.into_iter().map(|(r, _)| r).collect();
+    // Q4A3B-MTP: speculation's `auto` is family-scoped too — see mtp_auto_off for why. Resolved
+    // here with the rest so every reader (banner, scheduler, TP agree) sees the same value, and
+    // an explicit --mtp on/off was read straight from the store and is never touched.
+    if mtp_auto_off(get("mtp").as_deref(), is_qwen4_moe_dir(model_dir), ple_live(model_dir)) {
+        crate::opts::set(crate::opt!("mtp"), "off");
+        crate::rprintln!("{}", mtp_auto_off_line());
+        rows.push(Resolved { flag: "mtp", value: "off".to_string(), auto: true });
+    }
+    // Q4-TOOLS: same shape — a family-scoped default written into the store, so `Rules::served()`
+    // (a plain opts read) sees it and every reader agrees.
+    if tools_unwrapped_auto_on(get("tool-unwrapped").as_deref(), is_qwen4_moe_dir(model_dir)) {
+        crate::opts::set(crate::opt!("tool-unwrapped"), "on");
+        rows.push(Resolved { flag: "tool-unwrapped", value: "on".to_string(), auto: true });
+    }
     crate::rprintln!("{}", boot_line(fnx, world, &rows));
     *RESOLVED.lock().unwrap_or_else(|e| e.into_inner()) = rows;
 }
@@ -201,13 +280,62 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let w = |s: &str| std::fs::write(d.join("config.json"), s).unwrap();
         w(r#"{"model_type":"qwen4_exp"}"#);
-        assert!(is_flash_next_dir(d.to_str().unwrap()));
+        assert!(is_qwen4_dir(d.to_str().unwrap()));
         w(r#"{"model_type":"x","text_config":{"model_type":"qwen4_exp_text"}}"#);
-        assert!(is_flash_next_dir(d.to_str().unwrap()));
+        assert!(is_qwen4_dir(d.to_str().unwrap()));
+        w(r#"{"model_type":"qwen4_moe"}"#);
+        assert!(is_qwen4_dir(d.to_str().unwrap()), "Qwen4-35B-A3B root spelling");
+        w(r#"{"model_type":"x","text_config":{"model_type":"qwen4_moe_text"}}"#);
+        assert!(is_qwen4_dir(d.to_str().unwrap()), "Qwen4-35B-A3B text_config spelling");
         w(r#"{"model_type":"qwen3_5_moe","text_config":{"model_type":"qwen3_5_moe_text"}}"#);
-        assert!(!is_flash_next_dir(d.to_str().unwrap()));
+        assert!(!is_qwen4_dir(d.to_str().unwrap()));
         std::fs::remove_dir_all(&d).unwrap();
-        assert!(!is_flash_next_dir(d.to_str().unwrap()), "no config = not Flash-Next");
+        assert!(!is_qwen4_dir(d.to_str().unwrap()), "no config = not Flash-Next");
+    }
+
+    /// Q4A3B-MTP: `auto` (and unset) resolve off for a qwen4_moe pack whose PLE runs; every other
+    /// combination keeps the store's value. `on` must win (the A/B), and Flash-Next must never be
+    /// touched by this rule.
+    #[test]
+    fn mtp_auto_resolves_off_only_for_a_ple_live_qwen4_moe_pack() {
+        for auto in [None, Some("auto")] {
+            assert!(mtp_auto_off(auto, true, true), "--mtp {auto:?} on qwen4_moe + PLE");
+        }
+        // an explicit choice always wins
+        for v in ["on", "1", "true", "off", "0", "false"] {
+            assert!(!mtp_auto_off(Some(v), true, true), "--mtp {v} must be kept");
+        }
+        // the other two conditions are load-bearing
+        assert!(!mtp_auto_off(Some("auto"), false, true), "Flash-Next keeps speculation on");
+        assert!(!mtp_auto_off(Some("auto"), true, false), "PLE off (--exl3-no-ple / no PLE layer)");
+        assert!(!mtp_auto_off(None, false, false));
+        // the line names the pack and the override
+        let l = mtp_auto_off_line();
+        for s in ["--mtp auto -> off", "Qwen4-35B-A3B", "PLE", "--mtp on overrides"] { assert!(l.contains(s), "missing {s}: {l}"); }
+        // and the resolved-defaults line carries it as a resolved row, so /metrics and the boot
+        // line agree with the store the scheduler reads.
+        let mut rows: Vec<Resolved> = decide(true, 1, &none).into_iter().map(|(r, _)| r).collect();
+        rows.push(Resolved { flag: "mtp", value: "off".to_string(), auto: true });
+        assert!(boot_line(true, 1, &rows).contains("--mtp off (auto)"));
+    }
+
+    /// The two directory predicates the resolution reads, on the real config layouts: the
+    /// Qwen4-35B-A3B `model_type` is the PRODUCTION MoE (not qwen4_exp), and Flash-Next is not it.
+    #[test]
+    fn qwen4_moe_dir_is_the_production_pack_only() {
+        let d = std::env::temp_dir().join(format!("v0710_q4moe_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let w = |s: &str| std::fs::write(d.join("config.json"), s).unwrap();
+        w(r#"{"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","ple_layer_ids":[2]}}"#);
+        assert!(is_qwen4_moe_dir(d.to_str().unwrap()) && is_qwen4_dir(d.to_str().unwrap()));
+        w(r#"{"text_config":{"model_type":"qwen4_moe_text","ple_layer_ids":[2]}}"#);
+        assert!(is_qwen4_moe_dir(d.to_str().unwrap()), "text_config-only spelling");
+        w(r#"{"model_type":"qwen4_exp","text_config":{"model_type":"qwen4_exp_text","ple_layer_ids":[2]}}"#);
+        assert!(!is_qwen4_moe_dir(d.to_str().unwrap()), "Flash-Next is the same family but a different pack");
+        assert!(is_qwen4_dir(d.to_str().unwrap()));
+        w(r#"{"model_type":"qwen3_5_moe","text_config":{"model_type":"qwen3_5_moe_text"}}"#);
+        assert!(!is_qwen4_moe_dir(d.to_str().unwrap()));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

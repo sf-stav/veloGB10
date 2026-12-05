@@ -13,7 +13,7 @@ impl FwdModel {
         let he = cfg.hc_count.max(1) * cfg.hidden_size;
         let s_e = (cfg.lin_num_v_heads * cfg.lin_k_dim * cfg.lin_v_dim) as i64;
         let c_e = ((cfg.key_dim() * 2 + cfg.value_dim()) * cfg.conv_kernel) as i64;
-        let p_e = (10240 * 9) as i64;
+        let p_e = (cfg.resid_width() * cfg.ple_conv_state_len()) as i64;
         let nkv = cfg.num_kv_heads;
         let rb = kv_rowbytes(self.kv_fmt, cfg.head_dim);
         let hdx = cfg.indexer_head_dim;
@@ -255,6 +255,7 @@ impl FwdModel {
         let sc_taps = &sc.taps_keep;
         let s_e = (cfg.lin_num_v_heads * cfg.lin_k_dim * cfg.lin_v_dim) as i64;
         let c_e = ((cfg.key_dim() * 2 + cfg.value_dim()) * cfg.conv_kernel) as i64;
+        let p_e = (cfg.resid_width() * cfg.ple_conv_state_len()) as i64;
         let nkv = cfg.num_kv_heads;
         let rb = kv_rowbytes(self.kv_fmt, cfg.head_dim) as i64;
         let hdx = cfg.indexer_head_dim as i64;
@@ -270,7 +271,7 @@ impl FwdModel {
             for cs in &self.conv_state {
                 specs.push(((*cs.device_ptr()) as u64, c_e * 2, sl * c_e * 2));
             }
-            specs.push(((*self.ple_state.device_ptr()) as u64, 10240 * 9, sl * (10240 * 9)));
+            specs.push(((*self.ple_state.device_ptr()) as u64, p_e, sl * p_e));
             specs.push(((*sc_taps.device_ptr()) as u64, (sc.vrows as i64) * (he as i64) * 2,
                         sl * ((sc.vrows as i64) * (he as i64) * 2)));
             let kv_n = cap * rb / 2;
@@ -340,7 +341,7 @@ impl FwdModel {
         let cfg = &self.tc;
         let s_e = (cfg.lin_num_v_heads * cfg.lin_k_dim * cfg.lin_v_dim) as usize;
         let c_e = (cfg.key_dim() * 2 + cfg.value_dim()) * cfg.conv_kernel;
-        let p_e = 10240 * 9;
+        let p_e = cfg.resid_width() * cfg.ple_conv_state_len();
         let rb = kv_rowbytes(self.kv_fmt, cfg.head_dim);
         let hdx = cfg.indexer_head_dim as usize;
         let ratio = cfg.indexer_compress_ratio.max(1);
@@ -462,8 +463,8 @@ impl FwdModel {
                 print!("INP {tag} qkv l{li} r{r} {:016x}\n", h);
             }
             for r in 0..nrows {
-                let off = ((*sc.ple_normed.device_ptr()) as u64 + ((r * 10240) * 2) as u64);
-                let n = (10240 * 2) as i64;
+                let off = ((*sc.ple_normed.device_ptr()) as u64 + ((r * self.cfg.resid_width()) * 2) as u64);
+                let n = (self.cfg.resid_width() * 2) as i64;
                 xqlaunch!(l, "xq_copy_u16", grid(n), (256, 1, 1), 0, (&mut tmp, off, n, 0i64, 0i64))?;
                 let h = fnv64_u16(&self.dtoh(&tmp)?[..n as usize]);
                 print!("INP {tag} ple l{li} r{r} {:016x}\n", h);
@@ -511,11 +512,11 @@ impl FwdModel {
         let emb = self.dtoh(&sc.ple_emb)?;
         crate::dprintln!("STAGE {tag} toks {:?} pos {:?}", &toks[..nrows], &pos[..nrows]);
         let grid = (1u32, 1, 1);
-        let mut tmp = self.dev.alloc_zeros::<u16>(10240)?;
+        let mut tmp = self.dev.alloc_zeros::<u16>(self.cfg.ple_embed_dim)?;
         for r in 0..nrows {
             xqlaunch!(l, "xq_copy_u16", grid, (256, 1, 1), 0,
-                      (&mut tmp, ((*sc.ple_emb.device_ptr()) as u64) + ((r * 10240) * 2) as u64,
-                       (10240 * 2) as i64, 0i64, 0i64))?;
+                      (&mut tmp, ((*sc.ple_emb.device_ptr()) as u64) + ((r * self.cfg.ple_embed_dim) * 2) as u64,
+                       (self.cfg.ple_embed_dim * 2) as i64, 0i64, 0i64))?;
             let h = fnv64_u16(&self.dtoh(&tmp)?);
             crate::dprintln!("STAGE {tag} emb r{r} {h:016x}");
         }

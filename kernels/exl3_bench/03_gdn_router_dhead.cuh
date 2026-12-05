@@ -215,17 +215,19 @@ extern "C" __global__ void xq_router_topk(int* __restrict__ ids, float* __restri
     }
 }
 
-// ---- MoE gate*up: din[em,d] = silu(gate)*up; y_gu row em = [gate(640) | up(640)] interleaved.
-// S-A3-f Item 2: grid padded to the topk cap; row640 = m*mi rows live.
+// ---- MoE gate*up: din[em,d] = silu(gate)*up; y_gu row em = [gate(mi) | up(mi)] interleaved.
+// S-A3-f Item 2: grid padded to the topk cap; row640 = mi rows live. `mi` is the model's
+// moe_intermediate_size (640 on the Flash-Next packs, 512 on the Qwen4-35B-A3B packs), so the
+// width and the half-stride must come from row640, never from a literal.
 extern "C" __global__ void xq_moe_gate_mul(__half* __restrict__ din, const __half* __restrict__ y_gu,
                                            long long row640, const int* __restrict__ esel) {
     XQ_PDL_ENTRY();
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (long long)(*esel) * row640) return;
-    long long em = i / 640;          // which (slot, m) row
-    long long d = i - em * 640;      // column within the 640-wide half
-    float g = xq_h2f(y_gu[em * 1280 + d]);
-    float u = xq_h2f(y_gu[em * 1280 + 640 + d]);
+    long long em = i / row640;                    // which (slot, m) row
+    long long d = i - em * row640;                // column within the row640-wide half
+    float g = xq_h2f(y_gu[em * 2 * row640 + d]);
+    float u = xq_h2f(y_gu[em * 2 * row640 + row640 + d]);
     din[i] = xq_f2h(xq_silu(g) * u);
 }
 

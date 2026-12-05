@@ -23,7 +23,7 @@
 
 ## 1. Quick Headline Summary (README-Ready Overview)
 
-Best measured **default / lossless** performance per supported model family on NVIDIA GB10 clusters (see detailed per-topology tables in §§2–14 for full TP=1..8 scaling and opt-in speed flags):
+Best measured **default / lossless** performance per supported model family on NVIDIA GB10 clusters (see detailed per-topology tables in §§2–15 for full TP=1..8 scaling and opt-in speed flags):
 
 | Model Family | Recommended Pack | Headline Topology | Code Decode (`T=0` / Sampled) | Story Decode | Long-Ctx Prefill / Decode | Multi-User Throughput (`sust / e2e`) | Supported Topologies |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -413,7 +413,24 @@ When serving 8–32 concurrent users on an 8-box cluster, `--exec-mode elastic-p
 
 ---
 
-## 15. Coverage, Freshness & `README.md` Authoring Notes
+## 15. Qwen4-35B-A3B EXL3 (`qwen4_moe`)
+
+- **Pack:** `Qwen4-35B-A3B-EXL3-5.13bpw_h6_ng8` (`45.2 GB` / `42.1 GiB`, EXL3 `5.13 bpw`: 6-bit dense/head, 5-bit routed experts and MTP head, 8-bit n-gram table; `kv=q8`). Text-only pack (no vision tower).
+- **Architecture:** `40` layers (`30` GDN + `10` full attention), hidden `2048`, `16` Q / `2` KV heads (`head_dim 256`), `16` GDN K-heads / `32` V-heads, `256` routed experts top-8 (`moe_inter 512`, shared `512`), vocab `248,320`, 20.8 GB PLE n-gram table on layer index `1`.
+- **Topology Geometry:** `TP=1` only — the TP=2+ plan for this geometry is not wired or gated yet.
+- **Speculation:** **off** (`--mtp auto` resolves off while the PLE is live; draft rejection does not rewind the PLE n-gram history / conv ring, so MTP output diverges from plain decode — `55.4` tok/s plain vs `58.6` tok/s MTP, divergence at character 7). Every number below is plain decode.
+- **Source:** Port bring-up measurement, single GB10, decode graphs on, `--ple-ram ssd`, `--max-seq-len 8192`, `--max-batch 1` (2026-12-05).
+
+| Topology | Boot | Code Greedy (`T=0`) | Code Sampled | Story | Prefix Hit TTFT | `c=4` Agg Sust / E2E | LongCtx PF / Decode |
+| :---: | :---: | ---: | :---: | :---: | :---: | :---: | :---: |
+| **TP=1** | `66.5 s` (weights `60.6 s`) | **`55 tok/s`** | — | — | — | — (batch 1 verified) | — |
+
+- **Correctness provenance:** verified against exllamav3 v1.7.0 on the same pack (single token, zero state): eight hyper-connection sites at cosine `0.9995–1.0000`, relative L2 `0.5–3.5%`, greedy next token identical (`2614`, `" following"`).
+- **What is not benchmarked:** sampled decode, story, prefix-cache TTFT, `c=4` aggregation and long-context prefill/decode. The cells are `—`, not estimates.
+
+---
+
+## 16. Coverage, Freshness & `README.md` Authoring Notes
 
 Use these notes when deciding footnotes or follow-up benchmark runs before/after updating `README.md`:
 

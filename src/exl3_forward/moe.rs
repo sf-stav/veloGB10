@@ -502,31 +502,32 @@ impl FwdModel {
         let rung1 = rung1_sel && !wp20_chk;
         // Fused per-expert Hadamards (A5 D3 experts, bitwise): suh + a1b3 + svh in ONE launch per GEMM.
         let fh = fx_moe.is_none() && !moe_coop && moe_fh_on()
-            && grouped_fn(m, 2560, moe.bits) == "xq_gemm_grouped_a1b3" && grouped_fn(m, mi, moe.bits) == "xq_gemm_grouped_a1b3"
-            && 2560 % 128 == 0 && mi % 128 == 0 && (mi * 2) % 128 == 0 && h % 128 == 0;
+            && grouped_fn(m, h, moe.bits) == "xq_gemm_grouped_a1b3" && grouped_fn(m, mi, moe.bits) == "xq_gemm_grouped_a1b3"
+            && h % 128 == 0 && mi % 128 == 0 && (mi * 2) % 128 == 0;
         if fh {
-            xqlaunch!(l, "xq_gemm_grouped_a1b3_fh", ((emax * ((mi * 2) as i32 / 128)) as u32, 1, 1), (256, 1, 1), a1_smem(m, 2560),
+            xqlaunch!(l, "xq_gemm_grouped_a1b3_fh", ((emax * ((mi * 2) as i32 / 128)) as u32, 1, 1), (256, 1, 1), a1_smem(m, h),
                      (&moe.gu_tr, &sc.offs_gu, &sc.x, 0i32, &moe.suh_gu, &moe.svh_gu, &sc.idxmap, &mut sc.ygu,
-                      m as i32, 2560i32, (mi * 2) as i32, &sc.esel))?;
+                      m as i32, h as i32, (mi * 2) as i32, &sc.esel))?;
             xqlaunch!(l, "xq_moe_gate_mul", (((emax * m as i32 * mi as i32) as u32) / 256 + 1, 1, 1), (256, 1, 1), 0,
-                     (&mut sc.din, &sc.ygu, (m * mi as usize) as i64, &sc.esel))?;
+                     (&mut sc.din, &sc.ygu, mi as usize as i64, &sc.esel))?;
             xqlaunch!(l, "xq_gemm_grouped_a1b3_fh", ((emax * (h as i32 / 128)) as u32, 1, 1), (256, 1, 1), a1_smem(m, mi as usize),
                      (&moe.d_tr, &sc.offs_d, &sc.din, 1i32, &moe.suh_d, &moe.svh_d, &sc.idxmap, &mut sc.yd,
                       m as i32, mi as i32, h as i32, &sc.esel))?;
         } else if fx_moe.is_none() {
-        xqlaunch!(l, "xq_had_suh_multi", ((emax * m as i32 * 20) as u32, 1, 1), (32, 1, 1), 0,
-                 (&sc.x, &moe.suh_gu, &sc.idxmap, &mut sc.xh_e, m as i32, 2560i32, &sc.esel, 0i32))?;
+        xqlaunch!(l, "xq_had_suh_multi", ((emax * m as i32 * (h as i32 / 128)) as u32, 1, 1), (32, 1, 1), 0,
+                 (&sc.x, &moe.suh_gu, &sc.idxmap, &mut sc.xh_e, m as i32, h as i32, &sc.esel, 0i32))?;
         if moe_coop {
             xqlaunch!(l, "xq_moe_coop_a", ((emax * (((mi * 2) as i32) / 32)) as u32, 1, 1), (256, 1, 1), 0,
-                     (&moe.gu_tr, &sc.offs_gu, &sc.xh_e, &mut sc.ygu_raw, m as i32, 2560i32, (mi * 2) as i32, moe.bits as i32, &sc.esel))?;
+                     (&moe.gu_tr, &sc.offs_gu, &sc.xh_e, &mut sc.ygu_raw, m as i32, h as i32, (mi * 2) as i32, moe.bits as i32, &sc.esel))?;
         } else {
-            xqlaunch!(l, wp20_grouped(grouped_fn(m, 2560, moe.bits), rung1, m, 2560), ((emax * 10) as u32, 1, 1), (256, 1, 1), a1_smem(m, 2560),
-                     (&moe.gu_tr, &sc.offs_gu, &sc.xh_e, &mut sc.ygu_raw, m as i32, 2560i32, (mi * 2) as i32, moe.bits as i32, &sc.esel))?;
+            xqlaunch!(l, wp20_grouped(grouped_fn(m, h, moe.bits), rung1, m, h),
+                     ((emax * ((mi * 2) as i32 / 128)) as u32, 1, 1), (256, 1, 1), a1_smem(m, h),
+                     (&moe.gu_tr, &sc.offs_gu, &sc.xh_e, &mut sc.ygu_raw, m as i32, h as i32, (mi * 2) as i32, moe.bits as i32, &sc.esel))?;
         }
-        xqlaunch!(l, "xq_had_svh_multi", ((emax * m as i32 * 10) as u32, 1, 1), (32, 1, 1), 0,
+        xqlaunch!(l, "xq_had_svh_multi", ((emax * m as i32 * ((mi * 2) as i32 / 128)) as u32, 1, 1), (32, 1, 1), 0,
                  (&sc.ygu_raw, &moe.svh_gu, &sc.idxmap, &mut sc.ygu, m as i32, (mi * 2) as i32, &sc.esel))?;
         xqlaunch!(l, "xq_moe_gate_mul", (((emax * m as i32 * mi as i32) as u32) / 256 + 1, 1, 1), (256, 1, 1), 0,
-                 (&mut sc.din, &sc.ygu, (m * mi as usize) as i64, &sc.esel))?;
+                 (&mut sc.din, &sc.ygu, mi as usize as i64, &sc.esel))?;
         xqlaunch!(l, "xq_had_suh_multi", ((emax * m as i32 * (mi as i32 / 128)) as u32, 1, 1), (32, 1, 1), 0,
                  (&sc.din, &moe.suh_d, &sc.idxmap, &mut sc.xhd, m as i32, mi as i32, &sc.esel, 1i32))?;
         if moe_coop {

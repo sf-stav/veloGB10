@@ -1212,12 +1212,29 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
         );
 
         // ---- PLE (S-A3-d Phase 0b): optional — present in packs with n-gram injection.
-        let ple = {
+        // PLE row geometry is per-head: a row is 1 + head_dim*K/16 u16 words. head_dim comes from
+        // the config (ple_embed_dim / ngram heads): 160 on Flash-Next, 128 on Qwen4-35B-A3B.
+        let ple_groups = cfg.ple_head_dim();
+        let ple_wpk = (ple_groups / 16).max(1);
+        // The row decoder is group-count generic: a row is 1 + head_dim*K/16 u16 words, with head_dim
+        // taken from the pack head_bias width (160 on the Flash-Next packs, 128 on Qwen4-35B-A3B).
+        // It needs whole 16-group trellis blocks and must fit the decoder staging bound.
+        let ple_portable = ple_groups == 0 || (ple_groups % 16 == 0 && ple_groups <= 160);
+        if !ple_portable {
+            crate::boot_report::notice(&format!(
+                "PLE: head_dim {ple_groups} n-gram groups is outside the row decoder range (a positive \
+                 multiple of 16, at most 160), so this pack loads with PLE OFF"));
+        }
+        let ple = if !ple_portable { None } else {
             const PLE_KEY: &str = "model.language_model.layers.1.ple";
             match plain.get(&format!("{PLE_KEY}.key_proj.weight")) {
                 None => None,
                 Some(_) => {
                     use std::io::Read;
+                    anyhow::ensure!(cfg.ple_embed_dim == cfg.hidden_size,
+                        "PLE embedding width {} != hidden size {}: the PLE conv injects per (stream, channel) into the \
+                         residual stream, so the PLE embedding width must equal the hidden size (true for every pack \
+                         velo supports)", cfg.ple_embed_dim, cfg.hidden_size);
                     // WP09: host bits once -> the row-major device copy (prefill) + the k-major one
                     // (decode/verify). Same bits as get_plain_f16.
                     let plain_bits = |name: &str| -> Result<Vec<u16>> {
@@ -1236,14 +1253,18 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                     } else {
                         (plain_bits(&format!("{PLE_KEY}.key_proj.weight"))?, plain_bits(&format!("{PLE_KEY}.value_proj.weight"))?)
                     };
-                    anyhow::ensure!(key_bits.len() == 10240 * 2560 && value_bits.len() == 2560 * 2560,
-                                    "ple key/value shapes {} / {}", key_bits.len(), value_bits.len());
+                    // PLE geometry from the config: key_proj is [hc_count*hidden, hidden],
+                    // value_proj [hidden, hidden] (reference: hc_hidden_size = hidden * hc_count).
+                    let (ple_h, ple_rw) = (cfg.hidden_size, cfg.resid_width());
+                    anyhow::ensure!(key_bits.len() == ple_rw * ple_h && value_bits.len() == ple_h * ple_h,
+                                    "ple key/value shapes {} / {} (config implies {} / {})",
+                                    key_bits.len(), value_bits.len(), ple_rw * ple_h, ple_h * ple_h);
                     // FP4L exact: the stored bits in the B32 layout the stored-bf16 GEMMs read (a permutation)
-                    let key_w = if ple_bf { dev.htod_sync_copy(&fp4l_fwd::bf16_frag(&key_bits, 10240, 2560))? } else { dev.htod_sync_copy(&key_bits)? };
-                    let value_w = if ple_bf { dev.htod_sync_copy(&fp4l_fwd::bf16_frag(&value_bits, 2560, 2560))? } else { dev.htod_sync_copy(&value_bits)? };
+                    let key_w = if ple_bf { dev.htod_sync_copy(&fp4l_fwd::bf16_frag(&key_bits, ple_rw, ple_h))? } else { dev.htod_sync_copy(&key_bits)? };
+                    let value_w = if ple_bf { dev.htod_sync_copy(&fp4l_fwd::bf16_frag(&value_bits, ple_h, ple_h))? } else { dev.htod_sync_copy(&value_bits)? };
                     let (key_km, value_km) = if wp09_ple_on() && !ple_bf {
-                        (Some(dev.htod_sync_copy(&relayout_km16(&key_bits, 10240, 2560))?),
-                         Some(dev.htod_sync_copy(&relayout_km16(&value_bits, 2560, 2560))?))
+                        (Some(dev.htod_sync_copy(&relayout_km16(&key_bits, ple_rw, ple_h))?),
+                         Some(dev.htod_sync_copy(&relayout_km16(&value_bits, ple_h, ple_h))?))
                     } else {
                         (None, None)
                     };
@@ -1262,9 +1283,9 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                         normw.push(words_of(t)?);
                         }
                     }
-                    let norm_key_w = { let mut d = dev.alloc_zeros::<u16>(10240)?; dev.htod_copy_into(normw.remove(0), &mut d)?; d };
-                    let norm_query_w = { let mut d = dev.alloc_zeros::<u16>(10240)?; dev.htod_copy_into(normw.remove(0), &mut d)?; d };
-                    let norm_conv_w = { let mut d = dev.alloc_zeros::<u16>(10240)?; dev.htod_copy_into(normw.remove(0), &mut d)?; d };
+                    let norm_key_w = { let mut d = dev.alloc_zeros::<u16>(ple_rw)?; dev.htod_copy_into(normw.remove(0), &mut d)?; d };
+                    let norm_query_w = { let mut d = dev.alloc_zeros::<u16>(ple_rw)?; dev.htod_copy_into(normw.remove(0), &mut d)?; d };
+                    let norm_conv_w = { let mut d = dev.alloc_zeros::<u16>(ple_rw)?; dev.htod_copy_into(normw.remove(0), &mut d)?; d };
                     // FP4L: the conv taps widened to fp32 (exact) and the stored fp32 norms, for the xf_ple_* twins
                     let conv_f = if ple_bf {
                         Some(dev.htod_sync_copy(&plain_f32_bf16(&format!("{PLE_KEY}.conv1d.weight"))?)?)
@@ -1344,8 +1365,9 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                         let hdr: serde_json::Value = serde_json::from_slice(&hb)?;
                         let shape: Vec<i64> = hdr[single_name.as_str()]["shape"].as_array().context("ple trellis shape")?
                             .iter().map(|v| v.as_i64().unwrap_or(0)).collect();
-                        anyhow::ensure!(shape.len() == 2 && (shape[1] - 1) % 10 == 0 && matches!((shape[1] - 1) / 10, 1..=8),
-                                        "ple trellis shape {shape:?}: rows must be 10*K+1 words with K = 1..=8");
+                        anyhow::ensure!(shape.len() == 2 && (shape[1] - 1) as usize % ple_wpk == 0
+                                        && matches!((shape[1] - 1) as usize / ple_wpk, 1..=8),
+                                        "ple trellis shape {shape:?}: a row is 1 + head_dim*K/16 words (head_dim {ple_groups}), K = 1..=8");
                         anyhow::ensure!(shape[0] % 128 == 0, "ple trellis rows {} not a multiple of 128", shape[0]);
                         row_words = shape[1] as usize;
                         rows_per_shard = shape[0] / 128;
@@ -1374,6 +1396,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                             Some(wmap),
                             sidecar.as_ref().map(|(f, h, hdr)| (f.as_str(), *h, hdr)),
                             &names,
+                            ple_groups,
                         )?;
                         (names, srcs, layout)
                     };
@@ -1435,20 +1458,20 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                     // notice = ALWAYS visible (the width receipt: K= and the source path).
                     if single_loaded {
                         crate::boot_report::notice(&format!("PLE n-gram table: single trellis tensor, K={}, rows/shard {} (128 virtual shards)",
-                                 (row_words - 1) / 10, rows_per_shard));
+                                 (row_words - 1) / ple_wpk, rows_per_shard));
                     } else if n_via_index == 128 {
                         crate::boot_report::notice(&format!("PLE n-gram table: 128 shards via model index, K={}, rows/shard {}",
-                                 (row_words - 1) / 10, rows_per_shard));
+                                 (row_words - 1) / ple_wpk, rows_per_shard));
                     } else if n_via_index == 0 {
                         crate::boot_report::notice(&format!("PLE n-gram table: 128 shards via sidecar header (exllamav3 1.5.x layout, issue #9), K={}, rows/shard {}",
-                                 (row_words - 1) / 10, rows_per_shard));
+                                 (row_words - 1) / ple_wpk, rows_per_shard));
                     } else {
                         crate::boot_report::notice(&format!("PLE n-gram table: {n_via_index} shards via model index + {} via sidecar header, K={}, rows/shard {}",
-                                 128 - n_via_index, (row_words - 1) / 10, rows_per_shard));
+                                 128 - n_via_index, (row_words - 1) / ple_wpk, rows_per_shard));
                     }
                     // #26 (Fix 3): the unified width receipt — one increment for every source
                     // path, counted only for widths outside the historical {5, 6}.
-                    if !matches!((row_words - 1) / 10, 5 | 6) {
+                    if !matches!((row_words - 1) / ple_wpk, 5 | 6) {
                         crate::metrics::exl3_ple_width_accepted();
                     }
                     let ram = std::sync::OnceLock::new();
@@ -1467,7 +1490,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                         ram,
                         shard_data_off,
                         rows_per_shard,
-                        row_k: (row_words - 1) / 10,
+                        row_k: (row_words - 1) / ple_wpk,
                         row_bytes,
                         head_offsets,
                         head_vocab_sizes,
@@ -1492,7 +1515,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             }
         };
 
-        let ple_state = dev.alloc_zeros::<u16>(width * 10240 * 9)?;
+        let ple_state = dev.alloc_zeros::<u16>(width * cfg.resid_width() * cfg.ple_conv_state_len())?;
 
         // S-A3-f Item 1: full RoPE table, host-computed with the SAME powf/cos/sin
         // code the per-step loop used (bitwise-identical bits, paid once at load),
