@@ -99,15 +99,21 @@ pub struct Rules {
     pub weights: cost::Weights,
     pub trim: ValueTrim,
     pub unclosed: Unclosed,
+    /// Also read a call body that has no `<tool_call>` wrapper (see `--tool-unwrapped`). False in
+    /// `V073`: the frozen reference must keep reading such text as content.
+    pub unwrapped: bool,
 }
+
+/// `--tool-unwrapped on` (resolved per pack at boot; see family_defaults::tools_unwrapped_auto_on).
+fn unwrapped_calls() -> bool { crate::opts::choice(crate::opt!("tool-unwrapped")) == "on" }
 
 impl Rules {
     /// The value and block rules of v0.7.3 and its newline rule (`--tool-value-trim all`): what the
     /// escape-hatch options select. (The defect fixes of part B, items 5 to 7, apply to it too.)
-    pub const V073: Rules = Rules { pairing: QuotePairing::Off, block: BlockEnd::First, weights: cost::Weights::SHIPPED, trim: ValueTrim::All, unclosed: Unclosed::Drop };
+    pub const V073: Rules = Rules { pairing: QuotePairing::Off, block: BlockEnd::First, weights: cost::Weights::SHIPPED, trim: ValueTrim::All, unclosed: Unclosed::Drop, unwrapped: false };
 
     /// The rules the server was started with.
     pub fn served() -> Rules {
-        Rules { pairing: quote_pairing(), block: block_end(), weights: cost::Weights::SHIPPED, trim: value_trim(), unclosed: unclosed_rule() }
+        Rules { pairing: quote_pairing(), block: block_end(), weights: cost::Weights::SHIPPED, trim: value_trim(), unclosed: unclosed_rule(), unwrapped: unwrapped_calls() }
     }
 }

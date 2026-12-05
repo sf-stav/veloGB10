@@ -124,8 +124,16 @@ where
         // think-open tag (content sites) and the request's stop strings (every site). A stop
         // string ends the reply BEFORE itself, so a tail that could be the start of one is held.
         let reason_marks: Vec<&str> = stops.iter().map(String::as_str).collect();
-        let content_marks: Vec<&str> = std::iter::once(think_open).filter(|_| !literal_content)
+        let mut content_marks: Vec<&str> = std::iter::once(think_open).filter(|_| !literal_content)
             .chain(reason_marks.iter().copied()).collect();
+        // A Qwen4 pack may omit the `<tool_call>` wrapper entirely, so a bare `<function=` opens a
+        // call: hold its partial prefixes exactly like TOOL_OPEN's, in BOTH branches (the reasoning
+        // one is the case a client sees as "thinking" that then also runs the tool).
+        let mut reason_marks = reason_marks;
+        if tool_hold.is_some() {
+            content_marks.push("<function=");
+            reason_marks.push("<function=");
+        }
         while let Some(ev) = recv_counted(&mut rx, &bl).await { // LR-5: the one decrement (H0)
             match ev {
                 TokEvent::Admitted { cached_tokens } => {
@@ -189,7 +197,9 @@ where
                                         // parsing is off (keep-tools "none").
                                         let safe_end = hold_back_end(
                                             tool_hold,
-                                            tool_hold.and_then(|_| region.find(TOOL_OPEN).map(|i| lead + i)),
+                                            tool_hold.and_then(|_| [region.find(TOOL_OPEN),
+                                                region.find("<function=")].into_iter().flatten().min()
+                                                .map(|i| lead + i)),
                                             acc.len(), region, &content_marks);
                                         if safe_end > lead {
                                             let c = content_chunk(&completion_id, created, &model_name, &scrub.push_content(&acc[lead..safe_end]));
@@ -217,7 +227,9 @@ where
                                         let region = &acc[reason_emitted..safe];
                                         let safe_end = hold_back_end(
                                             tool_hold,
-                                            tool_hold.and_then(|m| f_tool_r.find(&acc[..safe], reason_emitted, m)),
+                                            tool_hold.and_then(|m| [f_tool_r.find(&acc[..safe], reason_emitted, m),
+                                                acc[reason_emitted..safe].find("<function=").map(|i| reason_emitted + i)]
+                                                .into_iter().flatten().min()),
                                             safe, region, &reason_marks);
                                         if safe_end > reason_emitted {
                                             let c = reasoning_chunk(&completion_id, created, &model_name, &scrub.push_reasoning(&acc[reason_emitted..safe_end]));
@@ -256,7 +268,9 @@ where
                                     // for a think-open prefix spanning decode chunks.
                                     let safe_end = hold_back_end(
                                         tool_hold,
-                                        tool_hold.and_then(|m| f_tool_c.find(&acc, cs, m)),
+                                        tool_hold.and_then(|m| [f_tool_c.find(&acc, cs, m),
+                                            acc[cs..].find("<function=").map(|i| cs + i)]
+                                            .into_iter().flatten().min()),
                                         acc.len(), region, &content_marks);
                                     if safe_end > content_emitted {
                                         let c = content_chunk(&completion_id, created, &model_name, &scrub.push_content(&acc[content_emitted..safe_end]));

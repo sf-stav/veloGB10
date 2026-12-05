@@ -2546,4 +2546,53 @@
             assert_eq!(a["path"], "a.txt", "{pairing:?}: the first call is not polluted");
             assert_eq!(serde_json::from_str::<Value>(&o.tool_calls[1].function.arguments).unwrap()["command"], "ls");
         }
+    /// Qwen4-35B-A3B emits the call BODY without the `<tool_call>` wrapper. The template asks for the
+    /// wrapper (`# Tools` plus a worked example) but a 3B-active model does not always comply, and
+    /// this is the verbatim served output: it used to come back as `content` with ZERO calls, so a
+    /// harness saw raw XML and never invoked the tool.
+    #[test]
+    fn an_unwrapped_qwen_call_is_still_a_call() {
+        let text = "\n<function=bash>\n<parameter=command>\nls -la\n</parameter>\n</function>\n";
+        let o = parse_rules(text, None, &Rules { unwrapped: true, ..Rules::V073 }, None);
+        assert_eq!(o.tool_calls.len(), 1, "content was {:?}", o.content);
+        assert_eq!(o.tool_calls[0].function.name, "bash");
+        let a: Value = serde_json::from_str(&o.tool_calls[0].function.arguments).unwrap();
+        assert_eq!(a["command"], "ls -la");
     }
+
+    /// Two unwrapped calls in one turn: the synthesis must LOOP over every `<function=…</function>`
+    /// pair, not wrap only the first. A parallel-call turn is exactly the shape that was reported
+    /// leaking to the client as thinking text while both calls also ran.
+    #[test]
+    fn two_unwrapped_qwen_calls_are_two_calls() {
+        let text = "<function=bash>\n<parameter=command>\nls -la\n</parameter>\n</function>\n\
+                    <function=bash>\n<parameter=command>\ngit log -5 --oneline\n</parameter>\n</function>";
+        let o = parse_rules(text, None, &Rules { unwrapped: true, ..Rules::V073 }, None);
+        assert_eq!(o.tool_calls.len(), 2, "content was {:?}", o.content);
+        for (c, want) in o.tool_calls.iter().zip(["ls -la", "git log -5 --oneline"]) {
+            let a: Value = serde_json::from_str(&c.function.arguments).unwrap();
+            assert_eq!((c.function.name.as_str(), a["command"].as_str()), ("bash", Some(want)));
+        }
+    }
+
+    /// A compliant (wrapped) response must be untouched by the synthesis -- the regression guard for
+    /// every other family, and for Qwen when it does comply.
+    #[test]
+    fn a_wrapped_call_is_not_double_wrapped() {
+        let text = "Sure.\n<tool_call>\n<function=bash>\n<parameter=command>\nls -la\n</parameter>\n</function>\n</tool_call>";
+        let o = parse_rules(text, None, &Rules { unwrapped: true, ..Rules::V073 }, None);
+        assert_eq!(o.tool_calls.len(), 1, "content was {:?}", o.content);
+        let a: Value = serde_json::from_str(&o.tool_calls[0].function.arguments).unwrap();
+        assert_eq!(a["command"], "ls -la");
+        assert_eq!(o.content, "Sure.");
+    }
+    /// The flag means what it says: under the FROZEN rules (V073) the same text is content with no
+    /// calls, which is why the default identity test still holds for every other family.
+    #[test]
+    fn the_frozen_rule_reads_an_unwrapped_body_as_content() {
+        let text = "\n<function=bash>\n<parameter=command>\nls -la\n</parameter>\n</function>\n";
+        let o = parse_rules(text, None, &Rules::V073, None);
+        assert_eq!(o.tool_calls.len(), 0, "V073 must not read an unwrapped body as a call");
+        assert_eq!(o.content, text);
+    }
+}

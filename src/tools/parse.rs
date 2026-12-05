@@ -3,11 +3,43 @@
 
 use super::*;
 
+/// Close an unopened call body: `<function=f>…</function>` with no `<tool_call>` anywhere becomes
+/// one wrapped block, so the block walk (which keys on `CALL_OPEN`) can see it. Passed through
+/// untouched when the model emitted the wrapper, or when the body is truncated (half-call rule).
+fn implicit_wrappers(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(CALL_OPEN) || text.contains(HY_CALL_OPEN) || !text.contains("<function=") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    const CLOSE: &str = "</function>";
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut rest = text;
+    while let Some(i) = rest.find("<function=") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i..];
+        match after.find(CLOSE) {
+            Some(j) => {
+                out.push_str(CALL_OPEN);
+                out.push('\n');
+                out.push_str(&after[..j + CLOSE.len()]);
+                out.push('\n');
+                out.push_str("</tool_call>");
+                rest = &after[j + CLOSE.len()..];
+            }
+            // truncated body: leave the remainder exactly as it came (dropped as a half call)
+            None => { out.push_str(after); rest = ""; break; }
+        }
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
 /// Parse a completed generation. `tools` is the request's `tools` array, used only to type-coerce
 /// arguments; parsing still works (as strings) when it is absent. Format dispatch is by content:
 /// hy_v3's `:opensource` markup or qwen's `<function=…>` markup.
 pub fn parse(text: &str, tools: Option<&[Value]>) -> ParsedOutput {
-    parse_rules(text, tools, &Rules::served(), None)
+    let rules = Rules::served();
+    let norm = if rules.unwrapped { implicit_wrappers(text) } else { std::borrow::Cow::Borrowed(text) };
+    parse_rules(&norm, tools, &rules, None)
 }
 
 /// The server's entry: `parse` with the engine's finish reason (`--tool-block-end structural`
@@ -29,6 +61,8 @@ pub fn parse(text: &str, tools: Option<&[Value]>) -> ParsedOutput {
 /// A panic in an unserved rule is caught and counted (its message is not printed: it can quote text).
 pub fn parse_served(text: &str, tools: Option<&[Value]>, finish: &str) -> ParsedOutput {
     let rules = Rules::served();
+    let norm = if rules.unwrapped { implicit_wrappers(text) } else { std::borrow::Cow::Borrowed(text) };
+    let text = norm.as_ref();
     if !text.contains(CALL_OPEN) || is_hy3(text) {
         return parse_rules(text, tools, &rules, Some(finish));
     }
