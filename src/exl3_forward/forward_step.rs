@@ -145,7 +145,7 @@ impl FwdModel {
         // S-A3-f Item 1b: PLE host half (ring + embedding bits) — pure host work plus a
         // padded upload into the persistent buffer; OUTSIDE the graphed kernel region.
         if self.ple.is_some() && crate::opts::var(crate::opt!("exl3-no-ple")).is_err() {
-            let mut emb_bits = vec![0u16; w * 2560];
+            let mut emb_bits = vec![0u16; w * self.cfg.ple_embed_dim];
             self.ple_build_embed(m, toks, slots, &mut emb_bits)?;
             self.dev.htod_copy_into(emb_bits, &mut sc.ple_emb)?;
         }

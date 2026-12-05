@@ -318,7 +318,7 @@ step (no draft fits before the sparse switch)"));
         let h3 = [t(q), t(q + 1), toks[q]];
         let uids = ple.ngram_uids(&h3);
         ple.prefetch_rows(&uids); // PERFFIX1: the row's 16 reads in flight together (no-op for the RAM table)
-        ple.embed_row(&uids, st.ple_row(q))
+        ple.embed_row(&uids, st.ple_row(q, self.cfg.ple_embed_dim))
     }
 
     /// WP05: mtp_verify's uploads through the pinned stage. Writes the SAME full-width contents
@@ -355,13 +355,13 @@ step (no draft fits before the sparse switch)"));
             for q in have..m {
                 self.wp05_ple_row(st, hp, toks_v, q)?;
             }
-            st.pin.u16s(op + m * 2560 * 2, (w - m) * 2560).fill(0);
+            st.pin.u16s(op + m * self.cfg.ple_embed_dim * 2, (w - m) * self.cfg.ple_embed_dim).fill(0);
             // the ring advance ple_build_embed performs (restored post-accept by mtp_verify)
             let mut hist = self.ple_hist.lock().unwrap();
             hist[slot * 2] = if m >= 2 { toks_v[m - 2] } else { hp.1 };
             hist[slot * 2 + 1] = toks_v[m - 1];
         } else {
-            st.pin.u16s(op, w * 2560).fill(0);
+            st.pin.u16s(op, w * self.cfg.ple_embed_dim).fill(0);
         }
         {
             let t = st.pin.i32s(st.off_toks(), w);
@@ -387,7 +387,7 @@ step (no draft fits before the sparse switch)"));
             pos_v.resize(w, 0);
             let mut slotpos: Vec<i32> = vec![0; 2 * w];
             for r in 0..m { slotpos[r * 2] = slot as i32; slotpos[r * 2 + 1] = (p + r) as i32; }
-            let mut emb = vec![0u16; w * 2560];
+            let mut emb = vec![0u16; w * self.cfg.ple_embed_dim];
             if let Some(ple) = self.ple.as_ref() {
                 let mut h3s = Vec::with_capacity(m);
                 let (mut a, mut b) = hp;
@@ -398,15 +398,15 @@ step (no draft fits before the sparse switch)"));
             let tab_bad = (st.pin.i32s(ot, w) != &toks_w[..]) as usize + (st.pin.i32s(opos, w) != &pos_v[..]) as usize
                 + (st.pin.i32s(osl, 2 * w) != &slotpos[..]) as usize
                 + st.pin.i32s(osi, w).iter().filter(|&&x| x != slot as i32).count().min(1);
-            let (n, first) = wp05_diff_u16(st.pin.u16s(op, w * 2560), &emb);
+            let (n, first) = wp05_diff_u16(st.pin.u16s(op, w * self.cfg.ple_embed_dim), &emb);
             crate::dprintln!("PLE_XCHECK verify slot {slot} m {m} (rows prebuilt during the passes: {have}): ple {n} mismatching f16 of {} (first (idx, new, old) {first:?}); tables differing {tab_bad} of 4",
-                     w * 2560);
+                     w * self.cfg.ple_embed_dim);
         }
         st.pin.htod(st.off_toks(), d_toks, w * 4)?;
         st.pin.htod(st.off_pos(), d_pos, w * 4)?;
         st.pin.htod(st.off_slots(), d_slots, w * 8)?;
         st.pin.htod(st.off_sids(), d_sids, w * 4)?;
-        st.pin.htod(op, d_ple, w * 2560 * 2)?;
+        st.pin.htod(op, d_ple, w * self.cfg.ple_embed_dim * 2)?;
         st.inflight = true;
         Ok(hp)
     }

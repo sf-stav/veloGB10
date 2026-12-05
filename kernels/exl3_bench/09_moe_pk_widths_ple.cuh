@@ -854,80 +854,80 @@ extern "C" __global__ void xq_silu_mul(__half* __restrict__ din, const __half* _
 // ---- PLE (S-A3-d Phase 0b): grouped RMSNorm (1+w), groups=4 over 2560.
 // grid (m*4), block 256; ps = lane*4 + stream. f16 in -> f32 out (key/query path).
 extern "C" __global__ void xq_ple_norm_f16(const __half* __restrict__ x, const __half* __restrict__ w,
-                                           float* __restrict__ out, float eps) {
+                                           float* __restrict__ out, float eps, int h, int hcn) {
     XQ_PDL_ENTRY();
     int ps = blockIdx.x;
-    int s = ps & 3;
-    const __half* xp = x + (long long)ps * 2560;
+    int s = ps % hcn;
+    const __half* xp = x + (long long)ps * h;
     __shared__ float red[256];
     int tid = threadIdx.x;
     float part = 0.f;
-    for (int d = tid; d < 2560; d += 256) { float v = xq_h2f(xp[d]); part += v * v; }
+    for (int d = tid; d < h; d += 256) { float v = xq_h2f(xp[d]); part += v * v; }
     red[tid] = part; __syncthreads();
     for (int r = 128; r > 0; r >>= 1) { if (tid < r) red[tid] += red[tid + r]; __syncthreads(); }
-    float inv = rsqrtf(red[0] / 2560.f + eps);
-    const __half* wp = w + (long long)s * 2560;
-    for (int d = tid; d < 2560; d += 256)
-        out[(long long)ps * 2560 + d] = xq_h2f(xp[d]) * inv * (1.f + xq_h2f(wp[d]));
+    float inv = rsqrtf(red[0] / (float)h + eps);
+    const __half* wp = w + (long long)s * h;
+    for (int d = tid; d < h; d += 256)
+        out[(long long)ps * h + d] = xq_h2f(xp[d]) * inv * (1.f + xq_h2f(wp[d]));
 }
 
 // f32 residual in (the stream stack), f32 out (query path).
 extern "C" __global__ void xq_ple_norm_f32(const float* __restrict__ x, const __half* __restrict__ w,
-                                           float* __restrict__ out, float eps) {
+                                           float* __restrict__ out, float eps, int h, int hcn) {
     XQ_PDL_ENTRY();
     int ps = blockIdx.x;
-    int s = ps & 3;
-    const float* xp = x + (long long)ps * 2560;
+    int s = ps % hcn;
+    const float* xp = x + (long long)ps * h;
     __shared__ float red[256];
     int tid = threadIdx.x;
     float part = 0.f;
-    for (int d = tid; d < 2560; d += 256) { float v = xp[d]; part += v * v; }
+    for (int d = tid; d < h; d += 256) { float v = xp[d]; part += v * v; }
     red[tid] = part; __syncthreads();
     for (int r = 128; r > 0; r >>= 1) { if (tid < r) red[tid] += red[tid + r]; __syncthreads(); }
-    float inv = rsqrtf(red[0] / 2560.f + eps);
-    const __half* wp = w + (long long)s * 2560;
-    for (int d = tid; d < 2560; d += 256)
-        out[(long long)ps * 2560 + d] = xp[d] * inv * (1.f + xq_h2f(wp[d]));
+    float inv = rsqrtf(red[0] / (float)h + eps);
+    const __half* wp = w + (long long)s * h;
+    for (int d = tid; d < h; d += 256)
+        out[(long long)ps * h + d] = xp[d] * inv * (1.f + xq_h2f(wp[d]));
 }
 
 // f16 in -> f16 out (norm_conv path).
 extern "C" __global__ void xq_ple_norm_hh(const __half* __restrict__ x, const __half* __restrict__ w,
-                                          __half* __restrict__ out, float eps) {
+                                          __half* __restrict__ out, float eps, int h, int hcn) {
     XQ_PDL_ENTRY();
     int ps = blockIdx.x;
-    int s = ps & 3;
-    const __half* xp = x + (long long)ps * 2560;
+    int s = ps % hcn;
+    const __half* xp = x + (long long)ps * h;
     __shared__ float red[256];
     int tid = threadIdx.x;
     float part = 0.f;
-    for (int d = tid; d < 2560; d += 256) { float v = xq_h2f(xp[d]); part += v * v; }
+    for (int d = tid; d < h; d += 256) { float v = xq_h2f(xp[d]); part += v * v; }
     red[tid] = part; __syncthreads();
     for (int r = 128; r > 0; r >>= 1) { if (tid < r) red[tid] += red[tid + r]; __syncthreads(); }
-    float inv = rsqrtf(red[0] / 2560.f + eps);
-    const __half* wp = w + (long long)s * 2560;
-    for (int d = tid; d < 2560; d += 256)
-        out[(long long)ps * 2560 + d] = xq_f2h(xq_h2f(xp[d]) * inv * (1.f + xq_h2f(wp[d])));
+    float inv = rsqrtf(red[0] / (float)h + eps);
+    const __half* wp = w + (long long)s * h;
+    for (int d = tid; d < h; d += 256)
+        out[(long long)ps * h + d] = xq_f2h(xq_h2f(xp[d]) * inv * (1.f + xq_h2f(wp[d])));
 }
 
 // per-(lane, stream) gate: dot(q,k)*scale -> sigmoid(signed_sqrt(dot)) * value broadcast.
 // grid (m*4), block 256. q/k f32 [m*4, 2560]; value f16 [m, 2560]; gated f16 out [m*4, 2560].
 extern "C" __global__ void xq_ple_gate(const float* __restrict__ q, const float* __restrict__ k,
                                        const __half* __restrict__ value, __half* __restrict__ gated,
-                                       float scale) {
+                                       float scale, int h, int hcn) {
     XQ_PDL_ENTRY();
     int ps = blockIdx.x;
-    int p = ps / 4;
+    int p = ps / hcn;
     int tid = threadIdx.x;
     __shared__ float red[256];
     float part = 0.f;
-    for (int d = tid; d < 2560; d += 256) part += q[(long long)ps * 2560 + d] * k[(long long)ps * 2560 + d];
+    for (int d = tid; d < h; d += 256) part += q[(long long)ps * h + d] * k[(long long)ps * h + d];
     red[tid] = part; __syncthreads();
     for (int r = 128; r > 0; r >>= 1) { if (tid < r) red[tid] += red[tid + r]; __syncthreads(); }
     float dot = red[0] * scale;
     float g = xq_sig(copysignf(sqrtf(fabsf(dot)), dot));
-    const __half* v = value + (long long)p * 2560;
-    for (int d = tid; d < 2560; d += 256)
-        gated[(long long)ps * 2560 + d] = xq_f2h(g * xq_h2f(v[d]));
+    const __half* v = value + (long long)p * h;
+    for (int d = tid; d < h; d += 256)
+        gated[(long long)ps * h + d] = xq_f2h(g * xq_h2f(v[d]));
 }
 
 // dilated depthwise conv (kernel 4, dilation 3) + silu, + gated, added into the f32 residual.
@@ -935,16 +935,16 @@ extern "C" __global__ void xq_ple_gate(const float* __restrict__ q, const float*
 extern "C" __global__ void xq_ple_conv(float* __restrict__ resid, const __half* __restrict__ gated,
                                        const __half* __restrict__ normed, const __half* __restrict__ state,
                                        const __half* __restrict__ conv_w, int m,
-                                       const int* __restrict__ slot_ids) {
+                                       const int* __restrict__ slot_ids, int rw) {
     XQ_PDL_ENTRY();
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (long long)m * 10240) return;
-    int q = (int)(i / 10240);
-    int d = (int)(i % 10240);
+    if (i >= (long long)m * rw) return;
+    int q = (int)(i / rw);
+    int d = (int)(i % rw);
     // S-A3-e FIX: state is PER-SLOT (requests persist in slots; batch row q is just the
     // launch position). Offline q==slot always; serving mixes lanes.
     int slot = slot_ids[q * 2];
-    const __half* st = state + ((long long)slot * 10240 + d) * 9;
+    const __half* st = state + ((long long)slot * rw + d) * 9;
     float acc = xq_h2f(conv_w[d * 4 + 0]) * xq_h2f(st[0])
               + xq_h2f(conv_w[d * 4 + 1]) * xq_h2f(st[3])
               + xq_h2f(conv_w[d * 4 + 2]) * xq_h2f(st[6])
@@ -955,14 +955,14 @@ extern "C" __global__ void xq_ple_conv(float* __restrict__ resid, const __half* 
 // roll the conv state: new_state[q,d,i] = old[q,d,i+1] for i<8, else cur normed value.
 extern "C" __global__ void xq_ple_state_shift(const __half* __restrict__ normed,
                                               __half* __restrict__ state, int m,
-                                              const int* __restrict__ slot_ids) {
+                                              const int* __restrict__ slot_ids, int rw) {
     XQ_PDL_ENTRY();
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (long long)m * 10240) return;
-    int q = (int)(i / 10240);
-    int d = (int)(i % 10240);
+    if (i >= (long long)m * rw) return;
+    int q = (int)(i / rw);
+    int d = (int)(i % rw);
     int slot = slot_ids[q * 2];  // S-A3-e FIX: per-slot state row (see xq_ple_conv).
-    __half* st = state + ((long long)slot * 10240 + d) * 9;
+    __half* st = state + ((long long)slot * rw + d) * 9;
     __half nv[9];
     #pragma unroll
     for (int a = 0; a < 9; a++) nv[a] = (a < 8) ? st[a + 1] : normed[i];

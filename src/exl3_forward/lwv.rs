@@ -240,7 +240,7 @@ impl FwdModel {
             acc_seg: dev.alloc_zeros::<i32>(WIDE_KMAX * 2)?,
             ring: dev.alloc_zeros::<f32>(n_gdn.max(1) * rmax * nh * GDN_RS)?,
             qkv_save: dev.alloc_zeros::<u16>(n_gdn.max(1) * rmax * conv_dim)?,
-            ple_sh: dev.alloc_zeros::<u16>(10240 * 9 * WIDE_KMAX)?,
+            ple_sh: dev.alloc_zeros::<u16>(self.cfg.resid_width() * self.cfg.ple_conv_state_len() * WIDE_KMAX)?,
             logits: dev.alloc_zeros::<u16>(rmax * v)?,
             argmax: dev.alloc_zeros::<i32>(rmax)?,
             am_part: dev.alloc_zeros::<u64>(rmax * XQ_AM_NB_MAX)?,
@@ -307,8 +307,8 @@ impl FwdModel {
             if li == 1 && ple_live {
                 if let Some(y) = pend.take() { self.hc_post_rows(l, psc, y, r)?; }
                 self.wide_ple(l, psc, &wb.ple_sh, &wb.seg, ns, r)?;
-                t16!(psc.ple_key16, "w_ple_key".into(), 10240);
-                t16!(psc.ple_val, "w_ple_val".into(), 2560);
+                t16!(psc.ple_key16, "w_ple_key".into(), self.cfg.resid_width());
+                t16!(psc.ple_val, "w_ple_val".into(), self.cfg.ple_embed_dim);
                 t32!(psc.resid, "w_ple_resid".into(), he);
             }
             self.hc_pre_rows_n(l, psc, &layer.hc_attn, r, pend.take(), false)?;
@@ -459,35 +459,38 @@ impl FwdModel {
     /// all rows, then the segmented conv on per-segment shadow planes (copied from the live rings by the caller).
     fn wide_ple(&self, l: &Launcher, psc: &mut PrefillScratch, ple_sh: &CudaSlice<u16>, seg: &CudaSlice<i32>, ns: usize, r: usize) -> Result<()> {
         let Some(ple) = self.ple.as_ref() else { return Ok(()); };
-        let scale = 1.0f32 / (2560f32).sqrt();
+        let h = self.cfg.ple_embed_dim;
+        let hcn = self.cfg.hc_count.max(1);
+        let rw = self.cfg.resid_width();
+        let scale = 1.0f32 / (h as f32).sqrt();
         let rmin = recon_min_rows();
         let rb = self.recon_bufs(psc);
         let dp = |p: &cudarc::driver::sys::CUdeviceptr| *p as u64;
         let exact = psc.row_indep;
         if exact {
             exl3_lt_matmul_pinned(l, *ple.key_w.device_ptr() as u64, *psc.ple_emb.device_ptr() as u64, *psc.ple_key16.device_ptr() as u64,
-                                  2560, 10240, r, wide_pin(2560, 10240, 0, 0), true, rb.ltws, rb.ltws_len)?;
+                                  h, rw, r, wide_pin(h, rw, 0, 0), true, rb.ltws, rb.ltws_len)?;
         } else if rmin > 0 && r >= rmin {
             exl3_lt_matmul(l, *ple.key_w.device_ptr() as u64, *psc.ple_emb.device_ptr() as u64, *psc.ple_key16.device_ptr() as u64,
-                           2560, 10240, r, true, rb.ltws, rb.ltws_len)?;
+                           h, rw, r, true, rb.ltws, rb.ltws_len)?;
         } else {
-            xq_gemm_f16_small!(l, &mut psc.ple_key16, &ple.key_w, &psc.ple_emb, r, 10240usize, 2560usize)?;
+            xq_gemm_f16_small!(l, &mut psc.ple_key16, &ple.key_w, &psc.ple_emb, r, rw, h)?;
         }
         self.ple_norm(l, ple, 0, dp(psc.ple_key16.device_ptr()), dp(psc.ple_kn.device_ptr()), r)?;
         if exact {
             exl3_lt_matmul_pinned(l, *ple.value_w.device_ptr() as u64, *psc.ple_emb.device_ptr() as u64, *psc.ple_val.device_ptr() as u64,
-                                  2560, 2560, r, wide_pin(2560, 2560, 0, 0), true, rb.ltws, rb.ltws_len)?;
+                                  h, h, r, wide_pin(h, h, 0, 0), true, rb.ltws, rb.ltws_len)?;
         } else if rmin > 0 && r >= rmin {
             exl3_lt_matmul(l, *ple.value_w.device_ptr() as u64, *psc.ple_emb.device_ptr() as u64, *psc.ple_val.device_ptr() as u64,
-                           2560, 2560, r, true, rb.ltws, rb.ltws_len)?;
+                           h, h, r, true, rb.ltws, rb.ltws_len)?;
         } else {
-            xq_gemm_f16_small!(l, &mut psc.ple_val, &ple.value_w, &psc.ple_emb, r, 2560usize, 2560usize)?;
+            xq_gemm_f16_small!(l, &mut psc.ple_val, &ple.value_w, &psc.ple_emb, r, h, h)?;
         }
         self.ple_norm(l, ple, 1, dp(psc.resid.device_ptr()), dp(psc.ple_qn.device_ptr()), r)?;
-        xqlaunch!(l, "xq_ple_gate", (r as u32 * 4, 1, 1), (256, 1, 1), 0, (&psc.ple_qn, &psc.ple_kn, &psc.ple_val, &mut psc.ple_gated, scale))?;
+        xqlaunch!(l, "xq_ple_gate", (r as u32 * hcn as u32, 1, 1), (256, 1, 1), 0, (&psc.ple_qn, &psc.ple_kn, &psc.ple_val, &mut psc.ple_gated, scale, h as i32, hcn as i32))?;
         self.ple_norm(l, ple, 2, dp(psc.ple_gated.device_ptr()), dp(psc.ple_normed.device_ptr()), r)?;
-        xqlaunch!(l, "xq_ple_conv_chunk_seg", ((10240u32 + 255) / 256, ns as u32, 1), (256, 1, 1), 0,
-                  (&mut psc.resid, &psc.ple_gated, &psc.ple_normed, *ple_sh.device_ptr() as u64, &ple.conv_w, seg))?;
+        xqlaunch!(l, "xq_ple_conv_chunk_seg", (((rw as u32) + 255) / 256, ns as u32, 1), (256, 1, 1), 0,
+                  (&mut psc.resid, &psc.ple_gated, &psc.ple_normed, *ple_sh.device_ptr() as u64, &ple.conv_w, seg, rw as i32))?;
         Ok(())
     }
 
@@ -538,10 +541,11 @@ impl FwdModel {
             self.dev.htod_sync_copy_into(&[(r * topk) as i32], &mut psc.moerows.slice_mut(0..1))?;
             self.cos_gather(&l, &mut psc.cos, *psc.pos_rows.device_ptr() as u64, SlotSrc::Pairs(*psc.slotpos_rows.device_ptr() as u64), r)?;
             if self.ple.is_some() {
-                let mut emb = vec![0u16; r * 2560];
+                let h = self.cfg.ple_embed_dim;
+                let mut emb = vec![0u16; r * h];
                 let sl: Vec<usize> = rows.iter().map(|x| x.0).collect();
                 self.ple_build_embed(r, &toks, &sl, &mut emb)?;
-                self.dev.htod_sync_copy_into(&emb, &mut psc.ple_emb.slice_mut(0..r * 2560))?;
+                self.dev.htod_sync_copy_into(&emb, &mut psc.ple_emb.slice_mut(0..r * h))?;
             }
         }
         let mut seg_flat: Vec<i32> = segs.iter().flat_map(|s| [s[0], s[1], s[2], 1]).collect();
@@ -565,7 +569,7 @@ impl FwdModel {
         if samp_live { self.dev.htod_sync_copy_into(&words, &mut wb.samp)?; }
         // PLE shadows: segment j's live ring row -> plane j
         if self.ple.is_some() {
-            let pe = (10240 * 9) as i64;
+            let pe = (self.cfg.resid_width() * self.cfg.ple_conv_state_len()) as i64;
             for (j, sg) in segs.iter().enumerate() {
                 xqlaunch!(l, "xq_copy_u16", ((((pe + 255) / 256) as u32), 1, 1), (256, 1, 1), 0,
                           (&mut wb.ple_sh, &self.ple_state, pe, (j as i64) * pe, (sg[0] as i64) * pe))?;
@@ -651,8 +655,9 @@ impl FwdModel {
                 }
             }
             if self.ple.is_some() && crate::opts::var(crate::opt!("exl3-no-ple")).is_err() {
-                xqlaunch!(l, "xq_ple_ring_commit_seg", ((10240u32 + 255) / 256, ns as u32, 1), (256, 1, 1), 0,
-                          (&wb.psc.ple_normed, (*self.ple_state.device_ptr()) as u64, &wb.seg, &wb.acc_seg))?;
+                xqlaunch!(l, "xq_ple_ring_commit_seg", (((self.cfg.resid_width() as u32) + 255) / 256, ns as u32, 1), (256, 1, 1), 0,
+                          (&wb.psc.ple_normed, (*self.ple_state.device_ptr()) as u64, &wb.seg, &wb.acc_seg,
+                           self.cfg.resid_width() as i32))?;
             }
         }
         // taps: each lane's rows of the final streams -> rows 0..len of its window in the served scratch
@@ -1069,7 +1074,7 @@ pub fn probe_lane_wide_pin(dir: &str, reps: usize) -> Result<bool> {
     let nh = model.tc.lin_num_v_heads;
     let mut shapes: Vec<(&str, &CudaSlice<u16>, usize, usize)> = vec![
         ("hc down", &l0.hc_attn.down, h * hcn, lr), ("hc up", &l0.hc_attn.up, lr, h * hcn), ("gdn a", &ga.a_w, h, nh)];
-    if let Some(p) = model.ple.as_ref() { shapes.push(("ple key", &p.key_w, 2560, 10240)); shapes.push(("ple value", &p.value_w, 2560, 2560)); }
+    if let Some(p) = model.ple.as_ref() { shapes.push(("ple key", &p.key_w, model.cfg.ple_embed_dim, model.cfg.resid_width())); shapes.push(("ple value", &p.value_w, model.cfg.ple_embed_dim, model.cfg.ple_embed_dim)); }
     let kmax = shapes.iter().map(|s| s.2).max().unwrap();
     let nmax = shapes.iter().map(|s| s.3).max().unwrap();
     let mut seed = 0x9E3779B97F4A7C15u64;

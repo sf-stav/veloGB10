@@ -1010,19 +1010,19 @@ extern "C" __global__ void xq_attn_prefill_flash128c(__half* __restrict__ attn,
 // is stored back once at the end. Matches xq_ple_conv + xq_ple_state_shift.
 extern "C" __global__ void xq_ple_conv_chunk(float* __restrict__ resid, const __half* __restrict__ gated,
                                              const __half* __restrict__ normed, __half* __restrict__ state,
-                                             const __half* __restrict__ conv_w, int slot, int C) {
+                                             const __half* __restrict__ conv_w, int slot, int C, int rw) {
     XQ_PDL_ENTRY();
     int d = blockIdx.x * blockDim.x + threadIdx.x;
-    if (d >= 10240) return;
+    if (d >= rw) return;
     __half st[9];
-    __half* sbase = state + ((long long)slot * 10240 + d) * 9;
+    __half* sbase = state + ((long long)slot * rw + d) * 9;
     for (int a = 0; a < 9; a++) st[a] = sbase[a];
     const float w0 = xq_h2f(conv_w[d * 4 + 0]);
     const float w1 = xq_h2f(conv_w[d * 4 + 1]);
     const float w2 = xq_h2f(conv_w[d * 4 + 2]);
     const float w3 = xq_h2f(conv_w[d * 4 + 3]);
     for (int t = 0; t < C; t++) {
-        const long long i = (long long)t * 10240 + d;
+        const long long i = (long long)t * rw + d;
         const float cur = xq_h2f(normed[i]);
         const float acc = w0 * xq_h2f(st[0]) + w1 * xq_h2f(st[3])
                         + w2 * xq_h2f(st[6]) + w3 * cur;
@@ -1044,21 +1044,21 @@ extern "C" __global__ void xq_ple_conv_chunk_seg(float* __restrict__ resid,
                                                  const __half* __restrict__ normed,
                                                  __half* __restrict__ state,
                                                  const __half* __restrict__ conv_w,
-                                                 const int* __restrict__ seg) {
+                                                 const int* __restrict__ seg, int rw) {
     XQ_PDL_ENTRY();
     const int s = blockIdx.y * 4;
     const int row0 = seg[s + 1], C = seg[s + 2];
     int d = blockIdx.x * blockDim.x + threadIdx.x;
-    if (d >= 10240) return;
+    if (d >= rw) return;
     __half st[9];
-    __half* sbase = state + ((long long)blockIdx.y * 10240 + d) * 9;
+    __half* sbase = state + ((long long)blockIdx.y * rw + d) * 9;
     for (int a = 0; a < 9; a++) st[a] = sbase[a];
     const float w0 = xq_h2f(conv_w[d * 4 + 0]);
     const float w1 = xq_h2f(conv_w[d * 4 + 1]);
     const float w2 = xq_h2f(conv_w[d * 4 + 2]);
     const float w3 = xq_h2f(conv_w[d * 4 + 3]);
     for (int t = 0; t < C; t++) {
-        const long long i = (long long)(row0 + t) * 10240 + d;
+        const long long i = (long long)(row0 + t) * rw + d;
         const float cur = xq_h2f(normed[i]);
         const float acc = w0 * xq_h2f(st[0]) + w1 * xq_h2f(st[3])
                         + w2 * xq_h2f(st[6]) + w3 * cur;

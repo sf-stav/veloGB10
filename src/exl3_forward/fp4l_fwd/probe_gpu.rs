@@ -238,10 +238,10 @@ fn probe_twins(dev: &Arc<CudaDevice>, l: &Launcher, fp: &Fp4lPack, seed: &mut u6
                 0 | 1 => {
                     let (mut oa, ob) = (dev.alloc_zeros::<f32>(m * 4 * 2560)?, dev.alloc_zeros::<f32>(m * 4 * 2560)?);
                     if which == 0 {
-                        xqlaunch!(l, "xq_ple_norm_f16", ((m * 4) as u32, 1, 1), (256, 1, 1), 0, (&x16, &whd, &mut oa, 1e-6f32))?;
+                        xqlaunch!(l, "xq_ple_norm_f16", ((m * 4) as u32, 1, 1), (256, 1, 1), 0, (&x16, &whd, &mut oa, 1e-6f32, 2560i32, 4i32))?;
                         ple_norm_f(l, 0, dp(x16.device_ptr()), &wfd, dp(ob.device_ptr()), m, 1e-6)?;
                     } else {
-                        xqlaunch!(l, "xq_ple_norm_f32", ((m * 4) as u32, 1, 1), (256, 1, 1), 0, (&x32d, &whd, &mut oa, 1e-6f32))?;
+                        xqlaunch!(l, "xq_ple_norm_f32", ((m * 4) as u32, 1, 1), (256, 1, 1), 0, (&x32d, &whd, &mut oa, 1e-6f32, 2560i32, 4i32))?;
                         ple_norm_f(l, 1, dp(x32d.device_ptr()), &wfd, dp(ob.device_ptr()), m, 1e-6)?;
                     }
                     dev.synchronize()?;
@@ -250,7 +250,7 @@ fn probe_twins(dev: &Arc<CudaDevice>, l: &Launcher, fp: &Fp4lPack, seed: &mut u6
                 }
                 _ => {
                     let (mut oa, ob) = (dev.alloc_zeros::<u16>(m * 4 * 2560)?, dev.alloc_zeros::<u16>(m * 4 * 2560)?);
-                    xqlaunch!(l, "xq_ple_norm_hh", ((m * 4) as u32, 1, 1), (256, 1, 1), 0, (&x16, &whd, &mut oa, 1e-6f32))?;
+                    xqlaunch!(l, "xq_ple_norm_hh", ((m * 4) as u32, 1, 1), (256, 1, 1), 0, (&x16, &whd, &mut oa, 1e-6f32, 2560i32, 4i32))?;
                     ple_norm_f(l, 2, dp(x16.device_ptr()), &wfd, dp(ob.device_ptr()), m, 1e-6)?;
                     dev.synchronize()?;
                     count_diff(&dev.dtoh_sync_copy(&oa)?, &dev.dtoh_sync_copy(&ob)?)
@@ -271,10 +271,10 @@ fn probe_twins(dev: &Arc<CudaDevice>, l: &Launcher, fp: &Fp4lPack, seed: &mut u6
             let (mut ra, rb) = (dev.htod_sync_copy(&r0)?, dev.htod_sync_copy(&r0)?);
             let (mut sa, sb) = (dev.htod_sync_copy(&state0)?, dev.htod_sync_copy(&state0)?);
             if chunk {
-                xqlaunch!(l, "xq_ple_conv_chunk", ((10240u32 + 255) / 256, 1, 1), (256, 1, 1), 0, (&mut ra, &gated, &normed, &mut sa, &chd, 1i32, m as i32))?;
+                xqlaunch!(l, "xq_ple_conv_chunk", ((10240u32 + 255) / 256, 1, 1), (256, 1, 1), 0, (&mut ra, &gated, &normed, &mut sa, &chd, 1i32, m as i32, 10240i32))?;
                 ple_conv_chunk_f(l, dp(rb.device_ptr()), dp(gated.device_ptr()), dp(normed.device_ptr()), dp(sb.device_ptr()), &cfd, 1, m)?;
             } else {
-                xqlaunch!(l, "xq_ple_conv", (((m * 10240) as u32 + 255) / 256, 1, 1), (256, 1, 1), 0, (&mut ra, &gated, &normed, &sa, &chd, m as i32, &slots))?;
+                xqlaunch!(l, "xq_ple_conv", (((m * 10240) as u32 + 255) / 256, 1, 1), (256, 1, 1), 0, (&mut ra, &gated, &normed, &sa, &chd, m as i32, &slots, 10240i32))?;
                 ple_conv_f(l, dp(rb.device_ptr()), dp(gated.device_ptr()), dp(normed.device_ptr()), dp(sb.device_ptr()), &cfd, m, dp(slots.device_ptr()))?;
             }
             dev.synchronize()?;

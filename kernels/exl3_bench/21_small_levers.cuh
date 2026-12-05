@@ -339,6 +339,9 @@ xq_gdn_commit_all_w4(const unsigned long long* __restrict__ lptr, int L,
     XQ_PDL_ENTRY();
     const int nh = nh_kd & 0xFFFF, kd = nh_kd >> 16;
     const int vd = vd_conv & 0xFFFF, conv_dim = vd_conv >> 16;
+    // ple_rw rides in the high half of ck: cudarc LaunchAsync caps the param tuple at 12, and ck
+    // itself is only the served conv width (gated to 4 below). Same packing as nh_kd / vd_conv.
+    const int ck_n = ck & 0xFFFF, ple_rw = ck >> 16;
     const int layer = blockIdx.y;
     const int slot = slotacc[0];
     const int C = slotacc[1] + 1;
@@ -346,12 +349,12 @@ xq_gdn_commit_all_w4(const unsigned long long* __restrict__ lptr, int L,
         // ---- xq_ple_ring_commit's body (roll-only replay; one thread per PLE channel)
         if (ple_state == nullptr) return;
         const int d = blockIdx.x * blockDim.x + threadIdx.x;
-        if (d >= 10240) return;
-        __half* sbase = ple_state + ((long long)slot * 10240 + d) * 9;
+        if (d >= ple_rw) return;
+        __half* sbase = ple_state + ((long long)slot * ple_rw + d) * 9;
         __half st[9];
         for (int a = 0; a < 9; a++) st[a] = sbase[a];
         for (int t = 0; t < C; t++) {
-            const float cur = xq_h2f(ple_normed[(long long)t * 10240 + d]);
+            const float cur = xq_h2f(ple_normed[(long long)t * ple_rw + d]);
             for (int a = 0; a < 8; a++) st[a] = st[a + 1];
             st[8] = xq_f2h(cur);
         }
@@ -401,7 +404,7 @@ xq_gdn_commit_all_w4(const unsigned long long* __restrict__ lptr, int L,
     if (c >= conv_dim) return;
     // host-gated to the served conv width ck == 4 (register-resident: xq_conv_commit's runtime-k
     // st[8] sat in local memory); the same moves — st[j-1] = st[j], st[3] = cur, per row
-    if (ck != 4) __trap();
+    if (ck_n != 4) __trap();
     float* sb = cstate + ((long long)slot * conv_dim + c) * 4;
     float a0 = sb[0], a1 = sb[1], a2 = sb[2], a3 = sb[3];
     for (int t = 0; t < C; t++) {

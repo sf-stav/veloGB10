@@ -3,3 +3,11 @@ target/
 *.nsys-rep
 *.sqlite
 .DS_Store
+
+# Local, host-specific launchers and runbooks (not part of the public tree:
+# they carry absolute host paths and pidfiles that RELEASING.md's scrub gate rejects)
+RUNBOOK_LOCAL.md
+scripts/serve-heretic.sh
+scripts/serve-single-spark.sh
+scripts/serve-q4-spark.sh
+scripts/start-27b.sh

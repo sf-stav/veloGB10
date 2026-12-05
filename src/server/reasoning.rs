@@ -125,7 +125,10 @@ pub(crate) fn stop_kind(sched_reason: Option<&str>, stop_string_hit: bool) -> &'
 ///     `tool_calls`, an unparsed call-looking block stays visible as content (the stream's
 ///     held-back remainder); with no marker the content is empty.
 pub(super) fn unclosed_think_split(text: &str, hold_tools: bool) -> (Option<String>, String) {
-    let cut = if hold_tools { text.find(TOOL_OPEN).unwrap_or(text.len()) } else { text.len() };
+    // A bare `<function=` opens a call for the Qwen4 packs (they omit the `<tool_call>` wrapper);
+    // `TOOL_OPEN` covers the compliant form and hy_v3's `:opensource` variant.
+    let call_at = text.find(TOOL_OPEN).or_else(|| text.find("<function="));
+    let cut = if hold_tools { call_at.unwrap_or(text.len()) } else { text.len() };
     let r = text[..cut].trim();
     (if r.is_empty() { None } else { Some(r.to_string()) }, text[cut..].to_string())
 }

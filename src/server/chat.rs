@@ -493,7 +493,11 @@ and the NVFP4 server do)", m.summary()));
         // tail check (a plain ends_with(think_open) sent thinking streams to content: exactly
         // the 35b4b15 follow-up bug). The no-think tail `<think>\n\n</think>\n\n` trims to
         // `</think>` and stays content.
-        let starts_in_reasoning = stream_starts_in_reasoning(&prompt, think_open, family_primed, effort);
+        // --unclosed-think content: a pack that ends its turns INSIDE the block (see the option and
+        // family_defaults::unclosed_think_auto_content) would otherwise stream the whole answer as
+        // reasoning_content deltas and leave content empty. The resolved rule governs the stream too.
+        let starts_in_reasoning = !unclosed_think_as_content()
+            && stream_starts_in_reasoning(&prompt, think_open, family_primed, effort);
 
         // OTel generation telemetry (--otel-endpoint). Handle built ONCE per request; the hooks
         // below forward the SAME chunk strings the SSE path yields (single source of truth —

@@ -283,7 +283,7 @@
     fn real_tools() -> Option<String> { corpus("PLAN/REL_SURFACE2_evidence/surface2b/tools.json") }
 
     fn rules_with(pairing: QuotePairing, w: &Weights) -> crate::tools::Rules {
-        crate::tools::Rules { pairing, block: crate::tools::BlockEnd::First, weights: *w, trim: crate::tools::ValueTrim::All, unclosed: crate::tools::Unclosed::Drop }
+        crate::tools::Rules { pairing, block: crate::tools::BlockEnd::First, weights: *w, trim: crate::tools::ValueTrim::All, unclosed: crate::tools::Unclosed::Drop , unwrapped: false }
     }
 
     fn call_sig(o: &crate::tools::ParsedOutput) -> Vec<(String, String)> {

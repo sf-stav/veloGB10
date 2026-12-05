@@ -37,7 +37,7 @@
     #[test]
     fn sidecar_k5_plan_ok() {
         let (hlen, hdr) = synth_sidecar(5, None);
-        let (rows, words, offs) = ple_sidecar_shard_plan(&hdr, hlen, &names()).unwrap();
+        let (rows, words, offs) = ple_sidecar_shard_plan(&hdr, 160, hlen, &names()).unwrap();
         assert_eq!((rows, words), (ROWS, 51));
         assert_eq!(offs.len(), 128);
         let per = ROWS as u64 * 51 * 2;
@@ -48,7 +48,7 @@
     #[test]
     fn sidecar_k6_plan_ok() {
         let (hlen, hdr) = synth_sidecar(6, None);
-        let (rows, words, offs) = ple_sidecar_shard_plan(&hdr, hlen, &names()).unwrap();
+        let (rows, words, offs) = ple_sidecar_shard_plan(&hdr, 160, hlen, &names()).unwrap();
         assert_eq!((rows, words), (ROWS, 61));
         assert_eq!(offs.len(), 128);
         assert_eq!(offs[127], offs[0] + ROWS as u64 * 61 * 2 * 127);
@@ -58,7 +58,7 @@
     fn sidecar_missing_shard_named() {
         let (hlen, mut hdr) = synth_sidecar(6, None);
         hdr.as_object_mut().unwrap().remove(shard_name(42).as_str());
-        let err = ple_sidecar_shard_plan(&hdr, hlen, &names()).unwrap_err().to_string();
+        let err = ple_sidecar_shard_plan(&hdr, 160, hlen, &names()).unwrap_err().to_string();
         assert!(err.contains("shard 42"), "error names the shard: {err}");
     }
 
@@ -71,7 +71,7 @@
             o
         };
         let (hlen, hdr) = synth_sidecar(5, Some((7, gap)));
-        let err = ple_sidecar_shard_plan(&hdr, hlen, &names()).unwrap_err().to_string();
+        let err = ple_sidecar_shard_plan(&hdr, 160, hlen, &names()).unwrap_err().to_string();
         assert!(err.contains("shard 7") && err.contains("contiguous"), "error names the shard and the rule: {err}");
     }
 
@@ -82,17 +82,17 @@
         // non-10K+1 width (52): refused, shard named. (fn pointer = non-capturing closures only)
         {
             let (hlen, hdr) = synth_sidecar(5, Some((9, |mut e| { e["shape"] = json!([ROWS, 52]); e })));
-            let err = ple_sidecar_shard_plan(&hdr, hlen, &names()).unwrap_err().to_string();
+            let err = ple_sidecar_shard_plan(&hdr, 160, hlen, &names()).unwrap_err().to_string();
             assert!(err.contains("shard 9"), "error names the shard (w=52): {err}");
         }
         // K=4 (41) and K=7 (71) rows are valid now: plan, do not refuse.
         {
             let (hlen, hdr) = synth_sidecar(4, Some((9, |mut e| { e["shape"] = json!([ROWS, 41]); e })));
-            assert_eq!(ple_sidecar_shard_plan(&hdr, hlen, &names()).expect("K=4 sidecar must plan").1, 41);
+            assert_eq!(ple_sidecar_shard_plan(&hdr, 160, hlen, &names()).expect("K=4 sidecar must plan").1, 41);
         }
         {
             let (hlen, hdr) = synth_sidecar(7, Some((9, |mut e| { e["shape"] = json!([ROWS, 71]); e })));
-            assert_eq!(ple_sidecar_shard_plan(&hdr, hlen, &names()).expect("K=7 sidecar must plan").1, 71);
+            assert_eq!(ple_sidecar_shard_plan(&hdr, 160, hlen, &names()).expect("K=7 sidecar must plan").1, 71);
         }
         // ISSUE #38 (2026-11-13): an ng8 pack (8 experts) was REFUSED by the public v0.7.8 cut
         // because that cut's PLE admission test was `matches!((swidth - 1) / 10, 5 | 6)`. The
@@ -102,7 +102,7 @@
         // user's model, never in a unit test that exercised only K = 5 / 6.
         {
             let (hlen, hdr) = synth_sidecar(8, None);
-            let (rows, words, offs) = ple_sidecar_shard_plan(&hdr, hlen, &names())
+            let (rows, words, offs) = ple_sidecar_shard_plan(&hdr, 160, hlen, &names())
                 .expect("K=8 (ng8) sidecar must plan — issue #38");
             assert_eq!((rows, words), (ROWS, 81), "K=8 rows are 10*8+1 = 81 words");
             assert_eq!(offs.len(), 128);
@@ -110,28 +110,28 @@
         }
         {
             let (hlen, hdr) = synth_sidecar(8, Some((9, |mut e| { e["shape"] = json!([ROWS, 81]); e })));
-            assert_eq!(ple_sidecar_shard_plan(&hdr, hlen, &names())
+            assert_eq!(ple_sidecar_shard_plan(&hdr, 160, hlen, &names())
                 .expect("K=8 sidecar must plan when the width is uniform").1, 81);
         }
         // The whole admitted set, in one place: K = 1..=8 all plan.
         for k in 1usize..=8 {
             let (hlen, hdr) = synth_sidecar(k, None);
-            assert_eq!(ple_sidecar_shard_plan(&hdr, hlen, &names())
+            assert_eq!(ple_sidecar_shard_plan(&hdr, 160, hlen, &names())
                 .expect("K must plan").1, 10 * k + 1, "K={k} (ng{k}) sidecar must plan");
         }
         // Mixed widths across shards (51 vs 61) also fails, naming the shard.
         let (hlen, hdr) = synth_sidecar(5, Some((9, |mut e| { e["shape"] = json!([ROWS, 61]); e })));
-        let err = ple_sidecar_shard_plan(&hdr, hlen, &names()).unwrap_err().to_string();
+        let err = ple_sidecar_shard_plan(&hdr, 160, hlen, &names()).unwrap_err().to_string();
         assert!(err.contains("shard 9") && err.contains("uniform"), "{err}");
     }
 
     #[test]
     fn sidecar_bad_dtype_and_rowcount_named() {
         let (hlen, hdr) = synth_sidecar(6, Some((3, |mut e| { e["dtype"] = json!("F16"); e })));
-        let err = ple_sidecar_shard_plan(&hdr, hlen, &names()).unwrap_err().to_string();
+        let err = ple_sidecar_shard_plan(&hdr, 160, hlen, &names()).unwrap_err().to_string();
         assert!(err.contains("shard 3") && err.contains("I16"), "{err}");
         let (hlen, hdr) = synth_sidecar(6, Some((4, |mut e| { e["shape"] = json!([ROWS + 1, 61]); e })));
-        let err = ple_sidecar_shard_plan(&hdr, hlen, &names()).unwrap_err().to_string();
+        let err = ple_sidecar_shard_plan(&hdr, 160, hlen, &names()).unwrap_err().to_string();
         assert!(err.contains("shard 4") && err.contains("rows"), "{err}");
     }
 
@@ -139,7 +139,7 @@
     fn sidecar_shard_rows_metadata_mismatch_is_a_note_not_an_error() {
         let (hlen, mut hdr) = synth_sidecar(5, None);
         hdr["__metadata__"]["shard_rows"] = json!(ROWS + 12345);
-        assert!(ple_sidecar_shard_plan(&hdr, hlen, &names()).is_ok(),
+        assert!(ple_sidecar_shard_plan(&hdr, 160, hlen, &names()).is_ok(),
                 "shapes win over metadata (single-tensor-path semantic); mismatch only logs");
     }
 
@@ -148,12 +148,12 @@
         // Today's behaviour: the index lists every shard -> all Index sources, the sidecar
         // planner is never invoked (a garbage sidecar header must not matter).
         let wmap = wmap_with_shards("ngram_embedding.safetensors");
-        let (srcs, layout) = ple_shard_sources(Some(&wmap), None, &names()).unwrap();
+        let (srcs, layout) = ple_shard_sources(Some(&wmap), None, &names(), 160).unwrap();
         assert!(layout.is_none());
         assert!(srcs.iter().all(|s| matches!(s, PleShardSrc::Index(f) if f == "ngram_embedding.safetensors")));
         // Even a present-but-broken sidecar is not consulted when the index lists the shards.
         let (hlen, hdr) = synth_sidecar(5, Some((0, |mut e| { e["dtype"] = json!("F32"); e })));
-        let (srcs2, layout2) = ple_shard_sources(Some(&wmap), Some(("ngram_embedding.safetensors", hlen, &hdr)), &names()).unwrap();
+        let (srcs2, layout2) = ple_shard_sources(Some(&wmap), Some(("ngram_embedding.safetensors", hlen, &hdr)), &names(), 160).unwrap();
         assert!(layout2.is_none() && srcs2 == srcs);
     }
 
@@ -166,7 +166,7 @@
         let (hlen, hdr) = synth_sidecar(6, None);
         let mut wmap = serde_json::Map::new();
         for n in names().into_iter().take(64) { wmap.insert(n, json!("model-00001.safetensors")); }
-        let (srcs, layout) = ple_shard_sources(Some(&wmap), Some(("ngram_embedding.safetensors", hlen, &hdr)), &names()).unwrap();
+        let (srcs, layout) = ple_shard_sources(Some(&wmap), Some(("ngram_embedding.safetensors", hlen, &hdr)), &names(), 160).unwrap();
         assert_eq!(layout, Some((ROWS, 61)));
         let per = ROWS as u64 * 61 * 2;
         for (i, s) in srcs.iter().enumerate() {
@@ -181,7 +181,7 @@
         // A sidecar shard of the subset missing from the sidecar header is named.
         let (hlen2, mut hdr2) = synth_sidecar(6, None);
         hdr2.as_object_mut().unwrap().remove(shard_name(100).as_str());
-        let err = ple_shard_sources(Some(&wmap), Some(("ngram_embedding.safetensors", hlen2, &hdr2)), &names())
+        let err = ple_shard_sources(Some(&wmap), Some(("ngram_embedding.safetensors", hlen2, &hdr2)), &names(), 160)
             .unwrap_err().to_string();
         assert!(err.contains("shard 100") && err.contains("missing"), "{err}");
         // Two overlapping subset spans are rejected (order-independent).
@@ -191,7 +191,7 @@
             e["data_offsets"] = json!([d0 - 8, d1 - 8]);
             e
         })));
-        let err = ple_shard_sources(Some(&wmap), Some(("ngram_embedding.safetensors", hlen3, &hdr3)), &names())
+        let err = ple_shard_sources(Some(&wmap), Some(("ngram_embedding.safetensors", hlen3, &hdr3)), &names(), 160)
             .unwrap_err().to_string();
         assert!(err.contains("overlap"), "{err}");
         // Out-of-order sidecar entries (explicit absolute offsets) are fine for a subset.
@@ -204,7 +204,7 @@
             h.insert(shard_name(i), e);
         }
         // (same entries, just re-inserted — real out-of-order below)
-        let (srcs4, _) = ple_shard_sources(Some(&wmap), Some(("ngram_embedding.safetensors", hlen4, &hdr4)), &names()).unwrap();
+        let (srcs4, _) = ple_shard_sources(Some(&wmap), Some(("ngram_embedding.safetensors", hlen4, &hdr4)), &names(), 160).unwrap();
         assert!(matches!(srcs4[127], PleShardSrc::Sidecar { .. }));
     }
 
@@ -212,23 +212,23 @@
     fn sidecar_fallback_when_index_lacks_shards() {
         // Issue #9 layout: the index lists nothing n-gram; the sidecar holds the 128 shards.
         let (hlen, hdr) = synth_sidecar(6, None);
-        let (srcs, layout) = ple_shard_sources(None, Some(("ngram_embedding.safetensors", hlen, &hdr)), &names()).unwrap();
+        let (srcs, layout) = ple_shard_sources(None, Some(("ngram_embedding.safetensors", hlen, &hdr)), &names(), 160).unwrap();
         assert_eq!(layout, Some((ROWS, 61)));
         assert!(srcs.iter().all(|s| matches!(s, PleShardSrc::Sidecar { fname, .. } if fname == "ngram_embedding.safetensors")));
         let offs: Vec<u64> = srcs.iter().map(|s| if let PleShardSrc::Sidecar { abs_off, .. } = s { *abs_off } else { unreachable!() }).collect();
         assert_eq!(offs[0], 8 + hlen);
         // K=5 too...
         let (hlen5, hdr5) = synth_sidecar(5, None);
-        let (_, l5) = ple_shard_sources(None, Some(("ngram_embedding.safetensors", hlen5, &hdr5)), &names()).unwrap();
+        let (_, l5) = ple_shard_sources(None, Some(("ngram_embedding.safetensors", hlen5, &hdr5)), &names(), 160).unwrap();
         assert_eq!(l5, Some((ROWS, 51)));
         // ...and the failure text when there is no sidecar at all keeps the original words.
-        let err = ple_shard_sources(None, None, &names()).unwrap_err().to_string();
+        let err = ple_shard_sources(None, None, &names(), 160).unwrap_err().to_string();
         assert!(err.contains("ple shard 0 not in index"), "original v0.7.2 message preserved: {err}");
         // A sidecar that exists but lacks the shard names it clearly.
         let (hlenb, hdrb) = synth_sidecar(6, None);
         let mut small = json!({"__metadata__": {}});
         small[shard_name(0).as_str()] = hdrb[shard_name(0).as_str()].clone();
-        let err = ple_shard_sources(None, Some(("ngram_embedding.safetensors", hlenb, &small)), &names()).unwrap_err().to_string();
+        let err = ple_shard_sources(None, Some(("ngram_embedding.safetensors", hlenb, &small)), &names(), 160).unwrap_err().to_string();
         assert!(err.contains("shard 1") && err.contains("missing"), "{err}");
     }
 
@@ -239,7 +239,7 @@
         let (hlen, hdr) = synth_sidecar(6, None);
         let mut wmap = serde_json::Map::new();
         for n in names().iter().take(64) { wmap.insert(n.clone(), json!("model-00001-of-00007.safetensors")); }
-        let (srcs, layout) = ple_shard_sources(Some(&wmap), Some(("ngram_embedding.safetensors", hlen, &hdr)), &names()).unwrap();
+        let (srcs, layout) = ple_shard_sources(Some(&wmap), Some(("ngram_embedding.safetensors", hlen, &hdr)), &names(), 160).unwrap();
         assert_eq!(layout, Some((ROWS, 61)));
         assert!(matches!(srcs[0], PleShardSrc::Index(_)));
         assert!(matches!(srcs[63], PleShardSrc::Index(_)));

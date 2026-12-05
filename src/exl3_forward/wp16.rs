@@ -305,7 +305,7 @@ impl FwdModel {
             n_gdn: self.s_state.len().min(self.conv_state.len()),
             per_conv: (cfg.key_dim() * 2 + cfg.value_dim()) * cfg.conv_kernel,
             per_s: cfg.lin_num_v_heads * cfg.lin_k_dim * cfg.lin_v_dim,
-            ple_words: 10240 * 9 / 2, // PLE f16 ring row = 10240*9 halves (copy_slot_state's unit)
+            ple_words: cfg.resid_width() * cfg.ple_conv_state_len() / 2, // PLE f16 ring row (copy_slot_state's unit)
             carry_words: cfg.hc_count.max(1) * cfg.hidden_size,
         }
     }
