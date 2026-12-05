@@ -1378,6 +1378,12 @@ mod wide_bits_guard_tests;
 /// drop K = 5 back to the K-generic chain.
 #[cfg(test)]
 mod wp20_b5_tests;
+/// Q4A3B: `xq_moe_gate_mul` takes ONE width argument — the per-ROW `mi`, not the step's flat
+/// `m*mi`. The decode launcher once passed `m*mi`, which is the same number at m=1 and merges
+/// the m tokens of a slot (and reads the next token's gate as `up`) at m>1; prefill already
+/// passed `mi`. Host emulation of the index math at m=1 and m=2, mi=512, emax=8.
+#[cfg(test)]
+mod moe_gate_mul_tests;
 /// YARN1 rope unit tests (host-only): the EXL3 tables' freqs/mscale against an INDEPENDENTLY
 /// derived reference (the YaRN formula computed in this module, not a call into the dspark
 /// oracle — AGENTS §3: same-class consistency proves nothing), the factor-1.0 bit-identity

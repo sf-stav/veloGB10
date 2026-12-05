@@ -276,23 +276,7 @@ impl FwdModel {
         let mut hc_pend: Option<u64> = None;
         for (li, layer) in self.layers.iter().enumerate() {
             if li == 1 && self.ple.is_some() { self.hc_flush(&l, sc, m, &mut hc_pend)?; }
-            if let Ok(dir) = std::env::var("VELO_DBG_DUMP") {
-                // Sample the stream the engine actually uses: the previous layer DEFERRED its
-                // injection into this layer s hc_pre, so flush it first or the dump misses it.
-                // hc_flush + the norm is documented bitwise-identical to the fused inj_norm.
-                if hc_pend.is_some() { self.hc_flush(&l, sc, m, &mut hc_pend)?; }
-                self.dsync()?;
-                let rb = self.dev.dtoh_sync_copy(&sc.resid)?;
-                let w = (h * hcn).min(rb.len());
-                let fx: &[f32] = &rb[..w];
-                let nf = fx.iter().filter(|x| !x.is_finite()).count();
-                let rms = (fx.iter().filter(|x| x.is_finite()).map(|x| x * x).sum::<f32>()
-                           / fx.len() as f32).sqrt();
-                let mut bytes = Vec::with_capacity(w * 4);
-                for v in fx { bytes.extend_from_slice(&v.to_le_bytes()); }
-                let _ = std::fs::write(format!("{}/li_{:02}.f32", dir, li), &bytes);
-                eprintln!("[dbg layer] li={li} resid rms={rms:.5} nonfinite={nf}");
-            }            // MTP_DIAG: same point as verify_kernels (loop top, pre-hc_pre) — 1:1 stage.
+            // MTP_DIAG: same point as verify_kernels (loop top, pre-hc_pre) — 1:1 stage.
             if let Some(d) = pd.as_ref() {
                 self.dsync()?;
                 pd_u16(d, &sc.x, &format!("xpre{li}"))?;
@@ -339,7 +323,9 @@ impl FwdModel {
                     let zdup = crate::exl3_wp27::fork_on(crate::exl3_wp27::FORK_GDN) && sc.wp27_z_fits(&g.in_z, m);
                     let mut wp27 = if zdup {
                         crate::exl3_wp27::Cap::open(l.stream.stream, sc.wp27_cls, crate::exl3_wp27::FORK_GDN)
-                    } else { crate::exl3_wp27::Cap::none() };                    exl3_chain(&l, &g.in_qkv, &sc.x, &mut sc.chain_xh, &mut sc.chain_yraw, &mut sc.qkv, m, &sc.chain_ws)?;                    let wp27_q = wp27.mark()?; // in_qkv tail: the z chain and the conv both hang off it
+                    } else { crate::exl3_wp27::Cap::none() };
+                    exl3_chain(&l, &g.in_qkv, &sc.x, &mut sc.chain_xh, &mut sc.chain_yraw, &mut sc.qkv, m, &sc.chain_ws)?;
+                    let wp27_q = wp27.mark()?; // in_qkv tail: the z chain and the conv both hang off it
                     wp27.side_begin()?;
                     if zdup {
                         exl3_chain(&l, &g.in_z, &sc.x, &mut sc.z_xh, &mut sc.z_yraw, &mut sc.zbuf, m, &sc.z_ws)?;
@@ -371,7 +357,8 @@ impl FwdModel {
                             ld.dump_u16(&self.dev, &sc.b_out, &format!("g{li}_b"), m * nh)?;
                             ld.dump_u16(&self.dev, &sc.a_out, &format!("g{li}_a"), m * nh)?;
                         }
-                    }                    xqlaunch!(l, "xq_conv1d", (((conv_dim * m) as u32) / 256 + 1, 1, 1), (256, 1, 1), 0,
+                    }
+                    xqlaunch!(l, "xq_conv1d", (((conv_dim * m) as u32) / 256 + 1, 1, 1), (256, 1, 1), 0,
                              (&mut sc.qkv, (*self.conv_state[gdn_i].device_ptr()) as u64, &g.conv_w,
                               conv_dim as i32, ck as i32, m as i32, &sc.slots, conv_dim as i32))?;
                     wp27.join(&wp27_ab)?; // WP27: the scan reads b_out/a_out
@@ -478,22 +465,7 @@ impl FwdModel {
                 }
             }
             let yatt_p = *sc.mixer_out.device_ptr() as u64;
-            if let Ok(dir) = std::env::var("VELO_DBG_DUMP") {
-                self.dsync()?;
-                let hb = self.dev.dtoh_sync_copy(&sc.mixer_out)?;
-                let w = (m * h).min(hb.len());
-                let mut bytes = Vec::with_capacity(w * 4);
-                for &b in &hb[..w] {
-                    bytes.extend_from_slice(&half::f16::from_bits(b).to_f32().to_le_bytes());
-                }
-                let _ = std::fs::write(format!("{}/mix_{:02}.f32", dir, li), &bytes);
-                if let Ok(ib) = self.dev.dtoh_sync_copy(&sc.inj) {
-                    let n = (m * self.cfg.hc_count.max(1)).min(ib.len());
-                    let mut b2 = Vec::with_capacity(n * 4);
-                    for &v in &ib[..n] { b2.extend_from_slice(&v.to_le_bytes()); }
-                    let _ = std::fs::write(format!("{}/inj_{:02}.f32", dir, li), &b2);
-                }
-            }            self.hc_post_d(&l, sc, yatt_p, m, hc_def, &mut hc_pend)?; // attn site: inject mixer_out
+            self.hc_post_d(&l, sc, yatt_p, m, hc_def, &mut hc_pend)?; // attn site: inject mixer_out
             if li == 0 {
                 if let Some(d) = pd.as_ref() {
                     self.dsync()?;
@@ -526,16 +498,6 @@ impl FwdModel {
             }
             self.tp_pf_hint(self.layers.get(li + 1).map_or(&self.hc_mixer, |nl| &nl.hc_attn), m);   // TP-4Z2: the MoE reduce's K2 prefetches the next hc mixer's weights
             self.moe(&l, sc, &layer.moe, m)?;
-            if let Ok(dir) = std::env::var("VELO_DBG_DUMP") {
-                self.dsync()?;
-                let hb = self.dev.dtoh_sync_copy(&sc.moe_out)?;
-                let w = (m * h).min(hb.len());
-                let mut bytes = Vec::with_capacity(w * 4);
-                for &b in &hb[..w] {
-                    bytes.extend_from_slice(&half::f16::from_bits(b).to_f32().to_le_bytes());
-                }
-                let _ = std::fs::write(format!("{}/mlp_{:02}.f32", dir, li), &bytes);
-            }
             if li == 0 {
                 if let Some(d) = pd.as_ref() {
                     self.dsync()?;
@@ -559,7 +521,8 @@ impl FwdModel {
                     ld.dump_u16(&self.dev, &sc.ysh, &format!("ysh{li}"), m * h)?;
                     ld.dump_u16(&self.dev, &sc.yd, &format!("yd{li}"), m * self.cfg.num_experts_per_tok * h)?;
                 }
-            }            let ymlp_p = *sc.moe_out.device_ptr() as u64;
+            }
+            let ymlp_p = *sc.moe_out.device_ptr() as u64;
             self.hc_post_d(&l, sc, ymlp_p, m, hc_def, &mut hc_pend)?; // mlp site: inject moe_out (was stale mixer_out — root cause)
             // EXL27C-DF2 (fwd): the DFlash2 tap - hidden_states[li+1] (the post-MLP-inject
             // residual, sc.resid's stream-0 slice) into the round's 8-column sink, mirroring
@@ -636,7 +599,8 @@ impl FwdModel {
             self.vp_gather_tail(&l, sc, m)?;
         } else {
         exl3_chain(&l, &self.lm_head, &sc.x, &mut sc.chain_xh, &mut sc.chain_yraw, &mut sc.logits, m, &sc.chain_ws)?;
-        }        // WP15: penalties before BOTH the argmax and the sampler (only in pen_live graphs).
+        }
+        // WP15: penalties before BOTH the argmax and the sampler (only in pen_live graphs).
         self.pen_rows(l, sc, m)?;
         // W2-EXL3: the JSON-schema mask after the penalties, before BOTH the argmax and the
         // sampler (only in vmask_live graphs; unmasked steps launch nothing here).

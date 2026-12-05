@@ -353,14 +353,16 @@ impl FwdModel {
                          ((*rs[i].device_ptr()) as u64, ring_p, nh as i32, kd as i32, vd as i32, &sc.acc2))?;
             }
             if ple {
-                xqlaunch!(l, "xq_ple_ring_commit", ((10240u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
-                         (&sc.ple_normed, (*rp.device_ptr()) as u64, &sc.acc2))?;
+                xqlaunch!(l, "xq_ple_ring_commit", (((self.cfg.resid_width() as u32) + 255) / 256, 1, 1), (256, 1, 1), 0,
+                         (&sc.ple_normed, (*rp.device_ptr()) as u64, &sc.acc2,
+                          self.cfg.resid_width() as i32))?;
             }
             Some((rs, rc, rp))
         } else { None };
         xqlaunch!(l, "xq_gdn_commit_all_w4", (gx as u32, gy as u32, 1), (128, 1, 1), 0,
                  (&self.w4s_lptr, nl as i32, &sc.gdn_ring, ring_ls, &sc.qkv_save, raw_ls,
-                  nh_kd, vd_conv, ck as i32, &sc.acc2, &sc.ple_normed, ple_st))?;
+                  nh_kd, vd_conv, ((ck as i32) | ((self.cfg.resid_width() as i32) << 16)), &sc.acc2,
+                  &sc.ple_normed, ple_st))?;
         if let Some((rs, rc, rp)) = refs {
             self.dsync()?;
             let (mut bad, mut tot, mut first) = (0usize, 0usize, String::new());

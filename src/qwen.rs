@@ -201,6 +201,35 @@ mod yarn_tests {
         assert_eq!(cfg.indexer_budget, 2048);
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// The same pack with the family spelling ONLY under text_config — no root `model_type` at
+    /// all. Detection used to read the root alone, so this layout fell through to Qwen35 and
+    /// every q4 gate went dark while the pack still loaded: the failure mode the test above
+    /// warns about, untested. Both sites must resolve to the same family.
+    #[test]
+    fn qwen4_moe_is_detected_from_text_config_alone() {
+        let dir = std::env::temp_dir().join(format!("gb10_q4moe_tconly_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let p = path.to_str().unwrap();
+        std::fs::write(&path, r#"{"architectures":["Qwen4MoeForConditionalGeneration"],
+            "text_config":{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":40,
+                "num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+                "num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,
+                "shared_expert_intermediate_size":512,"vocab_size":248320,
+                "hc_count":4,"hc_lowrank":256,"output_gate_type":"sigmoid",
+                "ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,
+                "ngram_vocab_size_base":10000000,"make_ngram_vocab_size_divisible_by":512,
+                "indexer_n_heads":4,"indexer_head_dim":128,"indexer_budget":2048,
+                "indexer_compress_ratio":4,"indexer_kv_heads":1,
+                "max_position_embeddings":1048576}}"#).unwrap();
+        let cfg = Config::from_config_json(p).unwrap();
+        assert_eq!(cfg.family, Family::Qwen4Exp, "no root model_type, text_config says qwen4_moe_text");
+        assert!(cfg.is_q4() && cfg.has_indexer(), "the q4 gates must be live");
+        assert_eq!((cfg.num_layers, cfg.hidden_size, cfg.num_experts), (40, 2048, 256));
+        assert_eq!(cfg.ple_layer, Some(1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 impl Config {
@@ -214,7 +243,15 @@ impl Config {
         // — it has its own Dsv4GpuModel + Dsv4Config; detection here is a safety rail so a
         // `GpuModel::load_from_dir` on a DSV4 bundle fails with a clear pointer instead of
         // mis-parsing it as Qwen35.
-        let model_type = root["model_type"].as_str().unwrap_or("");
+        //
+        // `model_type` resolves root first, else `text_config.model_type` — the same either-site
+        // rule family_defaults::is_qwen4_dir uses. A pack may carry the family spelling ONLY
+        // under text_config; reading the root alone would then fall through to Qwen35 and every
+        // q4 gate (hyper-connections, PLE n-gram, QSA indexer, the sigmoid GDN gate) would go
+        // dark on a pack that loads.
+        let model_type = root["model_type"].as_str().filter(|s| !s.is_empty())
+            .or_else(|| root["text_config"]["model_type"].as_str())
+            .unwrap_or("");
         let family = if model_type == "hy_v3" { Family::HyV3 }
                      else if model_type == "deepseek_v4" { Family::Dsv4 }
                      // Qwen4 production MoE (Qwen4-35B-A3B) is the same modeling code as the

@@ -561,7 +561,8 @@ impl FwdModel {
         }
         if self.ple.is_some() && crate::opts::var(crate::opt!("exl3-no-ple")).is_err() {
             xqlaunch!(l, "xq_ple_ring_commit", (((self.cfg.resid_width() as u32) + 255) / 256, 1, 1), (256, 1, 1), 0,
-                     (&sc.ple_normed, (*self.ple_state.device_ptr()) as u64, &sc.acc2))?;
+                     (&sc.ple_normed, (*self.ple_state.device_ptr()) as u64, &sc.acc2,
+                      self.cfg.resid_width() as i32))?;
         }
         Ok(())
     }
@@ -671,7 +672,8 @@ impl FwdModel {
         }
         if self.ple.is_some() && crate::opts::var(crate::opt!("exl3-no-ple")).is_err() {
             xqlaunch!(l, "xq_ple_ring_commit_seg", (((self.cfg.resid_width() as u32) + 255) / 256, k_seg as u32, 1), (256, 1, 1), 0,
-                      (&sc.ple_normed, (*self.ple_state.device_ptr()) as u64, &sc.seg, &sc.acc_seg))?;
+                      (&sc.ple_normed, (*self.ple_state.device_ptr()) as u64, &sc.seg, &sc.acc_seg,
+                       self.cfg.resid_width() as i32))?;
         }
         Ok(())
     }

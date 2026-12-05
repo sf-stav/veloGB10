@@ -726,17 +726,17 @@ extern "C" __global__ void xq_conv_commit(float* __restrict__ state,
 // add is NOT redone — resid rows 0..a already carry it). C = slotacc[1] + 1.
 extern "C" __global__ void xq_ple_ring_commit(const __half* __restrict__ normed,
                                               __half* __restrict__ state,
-                                              const int* __restrict__ slotacc) {
+                                              const int* __restrict__ slotacc, int rw) {
     XQ_PDL_ENTRY();
     int d = blockIdx.x * blockDim.x + threadIdx.x;
-    if (d >= 10240) return;
+    if (d >= rw) return;
     const int slot = slotacc[0];
     const int C = slotacc[1] + 1;
-    __half* sbase = state + ((long long)slot * 10240 + d) * 9;
+    __half* sbase = state + ((long long)slot * rw + d) * 9;
     __half st[9];
     for (int a = 0; a < 9; a++) st[a] = sbase[a];
     for (int t = 0; t < C; t++) {
-        const float cur = xq_h2f(normed[(long long)t * 10240 + d]);
+        const float cur = xq_h2f(normed[(long long)t * rw + d]);
         for (int a = 0; a < 8; a++) st[a] = st[a + 1];
         st[8] = xq_f2h(cur);
     }
@@ -893,19 +893,19 @@ extern "C" __global__ void xq_gdn_commit_ring_seg(float* __restrict__ state,
 extern "C" __global__ void xq_ple_ring_commit_seg(const __half* __restrict__ normed,
                                                   __half* __restrict__ state,
                                                   const int* __restrict__ seg,
-                                                  const int* __restrict__ acc_seg) {
+                                                  const int* __restrict__ acc_seg, int rw) {
     XQ_PDL_ENTRY();
     const int j = blockIdx.y;
     const int row0 = seg[j * 4 + 1];
     const int slot = acc_seg[j * 2];
     const int C = acc_seg[j * 2 + 1] + 1;
     int d = blockIdx.x * blockDim.x + threadIdx.x;
-    if (d >= 10240) return;
-    __half* sbase = state + ((long long)slot * 10240 + d) * 9;
+    if (d >= rw) return;
+    __half* sbase = state + ((long long)slot * rw + d) * 9;
     __half st[9];
     for (int a = 0; a < 9; a++) st[a] = sbase[a];
     for (int t = 0; t < C; t++) {
-        const float cur = xq_h2f(normed[(long long)(row0 + t) * 10240 + d]);
+        const float cur = xq_h2f(normed[(long long)(row0 + t) * rw + d]);
         for (int a2 = 0; a2 < 8; a2++) st[a2] = st[a2 + 1];
         st[8] = xq_f2h(cur);
     }

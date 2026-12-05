@@ -20,7 +20,7 @@ impl FwdModel {
             // (K = 3/4 diet + top-10; K = 2/5/6/7 SHFL twins + top-10); any other width runs the K-generic chain.
             wp20_log_once((11, bits, 0), || format!("WP20 OFF for K={} experts: the epilogue kernels exist for K = 2..=7 only — \
                                                     running the plain grouped chain ({}{})", exl3_width_name(bits),
-                                                    grouped_fn(m, 2560, bits),
+                                                    grouped_fn(m, self.cfg.hidden_size, bits),
                                                     if exl3_is_frac_bits(bits) { ", fractional body" } else { "" }));
             return (None, false);
         }

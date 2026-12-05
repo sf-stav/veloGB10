@@ -656,7 +656,8 @@ impl FwdModel {
             }
             if self.ple.is_some() && crate::opts::var(crate::opt!("exl3-no-ple")).is_err() {
                 xqlaunch!(l, "xq_ple_ring_commit_seg", (((self.cfg.resid_width() as u32) + 255) / 256, ns as u32, 1), (256, 1, 1), 0,
-                          (&wb.psc.ple_normed, (*self.ple_state.device_ptr()) as u64, &wb.seg, &wb.acc_seg))?;
+                          (&wb.psc.ple_normed, (*self.ple_state.device_ptr()) as u64, &wb.seg, &wb.acc_seg,
+                           self.cfg.resid_width() as i32))?;
             }
         }
         // taps: each lane's rows of the final streams -> rows 0..len of its window in the served scratch

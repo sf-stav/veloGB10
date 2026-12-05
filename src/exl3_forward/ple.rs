@@ -106,8 +106,13 @@ pub(super) fn ple_decode_row_ref_k(raw: &[u8], k: usize, bias: &[u16], codebook:
                                    groups: usize) {
     debug_assert!(groups % 16 == 0 && groups > 0, "group count {groups}");
     let nw = (groups / 16) * k + 1;
-    // LATENT (K=7/8): nw*2 up to 162 B for K=8; the scratch must cover the whole
-    // row (82 u16 = 164 B), not just the K=6 max (64 u16) — else a heap overrun.
+    // 82 u16 = 164 B = PLE_ROW_MAX. The staging buffer below is sized for the widest row this
+    // family can produce: head_dim (the per-head n-gram width, `groups`) capped at 160 by the
+    // PLE capability gate in load.rs (`groups % 16 == 0 && groups <= 160`) times K <= 8 bits per
+    // group — 1 + 160*8/16 = 81 words, plus one spare. Both bounds are pack properties, not
+    // constants of the decoder: a future pack with head_dim > 160 (or K > 8) would compute a
+    // larger nw and overrun this stack buffer, so the fit is asserted rather than assumed.
+    assert!(nw <= 82, "PLE row needs {nw} u16 words, staging buffer holds 82 (head_dim*K > 160*8: raise PLE_ROW_MAX)");
     let mut words = [0u16; 82];
     for (w_i, c) in raw[..nw * 2].chunks_exact(2).enumerate() {
         words[w_i] = u16::from_le_bytes([c[0], c[1]]);

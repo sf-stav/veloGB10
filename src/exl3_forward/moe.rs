@@ -559,7 +559,8 @@ impl FwdModel {
         wp27.side_end()?;
         wp27.join(&wp27_routed)?; // WP27: the combine reads yd/ids/wts/slotmap (routed) + ysh (shared)
         // FP4L: the gate's x is the channel buffer when the gate is the stored bf16 one (see above)
-        let gx = self.gate_x(sc, moe);        xqlaunch!(l, "xq_moe_combine", (m as u32, 1, 1), (1024, 1, 1), 4096,
+        let gx = self.gate_x(sc, moe);
+        xqlaunch!(l, "xq_moe_combine", (m as u32, 1, 1), (1024, 1, 1), 4096,
                  (&mut sc.moe_out, &sc.yd, &sc.ysh, &sc.ids, &sc.wts, &sc.slotmap, &moe.sg, gx,
                   topk as i32, h as i32, m as i32))?;
         if let (Some(sel), true) = (wp20, wp20_chk) {
