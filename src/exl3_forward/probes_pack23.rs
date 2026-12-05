@@ -493,7 +493,7 @@ impl FwdModel {
         let cfg = &self.tc;
         let s_e = (cfg.lin_num_v_heads * cfg.lin_k_dim * cfg.lin_v_dim) as i64;
         let c_e = ((cfg.key_dim() * 2 + cfg.value_dim()) * cfg.conv_kernel) as i64;
-        let p_e = (10240 * 9) as i64;
+        let p_e = (cfg.resid_width() * cfg.ple_conv_state_len()) as i64;
         let grid = |n: i64| (((n + 255) / 256).max(1) as u32, 1, 1);
         let mut s_tmp = self.dev.alloc_zeros::<f32>(s_e as usize)?;
         let mut c_tmp = self.dev.alloc_zeros::<f32>(c_e as usize)?;

@@ -44,9 +44,9 @@ impl FwdModel {
                 }
             }
         }
-        let pr = (slot as i64) * (10240 * 9) as i64;
-        xqlaunch!(l, "xq_copy_u16", grid((10240 * 9) as i64), (256, 1, 1), 0,
-                  (&mut sc.ple_ring_sh, &self.ple_state, (10240 * 9) as i64, 0i64, pr))?;
+        let pr = (slot as i64) * (self.cfg.resid_width() * self.cfg.ple_conv_state_len()) as i64;
+        xqlaunch!(l, "xq_copy_u16", grid((self.cfg.resid_width() * self.cfg.ple_conv_state_len()) as i64), (256, 1, 1), 0,
+                  (&mut sc.ple_ring_sh, &self.ple_state, (self.cfg.resid_width() * self.cfg.ple_conv_state_len()) as i64, 0i64, pr))?;
         Ok(())
     }
 
@@ -159,7 +159,10 @@ impl FwdModel {
             // the whole chain must see the layer-1-entry residual.
             if lk == 1 && self.ple.is_some() && crate::opts::var(crate::opt!("exl3-no-ple")).is_err() {
                 let ple = self.ple.as_ref().unwrap();
-                let scale = 1.0f32 / (2560f32).sqrt();
+                let ph = self.cfg.ple_embed_dim;
+                let phcn = self.cfg.hc_count.max(1);
+                let prw = self.cfg.resid_width();
+                let scale = 1.0f32 / (ph as f32).sqrt();
                 // S-A3-m: row-batched bit-exact twin (weights read once for all m rows)
                 // key/value projections + key norm (ple_prefix: the same launches in the same
                 // order) — here, or already launched early beside layer 0's MoE window (WP27).
@@ -172,8 +175,8 @@ impl FwdModel {
                 let _ = eps;
                 let dpp = |p: &cudarc::driver::sys::CUdeviceptr| *p as u64;
                 self.ple_norm(l, ple, 1, dpp(sc.resid.device_ptr()), dpp(sc.ple_qn.device_ptr()), m)?;
-                xqlaunch!(l, "xq_ple_gate", (m as u32 * 4, 1, 1), (256, 1, 1), 0,
-                         (&sc.ple_qn, &sc.ple_kn, &sc.ple_val, &mut sc.ple_gated, scale))?;
+                xqlaunch!(l, "xq_ple_gate", (m as u32 * phcn as u32, 1, 1), (256, 1, 1), 0,
+                         (&sc.ple_qn, &sc.ple_kn, &sc.ple_val, &mut sc.ple_gated, scale, ph as i32, phcn as i32))?;
                 self.ple_norm(l, ple, 2, dpp(sc.ple_gated.device_ptr()), dpp(sc.ple_normed.device_ptr()), m)?;
                 if let Some(cf) = ple.conv_f.as_ref() {
                     // FP4L --fp4l-plain exact: the conv twins on the fp32-widened stored taps
@@ -183,13 +186,13 @@ impl FwdModel {
                     else { fp4l_fwd::ple_conv_chunk_f(l, r, g, n, st, cf, 0, m)?; }
                 } else if seg_k > 0 {
                     // PACK1 LEG 1: segmented PLE conv on the per-segment shadow planes.
-                    xqlaunch!(l, "xq_ple_conv_chunk_seg", ((10240u32 + 255) / 256, seg_k as u32, 1), (256, 1, 1), 0,
+                    xqlaunch!(l, "xq_ple_conv_chunk_seg", (((prw as u32) + 255) / 256, seg_k as u32, 1), (256, 1, 1), 0,
                              (&mut sc.resid, &sc.ple_gated, &sc.ple_normed, &mut sc.ple_ring_sh,
-                              &ple.conv_w, &sc.seg))?;
+                              &ple.conv_w, &sc.seg, prw as i32))?;
                 } else {
-                xqlaunch!(l, "xq_ple_conv_chunk", ((10240u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
+                xqlaunch!(l, "xq_ple_conv_chunk", (((prw as u32) + 255) / 256, 1, 1), (256, 1, 1), 0,
                          (&mut sc.resid, &sc.ple_gated, &sc.ple_normed, &mut sc.ple_ring_sh,
-                          &ple.conv_w, 0i32, m as i32))?;
+                          &ple.conv_w, 0i32, m as i32, prw as i32))?;
                 }
             }
             // MTP_DIAG: per-layer col-0 dump of the pre-mixer hidden state.
@@ -557,7 +560,7 @@ impl FwdModel {
             }
         }
         if self.ple.is_some() && crate::opts::var(crate::opt!("exl3-no-ple")).is_err() {
-            xqlaunch!(l, "xq_ple_ring_commit", ((10240u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
+            xqlaunch!(l, "xq_ple_ring_commit", (((self.cfg.resid_width() as u32) + 255) / 256, 1, 1), (256, 1, 1), 0,
                      (&sc.ple_normed, (*self.ple_state.device_ptr()) as u64, &sc.acc2))?;
         }
         Ok(())
@@ -596,10 +599,11 @@ impl FwdModel {
         // nostore, exactly like the served lone verify). Only the PLE ring shadow is
         // unconditional — one copy per segment into its own plane of ple_ring_sh.
         for (j, sg) in segs.iter().enumerate() {
-            let pr = (sg[0] as i64) * (10240 * 9) as i64;
-            xqlaunch!(l, "xq_copy_u16", grid((10240 * 9) as i64), (256, 1, 1), 0,
-                      (&mut sc.ple_ring_sh, &self.ple_state, (10240 * 9) as i64,
-                       (j as i64) * (10240 * 9) as i64, pr))?;
+            let pe = (self.cfg.resid_width() * self.cfg.ple_conv_state_len()) as i64;
+            let pr = (sg[0] as i64) * pe;
+            xqlaunch!(l, "xq_copy_u16", grid(pe), (256, 1, 1), 0,
+                      (&mut sc.ple_ring_sh, &self.ple_state, pe,
+                       (j as i64) * pe, pr))?;
         }
         Ok(())
     }
@@ -666,7 +670,7 @@ impl FwdModel {
             }
         }
         if self.ple.is_some() && crate::opts::var(crate::opt!("exl3-no-ple")).is_err() {
-            xqlaunch!(l, "xq_ple_ring_commit_seg", ((10240u32 + 255) / 256, k_seg as u32, 1), (256, 1, 1), 0,
+            xqlaunch!(l, "xq_ple_ring_commit_seg", (((self.cfg.resid_width() as u32) + 255) / 256, k_seg as u32, 1), (256, 1, 1), 0,
                       (&sc.ple_normed, (*self.ple_state.device_ptr()) as u64, &sc.seg, &sc.acc_seg))?;
         }
         Ok(())

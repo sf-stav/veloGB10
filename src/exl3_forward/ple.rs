@@ -96,12 +96,16 @@ pub(super) fn ple_decode_row_fast(raw: &[u8; 102], bias: &[f32], codebook: &[f32
 /// CF-P1g (4.05 bpw): n-gram row geometry. A row is `10*K + 1` u16 words (f16 scale | 160 groups of K bits): K = 5 -> 102 B
 /// (the 3.05 pack), K = 6 -> 122 B (the 4.05 pack). `PLE_ROW_MAX` bounds every row buffer.
 pub(crate) const PLE_ROW_MAX: usize = 164;
-pub(crate) fn ple_row_bytes(k: usize) -> usize { (10 * k + 1) * 2 }
+/// Row bytes for a pack with `groups` n-gram groups (head_dim) and K bits per group:
+/// `1 + head_dim*K/16` u16 words. head_dim 160 gives the historical `10*K+1`.
+pub(crate) fn ple_row_bytes(k: usize, groups: usize) -> usize { ((groups / 16).max(1) * k + 1) * 2 }
 
 /// K-generic per-bit reference decode (the formula of `ple_decode_row_ref` with the group width K): output i's 16-bit
 /// codebook index takes bit mm from group (i - mm / K) mod 160, bit mm % K. For K = 5 this IS `ple_decode_row_ref`.
-pub(super) fn ple_decode_row_ref_k(raw: &[u8], k: usize, bias: &[u16], codebook: &[f32], out: &mut [u16]) {
-    let nw = 10 * k + 1;
+pub(super) fn ple_decode_row_ref_k(raw: &[u8], k: usize, bias: &[u16], codebook: &[f32], out: &mut [u16],
+                                   groups: usize) {
+    debug_assert!(groups % 16 == 0 && groups > 0, "group count {groups}");
+    let nw = (groups / 16) * k + 1;
     // LATENT (K=7/8): nw*2 up to 162 B for K=8; the scratch must cover the whole
     // row (82 u16 = 164 B), not just the K=6 max (64 u16) — else a heap overrun.
     let mut words = [0u16; 82];
@@ -109,10 +113,10 @@ pub(super) fn ple_decode_row_ref_k(raw: &[u8], k: usize, bias: &[u16], codebook:
         words[w_i] = u16::from_le_bytes([c[0], c[1]]);
     }
     let scale = half::f16::from_bits(words[0]).to_f32();
-    for i in 0..160usize {
+    for i in 0..groups {
         let mut st: u32 = 0;
         for mm in 0..16usize {
-            let src = ((i as i64 - (mm / k) as i64).rem_euclid(160) as usize) * k + mm % k;
+            let src = ((i as i64 - (mm / k) as i64).rem_euclid(groups as i64) as usize) * k + mm % k;
             let bit = (words[1 + src / 16] >> (src % 16)) & 1;
             st |= (bit as u32) << mm;
         }
@@ -123,8 +127,10 @@ pub(super) fn ple_decode_row_ref_k(raw: &[u8], k: usize, bias: &[u16], codebook:
 
 /// K-generic group decode (the structure of `ple_decode_row_fast`): cut the 160 K-bit groups once (8 per K-byte window),
 /// then each output is one codebook lookup over a 16-bit window of groups i, i-1, ... — bit-identical to the reference.
-pub(super) fn ple_decode_row_fast_k(raw: &[u8], k: usize, bias: &[f32], codebook: &[f32], out: &mut [u16]) {
+pub(super) fn ple_decode_row_fast_k(raw: &[u8], k: usize, bias: &[f32], codebook: &[f32], out: &mut [u16],
+                                    groups: usize) {
     debug_assert!((1..=8).contains(&k));
+    debug_assert!(groups % 8 == 0 && groups > 0 && groups <= 160, "group count {groups}");
     let scale = half::f16::from_bits(u16::from_le_bytes([raw[0], raw[1]])).to_f32();
     let mask = (1u64 << k) - 1;
     // g[16 + j] = group j; g[0..16] = groups 144..159 (the mod-160 wrap). Pad = 16 because the
@@ -132,14 +138,14 @@ pub(super) fn ple_decode_row_fast_k(raw: &[u8], k: usize, bias: &[f32], codebook
     // underflowed for k<=3 (#26 Pack B: PLE K=3). Bit-identical to ple_decode_row_ref_k's
     // (i - mm/k).rem_euclid(160) per-bit reference.
     let mut g = [0u32; 176];
-    for blk in 0..20usize {
+    for blk in 0..(groups / 8) {
         let o = 2 + k * blk;
         let mut x = 0u64;
         for b in 0..k { x |= (raw[o + b] as u64) << (8 * b); }
         for t in 0..8usize { g[16 + 8 * blk + t] = ((x >> (k * t)) & mask) as u32; }
     }
-    for p in 0..16usize { g[p] = g[160 + p]; }
-    for i in 0..160usize {
+    for p in 0..16usize { g[p] = g[groups + p]; }
+    for i in 0..groups {
         let mut st = g[i + 16];
         let (mut shift, mut j) = (k, 1usize);
         while shift < 16 {
@@ -155,6 +161,14 @@ pub(super) fn ple_decode_row_fast_k(raw: &[u8], k: usize, bias: &[f32], codebook
 // The buffer is plain host memory; all mutation goes through &mut self.
 unsafe impl Send for PinnedHost {}
 unsafe impl Sync for PinnedHost {}
+
+impl PleDev {
+    /// Per-head n-gram width (trellis groups per row) = head_dim. The pack's head_bias tensor is
+    /// [16 heads, head_dim], so its length is both 16*head_dim and the width of one PLE row.
+    pub(super) fn hd(&self) -> usize { self.head_bias_bits.len() / 16 }
+    /// Width of one PLE embedding row (16 heads x head_dim).
+    pub(super) fn row_w(&self) -> usize { self.head_bias_bits.len() }
+}
 
 impl PinnedHost {
     pub(super) fn new(dev: &Arc<CudaDevice>, len: usize) -> Result<Self> {
@@ -223,8 +237,8 @@ impl Drop for PinnedHost {
 }
 
 impl Wp05Stage {
-    pub(super) fn new(dev: &Arc<CudaDevice>, w: usize) -> Result<Self> {
-        let bytes = (w * 5 + 8) * 4 + w * 2560 * 2;
+    pub(super) fn new(dev: &Arc<CudaDevice>, w: usize, h: usize) -> Result<Self> {
+        let bytes = (w * 5 + 8) * 4 + w * h * 2;
         Ok(Self { pin: PinnedHost::new(dev, bytes)?, w, inflight: false, ple_pre: None, spec: None })
     }
     pub(super) fn off_toks(&self) -> usize { 0 }
@@ -234,9 +248,9 @@ impl Wp05Stage {
     pub(super) fn off_meta(&self) -> usize { self.w * 20 }
     pub(super) fn off_rb(&self) -> usize { self.w * 20 + 16 }
     pub(super) fn off_ple(&self) -> usize { self.w * 20 + 32 }
-    pub(super) fn ple_row(&mut self, q: usize) -> &mut [u16] {
-        let o = self.off_ple() + q * 2560 * 2;
-        self.pin.u16s(o, 2560)
+    pub(super) fn ple_row(&mut self, q: usize, h: usize) -> &mut [u16] {
+        let o = self.off_ple() + q * h * 2;
+        self.pin.u16s(o, h)
     }
 }
 
@@ -368,6 +382,7 @@ pub(crate) fn ple_sidecar_header(pack_dir: &str) -> Result<Option<(String, u64, 
 /// Returns (rows_per_shard, row_words, absolute offsets in `names` order).
 pub(crate) fn ple_sidecar_shard_plan(
     hdr: &serde_json::Value,
+    groups: usize, // n-gram head_dim: words per K bit = head_dim/16
     hlen: u64,
     names: &[String],
 ) -> Result<(i64, usize, Vec<u64>)> {
@@ -383,8 +398,11 @@ pub(crate) fn ple_sidecar_shard_plan(
         let shape = ent.get("shape").and_then(|v| v.as_array()).context("ple sidecar shard shape")?;
         anyhow::ensure!(shape.len() == 2, "ple sidecar shard {i} shape {shape:?}: expected 2 dims");
         let (srows, swidth) = (shape[0].as_i64().unwrap_or(-1), shape[1].as_i64().unwrap_or(-1));
-        anyhow::ensure!(swidth > 0 && (swidth - 1) % 10 == 0 && matches!((swidth - 1) / 10, 1..=8),
-                        "ple sidecar shard {i} row width {swidth}: rows must be 10*K+1 words with K = 1..=8");
+        let wpk = (groups / 16).max(1);
+        anyhow::ensure!(swidth > 0 && (swidth - 1) as usize % wpk == 0
+                        && matches!((swidth - 1) as usize / wpk, 1..=8),
+                        "ple sidecar shard {i} row width {swidth}: a row is 1 + head_dim*K/16 words \
+                         (head_dim {groups} -> {wpk} words per K bit), K = 1..=8");
         if i == 0 {
             rows_per_shard = srows;
             row_words = swidth as usize;
@@ -427,6 +445,7 @@ pub(crate) fn ple_sidecar_shard_plan(
 /// Returns (rows_per_shard, row_words, absolute offsets in `idxs` order). Pure.
 pub(crate) fn ple_sidecar_shard_plan_subset(
     hdr: &serde_json::Value,
+    groups: usize, // n-gram head_dim: words per K bit = head_dim/16
     hlen: u64,
     idxs: &[usize],
     names: &[String],
@@ -444,8 +463,11 @@ pub(crate) fn ple_sidecar_shard_plan_subset(
         let shape = ent.get("shape").and_then(|v| v.as_array()).context("ple sidecar shard shape")?;
         anyhow::ensure!(shape.len() == 2, "ple sidecar shard {i} shape {shape:?}: expected 2 dims");
         let (srows, swidth) = (shape[0].as_i64().unwrap_or(-1), shape[1].as_i64().unwrap_or(-1));
-        anyhow::ensure!(swidth > 0 && (swidth - 1) % 10 == 0 && matches!((swidth - 1) / 10, 1..=8),
-                        "ple sidecar shard {i} row width {swidth}: rows must be 10*K+1 words with K = 1..=8");
+        let wpk = (groups / 16).max(1);
+        anyhow::ensure!(swidth > 0 && (swidth - 1) as usize % wpk == 0
+                        && matches!((swidth - 1) as usize / wpk, 1..=8),
+                        "ple sidecar shard {i} row width {swidth}: a row is 1 + head_dim*K/16 words \
+                         (head_dim {groups} -> {wpk} words per K bit), K = 1..=8");
         if k == 0 {
             rows_per_shard = srows;
             row_words = swidth as usize;
@@ -477,6 +499,7 @@ pub(crate) fn ple_shard_sources(
     wmap: Option<&serde_json::Map<String, serde_json::Value>>,
     sidecar: Option<(&str, u64, &serde_json::Value)>,
     names: &[String],
+    groups: usize,
 ) -> Result<(Vec<PleShardSrc>, Option<(i64, usize)>)> {
     let mut srcs = Vec::with_capacity(names.len());
     let mut sidecar_idx: Vec<usize> = Vec::new();
@@ -500,9 +523,9 @@ pub(crate) fn ple_shard_sources(
         // subset (non-overlapping spans; numeric order not required). The full-sidecar
         // layout keeps today's stricter contiguous-and-in-order planner.
         let (rows, words, offs) = if sidecar_idx.len() == names.len() {
-            ple_sidecar_shard_plan(hdr, hlen, names)?
+            ple_sidecar_shard_plan(hdr, groups, hlen, names)?
         } else {
-            ple_sidecar_shard_plan_subset(hdr, hlen, &sidecar_idx, names)?
+            ple_sidecar_shard_plan_subset(hdr, groups, hlen, &sidecar_idx, names)?
         };
         for (k, &i) in sidecar_idx.iter().enumerate() {
             srcs[i] = PleShardSrc::Sidecar { fname: fname.to_string(), abs_off: offs[k] };
@@ -579,34 +602,39 @@ impl PleDev {
         uids
     }
 
-    /// Decode the 16 rows and concat into 2560 f16 bits (head h -> dims [h*160, (h+1)*160)).
+    /// Decode the 16 rows and concat into 16*head_dim f16 bits (head h -> dims [h*hd, (h+1)*hd)).
     /// WP05: the fetch is unchanged; the decode is the exact group rewrite (ple_decode_row_fast)
-    /// unless --wp05-off disables `row`.
+    /// unless --wp05-off disables `row`. head_dim comes from the pack's head_bias width.
     pub(super) fn embed_row(&self, uids: &[i64; 16], out: &mut [u16]) -> Result<()> {
+        let hd = self.hd();
+        anyhow::ensure!(self.row_bytes == ple_row_bytes(self.row_k, hd),
+                        "PLE row decode: this pack's row is {} B for K={} (head_dim {}), which needs {} B",
+                        self.row_bytes, self.row_k, hd, ple_row_bytes(self.row_k, hd));
         if !wp05_on("row") {
             return self.embed_row_ref(uids, out);
         }
-        assert_eq!(out.len(), 2560);
+        assert_eq!(out.len(), 16 * hd, "PLE row decode wants a 16 x {hd} f16 row");
         let mut raw = [0u8; PLE_ROW_MAX];
         if let Some(fx) = self.fx.as_ref() {
             // FP4L: NVFP4 rows (e2m1 * e4m3 * gs, one RN to f16)
             for (hh, &uid) in uids.iter().enumerate() {
                 self.fetch_row(uid, &mut raw)?;
-                fp4l_fwd::ple_fx_decode(&raw, fx.gs, &mut out[hh * 160..(hh + 1) * 160]);
+                fp4l_fwd::ple_fx_decode(&raw, fx.gs, &mut out[hh * hd..(hh + 1) * hd]);
             }
             return Ok(());
         }
         for (hh, &uid) in uids.iter().enumerate() {
             self.fetch_row(uid, &mut raw)?;
-            let (bias, o) = (&self.head_bias_f32[hh * 160..(hh + 1) * 160], &mut out[hh * 160..(hh + 1) * 160]);
-            if self.row_k == 5 {
+            let (bias, o) = (&self.head_bias_f32[hh * hd..(hh + 1) * hd], &mut out[hh * hd..(hh + 1) * hd]);
+            // the legacy fast decoder is a fixed 16 x 160 table; other head_dims take the generic one
+            if self.row_k == 5 && hd == 160 {
                 ple_decode_row_fast(<&[u8; 102]>::try_from(&raw[..102]).unwrap(), bias, &self.codebook, o);
             } else {
                 // LATENT (K=7/8): fast_k indexes into raw[2 + k*blk + (k-1)],
                 // up to byte 161 at K=8. The fetch budget is row_bytes (<= 162 B
                 // for K=8), while raw is PLE_ROW_MAX (128 B) — slice to the row
                 // so the index stays within the actual row span.
-                ple_decode_row_fast_k(&raw[..self.row_bytes], self.row_k, bias, &self.codebook, o);
+                ple_decode_row_fast_k(&raw[..self.row_bytes], self.row_k, bias, &self.codebook, o, hd);
             }
         }
         Ok(())
@@ -614,15 +642,16 @@ impl PleDev {
 
     /// CF-P1g oracle (--exl3-ple-dump): the production-path embeddings (ngram_uids + the threaded `rows_par` fetch/decode)
     /// of 1,536 deterministic token positions, 1/29 of the tokens eos (segmentation), for scripts/ple_oracle.py.
-    /// File: "PLEO", n, row_k, eos (u32 each); tokens (n+2) i32; row ids n*16 i64; values n*2560 u16 (fp16 bits).
+    /// File: "PLEO", n, row_k, eos (u32 each); tokens (n+2) i32; row ids n*16 i64; values n*h u16 (fp16 bits).
     pub(super) fn dump_oracle(&self, path: &str) -> Result<()> {
         use std::io::Write;
         let n = 1536usize;
+        let h = self.row_w();
         let mut s = 0x1234_5678_9ABC_DEF1u64;
         let mut next = move || { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
         let toks: Vec<i32> = (0..n + 2).map(|_| { let r = next(); if r % 29 == 0 { self.eos as i32 } else { ((r >> 8) % 248_320) as i32 } }).collect();
         let h3s: Vec<[i32; 3]> = (2..n + 2).map(|t| [toks[t - 2], toks[t - 1], toks[t]]).collect();
-        let mut out = vec![0u16; n * 2560];
+        let mut out = vec![0u16; n * h];
         self.rows_par(&h3s, &mut out, false)?;
         let mut f = std::io::BufWriter::new(std::fs::File::create(path).with_context(|| format!("--exl3-ple-dump {path}"))?);
         f.write_all(b"PLEO")?;
@@ -761,15 +790,16 @@ impl PleDev {
     }
 
     /// WP05: PLE rows for a list of n-gram histories (h3 = [prev2, prev1, cur]) into
-    /// out[q*2560..], rows split over up to 8 scoped threads (each row depends only on its own
+    /// out[q*h..], rows split over up to 8 scoped threads (each row depends only on its own
     /// history, so the split cannot change any bit). `reference` = the pre-WP05 decode (XCHECK).
     pub(super) fn rows_par(&self, h3s: &[[i32; 3]], out: &mut [u16], reference: bool) -> Result<()> {
         let n = h3s.len();
-        anyhow::ensure!(out.len() >= n * 2560, "ple rows_par: out {} < {} rows", out.len(), n);
+        let hw = self.row_w();
+        anyhow::ensure!(out.len() >= n * hw, "ple rows_par: out {} < {} rows", out.len(), n);
         let run = |hh: &[[i32; 3]], o: &mut [u16]| -> Result<()> {
             for (q, h) in hh.iter().enumerate() {
                 let uids = self.ngram_uids(h);
-                let row = &mut o[q * 2560..(q + 1) * 2560];
+                let row = &mut o[q * hw..(q + 1) * hw];
                 if reference { self.embed_row_ref(&uids, row)?; } else { self.embed_row(&uids, row)?; }
             }
             Ok(())
@@ -778,11 +808,11 @@ impl PleDev {
         // in flight; the RAM table is decode-bound (8 threads). Rows are independent: the split changes no bit.
         let nt = if reference { 1 } else if self.ram.get().is_some() { (n / 32).clamp(1, 8) } else { (n / 16).clamp(1, 64) };
         if nt <= 1 {
-            return run(h3s, &mut out[..n * 2560]);
+            return run(h3s, &mut out[..n * hw]);
         }
         let per = n.div_ceil(nt);
         let res: Vec<Result<()>> = std::thread::scope(|s| {
-            let hs: Vec<_> = h3s.chunks(per).zip(out[..n * 2560].chunks_mut(per * 2560))
+            let hs: Vec<_> = h3s.chunks(per).zip(out[..n * hw].chunks_mut(per * hw))
                 .map(|(hh, o)| s.spawn(move || { crate::cpu_affinity::pin_worker(); run(hh, o) }))
                 .collect();
             hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("ple row thread panicked")))).collect()
@@ -794,16 +824,17 @@ impl PleDev {
     /// The pre-WP05 embed_row (per-bit decode) — --wp05-off=row, XCHECK reference. Same fetch,
     /// and ple_decode_row_ref is the old inner loop verbatim.
     fn embed_row_ref(&self, uids: &[i64; 16], out: &mut [u16]) -> Result<()> {
-        assert_eq!(out.len(), 2560);
+        let hd = self.hd();
+        assert_eq!(out.len(), 16 * hd, "PLE row decode wants a 16 x {hd} f16 row");
         if self.fx.is_some() { return self.embed_row(uids, out); } // FP4L: one decoder (exact by construction)
         let mut raw = [0u8; PLE_ROW_MAX];
         for (hh, &uid) in uids.iter().enumerate() {
             self.fetch_row(uid, &mut raw)?;
-            let (bias, o) = (&self.head_bias_bits[hh * 160..(hh + 1) * 160], &mut out[hh * 160..(hh + 1) * 160]);
+            let (bias, o) = (&self.head_bias_bits[hh * hd..(hh + 1) * hd], &mut out[hh * hd..(hh + 1) * hd]);
             if self.row_k == 5 {
                 ple_decode_row_ref(<&[u8; 102]>::try_from(&raw[..102]).unwrap(), bias, &self.codebook, o);
             } else {
-                ple_decode_row_ref_k(&raw, self.row_k, bias, &self.codebook, o);
+                ple_decode_row_ref_k(&raw, self.row_k, bias, &self.codebook, o, hd);
             }
         }
         Ok(())
@@ -823,6 +854,7 @@ impl FwdModel {
             Some(p) => p,
             None => return Ok(()),
         };
+        let hd = self.cfg.ple_embed_dim;
         let mut hist = self.ple_hist.lock().unwrap();
         // PERFFIX1: queue every SSD row of this step at once (the ring advanced on a copy exactly as the loop below
         // advances it); no-op for the RAM table
@@ -842,13 +874,13 @@ impl FwdModel {
             let s = slots[q];
             let h = [hist[s * 2], hist[s * 2 + 1], toks[q]];
             let uids = ple.ngram_uids(&h);
-            ple.embed_row(&uids, &mut emb_bits[q * 2560..(q + 1) * 2560])?;
+            ple.embed_row(&uids, &mut emb_bits[q * hd..(q + 1) * hd])?;
             if ple_xcheck_on() {
-                let mut refr = vec![0u16; 2560];
+                let mut refr = vec![0u16; hd];
                 ple.embed_row_ref(&uids, &mut refr)?;
-                let (n, first) = wp05_diff_u16(&emb_bits[q * 2560..(q + 1) * 2560], &refr);
+                let (n, first) = wp05_diff_u16(&emb_bits[q * hd..(q + 1) * hd], &refr);
                 if n > 0 || q == 0 {
-                    crate::dprintln!("PLE_XCHECK step row {q}/{m} slot {s}: {n} mismatching f16 of 2560 (first (idx, new, old) {first:?})");
+                    crate::dprintln!("PLE_XCHECK step row {q}/{m} slot {s}: {n} mismatching f16 of {hd} (first (idx, new, old) {first:?})");
                 }
             }
             hist[s * 2] = hist[s * 2 + 1];
@@ -865,7 +897,10 @@ impl FwdModel {
             None => return Ok(()),
         };
         let eps = self.cfg.rms_eps as f32;
-        let scale = 1.0f32 / (2560f32).sqrt();
+        let h = self.cfg.ple_embed_dim;
+        let hcn = self.cfg.hc_count.max(1);
+        let rw = self.cfg.resid_width();
+        let scale = 1.0f32 / (h as f32).sqrt();
         // S-A3-m: row-batched bit-exact twin (weights read once for all m rows).
         anyhow::ensure!(m <= 16, "ple_kernels: m {m} > 16");
         // WP27: `prefix_done` = ple_prefix already ran early (layer 0's MoE window).
@@ -875,18 +910,18 @@ impl FwdModel {
         let _ = eps;
         let dp = |p: &cudarc::driver::sys::CUdeviceptr| *p as u64;
         self.ple_norm(l, ple, 1, dp(sc.resid.device_ptr()), dp(sc.ple_qn.device_ptr()), m)?;
-        xqlaunch!(l, "xq_ple_gate", (m as u32 * 4, 1, 1), (256, 1, 1), 0,
-                 (&sc.ple_qn, &sc.ple_kn, &sc.ple_val, &mut sc.ple_gated, scale))?;
+        xqlaunch!(l, "xq_ple_gate", (m as u32 * hcn as u32, 1, 1), (256, 1, 1), 0,
+                 (&sc.ple_qn, &sc.ple_kn, &sc.ple_val, &mut sc.ple_gated, scale, h as i32, hcn as i32))?;
         self.ple_norm(l, ple, 2, dp(sc.ple_gated.device_ptr()), dp(sc.ple_normed.device_ptr()), m)?;
         if let Some(cf) = ple.conv_f.as_ref() {
             fp4l_fwd::ple_conv_f(l, dp(sc.resid.device_ptr()), dp(sc.ple_gated.device_ptr()), dp(sc.ple_normed.device_ptr()),
                                  dp(self.ple_state.device_ptr()), cf, m, dp(sc.slots.device_ptr()))?;
         } else {
-        xqlaunch!(l, "xq_ple_conv", (((m * 10240) as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
-                 (&mut sc.resid, &sc.ple_gated, &sc.ple_normed, &self.ple_state, &ple.conv_w, m as i32, &sc.slots))?;
+        xqlaunch!(l, "xq_ple_conv", (((m * rw) as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
+                 (&mut sc.resid, &sc.ple_gated, &sc.ple_normed, &self.ple_state, &ple.conv_w, m as i32, &sc.slots, rw as i32))?;
         }
-        xqlaunch!(l, "xq_ple_state_shift", (((m * 10240) as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
-                 (&sc.ple_normed, *self.ple_state.device_ptr() as u64, m as i32, &sc.slots))?;
+        xqlaunch!(l, "xq_ple_state_shift", (((m * rw) as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
+                 (&sc.ple_normed, *self.ple_state.device_ptr() as u64, m as i32, &sc.slots, rw as i32))?;
         Ok(())
     }
 
@@ -902,7 +937,8 @@ impl FwdModel {
             1 => ("xq_ple_norm_f32", &ple.norm_query_w),
             _ => ("xq_ple_norm_hh", &ple.norm_conv_w),
         };
-        xqlaunch!(l, k, ((rows * 4) as u32, 1, 1), (256, 1, 1), 0, (x, w, out, eps))?;
+        let (h, hcn) = (self.cfg.ple_embed_dim, self.cfg.hc_count.max(1));
+        xqlaunch!(l, k, ((rows * hcn) as u32, 1, 1), (256, 1, 1), 0, (x, w, out, eps, h as i32, hcn as i32))?;
         Ok(())
     }
 
@@ -918,6 +954,7 @@ impl FwdModel {
         };
         let eps = self.cfg.rms_eps as f32;
         let _ = eps;
+        let (h, rw) = (self.cfg.ple_embed_dim, self.cfg.resid_width());
         let dp = |p: &cudarc::driver::sys::CUdeviceptr| *p as u64;
         if ple.bf {
             // FP4L --fp4l-plain exact: key / value from the stored bf16 weights (no k-major copies exist), in the
@@ -925,21 +962,21 @@ impl FwdModel {
             // this beside layer 0's routed branch, which uses the router's own set)
             let fxs = sc.fxs.as_ref().context("FP4L stored-bf16 PLE: the Scratch has no FP4L buffers")?;
             let emb = dp(sc.ple_emb.device_ptr());
-            fp4l_fwd::bf_gemm(l, &ple.key_w, emb, dp(sc.ple_key16.device_ptr()), 0, m, 2560, 10240, &fxs.ws_p, &fxs.cnt_p)?;
+            fp4l_fwd::bf_gemm(l, &ple.key_w, emb, dp(sc.ple_key16.device_ptr()), 0, m, h, rw, &fxs.ws_p, &fxs.cnt_p)?;
             self.ple_norm(l, ple, 0, dp(sc.ple_key16.device_ptr()), dp(sc.ple_kn.device_ptr()), m)?;
             let fxs = sc.fxs.as_ref().unwrap();
-            return fp4l_fwd::bf_gemm(l, &ple.value_w, emb, dp(sc.ple_val.device_ptr()), 0, m, 2560, 2560, &fxs.ws_p, &fxs.cnt_p);
+            return fp4l_fwd::bf_gemm(l, &ple.value_w, emb, dp(sc.ple_val.device_ptr()), 0, m, h, h, &fxs.ws_p, &fxs.cnt_p);
         }
         // WP09: key+value in ONE coalesced k-major launch (bitwise); else the row-major pair.
         let km = self.ple_proj_km(l, sc, m)?;
         if !km {
         xqlaunch!(l, "xq_gemm_f16_rows", (80u32, 1, 1), (128, 1, 1), 0,
-                 (&mut sc.ple_key16, &ple.key_w, &sc.ple_emb, m as i32, 10240i32, 2560i32))?;
+                 (&mut sc.ple_key16, &ple.key_w, &sc.ple_emb, m as i32, rw as i32, h as i32))?;
         }
         self.ple_norm(l, ple, 0, dp(sc.ple_key16.device_ptr()), dp(sc.ple_kn.device_ptr()), m)?;
         if !km {
         xqlaunch!(l, "xq_gemm_f16_rows", (20u32, 1, 1), (128, 1, 1), 0,
-                 (&mut sc.ple_val, &ple.value_w, &sc.ple_emb, m as i32, 2560i32, 2560i32))?;
+                 (&mut sc.ple_val, &ple.value_w, &sc.ple_emb, m as i32, h as i32, h as i32))?;
         }
         Ok(())
     }
@@ -951,7 +988,7 @@ impl FwdModel {
             && crate::opts::var(crate::opt!("exl3-no-ple")).is_err()
     }
 
-    /// WP09: the PLE key (N=10240) + value (N=2560) projections of sc.ple_emb through the k-major
+    /// WP09: the PLE key (N=rw) + value (N=h) projections of sc.ple_emb through the k-major
     /// twin xq_gemm_f16_rows_km — ONE 100-block launch (80 key + 20 value blocks), coalesced
     /// 1-KB weight bursts, per-output arithmetic identical to xq_gemm_f16_rows (bitwise).
     /// Ok(false) = no k-major copies (--wp09-off=1 / --wp09-ple=0 at load): the caller runs
@@ -962,6 +999,7 @@ impl FwdModel {
             Some(p) => p,
             None => return Ok(false),
         };
+        let (h, rw) = (self.cfg.ple_embed_dim, self.cfg.resid_width());
         let (kk, vk) = match (ple.key_km.as_ref(), ple.value_km.as_ref()) {
             (Some(a), Some(b)) => (a, b),
             _ => return Ok(false),
@@ -970,23 +1008,23 @@ impl FwdModel {
         // W4S (ple): x staged in smem, exact-M body (bitwise; --w4s-off=ple = the launch below)
         if !self.w4s_ple_km(l, sc, kk, vk, m)? {
         xqlaunch!(l, "xq_gemm_f16_rows_km", (100u32, 1, 1), (128, 1, 1), 0,
-                 (&mut sc.ple_key16, kk, 10240i32, 80i32, &mut sc.ple_val, vk, 2560i32,
-                  &sc.ple_emb, m as i32, 2560i32))?;
+                 (&mut sc.ple_key16, kk, rw as i32, 80i32, &mut sc.ple_val, vk, h as i32,
+                  &sc.ple_emb, m as i32, h as i32))?;
         }
         if wp09_xcheck() && !self.stream_capturing() {
-            let mut ko = self.dev.alloc_zeros::<u16>(m * 10240)?;
-            let mut vo = self.dev.alloc_zeros::<u16>(m * 2560)?;
+            let mut ko = self.dev.alloc_zeros::<u16>(m * rw)?;
+            let mut vo = self.dev.alloc_zeros::<u16>(m * h)?;
             xqlaunch!(l, "xq_gemm_f16_rows", (80u32, 1, 1), (128, 1, 1), 0,
-                     (&mut ko, &ple.key_w, &sc.ple_emb, m as i32, 10240i32, 2560i32))?;
+                     (&mut ko, &ple.key_w, &sc.ple_emb, m as i32, rw as i32, h as i32))?;
             xqlaunch!(l, "xq_gemm_f16_rows", (20u32, 1, 1), (128, 1, 1), 0,
-                     (&mut vo, &ple.value_w, &sc.ple_emb, m as i32, 2560i32, 2560i32))?;
+                     (&mut vo, &ple.value_w, &sc.ple_emb, m as i32, h as i32, h as i32))?;
             self.dsync()?;
             let kn = self.dtoh(&sc.ple_key16)?;
             let vn = self.dtoh(&sc.ple_val)?;
             let ko = self.dtoh(&ko)?;
             let vo = self.dtoh(&vo)?;
-            wp09_diff_u16("ple_key", m, &kn[..m * 10240], &ko);
-            wp09_diff_u16("ple_val", m, &vn[..m * 2560], &vo);
+            wp09_diff_u16("ple_key", m, &kn[..m * rw], &ko);
+            wp09_diff_u16("ple_val", m, &vn[..m * h], &vo);
         }
         Ok(true)
     }

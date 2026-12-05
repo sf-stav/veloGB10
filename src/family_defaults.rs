@@ -46,12 +46,15 @@ pub struct Resolved {
 /// The options this module resolves, in the boot line's order.
 pub const FLAGS: [&str; 4] = ["copy-span", "copy-span-max-w", "exl3-dense-resident", "spec-arm-meter"];
 
-/// `model_type` (root or `text_config`) of an EXL3 pack's config.json is qwen4_exp / qwen4_exp_text.
-pub fn is_flash_next_dir(model_dir: &str) -> bool {
+/// `model_type` (root or `text_config`) of an EXL3 pack's config.json is qwen4_exp / qwen4_exp_text
+/// (Flash-Next) or qwen4_moe / qwen4_moe_text (the Qwen4 production MoE): one modeling family,
+/// so one set of measured defaults.
+pub fn is_qwen4_dir(model_dir: &str) -> bool {
     let p = std::path::Path::new(model_dir).join("config.json");
     let Ok(raw) = std::fs::read_to_string(p) else { return false };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { return false };
-    let fam = |t: &serde_json::Value| matches!(t.as_str(), Some("qwen4_exp") | Some("qwen4_exp_text"));
+    let fam = |t: &serde_json::Value| matches!(t.as_str(),
+        Some("qwen4_exp") | Some("qwen4_exp_text") | Some("qwen4_moe") | Some("qwen4_moe_text"));
     fam(&v["model_type"]) || fam(&v["text_config"]["model_type"])
 }
 
@@ -89,7 +92,7 @@ fn word(flag: &str, value: &str) -> String {
 
 /// The one boot line.
 pub fn boot_line(flash_next: bool, world: usize, rows: &[Resolved]) -> String {
-    let fam = if flash_next { "Flash-Next (qwen4_exp) EXL3 family" } else { "not the Flash-Next family" };
+    let fam = if flash_next { "Qwen4 family (qwen4_exp / qwen4_moe) EXL3" } else { "not the Flash-Next family" };
     let items: Vec<String> = rows.iter().map(|r| format!("--{} {} ({})", r.flag, word(r.flag, &r.value),
                                                           if r.auto { "auto" } else { "set" })).collect();
     let why = if flash_next {
@@ -105,7 +108,7 @@ static RESOLVED: Mutex<Vec<Resolved>> = Mutex::new(Vec::new());
 
 /// Boot: resolve, write the auto values to the option store, print the line, keep the rows for /metrics.
 pub fn resolve_exl3(model_dir: &str, world: usize) {
-    let fnx = is_flash_next_dir(model_dir);
+    let fnx = is_qwen4_dir(model_dir);
     let get = |f: &str| crate::opts::lookup(f).and_then(crate::opts::get);
     let d = decide(fnx, world, &get);
     for (r, write) in &d {
@@ -201,13 +204,17 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let w = |s: &str| std::fs::write(d.join("config.json"), s).unwrap();
         w(r#"{"model_type":"qwen4_exp"}"#);
-        assert!(is_flash_next_dir(d.to_str().unwrap()));
+        assert!(is_qwen4_dir(d.to_str().unwrap()));
         w(r#"{"model_type":"x","text_config":{"model_type":"qwen4_exp_text"}}"#);
-        assert!(is_flash_next_dir(d.to_str().unwrap()));
+        assert!(is_qwen4_dir(d.to_str().unwrap()));
+        w(r#"{"model_type":"qwen4_moe"}"#);
+        assert!(is_qwen4_dir(d.to_str().unwrap()), "Qwen4-35B-A3B root spelling");
+        w(r#"{"model_type":"x","text_config":{"model_type":"qwen4_moe_text"}}"#);
+        assert!(is_qwen4_dir(d.to_str().unwrap()), "Qwen4-35B-A3B text_config spelling");
         w(r#"{"model_type":"qwen3_5_moe","text_config":{"model_type":"qwen3_5_moe_text"}}"#);
-        assert!(!is_flash_next_dir(d.to_str().unwrap()));
+        assert!(!is_qwen4_dir(d.to_str().unwrap()));
         std::fs::remove_dir_all(&d).unwrap();
-        assert!(!is_flash_next_dir(d.to_str().unwrap()), "no config = not Flash-Next");
+        assert!(!is_qwen4_dir(d.to_str().unwrap()), "no config = not Flash-Next");
     }
 
     #[test]

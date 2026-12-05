@@ -265,12 +265,10 @@ impl FwdModel {
     pub(super) fn w4s_ple_km(&self, l: &Launcher, sc: &mut Scratch, kk: &CudaSlice<u16>, vk: &CudaSlice<u16>,
                              m: usize) -> Result<bool> {
         if !w4s_on(W4S_PLE) || m == 0 || m > 8 { return Ok(false); }
-        const NA: usize = 10240;
-        const NB: usize = 2560;
-        const K: usize = 2560;
+        let (na, nb, k) = (self.cfg.resid_width(), self.cfg.ple_embed_dim, self.cfg.ple_embed_dim);
         const BT: usize = 160;
-        let smem = (m * K * 2) as u32;
-        let (nba, nbb) = (NA.div_ceil(BT), NB.div_ceil(BT));
+        let smem = (m * k * 2) as u32;
+        let (nba, nbb) = (na.div_ceil(BT), nb.div_ceil(BT));
         const NAMES: [&str; 8] = ["xq_gemm_f16_rows_km_w4m1", "xq_gemm_f16_rows_km_w4m2", "xq_gemm_f16_rows_km_w4m3",
                                   "xq_gemm_f16_rows_km_w4m4", "xq_gemm_f16_rows_km_w4m5", "xq_gemm_f16_rows_km_w4m6",
                                   "xq_gemm_f16_rows_km_w4m7", "xq_gemm_f16_rows_km_w4m8"];
@@ -279,20 +277,20 @@ impl FwdModel {
         ONCE.call_once(|| crate::dprintln!("W4S ple: xq_gemm_f16_rows_km_w4m<M> ON ({} x {BT} threads, x in smem; --w4s-off=ple = xq_gemm_f16_rows_km)",
                                    nba + nbb));
         xqlaunch!(l, kname, ((nba + nbb) as u32, 1, 1), (BT as u32, 1, 1), smem,
-                 (&mut sc.ple_key16, kk, NA as i32, nba as i32, &mut sc.ple_val, vk, NB as i32,
-                  &sc.ple_emb, m as i32, K as i32))?;
+                 (&mut sc.ple_key16, kk, na as i32, nba as i32, &mut sc.ple_val, vk, nb as i32,
+                  &sc.ple_emb, m as i32, k as i32))?;
         if w4s_xcheck(W4S_PLE) && !self.stream_capturing() {
-            let mut ko = self.dev.alloc_zeros::<u16>(m * NA)?;
-            let mut vo = self.dev.alloc_zeros::<u16>(m * NB)?;
+            let mut ko = self.dev.alloc_zeros::<u16>(m * na)?;
+            let mut vo = self.dev.alloc_zeros::<u16>(m * nb)?;
             xqlaunch!(l, "xq_gemm_f16_rows_km", (100u32, 1, 1), (128, 1, 1), 0,
-                     (&mut ko, kk, NA as i32, 80i32, &mut vo, vk, NB as i32, &sc.ple_emb, m as i32, K as i32))?;
+                     (&mut ko, kk, na as i32, 80i32, &mut vo, vk, nb as i32, &sc.ple_emb, m as i32, k as i32))?;
             self.dsync()?;
             let (kn, vn) = (self.dtoh(&sc.ple_key16)?, self.dtoh(&sc.ple_val)?);
             let (ko, vo) = (self.dtoh(&ko)?, self.dtoh(&vo)?);
-            let (b1, f1) = diff_u16(&kn[..m * NA], &ko);
-            let (b2, f2) = diff_u16(&vn[..m * NB], &vo);
+            let (b1, f1) = diff_u16(&kn[..m * na], &ko);
+            let (b2, f2) = diff_u16(&vn[..m * nb], &vo);
             w4s_report(W4S_PLE, &format!("m={m} {kname} vs xq_gemm_f16_rows_km (key {b1}, value {b2})"),
-                       b1 + b2, m * (NA + NB), format!("{f1}{f2}"));
+                       b1 + b2, m * (na + nb), format!("{f1}{f2}"));
         }
         Ok(true)
     }

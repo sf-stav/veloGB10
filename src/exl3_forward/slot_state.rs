@@ -277,12 +277,12 @@ impl FwdModel {
             h[slot * 2] = self.ple_eos;
             h[slot * 2 + 1] = self.ple_eos;
         }
-        // PLE device-side conv ring ([W*10240*9] f16, rolled per step, SLOT-indexed as of
+        // PLE device-side conv ring ([W*rw*slen] f16, rolled per step, SLOT-indexed as of
         // this build): zero only this slot's row. Zero f16 == 0x0000; row is even-sized.
         {
-            let n = (10240 * 9 / 2) as i64;
+            let n = (self.cfg.resid_width() * self.cfg.ple_conv_state_len() / 2) as i64;
             let start = (slot as i64) * n;
-            xqlaunch!(l, "xq_memset_f32", grid(46080), (256, 1, 1), 0,
+            xqlaunch!(l, "xq_memset_f32", grid(n as usize), (256, 1, 1), 0,
                       (*self.ple_state.device_ptr() as u64, start, n))?;
         }
         Ok(())
@@ -404,7 +404,7 @@ impl FwdModel {
             n_gdn,
             per_conv: (r0_tc.key_dim() * 2 + r0_tc.value_dim()) * r0_tc.conv_kernel,
             per_s: r0_tc.lin_num_v_heads * r0_tc.lin_k_dim * r0_tc.lin_v_dim,
-            ple_words: 10240 * 9 / 2,
+            ple_words: r0_tc.resid_width() * r0_tc.ple_conv_state_len() / 2,
             carry_words: r0_tc.hc_count.max(1) * r0_tc.hidden_size,
         };
         l.bytes() as u64
@@ -1000,8 +1000,8 @@ impl FwdModel {
         for (lv, sv) in self.s_state.iter().zip(snap.s.iter()) {
             cp(*lv.device_ptr() as u64, *sv.device_ptr() as u64, per_s)?;
         }
-        // PLE f16 ring row = 10240*9 halves = 46080 f32 words
-        cp(*self.ple_state.device_ptr() as u64, *snap.ple.device_ptr() as u64, 10240 * 9 / 2)?;
+        // PLE f16 ring row = rw*slen halves
+        cp(*self.ple_state.device_ptr() as u64, *snap.ple.device_ptr() as u64, rw * cfg.ple_conv_state_len() / 2)?;
         // head-fill carry: psc holds ONE carry (the slot being prefilled); the snapshot keeps one per slot
         {
             let (dst, src, doff, soff) = if save {
