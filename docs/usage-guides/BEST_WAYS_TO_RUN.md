@@ -9,6 +9,7 @@ Copy-paste launch recipes and verified Hugging Face sources for **every model fa
 | Model Family | Recommended Sources (Verified Public on Hugging Face) | Supported Topologies | Detailed Setup Guide |
 | :--- | :--- | :--- | :--- |
 | **DeepSeek-V4.1-Flash** *(EXL3 + Engram & Stock Native FP8/MXFP4)* | [doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram](https://huggingface.co/doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram) · [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) | TP=2/3/4/6/8 (EXL3) · TP=3/4/6/8 (Native) | [DEEPSEEK_V41_FLASH_SETUP.md](DEEPSEEK_V41_FLASH_SETUP.md) |
+| **Qwen4-35B-A3B** *(`Asym-TFQ5` 5-Tier Ladder & `RadixArk` NVFP4 + `DotH-DWarp-v2` / `DFlash2` / Native `MTP`)* | [doth4580/Qwen4-35B-A3B-Asym-TFQ5-3.00bpw](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-3.00bpw) · [4.00bpw](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-4.00bpw) · [3.33bpw](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-3.33bpw) · [2.67bpw](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-2.67bpw) · [2.33bpw](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-2.33bpw) · [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) + [**doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4**](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4) · [BF16](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2) · [Dflash2-NVFP4](https://huggingface.co/doth4580/Qwen4-35B-A3B-Dflash2-NVFP4) | **TP=1 (`113–145 tok/s` `T=1.0`, `133–145` `c=2..4`, `2.06K` QSA pf, `1M` × `6–12` SealKV), TP=2/3/4/6, TP=8 (`235–304` `c=1`, `266–276` `c=4`, `444–491` `c=8`, `3.70K` QSA pf)** | [QWEN4_35B_SETUP.md](QWEN4_35B_SETUP.md) |
 | **Qwen3.8-Flash-Next EXL3** *(+ DotH-MTP / HermiHg-MTP / Lygodactylus)* | [doth4580/Qwen3.8-Flash-Next-EXL3-3.05bpw-DotH-MTP](https://huggingface.co/doth4580/Qwen3.8-Flash-Next-EXL3-3.05bpw-DotH-MTP) · [4.05bpw-DotH-MTP](https://huggingface.co/doth4580/Qwen3.8-Flash-Next-EXL3-4.05bpw-DotH-MTP) | TP=1, TP=2, TP=4, TP=6, TP=8 | [QWEN_38_FLASH_NEXT_SETUP.md](QWEN_38_FLASH_NEXT_SETUP.md) |
 | **Qwen3.8-Flash-Next FP4-Local** *(+ DotH-MTP Sidecar)* | [doth4580/Qwen3.8-Flash-Next-FP4-Local-DotH-MTP](https://huggingface.co/doth4580/Qwen3.8-Flash-Next-FP4-Local-DotH-MTP) · [nvidia/Qwen3.8-Flash-Next-FP4-Local](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) | TP=1, TP=2, TP=4, TP=6, TP=8 | [QWEN_38_FLASH_NEXT_FP4_LOCAL_SETUP.md](QWEN_38_FLASH_NEXT_FP4_LOCAL_SETUP.md) |
 | **Qwen3.8-27B** *(NVFP4 / FP8 / EXL3 + DFlash 2)* | [doth4580/Qwen3.8-27B-NVFP4-FULL](https://huggingface.co/doth4580/Qwen3.8-27B-NVFP4-FULL) · [Qwen/Qwen3.8-27B-FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) + [doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED](https://huggingface.co/doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED) | TP=1, TP=2, TP=4 | [QWEN_27B_SETUP.md](QWEN_27B_SETUP.md) |
@@ -19,6 +20,7 @@ Copy-paste launch recipes and verified Hugging Face sources for **every model fa
 | **Ling-3.2-Air** *(NVFP4 & Stock FP8, Preview)* | [timbuksu/Ling-3.2-Air-NVFP4](https://huggingface.co/timbuksu/Ling-3.2-Air-NVFP4) · [inclusionAI/Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air) | TP=1..8 (NVFP4) · TP=2..8 (FP8) | [LING_32_AIR_SETUP.md](LING_32_AIR_SETUP.md) |
 | **Naive-N0.5-Flash EXL3 (+ FP8 Draft)** *(Preview)* | [doth4580/Naive-N0.5-Flash-EXL3-3.5bpw](https://huggingface.co/doth4580/Naive-N0.5-Flash-EXL3-3.5bpw) + [NaiveAI/Naive-N0.5-Flash-FP8-Draft](https://huggingface.co/NaiveAI/Naive-N0.5-Flash-FP8-Draft) | TP=2, TP=3, TP=4, TP=6, TP=8 | [NAIVE_N0.5_FLASH_SETUP.md](NAIVE_N0.5_FLASH_SETUP.md) |
 | **Tencent Hy3 (295B-A21B NVFP4)** *(Preview)* | [doth4580/Tencent-Hy3-295B-A21B-NVFP4](https://huggingface.co/doth4580/Tencent-Hy3-295B-A21B-NVFP4) | TP=2 | [HY3_SETUP.md](HY3_SETUP.md) |
+| **Amazon Ergo (1.1T / 56.9B `Asym-TFQ5` + `SealKV` & MXFP4 MoE + Ergo-DSpark)** | [doth4580/Ergo-Asym-TFQ5-3.0bpw](https://huggingface.co/doth4580/Ergo-Asym-TFQ5-3.0bpw) (`426.4 GiB`, **Recommended**) · [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) (`626 GB`) + [Amazon-FMR/Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark) | **TP=8 (`35–51 tok/s`, `634–726 pf_tok/s`, `131K` SealKV), TP=6 (`29–35 tok/s`), TP=4 (`20–27 tok/s`)** · TP=1 (4L Slice) | [ERGO_SETUP.md](ERGO_SETUP.md) |
 
 ---
 
@@ -71,6 +73,44 @@ Copy-paste launch recipes and verified Hugging Face sources for **every model fa
   --thermal-guard off
 ```
 *(For Stock Native `deepseek-ai/DeepSeek-V4.1-Flash-1017` at TP=3/4/6/8, point `--model-dir` at `./DeepSeek-V4.1-Flash-1017`; see [DEEPSEEK_V41_FLASH_SETUP.md](DEEPSEEK_V41_FLASH_SETUP.md).)*
+
+### Qwen4-35B-A3B (`Asym-TFQ5` 3.00–4.00 bpw & `RadixArk` NVFP4 + `DotH-DWarp-v2` — ALL 6 Worlds: TP=1 / 2 / 3 / 4 / 6 / 8)
+
+```bash
+# Recommended: Download pre-baked DotH-DWarp-v2-NVFP4 directly (448 MiB, ready out of the box; BF16 at DotH-DWarp-v2)
+hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4
+
+# TP=1 single-box peak (112.6 Macro / 133-145 c=2..4 T=1.0, 2.06K QSA prefill, PrefixPool + df2_carry auto-ON)
+./gb10_inference --server --port 9000 \
+  --model-dir ./Qwen4-35B-A3B-Asym-TFQ5-3.00bpw \
+  --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
+  --kv-cache k8v4 --max-batch 8 --max-seq-len 65536 --max-tokens 16384 \
+  --prefix-cache on --prefix-pool-gb 32 --thermal-guard off
+
+# TP=1 single-box 256K x 16 lanes (or 1M x 6-12 sessions) with optional SealKV (--kv-cache sealkv / sealkv-k2v2)
+./gb10_inference --server --port 9000 \
+  --model-dir ./Qwen4-35B-A3B-Asym-TFQ5-3.00bpw \
+  --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
+  --max-batch 16 --max-seq-len 262144 --kv-cache sealkv --max-tokens 32768 \
+  --prefix-cache on --thermal-guard off
+
+# TP=4 mid-cluster sweet spot (206.2 Macro / 270 math T=1.0, 256+ c=4, 405 c=8)
+./gb10_inference --server --port 9000 \
+  --model-dir ./Qwen4-35B-A3B-Asym-TFQ5-3.00bpw \
+  --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
+  --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
+  --max-batch 8 --max-seq-len 131072 --kv-cache k8v4 --max-tokens 32768 \
+  --prefix-cache on --thermal-guard off
+
+# TP=8 peak cluster speed (235-304 c=1 T=1.0, 266-276 c=4 packed DWarp, 444-491 c=8, 3.70K QSA prefill, 0.40 ms PrefixPool)
+./gb10_inference --server --port 9000 \
+  --model-dir ./Qwen4-35B-A3B-Asym-TFQ5-4.00bpw \
+  --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
+  --tp 8 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
+  --max-batch 8 --max-seq-len 131072 --kv-cache k8v4 --max-tokens 32768 \
+  --prefix-cache on --prefix-pool-gb 32 --thermal-guard off
+```
+*(Swap `--model-dir` to `4.00bpw` / `3.33bpw` / `2.67bpw` / `2.33bpw`, `./Qwen4-35B-A3B-NVFP4` (`261 tok/s` `c=1` / `455` `c=8` on TP=8), swap `--draft-dir` to `./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4` (auto-enables Waves 1–4: auto `--df2-carry on` + per-slot ring bank + persistent cross-slot GPU `PrefixPool` (`--prefix-pool-gb 32` default; `0.40–0.64 ms` restore with `df2_carry=true` across `> max_batch` sessions), quant/KV-aware online-calibrated `conf_head` Adaptive Verify Depth, Dual-Block `B=8`/`B=16` + tiny `B=4` packed graphs, real Pass-2 `B=4` Pivot-Tree, shortlist-gated `--df2-edit auto`, CUDA-graphed concurrent packed multi-lane DWarp `b=2..4` (`133–145 tok/s` TP=1 / `226–276 tok/s` TP=8 at `T=1.0`), seamless DWarp survival across `c >= 5` bursts (`0` MTP fallbacks), and zero-alloc TFQ5 prefill + Tensor-Core QSA (`2.06K tok/s` TP=1 / `3.70K tok/s` TP=8 up to 31K context) — hitting **`112.6`/`116.7 tok/s`** TP=1, **`206.2 tok/s`** TP=4, **`234.8–242.7` `T=1.0` / `252.8` `T=0.0`** TP=8 on `3.00bpw`, plus **`196.1` Macro / `331.4` `lctx`** on TP=8 `4.00bpw` `T=1.0`, and up to **`477.7 tok/s`** TP=8 / **`227.7 tok/s`** TP=1 on verbatim code edits with opt-in `--copy-span on`!), pass `--spec-source dflash2-rq` (`299.9 tok/s` `T=1.0` on TP=8), or omit `--draft-dir` to use bundled Native `MTP.0`; TP=2 / TP=3 / TP=6 use the exact same flags — see [QWEN4_35B_SETUP.md](QWEN4_35B_SETUP.md) for all 6 worlds.)*
 
 ### Qwen3.8-Flash-Next EXL3 3.05 bpw + DotH-MTP (TP=1 / TP=4)
 
@@ -158,6 +198,46 @@ Copy-paste launch recipes and verified Hugging Face sources for **every model fa
   --df2-block 16 --df2-round-shard on \
   --spec-source dflash --draft-dir ./Qwen3.6-35B-A3B-DFlash
 ```
+
+### Amazon Ergo (`doth4580/Ergo-Asym-TFQ5-3.0bpw` + `SealKV` & Stock `Amazon-FMR/Ergo` + `Ergo-DSpark` — `TP=8` / `TP=6` / `TP=4`!)
+
+```bash
+# TP=8 recommended — doth4580/Ergo-Asym-TFQ5-3.0bpw + 131K SealKvK4V2 (35-40 tok/s @ T=0.7, 40.8 tok/s @ T=0.6+pen, 51.1 tok/s greedy, 634-726 pf_tok/s!)
+./gb10_inference --server --port 9000 \
+  --model-dir ./Ergo-Asym-TFQ5-3.0bpw \
+  --ergo-draft ./Ergo-dspark \
+  --ergo-moe-layout ep --ergo-ep-mirror 20 \
+  --ergo-dense-dtype nvfp4 --ergo-head-dtype auto \
+  --ergo-kv-dtype sealkv-k4v2 --ergo-spectr on --ergo-tree-budget 7 \
+  --ergo-draft-dtype nvfp4 --ergo-draft-head auto --ergo-draft-tau 0.30 \
+  --max-seq-len 131072 --tp 8 \
+  --nodes 192.0.2.11:29500,192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
+  --thermal-guard on
+
+# TP=6 serve — doth4580/Ergo-Asym-TFQ5-3.0bpw + 64K SealKvK4V2 (34-35 tok/s live HTTP @ T=0.7)
+./gb10_inference --server --port 9000 \
+  --model-dir ./Ergo-Asym-TFQ5-3.0bpw \
+  --ergo-draft ./Ergo-dspark \
+  --ergo-moe-layout ep --ergo-ep-mirror 16 \
+  --ergo-dense-dtype nvfp4 --ergo-head-dtype auto \
+  --ergo-kv-dtype sealkv-k4v2 --ergo-spectr on --ergo-tree-budget 7 \
+  --ergo-draft-dtype nvfp4 --ergo-draft-head auto --ergo-draft-tau 0.30 \
+  --max-seq-len 65536 --tp 6 \
+  --nodes 192.0.2.11:29500,192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.16:29500 \
+  --thermal-guard on
+
+# TP=8 / TP=6 — Stock 626 GB MXFP4 (34-40 tok/s @ TP=8; 29-33 tok/s @ TP=6)
+./gb10_inference --server --port 9000 \
+  --model-dir ./Ergo \
+  --ergo-draft ./Ergo-dspark \
+  --ergo-moe-layout inner-tp \
+  --ergo-dense-dtype nvfp4 --ergo-head-dtype auto \
+  --ergo-kv-dtype sealkv-k4v2 --ergo-spectr off --ergo-draft-head auto --ergo-draft-tau 0.30 \
+  --max-seq-len 65536 --tp 8 \
+  --nodes 192.0.2.11:29500,192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
+  --thermal-guard on
+```
+*(Swap `--ergo-dense-dtype nvfp4 --ergo-head-dtype auto` to `--ergo-dense-dtype bf12` for **100% lossless dense precision**; see [ERGO_SETUP.md](ERGO_SETUP.md) for `TP=4` 4-box `Ergo-Asym-TFQ5-3.0bpw` (`27.0 tok/s` greedy / `20+ tok/s` `T=0.7` / `399+ pf_tok/s`), `sealkv-k2v2` ultra-compact KV, and Stock MXFP4 `TP=6` recipes.)*
 
 ### Multi-User Elastic Pool (`DP2 × TP4` / `DP4 × TP2` — Any Model Family on 4–8 Nodes)
 

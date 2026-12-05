@@ -79,6 +79,8 @@ All numbers are **directly measured** on GB10 clusters (DGX Spark, 128 GB unifie
 | [QWEN_27B_SETUP.md](docs/usage-guides/QWEN_27B_SETUP.md) | Qwen3.8-27B (NVFP4 / FP8 / EXL3) |
 | [QWEN_35_36_FAMILY_SETUP.md](docs/usage-guides/QWEN_35_36_FAMILY_SETUP.md) | Qwen3.5 / Qwen3.6 family + drop-in packs |
 | [HY3_SETUP.md](docs/usage-guides/HY3_SETUP.md) | Tencent Hy3 (295B-A21B) |
+| [QWEN4_35B_SETUP.md](docs/usage-guides/QWEN4_35B_SETUP.md) | Qwen4-35B-A3B (Asym-TFQ5, RadixArk NVFP4, DWarp/DFlash2/MTP) |
+| [ERGO_SETUP.md](docs/usage-guides/ERGO_SETUP.md) | Amazon Ergo (1.1T, Asym-TFQ5 + SealKV + Ergo-DSpark) |
 | [MANAGING_CACHE.md](docs/usage-guides/MANAGING_CACHE.md) | TP shard-cache management (`--cached-models-*`) |
 
 More docs in [docs/](docs/): [PERFORMANCE.md](docs/PERFORMANCE.md) (full benchmark tables & conventions), [VELO_FABRIC.md](VELO_FABRIC.md) (multi-box transport), [OPERATIONS.md](docs/OPERATIONS.md), [KV_POOL.md](docs/KV_POOL.md), [VELO_FABRIC_BENCHMARKS.md](docs/VELO_FABRIC_BENCHMARKS.md), [README_ARCHIVE.md](docs/README_ARCHIVE.md) (the pre-overhaul README, kept for reference), and [CHANGELOG.md](CHANGELOG.md).
