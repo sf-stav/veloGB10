@@ -400,6 +400,14 @@
             }
         }
         assert!(checked >= 12, "the table must actually exercise the split ({checked} pairs)");
+        // World 1 is VACUOUS TRUTH, not a fudge for a failing case: with one rank there is no second plane set to
+        // compare, and no pool decision is taken from it — the builder guards on `tp_world > 1`, the load only sees
+        // a TP attach (world >= 2), and `kv_vmm::resolve_mode` ignores the flag off TP (its own test pins that).
+        // The config that exposed it (5 KV heads with 24 query heads) cannot boot at any world above 1 either, so
+        // the early return never turns an unbootable config into a "uniform" one on a real cluster.
+        assert!(kv_heads_uniform(5, 1), "one rank: nothing to disagree with");
+        assert!(!kv_heads_uniform(5, 2) && !kv_heads_uniform(5, 3),
+                "the same config splits neither way above world 1 (and trunk_cfg_rank refuses it)");
         // the shapes this box serves: 2 KV heads at TP=2 -> one each (uniform); 16 GDN key heads at TP=3 is
         // uneven, but GDN state is not a max_pos plane, so it must not make the pool non-uniform.
         assert!(kv_heads_uniform(2, 2));
