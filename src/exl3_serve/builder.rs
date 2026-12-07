@@ -17,8 +17,15 @@ pub(super) fn build_serve(args: &[String], model_dir: &str, tp: Option<crate::ex
     crate::family_defaults::resolve_exl3(model_dir, tp_world as usize);
     let _ = crate::kelly_sched::set_from_args(args)?;
     debug_assert!(crate::elastic_pool::supports_family("exl3/fp4l"));
-    // KVPOOL (veloGB10 #43): a TP rank serves the stock per-lane KV allocation even when --kv-pool is asked (said at bind)
-    if tp_world > 1 { crate::kv_vmm::note_tp_role(); }
+    // KVPOOL (veloGB10 #43): a TP rank serves the shared pool when every rank's position planes are the same size,
+    // i.e. when the KV heads split evenly across ranks (kv_vmm::resolve_mode / xtp::kv_heads_uniform). Read from the
+    // pack BEFORE the fit plan, which prices the pool instead of lanes x window; the load re-states the same fact
+    // from the per-rank config it builds, and kv_boot_agree proves the two ranks resolved the same pool.
+    if tp_world > 1 {
+        crate::kv_vmm::note_tp_role();
+        crate::kv_vmm::note_tp_shards(super::fit::pack_kv_heads(model_dir)
+            .map_or(false, |nkv| crate::exl3_forward::xtp::kv_heads_uniform(nkv, tp_world as usize)));
+    }
     // v0.7.3 ("tel"): --otel-* on the EXL3 server, the SAME shared parser as the NVFP4 path
     // (otel::config_from_args). Parsed + refused on EVERY rank BEFORE the model load (a bad
     // endpoint aborts the boot); the SINK is built later, only where the HTTP API lives.

@@ -10,10 +10,11 @@
 
 # Shared KV pool (AbsolomBane/veloGB10, branch `feature/kv-pool-tp-0710`, on v0.7.10)
 
-> **Status:** the pool is tested on one GB10 (ASUS GX10), TP=1 (every figure below). This branch also carries the
-> **TP=2/4 groundwork**, written and covered by CPU tests only: **never run on TP hardware**, and the pool is still
-> refused at startup with any TP role. If you have a TP=2 or TP=4 rig and want to contribute, see
-> [TP=2/4: help wanted](#tp24-help-wanted) below.
+> **Status:** the pool is tested on one GB10 (ASUS GX10), TP=1 (every figure below). **TP>1 now serves the pool**
+> when every rank holds the same number of KV heads (see [TP=2/4](#tp24-the-shared-pool-under-tp)): the head's
+> capacity gate and the idle-lane eviction then describe the whole cluster, and every rank takes the same victim at
+> the same program point. A boot whose KV heads do not split evenly falls back to the stock per-lane allocation with
+> one line at bind — it never refuses.
 >
 > The GPU figures were measured on the pool code before the TP commits. Those commits touch the one-box path only
 > through read-only refactors (the lane pick, the eviction order) and the group read-ahead exhaustion, and that part
@@ -53,35 +54,55 @@ from **one shared pool** and are mapped only for the rows a lane actually uses.
   the autotune self-test and the xtp self-test refuse lazy (`exl3_autotune/digest.rs:301`,
   `exl3_forward/xtp/gates.rs:100`), so the bit-exactness evidence for lazy is `--kv-pool full`
   plus the served-path smokes.
-* **One box only: `--kv-pool full|lazy` is refused at startup with `--tp` / `--head` / `--node`.** The notes below
-  describe why (kept for whoever adds a TP event for it).
+* **TP>1** serves `--kv-pool full` on any topology (it never allocates under pressure, evicts or ends a lane) and
+  `--kv-pool lazy` when the KV heads split evenly across ranks, which `kv_span` guarantees on every boot it accepts
+  (see [TP=2/4](#tp24-the-shared-pool-under-tp)). An uneven split falls back to the stock allocation with one notice
+  line and `velogb10_kv_vmm_fallback`.
 * Diagnostic probes that memset or read back WHOLE position planes refuse lazy with a message: the autotune and xtp
   self-tests, the packstate probe, `--probe-exl3-packpf`, and `--probe-exl3-prefillx` with `--prefillx-qsa-keys`,
   `--prefillx-rel` or `--prefillx-tier`. Use `--kv-pool full` (or off) for them.
 * A waiting request blocks the queue behind it (FIFO), as a request waiting for a free lane does today.
-* **TP=2/4: groundwork only, never run on TP hardware** (see the next section). The pool stays refused under TP.
+* **TP>1: live when the shards are uniform** (see the next section).
 
-## TP=2/4: help wanted
+## TP=2/4: the shared pool under TP
 
-We have one GB10, so nothing here has run at TP>1. What the branch adds for TP (CPU tests only, `cargo test --lib` 1238/1238):
+Everything above is one box; this section is what makes the same pool sound on a TP serve.
 
-* **Dry-run page queries** in `KvVmm` (`pages_needed`, `pages_freed`, `pages_needed_union`) and their `FwdModel` twins
-  (`vmm_pages_needed`, `vmm_pages_freed`), built on the same page tables and unit math as the real map/unmap.
-* **A lane-set agree after the decode map-ahead** (`step.rs`): every rank compares the survivor count and the ordered
-  slot ids before any return, so a lane ended on one rank only cannot reach the next collective.
-* **A spill vote on a failed capture** (`pool.rs`): a rank whose D2H capture fails still votes `false` (upstream v0.7.10
-  returns before the vote; `spill_agree_tests` shows what that does to the next votes).
-* **The head's capacity gate** (`tp_pool_gate.rs`): before an Admit ships, the pages the prompt needs on the lane the apply
-  will pick (restore target included); held while a lane runs, refused with an error when nothing can make room; one
-  Admit per iteration while it decides. Victims are not credited yet (`TP_EVICTS = false`): eviction stays single-box.
-* **Group read-ahead exhaustion ends a lane** (`finish=length`) instead of failing the step (single box too).
+**The invariant.** Under TP every rank backs its own position planes with its own physical pool, and the pool's
+decisions (the head's capacity gate, the idle-lane eviction, the `finish=length` end) are sound for the cluster exactly
+when *every rank's page table is identical*: then "how many pages are free" and "which idle lane frees what" have one
+answer, and every rank takes the same action at the same program point. That holds when every rank holds the same
+number of KV heads — `kv_span` gives an equal split (`num_kv_heads % world == 0`) or an equal replication
+(`world % num_kv_heads == 0`, one head per rank), so it holds on every boot `kv_span` accepts; the indexer planes are
+sized from the global `indexer_head_dim` and are identical for the same reason. `xtp::kv_heads_uniform` is that test.
+The builder applies it *before the fit plan* (so the plan prices the pool, not lanes x window), the load applies it
+again from the per-rank config it built, and `tp_boot_agree` proves both ranks resolved the same mode, pool size and
+reserved geometry before a request is served.
 
-Still missing before the refusal can be lifted: replicated eviction under TP (and `TP_EVICTS`), a per-slot cache
-fingerprint in the round digest, and a run on real TP hardware. On a TP=2 rig, with the refusal in
-`kv_vmm::tp_topology` removed locally, the checks that matter are: greedy outputs identical to plain v0.7.10 TP; a pool
-small enough to fill on both ranks (lanes must end `finish=length` on the same lane on every rank, no hang, no fatal); a
-prompt that does not fit (held, never a fatal); eviction and a cross-lane restore once eviction is replicated; and the
-needle at 1M. Reports (logs of both ranks) are welcome as issues on this fork.
+**What runs where.** The head's capacity gate (`tp_pool_gate.rs`) keeps its shape and now credits victims
+(`TP_EVICTS`): an eviction the gate counts is executed by every rank, so the pages it frees are free everywhere.
+`vmm_evict_idle` runs on every rank; its victim order is read from scheduler state the ranks replicate (which lanes are
+idle, how many rows each has mapped), so both ranks pick the same lane, and the spill capture's `spill_agree` pairs
+them at the same point. The lane-set agree after the decode map-ahead already compares the survivor count and the
+ordered slot ids before any return.
+
+**Measured on a TP=2 pair** (2 x GB10, dual-rail RoCEv2; Qwen3.8-Flash-Next EXL3 4.05, 2 KV heads so one per
+rank, q8 KV, ctx 131072):
+
+| Test | Result |
+|---|---|
+| `--kv-pool full` vs the stock allocation, greedy, 64 tokens | **byte-identical** output; `velogb10_kv_vmm_mode 1`, no fallback |
+| `--kv-pool lazy --kv-pool-gb 4`, same greedy prompt | **byte-identical**; `mode 2`, 0.77 GiB mapped at boot |
+| `--kv-pool lazy --kv-pool-gb 1 --max-batch 2`, two concurrent 58,405-token prompts | **both completed** (23.5 s / 48.0 s), `evictions_total 2`, `length_ends_total 0`, no agree failure |
+| a prompt needing more pages than the pool has free | refused with `error: the shared KV pool cannot hold this prompt (136 pages of 2 MiB needed, 110 free and nothing running to free more)` — the engine and both ranks stay healthy |
+| `cargo test --release --lib` (aarch64) | 1989 passed, 0 failed |
+
+One gate bug came out of that run: a burst of concurrent requests was refused outright because the gate read "will
+a lane still decode?" from the APPLIED lane table, which does not yet show an Admit shipped earlier in the same
+iteration. An in-flight admit now counts (`reserved > 0`), so a burst waits its turn instead of getting a hard error.
+
+**Still missing.** A per-slot cache fingerprint in the round digest: today a divergence in *which* conversation a lane
+holds would surface later, as a lockstep agree mismatch, rather than as a named pool error.
 
 ## Usage — the recipe we run in production (the memory figures in this section were measured on the v0.7.9 base)
 

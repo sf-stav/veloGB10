@@ -152,6 +152,15 @@ pub(super) fn native_window(model_dir: &str) -> Option<usize> {
     t.get("max_position_embeddings").and_then(|v| v.as_u64()).map(|v| v as usize)
 }
 
+/// The pack's KV head count (`text_config` when nested), as `fit_parts` reads it. KVPOOL: the builder needs it
+/// before the fit plan to decide whether the shared pool can be served on this TP world (see `kv_vmm::resolve_mode`).
+pub(super) fn pack_kv_heads(model_dir: &str) -> Option<usize> {
+    let cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(std::path::Path::new(model_dir).join("config.json")).ok()?).ok()?;
+    let t = cfg.get("text_config").unwrap_or(&cfg);
+    t.get("num_key_value_heads").and_then(|v| v.as_u64()).map(|v| v as usize).filter(|v| *v > 0)
+}
+
 /// One line naming the limit that trimmed `asked` to `eff` (pure: the text is unit-tested).
 pub fn clamp_ctx_message(asked: usize, eff: usize, why: CtxLimit, native: Option<usize>, rope_factor: f64) -> String {
     let limit = match why {

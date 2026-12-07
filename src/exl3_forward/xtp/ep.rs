@@ -221,6 +221,31 @@ pub(in crate::exl3_forward) fn kv_span(nkv: usize, r: usize, w: usize) -> Result
     Ok((r / (w / nkv), 1))
 }
 
+/// KVPOOL: true when every rank's pool-backed position planes are the same size, i.e. when the pool's
+/// page geometry (and so its page table) can be identical on every rank — the precondition for serving
+/// a LAZY pool under TP (see `kv_vmm::resolve_mode`).
+///
+/// Derived from the six planes the pool backs, not assumed. `exl3_forward::load` reserves:
+///   * trunk K/V — `width * 2 * tc.num_kv_heads * max_pos * kv_rowbytes(kv_fmt, tc.head_dim)`, the ONE
+///     rank-sized plane: `tc` is `trunk_cfg_rank(&cfg, rank, world)`, so its KV-head count is
+///     `kv_span(cfg.num_kv_heads, rank, world)`;
+///   * trunk raw QSA keys and pooled QSA keys — `width * max_pos * cfg.indexer_head_dim` and
+///     `qsa_pool_plane_elems(.., cfg.indexer_head_dim)`, from the GLOBAL cfg;
+///   * the draft head's K/V, raw QSA keys and pooled QSA keys — the same three expressions, again from
+///     the GLOBAL cfg (the MTP head is replicated: "no EP shard, no reduce sites").
+/// So the sizes are equal across ranks iff the trunk KV span is, and `kv_span` gives either an equal
+/// split (`nkv % w == 0`) or an equal replication (`w % nkv == 0`, one head per rank) — never an uneven
+/// share. `geometry_tests::kv_heads_uniform_is_derived_from_the_trunk_split` derives that from
+/// `trunk_cfg_rank` itself over every accepted (nkv, world) and pins it against this function, and pins
+/// that the split leaves the indexer fields (the other five planes) untouched. Backstop: `tp_boot_agree`
+/// feeds each rank's reserved bytes into the boot hash, so a rank-dependence this misses aborts the boot
+/// loudly instead of diverging at the first eviction.
+pub(crate) fn kv_heads_uniform(nkv: usize, world: usize) -> bool {
+    if world <= 1 { return true; } // one rank: there is nothing to agree with (and `resolve_mode` ignores it off TP)
+    let Ok((_, first)) = kv_span(nkv.max(1), 0, world.max(1)) else { return false };
+    (1..world.max(1)).all(|r| matches!(kv_span(nkv.max(1), r, world.max(1)), Ok((_, n)) if n == first))
+}
+
 /// GDN key-head span of rank `r` at world `w` as `(first_k_head, k_head_count)`.
 /// When `nk % w == 0` this is the equal split `(r * nk/w, nk/w)`; when `nk >= w` and `nk % w != 0`
 /// (e.g. `nk = 16` at TP=3 -> `[6, 5, 5]` or TP=6 -> `[3, 3, 3, 3, 2, 2]`), every rank gets whole

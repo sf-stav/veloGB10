@@ -125,9 +125,14 @@ impl Exl3Scheduler {
     /// KVPOOL: free the position pages of ONE idle lane (no request on it): the SMALLEST first, the longest last. Its cached
     /// conversation goes to the SSD spill tier first (when on) — the same capture an admission takeover does — and its
     /// prefix bookkeeping is dropped, so a later prompt of that conversation restores from disk or prefills again.
-    /// `keep`: lanes that must not be picked. Ok(false) = nothing to free. Single box only (TP ranks would have to agree).
+    /// `keep`: lanes that must not be picked. Ok(false) = nothing to free.
+    ///
+    /// TP: safe because every rank's page table is identical (uniform KV-head shards, kv_vmm::resolve_mode) and every
+    /// input of the victim order is scheduler state the ranks replicate: the same lanes are idle, the same rows are
+    /// mapped for each, so the same lane is picked, and the spill capture's `spill_agree` pairs the two ranks at the
+    /// same point. A rank picking a different victim would diverge on the next collective (loudly), never silently.
     pub(super) fn vmm_evict_idle(&mut self, keep: &[usize]) -> Result<bool> {
-        if !self.model.vmm_lazy() || self.tp.is_some() { return Ok(false); }
+        if !self.model.vmm_lazy() { return Ok(false); }
         let Some(&(rows, v)) = self.vmm_idle_victims(keep).first() else { return Ok(false) };
         let t0 = std::time::Instant::now();
         let cached = self.cache[v].take();

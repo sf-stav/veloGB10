@@ -606,6 +606,14 @@ fn tp_boot_agree(s: &mut Exl3Scheduler) -> Result<()> {
         let per_k = s.model.pool_policy_entry_bytes(1024).unwrap_or(0);
         w.extend([0x5046_0000, (s.pool.cap_bytes() >> 20) as u32, (s.pool_floor >> 20) as u32, per_k as u32, (per_k >> 32) as u32]);
     }
+    // KVPOOL: the shared KV pool is a cluster-wide structure under TP — the head's capacity gate and every rank's
+    // idle-lane eviction only agree while the mode, the physical pool and the reserved (plane) geometry are the same
+    // on every rank (kv_vmm::resolve_mode). Prove it here rather than trust that the argv and the pack agree.
+    // Pushed only when a pool was asked for or is running, so a pool-off boot's hash is the pre-KVPOOL one.
+    if crate::kv_vmm::engaged() != 0 || crate::kv_vmm::requested_mode().is_some() {
+        let (pool, _mapped, reserved) = s.model.vmm_stats().unwrap_or((0, 0, 0));
+        w.extend([0x4B56_5001, crate::kv_vmm::engaged() as u32, (pool >> 12) as u32, (reserved >> 12) as u32]);
+    }
     w.push(crate::exl3_forward::tail_ckpt_on() as u32);
     w.push(crate::exl3_forward::kv_fmt_from_opts() as u32);
     // TP-I #7: the WP23 cost-guard prior both ranks resolved (it only matters if the targets differ)

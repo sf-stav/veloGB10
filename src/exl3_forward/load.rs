@@ -458,8 +458,17 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
         let mut qsa_keys_plane: Option<CudaSlice<u16>> = None;
         let mut qsa_pool_plane: Option<CudaSlice<u16>> = None;
         // KVPOOL (fork): --kv-pool full|lazy backs the position planes with CUDA virtual memory (kv_vmm.rs).
-        // On a TP rank the asked-for pool falls back to the stock slabs (kv_vmm::mode_from_opts; said at bind).
-        if tp_rw.is_some() { crate::kv_vmm::note_tp_role(); }
+        // Under TP a LAZY pool runs only when every rank's position planes are the same size, i.e. when the KV heads
+        // split evenly across ranks (`kv_span`'s own rule: equal split, or equal replication); the indexer planes are
+        // replicated whole, so they are equal regardless. Every rank then builds an identical page geometry — and with
+        // the shipped argv identical too, an identical page table — which is what lets the head's capacity gate and
+        // the idle-lane eviction describe the whole cluster (kv_vmm::resolve_mode; the builder stated the same fact
+        // from the pack before the fit plan). `full` is served on any topology. Anything else falls back to the stock
+        // slabs with one line at bind.
+        if let Some((_, world)) = tp_rw {
+            crate::kv_vmm::note_tp_role();
+            crate::kv_vmm::note_tp_shards(crate::exl3_forward::xtp::kv_heads_uniform(cfg.num_kv_heads, world));
+        }
         let mut kvvmm: Option<crate::kv_vmm::KvVmm> = match crate::kv_vmm::mode_from_opts() {
             Some(m) => Some(crate::kv_vmm::KvVmm::new(m, dev.ordinal(), crate::kv_vmm::pool_bytes_from_opts())?),
             None => None,
