@@ -159,7 +159,8 @@ __device__ __forceinline__ void wp20_a1_mainloop(const uint16_t* __restrict__ tr
                                                  __half* a1_sa,
                                                  int M, int K, int N, int cta_tile,
                                                  float (&acc)[2][4],
-                                                 const __half* __restrict__ suh = nullptr) {
+                                                 const __half* __restrict__ suh = nullptr,
+                                                 unsigned int rm = 0xFFFFFFFFu) {
     static_assert(KCH >= 1 && !(FOLD && KCH > 1), "wp20_a1_mainloop: K-chunked staging is for the unfolded gate/up only");
     constexpr bool CH = KCH > 1;
     const int tid = threadIdx.x;
@@ -192,8 +193,10 @@ __device__ __forceinline__ void wp20_a1_mainloop(const uint16_t* __restrict__ tr
                 const int bi = b0 + 8 * u;
                 if (bi < nt) {
                     const int r = bi / nblk, blk = bi - r * nblk;
-                    wp20_unpack4(__ldg((const uint2*)(xh + (size_t)r * K + blk * 128 + lane * 4)), xs[u]);
-                    wp20_unpack4(__ldg((const uint2*)(suh + blk * 128 + lane * 4)), ss[u]);
+                    if (((rm >> r) & 1u) != 0u) {
+                        wp20_unpack4(__ldg((const uint2*)(xh + (size_t)r * K + blk * 128 + lane * 4)), xs[u]);
+                        wp20_unpack4(__ldg((const uint2*)(suh + blk * 128 + lane * 4)), ss[u]);
+                    }
                 }
             }
             #pragma unroll
@@ -201,12 +204,14 @@ __device__ __forceinline__ void wp20_a1_mainloop(const uint16_t* __restrict__ tr
                 const int bi = b0 + 8 * u;
                 if (bi < nt) {
                     const int r = bi / nblk, blk = bi - r * nblk;
-                    float v[4];
-                    wp20_suh_had(xs[u], ss[u], v, lane);      // == xq_had_suh_multi (pinned SASS sequence)
-                    __half o[4];
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) o[j] = xq_f2h(v[j]);
-                    *(uint2*)&a1_sa[(size_t)r * SK + blk * 128 + lane * 4] = wp20_pack4(o);
+                    if (((rm >> r) & 1u) != 0u) {
+                        float v[4];
+                        wp20_suh_had(xs[u], ss[u], v, lane);      // == xq_had_suh_multi (pinned SASS sequence)
+                        __half o[4];
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) o[j] = xq_f2h(v[j]);
+                        *(uint2*)&a1_sa[(size_t)r * SK + blk * 128 + lane * 4] = wp20_pack4(o);
+                    }
                 }
             }
         }
@@ -214,7 +219,8 @@ __device__ __forceinline__ void wp20_a1_mainloop(const uint16_t* __restrict__ tr
         const int vpr = KCw >> 3;
         for (int i = tid; i < M * vpr; i += blockDim.x) {
             const int r = i / vpr, c = i - r * vpr;
-            *(uint4*)&a1_sa[(size_t)r * SK + c * 8] = *(const uint4*)&xh[(size_t)r * K + c * 8];
+            if (((rm >> r) & 1u) != 0u)
+                *(uint4*)&a1_sa[(size_t)r * SK + c * 8] = *(const uint4*)&xh[(size_t)r * K + c * 8];
         }
     }
     __syncthreads();
@@ -261,8 +267,9 @@ __device__ __forceinline__ void wp20_a1_mainloop(const uint16_t* __restrict__ tr
         (const uint32_t*)(trellis + ((size_t)nb_col) * (16 * BITS));
     const size_t ring_kstride = (size_t)nb * 8u * BITS;
     const int gid = lane >> 2, tig = lane & 3;
-    const bool hi_rows = M > 8;
-    const bool l0 = gid < M, l1 = (gid + 8) < M;
+    const bool hi_rows = (M > 8) && ((rm >> 8) != 0u);
+    const bool l0 = (gid < M) && (((rm >> gid) & 1u) != 0u);
+    const bool l1 = ((gid + 8) < M) && (((rm >> (gid + 8)) & 1u) != 0u);
     const __half* ar0 = a1_sa + (size_t)gid * SK + 2 * tig;
     const __half* ar1 = a1_sa + (size_t)(gid + 8) * SK + 2 * tig;
 
@@ -284,7 +291,8 @@ __device__ __forceinline__ void wp20_a1_mainloop(const uint16_t* __restrict__ tr
                 const int koff = kb * 16;              // == chunk index * KCw
                 for (int i = tid; i < M * vpr2; i += blockDim.x) {
                     const int r = i / vpr2, c = i - r * vpr2;
-                    *(uint4*)&a1_sa[(size_t)r * SK + c * 8] = *(const uint4*)&xh[(size_t)r * K + koff + c * 8];
+                    if (((rm >> r) & 1u) != 0u)
+                        *(uint4*)&a1_sa[(size_t)r * SK + c * 8] = *(const uint4*)&xh[(size_t)r * K + koff + c * 8];
                 }
                 __syncthreads();
                 kb0 = kb;
@@ -420,7 +428,8 @@ __device__ __forceinline__ void wp20_moe_gu(const uint16_t* __restrict__ base, c
                                             __half* __restrict__ xhd, unsigned* __restrict__ cnt,
                                             const __half* __restrict__ x, const __half* __restrict__ sg,
                                             float* __restrict__ sgv,
-                                            const __half* __restrict__ suh_gu_all = nullptr) {
+                                            const __half* __restrict__ suh_gu_all = nullptr,
+                                            const unsigned int* __restrict__ rmask = nullptr) {
     extern __shared__ __half a1_sa[];
     __shared__ int s_flag;
     const int tiles = N / 128;
@@ -429,21 +438,23 @@ __device__ __forceinline__ void wp20_moe_gu(const uint16_t* __restrict__ base, c
     if (expert >= *esel) return;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int ix = idxmap[expert];
+    const unsigned int rm = rmask ? rmask[expert] : 0xFFFFFFFFu;
     float acc[2][4];
     if constexpr (FOLD)
         wp20_a1_mainloop<BITS, DIET, true>(base + (size_t)offs[expert], x, a1_sa, M, K, N, tile, acc,
-                                        suh_gu_all + (long long)ix * K);
+                                        suh_gu_all + (long long)ix * K, rm);
     else
         wp20_a1_mainloop<BITS, DIET, false, KCH>(base + (size_t)offs[expert], xh + (long long)expert * M * K, a1_sa,
-                                              M, K, N, tile, acc);
+                                              M, K, N, tile, acc, nullptr, rm);
     __syncthreads();                                   // every warp is done reading A
     __half* yt = a1_sa;                                // [M][128]
     wp20_stage_tile(yt, acc, M);
     __syncthreads();
-    // own svh (== xq_had_svh_multi, block `tile`): kept in smem, published to ygu
+    // own svh (== xq_had_svh_multi, block `tile`): kept in smem, published to ygu (active rows only)
     const int cta_n = tile * 128;
     __half* ye = ygu + (long long)expert * M * N;
     for (int r = warp; r < M; r += 8) {
+        if (((rm >> r) & 1u) == 0u) continue;
         const uint2 o = wp20_svh_row(yt + r * 128, svh_all + (long long)ix * N + cta_n, lane);
         *(uint2*)(yt + r * 128 + lane * 4) = o;
         *(uint2*)(ye + (long long)r * N + cta_n + lane * 4) = o;
@@ -451,11 +462,12 @@ __device__ __forceinline__ void wp20_moe_gu(const uint16_t* __restrict__ base, c
     const int P = tiles >> 1;                          // gate tiles [0, P), up tiles [P, 2P)
     const int p = tile < P ? tile : tile - P;
     if (wp20_arrive(cnt + expert * P + p, 2u, &s_flag)) {
-        // second arrival of the (gate p, up p+P) pair: silu*mul + the down input transform
+        // second arrival of the (gate p, up p+P) pair: silu*mul + the down input transform (active rows only)
         const int KD = N >> 1;                         // down K = moe_intermediate
         const int ptile = tile < P ? tile + P : tile - P;
         const bool own_gate = tile < P;
         for (int r = warp; r < M; r += 8) {
+            if (((rm >> r) & 1u) == 0u) continue;
             const uint2 pw = __ldcg((const uint2*)(ye + (long long)r * N + ptile * 128 + lane * 4));
             const uint2 ow = *(const uint2*)(yt + r * 128 + lane * 4);
             float g[4], u[4], sv[4], dv[4], v[4];
@@ -513,7 +525,8 @@ __device__ __forceinline__ void wp20_moe_dn(const uint16_t* __restrict__ base, c
                                             unsigned* __restrict__ cnt, const __half* __restrict__ ysh,
                                             const int* __restrict__ ids, const float* __restrict__ wts,
                                             const int* __restrict__ slotmap, const float* __restrict__ sgv,
-                                            __half* __restrict__ out, int topk) {
+                                            __half* __restrict__ out, int topk,
+                                            const unsigned int* __restrict__ rmask = nullptr) {
     static_assert(TOPK >= 1 && TOPK <= 16, "wp20_moe_dn: TOPK instance out of the planned range");
     extern __shared__ __half a1_sa[];
     __shared__ int s_flag;
@@ -524,9 +537,10 @@ __device__ __forceinline__ void wp20_moe_dn(const uint16_t* __restrict__ base, c
     if (expert >= live) return;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int ix = idxmap[expert];
+    const unsigned int rm = rmask ? rmask[expert] : 0xFFFFFFFFu;
     float acc[2][4];
     wp20_a1_mainloop<BITS, DIET>(base + (size_t)offs[expert], xhd + (long long)expert * M * K, a1_sa,
-                              M, K, N, tile, acc);
+                              M, K, N, tile, acc, nullptr, rm);
     __syncthreads();
     __half* yt = a1_sa;                                // [M][128]
     wp20_stage_tile(yt, acc, M);
@@ -552,16 +566,19 @@ __device__ __forceinline__ void wp20_moe_dn(const uint16_t* __restrict__ base, c
     }
     __syncthreads();
     const int cta_n = tile * 128;
-    for (int r = warp; r < M; r += 8)                  // == xq_had_svh_multi -> yd
+    for (int r = warp; r < M; r += 8) {                // == xq_had_svh_multi -> yd (active rows only)
+        if (((rm >> r) & 1u) == 0u) continue;
         *(uint2*)(yd + ((long long)expert * M + r) * N + cta_n + lane * 4) =
             wp20_svh_row(yt + r * 128, svh_all + (long long)ix * N + cta_n, lane);
+    }
     if (rt_mine) asm volatile("cp.async.wait_all;\n" ::: "memory");   // before exit / publication
     if (!wp20_arrive(cnt + tile, (unsigned)live, &s_flag)) return;
     // Last arrival for this N-tile: == xq_moe_combine on columns [cta_n, cta_n + 128).
     if (topk != TOPK) __trap();                        // launcher bug: never silently mis-combine
-    if (rt_mine) s_slot[tid] = slotmap[s_slot[tid]];   // own entry: id -> slot (== slotmap[ids[i]])
+    if (rt_mine) { int id = s_slot[tid]; s_slot[tid] = (id >= 0) ? slotmap[id] : -1; }
     for (int i = tid + blockDim.x; i < nrt; i += blockDim.x) {   // M*TOPK > blockDim: never at the a1 cap
-        s_slot[i] = slotmap[ids[i]];
+        int id = ids[i];
+        s_slot[i] = (id >= 0) ? slotmap[id] : -1;
         s_w[i] = wts[i];
     }
     __syncthreads();
@@ -760,6 +777,95 @@ WP20_DN_ENTRY(xq_moe_dn_epi_k8, true, 8)
 WP20_DN_ENTRY(xq_moe_dn_epi_sh_k8, false, 8)
 WP20_DN_ENTRY(xq_moe_dn_epi_k10, true, 10)
 WP20_DN_ENTRY(xq_moe_dn_epi_sh_k10, false, 10)
+
+// Phase FN1: Active-rows-only (`rmask`) WP20 entry twins for 3-bit MoE (bit-identical on active rows!).
+#define WP20_GU_ENTRY_M(NAME, KCH)                                                                  \
+extern "C" __global__ void __launch_bounds__(256, 3)                                                \
+NAME(const uint16_t* __restrict__ base, const uint64_t* __restrict__ offs,                          \
+     const __half* __restrict__ xh, __half* __restrict__ ygu, int M, int K, int N,                  \
+     const int* __restrict__ esel, const int* __restrict__ idxmap,                                  \
+     const __half* __restrict__ svh_all, const __half* __restrict__ suh_d_all,                      \
+     __half* __restrict__ xhd, unsigned* __restrict__ cnt, const __half* __restrict__ x,            \
+     const __half* __restrict__ sg, float* __restrict__ sgv,                                        \
+     const unsigned int* __restrict__ rmask) {                                                      \
+    XQ_PDL_ENTRY();                                                                                 \
+    wp20_moe_gu<true, false, KCH>(base, offs, xh, ygu, M, K, N, esel, idxmap, svh_all, suh_d_all,   \
+                                  xhd, cnt, x, sg, sgv, nullptr, rmask);                            \
+}
+WP20_GU_ENTRY_M(xq_moe_gu_epi_m, 1)
+WP20_GU_ENTRY_M(xq_moe_gu_epi_c2_m, 2)
+WP20_GU_ENTRY_M(xq_moe_gu_epi_c4_m, 4)
+
+extern "C" __global__ void __launch_bounds__(256, 3)
+xq_moe_gu_epi_f_m(const uint16_t* __restrict__ base, const uint64_t* __restrict__ offs,
+                  const __half* __restrict__ xh, __half* __restrict__ ygu, int M, int K, int N,
+                  const int* __restrict__ esel, const int* __restrict__ idxmap,
+                  const __half* __restrict__ svh_all, const __half* __restrict__ suh_d_all,
+                  __half* __restrict__ xhd, unsigned* __restrict__ cnt, const __half* __restrict__ x,
+                  const __half* __restrict__ sg, float* __restrict__ sgv,
+                  const __half* __restrict__ suh_gu_all, const unsigned int* __restrict__ rmask) {
+    XQ_PDL_ENTRY();
+    wp20_moe_gu<true, true>(base, offs, xh, ygu, M, K, N, esel, idxmap, svh_all, suh_d_all, xhd, cnt,
+                            x, sg, sgv, suh_gu_all, rmask);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3)
+xq_moe_dn_epi_k10_m(const uint16_t* __restrict__ base, const uint64_t* __restrict__ offs,
+                    const __half* __restrict__ xhd, __half* __restrict__ yd, int M, int K, int N,
+                    const int* __restrict__ esel, const int* __restrict__ idxmap,
+                    const __half* __restrict__ svh_all, unsigned* __restrict__ cnt,
+                    const __half* __restrict__ ysh, const int* __restrict__ ids, const float* __restrict__ wts,
+                    const int* __restrict__ slotmap, const float* __restrict__ sgv, __half* __restrict__ out,
+                    int topk, const unsigned int* __restrict__ rmask) {
+    XQ_PDL_ENTRY();
+    wp20_moe_dn<true, 10>(base, offs, xhd, yd, M, K, N, esel, idxmap, svh_all, cnt, ysh, ids,
+                          wts, slotmap, sgv, out, topk, rmask);
+}
+// Phase FN1 (release completeness): active-rows-only (`rmask`) WP20 entry twins for K=4 (4.05bpw) and K=2 (2.05bpw).
+#define WP20_GU_ENTRY_BM(NAME, DIET, KCH, B)                                                        \
+extern "C" __global__ void __launch_bounds__(256, 3)                                                \
+NAME(const uint16_t* __restrict__ base, const uint64_t* __restrict__ offs,                          \
+     const __half* __restrict__ xh, __half* __restrict__ ygu, int M, int K, int N,                  \
+     const int* __restrict__ esel, const int* __restrict__ idxmap,                                  \
+     const __half* __restrict__ svh_all, const __half* __restrict__ suh_d_all,                      \
+     __half* __restrict__ xhd, unsigned* __restrict__ cnt, const __half* __restrict__ x,            \
+     const __half* __restrict__ sg, float* __restrict__ sgv,                                        \
+     const unsigned int* __restrict__ rmask) {                                                      \
+    XQ_PDL_ENTRY();                                                                                 \
+    wp20_moe_gu<DIET, false, KCH, B>(base, offs, xh, ygu, M, K, N, esel, idxmap, svh_all, suh_d_all,\
+                                     xhd, cnt, x, sg, sgv, nullptr, rmask);                         \
+}
+WP20_GU_ENTRY_BM(xq_moe_gu_epi_b4_m, true, 1, 4)
+WP20_GU_ENTRY_BM(xq_moe_gu_epi_b4_c2_m, true, 2, 4)
+WP20_GU_ENTRY_BM(xq_moe_gu_epi_b4_c4_m, true, 4, 4)
+WP20_GU_ENTRY_BM(xq_moe_gu_epi_b2_m, false, 1, 2)
+WP20_GU_ENTRY_BM(xq_moe_gu_epi_b2_c2_m, false, 2, 2)
+WP20_GU_ENTRY_BM(xq_moe_gu_epi_b2_c4_m, false, 4, 2)
+
+extern "C" __global__ void __launch_bounds__(256, 3)
+xq_moe_dn_epi_b4_k10_m(const uint16_t* __restrict__ base, const uint64_t* __restrict__ offs,
+                       const __half* __restrict__ xhd, __half* __restrict__ yd, int M, int K, int N,
+                       const int* __restrict__ esel, const int* __restrict__ idxmap,
+                       const __half* __restrict__ svh_all, unsigned* __restrict__ cnt,
+                       const __half* __restrict__ ysh, const int* __restrict__ ids, const float* __restrict__ wts,
+                       const int* __restrict__ slotmap, const float* __restrict__ sgv, __half* __restrict__ out,
+                       int topk, const unsigned int* __restrict__ rmask) {
+    XQ_PDL_ENTRY();
+    wp20_moe_dn<true, 10, 4>(base, offs, xhd, yd, M, K, N, esel, idxmap, svh_all, cnt, ysh, ids,
+                             wts, slotmap, sgv, out, topk, rmask);
+}
+extern "C" __global__ void __launch_bounds__(256, 3)
+xq_moe_dn_epi_b2_k10_m(const uint16_t* __restrict__ base, const uint64_t* __restrict__ offs,
+                       const __half* __restrict__ xhd, __half* __restrict__ yd, int M, int K, int N,
+                       const int* __restrict__ esel, const int* __restrict__ idxmap,
+                       const __half* __restrict__ svh_all, unsigned* __restrict__ cnt,
+                       const __half* __restrict__ ysh, const int* __restrict__ ids, const float* __restrict__ wts,
+                       const int* __restrict__ slotmap, const float* __restrict__ sgv, __half* __restrict__ out,
+                       int topk, const unsigned int* __restrict__ rmask) {
+    XQ_PDL_ENTRY();
+    wp20_moe_dn<false, 10, 2>(base, offs, xhd, yd, M, K, N, esel, idxmap, svh_all, cnt, ysh, ids,
+                              wts, slotmap, sgv, out, topk, rmask);
+}
 // CF-P1g step 2: the 4-bit down epilogue (top-10) and the rung-1 / plain a1 entries for K = 4 experts.
 extern "C" __global__ void __launch_bounds__(256, 3)
 xq_moe_dn_epi_b4_k10(const uint16_t* __restrict__ base, const uint64_t* __restrict__ offs,

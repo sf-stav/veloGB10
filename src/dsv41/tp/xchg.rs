@@ -103,6 +103,9 @@ pub const COLLECT_HC_POST: &str = "d41x_xc_collect_hc_post";
 /// Wave 7 (C31): Consumer-fused Velo-Fabric collect for Ling-3.2-Air (`ling32_res_add_rmsnorm`) & Gemma 4 (`g4_post_norm_add_scalar`)
 pub const COLLECT_LING32_RESNORM: &str = "d41x_xc_collect_ling32_resnorm";
 pub const COLLECT_G4_POSTNORM: &str = "d41x_xc_collect_g4_postnorm";
+/// Kimi-K3.1 K10: Consumer-fused Velo-Fabric Collect + ResNorm (DSpark / routed_norm) & Block AttnRes
+pub const COLLECT_K31_RESNORM: &str = "d41x_xc_collect_k31_resnorm";
+pub const COLLECT_K31_ATTNRES: &str = "d41x_xc_collect_k31_attnres";
 /// Wave 1 (C35): Universal 2-RTT GPU-Recv Direct RS+AG (fused 3-kernel PDL chain, BF16 & FP32, W in {3,4,6,8})
 pub const RSAG_STAGE_B16: &str = "d41x_rsag_stage_b16";
 pub const RSAGD_STAGE_B16: &str = "d41x_rsagd_stage_b16";
@@ -116,6 +119,18 @@ pub const RSAG_COLLECT_STAGE_F32: &str = "d41x_rsag_collect_stage_f32";
 pub const RSAGD_COLLECT_STAGE_F32: &str = "d41x_rsagd_collect_stage_f32";
 pub const RSAG_GATHER_F32: &str = "d41x_rsag_gather_f32";
 pub const RSAGD_GATHER_F32: &str = "d41x_rsagd_gather_f32";
+/// K17: Native BF16-in/BF16-out RHT32 + Per-128-Elem Symmetric Q8 Direct RS+AG (1.97x less wire, 0 bf16<->f32!)
+pub const RSAG_STAGE_BF16_Q8: &str = "d41x_rsag_stage_bf16_q8";
+pub const RSAGD_STAGE_BF16_Q8: &str = "d41x_rsagd_stage_bf16_q8";
+pub const RSAG_COLLECT_STAGE_BF16_Q8: &str = "d41x_rsag_collect_stage_bf16_q8";
+pub const RSAGD_COLLECT_STAGE_BF16_Q8: &str = "d41x_rsagd_collect_stage_bf16_q8";
+pub const RSAG_GATHER_BF16_Q8: &str = "d41x_rsag_gather_bf16_q8";
+pub const RSAGD_GATHER_BF16_Q8: &str = "d41x_rsagd_gather_bf16_q8";
+/// W8-2: Pipelined multi-chunk Q8_128 Direct RS+AG (`read_back` in 0..3 over TP_RING_SLOTS=8).
+pub const RSAG_COLLECT_STAGE_BF16_Q8_PIPE: &str = "d41x_rsag_collect_stage_bf16_q8_pipe";
+pub const RSAGD_COLLECT_STAGE_BF16_Q8_PIPE: &str = "d41x_rsagd_collect_stage_bf16_q8_pipe";
+pub const RSAG_GATHER_BF16_Q8_PIPE: &str = "d41x_rsag_gather_bf16_q8_pipe";
+pub const RSAGD_GATHER_BF16_Q8_PIPE: &str = "d41x_rsagd_gather_bf16_q8_pipe";
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -230,6 +245,26 @@ pub fn direct_rsag_fits(n: usize, world: usize, eb: usize, slot_cap: usize) -> b
     if world < 3 || world > 8 || n == 0 || n % (4 * world) != 0 { return false; }
     let chunk = n / world;
     let wire = (chunk * eb + 7) & !7;
+    let a2a_stride = (wire + 8 + 63) & !63;
+    world * a2a_stride <= slot_cap && wire + 64 <= slot_cap
+}
+
+/// K17: Split an `n`-BF16-elem frame into two halves `(ha, hb)` each divisible by `128 * world`
+/// for dual-rail RHT32 + Q8_128 Direct RS+AG.
+pub fn dual_direct_rsag_q8_split(n: usize, world: usize) -> Option<(usize, usize)> {
+    if world < 3 || world > 8 { return None; }
+    let g = 128 * world;
+    if n % g != 0 || n < 2 * g { return None; }
+    let ha = ((n / g) / 2) * g;
+    if ha == 0 || ha >= n { None } else { Some((ha, n - ha)) }
+}
+
+/// K17: Slot capacity check for 1-rail 2-RTT RHT32 + Q8_128 Direct RS+AG (`130 B / 128 elems`).
+pub fn direct_rsag_q8_fits(n: usize, world: usize, slot_cap: usize) -> bool {
+    if world < 3 || world > 8 || n == 0 || n % (128 * world) != 0 { return false; }
+    let chunk = n / world;
+    let nb = chunk / 128;
+    let wire = (nb * 130 + 7) & !7;
     let a2a_stride = (wire + 8 + 63) & !63;
     world * a2a_stride <= slot_cap && wire + 64 <= slot_cap
 }
@@ -387,7 +422,7 @@ pub fn calibrate(dev: &Arc<CudaDevice>) -> Result<(i64, u64)> {
 /// `--dsv41-xchg-trace`: the proxy's and the shared collect's stamps are dumped, the dsv41 columns stay 0).
 pub struct Xchg {
     arrive: CudaSlice<u32>,   // 2 words: [0] the pair's counter, [1] the dual-rail stage's second group
-    rel: CudaSlice<u64>,      // Phase 1A+1D: 4 device-L2 release words ([0..2] single-stage r1/r2, [2..4] tree r1/r2)
+    rel: CudaSlice<u64>,      // Phase 1A+1D+K22: 6 device-L2 release words ([0..2] single-stage r1/r2, [2..4] tree r1/r2, [4..6] arrival-mask r1/r2)
     trace: Option<Arc<Trace>>,
     /// the dsv41 PDL pair serves the exchanges (false = trace only)
     pub pair: bool,
@@ -416,7 +451,7 @@ impl Xchg {
                         gpu_recv: bool, wire_bf16: bool, tag: &str) -> Result<Self> {
         let mut arrive = dev.alloc_zeros::<u32>(2)?;   // leg TX1: one arrival counter per rail group (the dual-rail stage)
         dev.memset_zeros(&mut arrive)?;   // AGENTS §2.2
-        let mut rel = dev.alloc_zeros::<u64>(4)?;      // Phase 1A+1D: [0..2] single-stage r1/r2, [2..4] tree r1/r2
+        let mut rel = dev.alloc_zeros::<u64>(6)?;      // Phase 1A+1D+K22: [0..2] single-stage r1/r2, [2..4] tree r1/r2, [4..6] arrival-mask r1/r2
         dev.memset_zeros(&mut rel)?;      // AGENTS §2.2
         let trace = if trace_on {
             Some(Arc::new(Trace { ring: MappedHost::new(dev, TR_EPOCHS * TR_STRIDE * 8).context("xchg trace ring")? }))
@@ -905,6 +940,286 @@ impl Xchg {
         Ok(())
     }
 
+    /// K17: Single-rail native BF16-in/BF16-out 2-RTT RHT32 + Q8_128 Direct RS+AG (`1.0156 B/elem`, 0 bf16<->f32).
+    pub fn direct_rsag_bf16_q8(&self, stream: u64, ctx: u64, base: u64, n: usize) -> Result<()> {
+        ensure!(self.world >= 3 && self.world <= 8 && n > 0 && n % (128 * self.world) == 0,
+                "direct_rsag_bf16_q8: world {} n {} not aligned to 128*world", self.world, n);
+        let chunk = n / self.world;
+        let nb = chunk / 128;
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let arr = *self.arrive.device_ptr();
+        let rel = *self.rel.device_ptr();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let blocks = (nb.div_ceil(8)).clamp(1, 32) as u32;
+        let (mut c1, mut s1, mut ch1, mut a1) = (ctx, base, chunk as u32, arr);
+        let mut p1 = [ptr(&mut c1), ptr(&mut s1), &mut ch1 as *mut u32 as *mut _, ptr(&mut a1)];
+        crate::dsv41::gpu::launch_raw(RSAG_STAGE_BF16_Q8, (blocks, 1, 1), (256, 1, 1), 0, stream, pdl, &mut p1)
+            .context("velo-fabric direct_rsag_bf16_q8 stage")?;
+        let (mut c2, mut b2, mut ch2, mut gr2, mut a2, mut r2) = (ctx, base, chunk as u32, i32::from(self.gpu_recv), arr, rel);
+        let mut p2 = [ptr(&mut c2), ptr(&mut b2), &mut ch2 as *mut u32 as *mut _, &mut gr2 as *mut i32 as *mut _, ptr(&mut a2), ptr(&mut r2)];
+        crate::dsv41::gpu::launch_raw(RSAG_COLLECT_STAGE_BF16_Q8, (blocks, 1, 1), (256, 1, 1), 0, stream, pdl, &mut p2)
+            .context("velo-fabric direct_rsag_bf16_q8 collect+stage")?;
+        let (mut c3, mut b3, mut ch3, mut gr3, mut r3) = (ctx, base, chunk as u32, i32::from(self.gpu_recv), rel);
+        let mut p3 = [ptr(&mut c3), ptr(&mut b3), &mut ch3 as *mut u32 as *mut _, &mut gr3 as *mut i32 as *mut _, ptr(&mut r3)];
+        crate::dsv41::gpu::launch_raw(RSAG_GATHER_BF16_Q8, (blocks, 1, 1), (256, 1, 1), 0, stream, pdl, &mut p3)
+            .context("velo-fabric direct_rsag_bf16_q8 gather")?;
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        RSAG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// K17: Dual-rail native BF16-in/BF16-out 2-RTT RHT32 + Q8_128 Direct RS+AG (`1.0156 B/elem`, 0 bf16<->f32).
+    pub fn direct_rsag_dual_bf16_q8(&self, stream: u64, ctx1: u64, ctx2: u64, base: u64, n: usize) -> Result<()> {
+        let (ha, hb) = dual_direct_rsag_q8_split(n, self.world)
+            .with_context(|| format!("direct_rsag_dual_bf16_q8: world {} n {} cannot split into two 128*W halves", self.world, n))?;
+        let (ch_a, ch_b) = (ha / self.world, hb / self.world);
+        let nb_max = ch_a.max(ch_b) / 128;
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let arr = *self.arrive.device_ptr();
+        let rel2 = *self.rel.device_ptr();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let blocks = (nb_max.div_ceil(8)).clamp(1, 24) as u32;
+        let base_b = base + (ha * 2) as u64; // BF16 = 2 bytes/elem!
+        let (mut ca1, mut cb1, mut s1, mut s2) = (ctx1, ctx2, base, base_b);
+        let (mut c1a, mut c1b, mut a1) = (ch_a as u32, ch_b as u32, arr);
+        let mut p1 = [ptr(&mut ca1), ptr(&mut cb1), ptr(&mut s1), ptr(&mut s2),
+                      &mut c1a as *mut u32 as *mut _, &mut c1b as *mut u32 as *mut _, ptr(&mut a1)];
+        crate::dsv41::gpu::launch_raw(RSAGD_STAGE_BF16_Q8, (blocks, 2, 1), (256, 1, 1), 0, stream, pdl, &mut p1)
+            .context("velo-fabric direct_rsag_dual_bf16_q8 stage")?;
+        let (mut ca2, mut cb2, mut b1, mut b2) = (ctx1, ctx2, base, base_b);
+        let (mut c2a, mut c2b, mut gr2, mut a2, mut r2) = (ch_a as u32, ch_b as u32, i32::from(self.gpu_recv), arr, rel2);
+        let mut p2 = [ptr(&mut ca2), ptr(&mut cb2), ptr(&mut b1), ptr(&mut b2),
+                      &mut c2a as *mut u32 as *mut _, &mut c2b as *mut u32 as *mut _,
+                      &mut gr2 as *mut i32 as *mut _, ptr(&mut a2), ptr(&mut r2)];
+        crate::dsv41::gpu::launch_raw(RSAGD_COLLECT_STAGE_BF16_Q8, (blocks, 2, 1), (256, 1, 1), 0, stream, pdl, &mut p2)
+            .context("velo-fabric direct_rsag_dual_bf16_q8 collect+stage")?;
+        let (mut ca3, mut cb3, mut g1, mut g2) = (ctx1, ctx2, base, base_b);
+        let (mut c3a, mut c3b, mut gr3, mut r3) = (ch_a as u32, ch_b as u32, i32::from(self.gpu_recv), rel2);
+        let mut p3 = [ptr(&mut ca3), ptr(&mut cb3), ptr(&mut g1), ptr(&mut g2),
+                      &mut c3a as *mut u32 as *mut _, &mut c3b as *mut u32 as *mut _,
+                      &mut gr3 as *mut i32 as *mut _, ptr(&mut r3)];
+        crate::dsv41::gpu::launch_raw(RSAGD_GATHER_BF16_Q8, (blocks, 2, 1), (256, 1, 1), 0, stream, pdl, &mut p3)
+            .context("velo-fabric direct_rsag_dual_bf16_q8 gather")?;
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        RSAG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        DUAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// W8-2: Pipelined multi-chunk single-rail `Q8_128` Direct RS+AG (overlaps up to 4 chunks across `TP_RING_SLOTS = 8`).
+    /// For a batch of `B <= 4` chunks:
+    ///   1) `STAGE(0..B)` posts epochs `E+1 .. E+B`
+    ///   2) `COLLECT_STAGE_PIPE(0..B, read_back = B - 1)` collects `E+1 .. E+B` and posts `E+B+1 .. E+2B`
+    ///   3) `GATHER_PIPE(i, read_back = B - 1 - i)` gathers `E+B+1 .. E+2B`
+    /// Every wave spans `<= 2*B <= 8` disjoint ring slots, `c->epoch` and `*rel` advance strictly monotonically,
+    /// and the output is 100% bitwise-identical to serial `direct_rsag_bf16_q8`.
+    pub fn direct_rsag_bf16_q8_batch(
+        &self,
+        stream: u64,
+        ctx: u64,
+        chunks: &[(u64, usize)],
+        max_blocks: u32,
+    ) -> Result<()> {
+        ensure!(self.world >= 3 && self.world <= 8, "direct_rsag_bf16_q8_batch: bad world {}", self.world);
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let arr = *self.arrive.device_ptr();
+        let rel = *self.rel.device_ptr();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let blk_cap = if max_blocks == 0 { 32usize } else { (max_blocks as usize).clamp(1, 32) };
+
+        for wave in chunks.chunks(4) {
+            let b = wave.len();
+            let mut meta = [(0u64, 0u32, 0u32); 4];
+            for (i, &(base, n)) in wave.iter().enumerate() {
+                ensure!(
+                    n > 0 && n % (128 * self.world) == 0,
+                    "direct_rsag_bf16_q8_batch: world {} n {} not aligned to 128*world",
+                    self.world,
+                    n
+                );
+                let chunk = n / self.world;
+                let nb = chunk / 128;
+                let blocks = nb.div_ceil(8).clamp(1, blk_cap) as u32;
+                meta[i] = (base, chunk as u32, blocks);
+            }
+            // Phase 1: STAGE all B chunks (epochs E+1 .. E+B)
+            for &(base, ch, blocks) in &meta[..b] {
+                let (mut c1, mut s1, mut ch1, mut a1) = (ctx, base, ch, arr);
+                let mut p1 = [ptr(&mut c1), ptr(&mut s1), &mut ch1 as *mut u32 as *mut _, ptr(&mut a1)];
+                crate::dsv41::gpu::launch_raw(RSAG_STAGE_BF16_Q8, (blocks, 1, 1), (256, 1, 1), 0, stream, pdl, &mut p1)
+                    .context("velo-fabric direct_rsag_bf16_q8_batch stage")?;
+            }
+            // Phase 2: COLLECT + STAGE all B chunks (reads E+1..E+B via read_back=B-1, posts E+B+1..E+2B)
+            let rb_cs = (b - 1) as u32;
+            for &(base, ch, blocks) in &meta[..b] {
+                let (mut c2, mut b2, mut ch2, mut gr2, mut a2, mut r2, mut rb2) =
+                    (ctx, base, ch, i32::from(self.gpu_recv), arr, rel, rb_cs);
+                let mut p2 = [
+                    ptr(&mut c2),
+                    ptr(&mut b2),
+                    &mut ch2 as *mut u32 as *mut _,
+                    &mut gr2 as *mut i32 as *mut _,
+                    ptr(&mut a2),
+                    ptr(&mut r2),
+                    &mut rb2 as *mut u32 as *mut _,
+                ];
+                crate::dsv41::gpu::launch_raw(
+                    RSAG_COLLECT_STAGE_BF16_Q8_PIPE,
+                    (blocks, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    pdl,
+                    &mut p2,
+                )
+                .context("velo-fabric direct_rsag_bf16_q8_batch collect+stage")?;
+            }
+            // Phase 3: GATHER all B chunks (reads E+B+1..E+2B via read_back = B-1-i)
+            for (i, &(base, ch, blocks)) in meta[..b].iter().enumerate() {
+                let (mut c3, mut b3, mut ch3, mut gr3, mut r3, mut rb3) =
+                    (ctx, base, ch, i32::from(self.gpu_recv), rel, (b - 1 - i) as u32);
+                let mut p3 = [
+                    ptr(&mut c3),
+                    ptr(&mut b3),
+                    &mut ch3 as *mut u32 as *mut _,
+                    &mut gr3 as *mut i32 as *mut _,
+                    ptr(&mut r3),
+                    &mut rb3 as *mut u32 as *mut _,
+                ];
+                crate::dsv41::gpu::launch_raw(
+                    RSAG_GATHER_BF16_Q8_PIPE,
+                    (blocks, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    pdl,
+                    &mut p3,
+                )
+                .context("velo-fabric direct_rsag_bf16_q8_batch gather")?;
+            }
+            BUILT.fetch_add(b as u64, std::sync::atomic::Ordering::Relaxed);
+            RSAG.fetch_add(b as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// W8-2: Pipelined multi-chunk dual-rail `Q8_128` Direct RS+AG (overlaps up to 4 chunks across `TP_RING_SLOTS = 8`).
+    pub fn direct_rsag_dual_bf16_q8_batch(
+        &self,
+        stream: u64,
+        ctx1: u64,
+        ctx2: u64,
+        chunks: &[(u64, usize)],
+        max_blocks: u32,
+    ) -> Result<()> {
+        ensure!(self.world >= 3 && self.world <= 8, "direct_rsag_dual_bf16_q8_batch: bad world {}", self.world);
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let arr = *self.arrive.device_ptr();
+        let rel2 = *self.rel.device_ptr();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let blk_cap = if max_blocks == 0 { 24usize } else { (max_blocks as usize).clamp(1, 24) };
+
+        for wave in chunks.chunks(4) {
+            let b = wave.len();
+            let mut meta = [(0u64, 0u64, 0u32, 0u32, 0u32); 4];
+            for (i, &(base, n)) in wave.iter().enumerate() {
+                let (ha, hb) = dual_direct_rsag_q8_split(n, self.world).with_context(|| {
+                    format!(
+                        "direct_rsag_dual_bf16_q8_batch: world {} n {} cannot split into two 128*W halves",
+                        self.world, n
+                    )
+                })?;
+                let (ch_a, ch_b) = (ha / self.world, hb / self.world);
+                let nb_max = ch_a.max(ch_b) / 128;
+                let blocks = nb_max.div_ceil(8).clamp(1, blk_cap) as u32;
+                let base_b = base + (ha * 2) as u64;
+                meta[i] = (base, base_b, ch_a as u32, ch_b as u32, blocks);
+            }
+            // Phase 1: STAGE all B dual-rail chunks
+            for &(base, base_b, ch_a, ch_b, blocks) in &meta[..b] {
+                let (mut ca1, mut cb1, mut s1, mut s2) = (ctx1, ctx2, base, base_b);
+                let (mut c1a, mut c1b, mut a1) = (ch_a, ch_b, arr);
+                let mut p1 = [
+                    ptr(&mut ca1),
+                    ptr(&mut cb1),
+                    ptr(&mut s1),
+                    ptr(&mut s2),
+                    &mut c1a as *mut u32 as *mut _,
+                    &mut c1b as *mut u32 as *mut _,
+                    ptr(&mut a1),
+                ];
+                crate::dsv41::gpu::launch_raw(RSAGD_STAGE_BF16_Q8, (blocks, 2, 1), (256, 1, 1), 0, stream, pdl, &mut p1)
+                    .context("velo-fabric direct_rsag_dual_bf16_q8_batch stage")?;
+            }
+            // Phase 2: COLLECT + STAGE all B dual-rail chunks (read_back = B - 1)
+            let rb_cs = (b - 1) as u32;
+            for &(base, base_b, ch_a, ch_b, blocks) in &meta[..b] {
+                let (mut ca2, mut cb2, mut b1, mut b2) = (ctx1, ctx2, base, base_b);
+                let (mut c2a, mut c2b, mut gr2, mut a2, mut r2, mut rb2) =
+                    (ch_a, ch_b, i32::from(self.gpu_recv), arr, rel2, rb_cs);
+                let mut p2 = [
+                    ptr(&mut ca2),
+                    ptr(&mut cb2),
+                    ptr(&mut b1),
+                    ptr(&mut b2),
+                    &mut c2a as *mut u32 as *mut _,
+                    &mut c2b as *mut u32 as *mut _,
+                    &mut gr2 as *mut i32 as *mut _,
+                    ptr(&mut a2),
+                    ptr(&mut r2),
+                    &mut rb2 as *mut u32 as *mut _,
+                ];
+                crate::dsv41::gpu::launch_raw(
+                    RSAGD_COLLECT_STAGE_BF16_Q8_PIPE,
+                    (blocks, 2, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    pdl,
+                    &mut p2,
+                )
+                .context("velo-fabric direct_rsag_dual_bf16_q8_batch collect+stage")?;
+            }
+            // Phase 3: GATHER all B dual-rail chunks (read_back = B - 1 - i)
+            for (i, &(base, base_b, ch_a, ch_b, blocks)) in meta[..b].iter().enumerate() {
+                let (mut ca3, mut cb3, mut g1, mut g2) = (ctx1, ctx2, base, base_b);
+                let (mut c3a, mut c3b, mut gr3, mut r3, mut rb3) =
+                    (ch_a, ch_b, i32::from(self.gpu_recv), rel2, (b - 1 - i) as u32);
+                let mut p3 = [
+                    ptr(&mut ca3),
+                    ptr(&mut cb3),
+                    ptr(&mut g1),
+                    ptr(&mut g2),
+                    &mut c3a as *mut u32 as *mut _,
+                    &mut c3b as *mut u32 as *mut _,
+                    &mut gr3 as *mut i32 as *mut _,
+                    ptr(&mut r3),
+                    &mut rb3 as *mut u32 as *mut _,
+                ];
+                crate::dsv41::gpu::launch_raw(
+                    RSAGD_GATHER_BF16_Q8_PIPE,
+                    (blocks, 2, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    pdl,
+                    &mut p3,
+                )
+                .context("velo-fabric direct_rsag_dual_bf16_q8_batch gather")?;
+            }
+            BUILT.fetch_add(b as u64, std::sync::atomic::Ordering::Relaxed);
+            RSAG.fetch_add(b as u64, std::sync::atomic::Ordering::Relaxed);
+            DUAL.fetch_add(b as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     /// Phase 1d (Tier 2 #9): Stage-only K1 for DSV4.1 consumer-fused `collect_hc_post` (FP32 or BF16 wire).
     pub fn stage_only_act_f32(&self, stream: u64, ctx1: u64, ctx2: Option<u64>, src: u64, ha: usize, hb: usize) -> Result<()> {
         if !self.wire_bf16 {
@@ -1004,6 +1319,69 @@ impl Xchg {
         ];
         crate::dsv41::gpu::launch_raw(COLLECT_G4_POSTNORM, (batch as u32, 1, 1), (256, 1, 1), 0, stream, pdl, &mut p)
             .context("velo-fabric collect_g4_postnorm")?;
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Kimi-K3.1 K10+W5-B: Consumer-fused Velo-Fabric Collect (BF16) + optional ResidualAdd + BF16 RMSNorm
+    /// + interruptible RDMA-wait L2 prefetch of `[pf_ptr, pf_ptr + pf_bytes)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn collect_k31_resnorm(
+        &self, stream: u64, ctx1: u64, ctx2: u64, ha: usize, hb: usize,
+        normed: u64, residual: u64, local: u64, w_norm: u64,
+        dim: usize, batch: usize, eps: f32, round_norm_bf16: bool,
+        pf_ptr: u64, pf_bytes: u32,
+    ) -> Result<()> {
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let (mut c1, mut c2, mut ha_i, mut hb_i) = (ctx1, ctx2, ha as i32, hb as i32);
+        let (mut np, mut rp, mut lp, mut wp) = (normed, residual, local, w_norm);
+        let (mut di, mut bi, mut ep, mut rb, mut gr, mut relp) = (
+            dim as i32, batch as i32, eps, i32::from(round_norm_bf16),
+            i32::from(self.gpu_recv), *self.rel.device_ptr(),
+        );
+        let (mut pfp, mut pfb) = (pf_ptr, pf_bytes);
+        let mut p = [
+            ptr(&mut c1), ptr(&mut c2), &mut ha_i as *mut i32 as *mut _, &mut hb_i as *mut i32 as *mut _,
+            ptr(&mut np), ptr(&mut rp), ptr(&mut lp), ptr(&mut wp),
+            &mut di as *mut i32 as *mut _, &mut bi as *mut i32 as *mut _, &mut ep as *mut f32 as *mut _,
+            &mut rb as *mut i32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut relp),
+            ptr(&mut pfp), &mut pfb as *mut u32 as *mut _,
+        ];
+        crate::dsv41::gpu::launch_raw(COLLECT_K31_RESNORM, (batch as u32, 1, 1), (256, 1, 1), 0, stream, pdl, &mut p)
+            .context("velo-fabric collect_k31_resnorm")?;
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Kimi-K3.1 K10+W5-B: Consumer-fused Velo-Fabric Collect (BF16) + Block AttnRes Mix + Output RMSNorm
+    /// + interruptible RDMA-wait L2 prefetch of `[pf_ptr, pf_ptr + pf_bytes)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn collect_k31_attnres(
+        &self, stream: u64, ctx1: u64, ctx2: u64, ha: usize, hb: usize,
+        prefix: u64, local_delta: u64, blocks: u64, score_w: u64, norm_w: u64, out: u64,
+        m: usize, h: usize, max_blocks: usize, delta_mode: i32, write_idx: i32, sources: i32, eps: f32,
+        pf_ptr: u64, pf_bytes: u32,
+    ) -> Result<()> {
+        let pdl = crate::dsv41::gpu::pdl_on();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let (mut c1, mut c2, mut ha_i, mut hb_i) = (ctx1, ctx2, ha as i32, hb as i32);
+        let (mut pp, mut lp, mut bp, mut swp, mut nwp, mut op) = (prefix, local_delta, blocks, score_w, norm_w, out);
+        let (mut mi, mut hi, mut mbi, mut dm, mut wi, mut src, mut ep, mut gr, mut relp) = (
+            m as i32, h as i32, max_blocks as i32, delta_mode, write_idx, sources, eps,
+            i32::from(self.gpu_recv), *self.rel.device_ptr(),
+        );
+        let (mut pfp, mut pfb) = (pf_ptr, pf_bytes);
+        let mut p = [
+            ptr(&mut c1), ptr(&mut c2), &mut ha_i as *mut i32 as *mut _, &mut hb_i as *mut i32 as *mut _,
+            ptr(&mut pp), ptr(&mut lp), ptr(&mut bp), ptr(&mut swp), ptr(&mut nwp), ptr(&mut op),
+            &mut mi as *mut i32 as *mut _, &mut hi as *mut i32 as *mut _, &mut mbi as *mut i32 as *mut _,
+            &mut dm as *mut i32 as *mut _, &mut wi as *mut i32 as *mut _, &mut src as *mut i32 as *mut _,
+            &mut ep as *mut f32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut relp),
+            ptr(&mut pfp), &mut pfb as *mut u32 as *mut _,
+        ];
+        crate::dsv41::gpu::launch_raw(COLLECT_K31_ATTNRES, (m as u32, 1, 1), (256, 1, 1), 0, stream, pdl, &mut p)
+            .context("velo-fabric collect_k31_attnres")?;
         BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }

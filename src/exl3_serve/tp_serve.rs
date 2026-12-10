@@ -178,6 +178,7 @@ impl Exl3Scheduler {
                                 }
                             }
                             TpEvent::RecordClear => self.record_empty(), // COPYREC1
+                    TpEvent::SkipPrefill => {} // Qwen4/GPU serve only
                             TpEvent::Admit(w) => {
                                 let (tx, _rx, _bl) = crate::server::tok_channel(); // mirror dummy; LR-5 gated off under TP
                                 let min_p = w.min_p;
@@ -454,6 +455,7 @@ impl Exl3Scheduler {
                         }
                     }
                     TpEvent::RecordClear => self.record_empty(), // COPYREC1
+                    TpEvent::SkipPrefill => {} // Qwen4/GPU serve only
                     TpEvent::Admit(w) => {
                         let req = admits.pop_front().context("admit queue out of step")?;
                         // LANERES3: apply the same scoping we shipped (`WireRequest::reserve`)
@@ -605,6 +607,12 @@ fn tp_boot_agree(s: &mut Exl3Scheduler) -> Result<()> {
     if s.pool.on() {
         let per_k = s.model.pool_policy_entry_bytes(1024).unwrap_or(0);
         w.extend([0x5046_0000, (s.pool.cap_bytes() >> 20) as u32, (s.pool_floor >> 20) as u32, per_k as u32, (per_k >> 32) as u32]);
+    }
+    // KVPOOL: prove mode, physical pool bytes and reserved plane geometry agree across all TP ranks.
+    // Pushed only when a pool was requested or engaged, keeping pool-off boot hashes unchanged.
+    if crate::kv_vmm::engaged() != 0 || crate::kv_vmm::requested_mode().is_some() {
+        let (pool, _mapped, reserved) = s.model.vmm_stats().unwrap_or((0, 0, 0));
+        w.extend([0x4B56_5001, crate::kv_vmm::engaged() as u32, (pool >> 12) as u32, (reserved >> 12) as u32]);
     }
     w.push(crate::exl3_forward::tail_ckpt_on() as u32);
     w.push(crate::exl3_forward::kv_fmt_from_opts() as u32);

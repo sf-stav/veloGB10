@@ -50,7 +50,7 @@
 
 	ld.param.u64 	%rd1, [kernel_build_id_param_0];
 	cvta.to.global.u64 	%rd2, %rd1;
-	mov.b64 	%rd3, 5481735723104152525;
+	mov.b64 	%rd3, -6633906395787881040;
 	st.global.u64 	[%rd2], %rd3;
 	ret;
 
@@ -37622,14 +37622,14 @@ $L__BB28_18:
 	.param .u64 .ptr .align 1 xf_dhs_select_param_1,
 	.param .u32 xf_dhs_select_param_2
 )
-.maxntid 512
+.maxntid 1024
 {
 	.reg .pred 	%p<87>;
 	.reg .b32 	%r<102>;
 	.reg .b32 	%f<36>;
 	.reg .b64 	%rd<9>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZ13xf_dhs_selectE1v[2048];
+	.shared .align 4 .b8 _ZZ13xf_dhs_selectE1v[4096];
 	ld.param.u64 	%rd1, [xf_dhs_select_param_0];
 	ld.param.u64 	%rd2, [xf_dhs_select_param_1];
 	ld.param.u32 	%r27, [xf_dhs_select_param_2];
@@ -44332,14 +44332,14 @@ $L__BB31_120:
 	.param .u64 .ptr .align 1 xf_dhs_select_m_param_1,
 	.param .u32 xf_dhs_select_m_param_2
 )
-.maxntid 512
+.maxntid 1024
 {
 	.reg .pred 	%p<87>;
 	.reg .b32 	%r<103>;
 	.reg .b32 	%f<36>;
 	.reg .b64 	%rd<15>;
 	// demoted variable
-	.shared .align 4 .b8 _ZZ15xf_dhs_select_mE1v[2048];
+	.shared .align 4 .b8 _ZZ15xf_dhs_select_mE1v[4096];
 	ld.param.u64 	%rd3, [xf_dhs_select_m_param_0];
 	ld.param.u64 	%rd4, [xf_dhs_select_m_param_1];
 	ld.param.u32 	%r27, [xf_dhs_select_m_param_2];

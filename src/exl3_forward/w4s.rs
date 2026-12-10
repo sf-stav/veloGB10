@@ -390,6 +390,40 @@ impl FwdModel {
         Ok(true)
     }
 
+    /// Phase FN2.3: ONE-launch segmented verify commit (`xq_gdn_commit_all_seg`) for packed verify (`k_seg = 2..4`).
+    /// Bitwise identical to per-layer `xq_conv_commit_seg` + `xq_gdn_commit_ring_seg` + `xq_ple_ring_commit_seg`.
+    pub(super) fn w4s_commit_all_seg(&self, l: &Launcher, sc: &mut Scratch, k_seg: usize) -> Result<bool> {
+        let cfg = &self.tc;
+        let (kd, vd, nh) = (cfg.lin_k_dim, cfg.lin_v_dim, cfg.lin_num_v_heads);
+        let conv_dim = cfg.key_dim() * 2 + cfg.value_dim();
+        let ck = cfg.conv_kernel;
+        let nl = self.s_state.len();
+        if !w4s_on(W4S_GDN) || kd != 128 || vd % 32 != 0 || ck != 4 || nl == 0
+            || self.conv_state.len() != nl || nh >= 0x10000 || vd >= 0x10000
+            || conv_dim >= 0x10000 || nl >= 0x10000 || k_seg == 0 {
+            return Ok(false);
+        }
+        let ple = self.ple.is_some() && crate::opts::var(crate::opt!("exl3-no-ple")).is_err();
+        let nring = nh * (vd / 32);
+        let gx = (nring + conv_dim.div_ceil(128)).max(10240usize.div_ceil(128));
+        let gy = nl + ple as usize;
+        let ring_ls = (16 * nh * GDN_RS) as i64;
+        let raw_ls = (SAVE_PLANE_ROWS * conv_dim) as i64;
+        let l_ck = (nl | (ck << 16)) as i32;
+        let nh_kd = (nh | (kd << 16)) as i32;
+        let vd_conv = (vd | (conv_dim << 16)) as i32;
+        let ple_st = if ple { *self.ple_state.device_ptr() as u64 } else { 0u64 };
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| crate::dprintln!(
+            "W4S gdn-seg: xq_gdn_commit_all_seg ON (one launch, grid {gx} x {gy} x {k_seg}: {nl} layers x (ring + conv) + {} PLE ring)",
+            if ple { "1" } else { "no" }
+        ));
+        xqlaunch!(l, "xq_gdn_commit_all_seg", (gx as u32, gy as u32, k_seg as u32), (128, 1, 1), 0,
+                 (&self.w4s_lptr, l_ck, &sc.gdn_ring_p, ring_ls, &sc.qkv_save, raw_ls,
+                  nh_kd, vd_conv, &sc.seg, &sc.acc_seg, &sc.ple_normed, ple_st))?;
+        Ok(true)
+    }
+
     /// (9) The dense v3 accumulate kernel for this width: the W4 twin when on.
     pub(super) fn w4s_dattn_kname(&self, old: &'static str) -> &'static str {
         // The W4 twin stages V with the row's own scale offset (scoff), so q4k runs the ring kernel.

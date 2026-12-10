@@ -15,11 +15,15 @@ use super::super::serve::forward::{End, Forward, Job};
 use super::super::vision::gpu::VisionGpu;
 use super::super::vision::serve::{TowerCache, VisionReq};
 use super::super::serve::metrics as mt;
+use super::lazy::{admission_extent, requested_bytes, Fit, Layout, LazyKv};
 use super::prefix::{Entry, Snap};
 use crate::copy_span::{CopySpan, CopySpanCfg};
 use crate::inkling2::mtp::serve::SpecSnap;
 use super::{GpuModel, Lane, Seg, TopK128Row, Work, CHUNK, MAX_OUT};
 use anyhow::{anyhow, Result};
+use cudarc::driver::sys;
+use crate::kv_vmm::{self, KvVmm, Mode};
+use std::time::{Duration, Instant};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -101,6 +105,32 @@ struct AliveGuard(Arc<AtomicBool>);
 impl Drop for AliveGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// One owner from the first KV pool reservation through worker shutdown. Field order keeps lane views
+/// and graph state ahead of the pool, and the model's CUDA context alive through pool cleanup.
+struct WorkerState {
+    ws: Work,
+    lanes: Vec<Lane>,
+    spec: Option<crate::inkling2::mtp::serve::SpecState>,
+    vis: Option<VisionGpu>,
+    pool: Option<KvVmm>,
+    g: GpuModel,
+}
+
+impl Drop for WorkerState {
+    fn drop(&mut self) {
+        if self.pool.is_none() { return; }
+        match self.g.dev.bind_to_thread() {
+            Ok(()) => {
+                let status = unsafe { sys::cuCtxSynchronize() };
+                if status != sys::CUresult::CUDA_SUCCESS {
+                    crate::reprintln!("inkling2 KV pool teardown: CUDA synchronization failed: {status:?}");
+                }
+            }
+            Err(e) => crate::reprintln!("inkling2 KV pool teardown: CUDA context bind failed: {e:?}"),
+        }
     }
 }
 
@@ -282,6 +312,9 @@ impl GpuForward {
     #[allow(clippy::too_many_arguments)]
     pub fn start(dir: &Path, lanes: usize, max_ctx: usize, decode_tc: bool, prefix_on: bool, attn_single_pass: bool,
                  spec: Option<crate::inkling2::mtp::serve::SpecOpts>, image_max_tokens: usize, copy_span_on: bool, history_drafts_on: bool) -> Result<GpuForward> {
+        if kv_vmm::requested_mode() == Some(Mode::Lazy) {
+            requested_bytes(Mode::Lazy, kv_vmm::pool_bytes_from_opts())?;
+        }
         let dev = cudarc::driver::CudaDevice::new(0).map_err(|e| anyhow!("CudaDevice::new(0): {e:?}"))?;
         let g = GpuModel::load(dir, &dev)?;
         Self::start_model(g, None, dir, lanes, max_ctx, decode_tc, prefix_on, attn_single_pass, spec, image_max_tokens, copy_span_on, history_drafts_on)
@@ -311,15 +344,37 @@ impl GpuForward {
         g.decode_tc = decode_tc && spec.is_none();
         g.attn_single_pass = attn_single_pass;
         let ws = g.new_work()?;
-        let mut ws = ws;
-        let mut ls = Vec::new();
-        for _ in 0..lanes { ls.push(g.new_lane(max_ctx)?); }
-        g.bind_lanes(&mut ws, &ls)?;
-        let eos = g.cfg.eos.clone();
+        // Shared KV pool (TP1 FP16 KV only; TP>1 and FP8 KV keep stock per-lane allocation with one notice).
+        let mode = if g.rank.is_solo() && !g.kv_fp8 { kv_vmm::requested_mode() } else { None };
+        if kv_vmm::requested_mode().is_some() && mode.is_none() {
+            if g.kv_fp8 {
+                kv_vmm::note_fallback_once(2, "--kv-pool: Inkling-2 with FP8 KV keeps the per-lane KV allocation (the pool backs FP16 KV only); /metrics velogb10_kv_vmm_fallback");
+            } else {
+                kv_vmm::note_fallback_once(1, "--kv-pool: Inkling-2 on TP>1 keeps the per-lane KV allocation; /metrics velogb10_kv_vmm_fallback");
+            }
+        }
+        let mut fit = None;
+        let pool = if let Some(mode) = mode {
+            let bytes = requested_bytes(mode, kv_vmm::pool_bytes_from_opts())?;
+            if let Some(bytes) = bytes {
+                let plan = Fit::new(&g, lanes, max_ctx, spec.is_some(), prefix_on, vis.as_ref().map(|_| image_max_tokens));
+                plan.check(Some(bytes))?;
+                fit = Some(plan);
+            }
+            dev.bind_to_thread()?;
+            Some(KvVmm::new(mode, dev.ordinal(), bytes)?)
+        } else { None };
+        let mut state = WorkerState { ws, lanes: Vec::with_capacity(lanes), spec: None, vis, pool, g };
+        for _ in 0..lanes {
+            state.lanes.push(state.g.new_lane_with_pool(max_ctx, state.pool.as_mut())?);
+        }
+        state.g.bind_lanes(&mut state.ws, &state.lanes)?;
+        let eos = state.g.cfg.eos.clone();
         let (tx, rx) = channel::<Req>();
         let eos2 = eos.clone();
-        let sp = match spec {
+        state.spec = match spec {
             Some(o) => {
+                let g = &state.g;
                 let pack = crate::inkling2::pack::Inkling2Pack::open(dir)?;
                 if !g.rank.is_solo() {
                     // Drop 1: vocab-parallel speculation across all W ranks (reusing each rank's 1/W LM head slice,
@@ -329,29 +384,50 @@ impl GpuForward {
                         g.rank.world, g.rank.world, g.rank.world
                     ));
                 }
-                Some(crate::inkling2::mtp::serve::SpecState::new(&g, &pack, &mut ws, lanes, max_ctx, o)?)
+                Some(crate::inkling2::mtp::serve::SpecState::new(g, &pack, &mut state.ws, lanes, max_ctx, o)?)
             }
             None => None,
         };
-        let vision = vis.is_some();
+        let layout = if let Some(fit) = fit {
+            let planes = state.lanes.iter().map(|lane| lane.pooled_planes().collect()).collect();
+            let mut kv = LazyKv::new(Layout::new(max_ctx, planes), state.pool.as_mut().unwrap(), &dev);
+            kv.boot()?;
+            fit.check(None)?;
+            Some(kv.layout)
+        } else { None };
+        let vision = state.vis.is_some();
         let copy_rec = if copy_span_on && history_drafts_on {
             let tok_bytes = std::fs::read(dir.join("tokenizer.json")).unwrap_or_default();
-            let ident = crate::copy_record::Identity::from_tokenizer_bytes(&tok_bytes, g.vocab() as u32);
+            let ident = crate::copy_record::Identity::from_tokenizer_bytes(&tok_bytes, state.g.vocab() as u32);
             Some(crate::copy_record::CopyRecord::memory(ident, 16 << 20, false))
         } else {
             None
         };
         // Wait for all TP workers' Ready AFTER head finished loading Vision + Work + Lanes + MTP in parallel!
         if let Some(pending) = pending_tp {
-            pending.finish(&mut g)?;
+            pending.finish(&mut state.g)?;
         }
+        let pool_stats = state.pool.as_mut().map(|pool| {
+            pool.seal();
+            (pool.mode(), pool.pool_bytes(), pool.mapped_bytes(), pool.reserved_bytes())
+        });
         crate::uma_mem::trim(&dev);
         let alive = Arc::new(AtomicBool::new(true));
         let alive_t = alive.clone();
         std::thread::Builder::new().name("inkling2-gpu".into()).spawn(move || {
             let _alive_guard = AliveGuard(alive_t);
-            worker(g, ws, ls, rx, eos2, prefix_on, sp, vis, copy_span_on, copy_rec);
+            worker(state, rx, eos2, prefix_on, copy_span_on, copy_rec, layout);
         })?;
+        if let Some((mode, physical, mapped, reserved)) = pool_stats {
+            kv_vmm::POOL_BYTES.store(physical as u64, Ordering::Relaxed);
+            kv_vmm::MAPPED_BYTES.store(mapped as u64, Ordering::Relaxed);
+            kv_vmm::RESERVED_BYTES.store(reserved as u64, Ordering::Relaxed);
+            kv_vmm::note_engaged(mode);
+            let name = if mode == Mode::Lazy { "lazy" } else { "full" };
+            crate::boot_report::notice(&format!(
+                "inkling2 KV pool {name}: {physical} physical bytes, {mapped} mapped bytes, {reserved} reserved address bytes"
+            ));
+        }
         Ok(GpuForward { tx: Mutex::new(tx), eos, vision, name, alive })
     }
 }
@@ -386,10 +462,44 @@ impl Forward for GpuForward {
 /// Rows per prefill chunk while other lanes are decoding (they wait one chunk, never a whole prompt).
 const INTERLEAVE_CHUNK: usize = 512;
 
+/// Once a request has a free lane but lacks physical pages, bound how long it may wait.
+const POOL_WAIT: Duration = Duration::from_secs(30);
+
+fn retire_prefix(entry: &mut Option<Entry>, spare: &mut Option<(Snap, Option<SpecSnap>)>) {
+    if let Some(e) = entry.take() { *spare = Some((e.snap, e.mtp)); }
+}
+
+fn ensure_with_eviction(kv: &mut LazyKv<'_>, lane: usize, end: usize, busy: &[bool], cache: &mut [Option<Entry>],
+                        spare: &mut [Option<(Snap, Option<SpecSnap>)>]) -> Result<bool> {
+    if kv.ensure(lane, end)? { return Ok(true); }
+    for i in kv.victims(busy, lane) {
+        if cache[i].as_ref().is_some_and(|e| e.toks.len() > kv.floor()) {
+            retire_prefix(&mut cache[i], &mut spare[i]);
+        }
+        if kv.trim(i, 0)? { kv_vmm::EVICTIONS.fetch_add(1, Ordering::Relaxed); }
+        if kv.ensure(lane, end)? { return Ok(true); }
+    }
+    Ok(false)
+}
+
+/// A KV pool error leaves partially written lane state: stop the worker (its requests see the channel close).
+macro_rules! pool_try {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(e) => { crate::reprintln!("inkling2 KV pool worker stopped: {e:#}"); return; }
+        }
+    };
+}
+
 #[allow(clippy::too_many_arguments)]
-fn worker(g: GpuModel, mut ws: Work, mut lanes: Vec<Lane>, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: bool,
-          mut spec: Option<crate::inkling2::mtp::serve::SpecState>, mut vis: Option<VisionGpu>, copy_span_on: bool,
-          mut copy_rec: Option<crate::copy_record::CopyRecord>) {
+fn worker(mut state: WorkerState, rx: Receiver<Req>, eos: Vec<u32>, prefix_on: bool, copy_span_on: bool,
+          mut copy_rec: Option<crate::copy_record::CopyRecord>, layout: Option<Layout>) {
+    let WorkerState { g, ws, lanes, spec, vis, pool } = &mut state;
+    let (mut ws, mut lanes, mut spec, mut vis) = (ws, lanes, spec, vis);
+    let mut lazy = layout.map(|layout| LazyKv::new(layout, pool.as_mut().unwrap(), &g.dev));
+    let g: &GpuModel = g;
+    let mut blocked: Option<(Req, Instant)> = None;
     // Pin GPU worker to Cluster 0 Cortex-X925 (core 5): fast launch latency, off hot Cluster 1 & RDMA proxy cores.
     crate::net::pin_thread(5);
     if g.tp.is_some() {
@@ -415,8 +525,21 @@ fn worker(g: GpuModel, mut ws: Work, mut lanes: Vec<Lane>, rx: Receiver<Req>, eo
     let mut rx_closed = false;
     let v = g.vocab();
     loop {
+        // Per-lane KV telemetry, same series as EXL3 / DSV41 (`velogb10_kv_lane_positions_*`).
+        crate::metrics::kv_publish((0..n).map(|i| match act[i] {
+            Some(_) => (lanes[i].pos, 0),
+            None => (0, cache[i].as_ref().map_or(0, |e| e.toks.len())),
+        }));
+        if let Some(kv) = lazy.as_mut() {
+            for i in 0..n {
+                if act[i].is_none() {
+                    let prefix = cache[i].as_ref().map_or(0, |e| e.toks.len());
+                    pool_try!(kv.trim(i, prefix));
+                }
+            }
+        }
         // admit (Wave 7 C42: drain all arrived requests into `pending`, then pick via Kelly-Stall or FIFO!)
-        let busy = act.iter().any(|a| a.is_some()) || !pending.is_empty();
+        let busy = act.iter().any(|a| a.is_some()) || !pending.is_empty() || blocked.is_some();
         if !busy {
             if rx_closed { return; }
             match rx.recv() {
@@ -447,23 +570,37 @@ fn worker(g: GpuModel, mut ws: Work, mut lanes: Vec<Lane>, rx: Receiver<Req>, eo
         let sched_pol = crate::kelly_sched::sched_policy();
         let chunk_mode = crate::kelly_sched::chunked_prefill_mode();
         let now = std::time::Instant::now();
-        while act.iter().any(|a| a.is_none()) && !pending.is_empty() {
-            let Some(pick) = crate::kelly_sched::pick_admission_idx(
-                pending.len(),
-                sched_pol,
-                now,
-                |i| (pending[i].prompt.len(), pending[i].arrived),
-            ) else { break };
-            let req = pending.remove(pick).unwrap();
-            let lane_ctx = lanes[0].max_ctx;
-            if req.prompt.is_empty() || req.prompt.len() >= lane_ctx {
-                let _ = req.out.send(Ev::Done(Err(anyhow!("prompt of {} tokens does not fit the served context {lane_ctx}", req.prompt.len()))));
+        while act.iter().any(|a| a.is_none()) && (blocked.is_some() || !pending.is_empty()) {
+            let (req, since) = if let Some((r, t)) = blocked.take() { (r, Some(t)) } else {
+                let Some(pick) = crate::kelly_sched::pick_admission_idx(
+                    pending.len(),
+                    sched_pol,
+                    now,
+                    |i| (pending[i].prompt.len(), pending[i].arrived),
+                ) else { break };
+                (pending.remove(pick).unwrap(), None)
+            };
+            if req.cancel.load(Ordering::Relaxed) {
+                let _ = req.out.send(Ev::Done(Ok(End::Stop)));
                 continue;
             }
+            if since.is_some_and(|t| t.elapsed() >= POOL_WAIT) {
+                let _ = req.out.send(Ev::Done(Err(anyhow!("Inkling-2 KV pool admission timed out waiting for {} prompt rows", req.prompt.len()))));
+                continue;
+            }
+            let lane_ctx = lanes[0].max_ctx;
+            let end = match admission_extent(req.prompt.len(), lane_ctx) {
+                Some(end) if !req.prompt.is_empty() => end,
+                _ => {
+                    let _ = req.out.send(Ev::Done(Err(anyhow!("prompt of {} tokens does not fit the served context {lane_ctx}", req.prompt.len()))));
+                    continue;
+                }
+            };
             let free: Vec<usize> = (0..n).filter(|&i| act[i].is_none()).collect();
             // 1. Prefer a free lane whose saved prompt is a strict prefix of this one (longest; zero full-KV copy).
             let hit = free.iter().copied().filter_map(|i| {
-                cache[i].as_ref().filter(|e| e.toks.len() < req.prompt.len() && req.prompt.starts_with(&e.toks)
+                cache[i].as_ref().filter(|e| lazy.as_ref().is_none_or(|kv| kv.covers(i, e.toks.len()))
+                                          && e.toks.len() < req.prompt.len() && req.prompt.starts_with(&e.toks)
                                           && img_sig(req.vision.as_deref(), e.toks.len()) == e.img).map(|e| (e.toks.len(), i))
             }).max();
             // 2. Otherwise check the cross-lane PFXPOOL3 pool (can restore onto ANY free lane!).
@@ -477,6 +614,22 @@ fn worker(g: GpuModel, mut ws: Work, mut lanes: Vec<Lane>, rx: Receiver<Req>, eo
                 None
             };
             let li = match hit { Some((_, i)) => i, None => *free.iter().min_by_key(|&&i| (cache[i].is_some(), last_use[i])).unwrap() };
+            if let Some(kv) = lazy.as_mut() {
+                if !kv.fits_alone(li, end) {
+                    let _ = req.out.send(Ev::Done(Err(anyhow!("Inkling-2 KV pool cannot fit {} prompt tokens plus one decode row with the idle lane floors", req.prompt.len()))));
+                    continue;
+                }
+                let busy: Vec<_> = act.iter().map(Option::is_some).collect();
+                if !pool_try!(ensure_with_eviction(kv, li, end, &busy, &mut cache, &mut spare)) {
+                    if !busy.iter().any(|&b| b) {
+                        crate::reprintln!("inkling2 KV pool worker stopped: could not reclaim room with every lane idle");
+                        return;
+                    }
+                    let since = since.unwrap_or_else(|| { kv_vmm::WAITS.fetch_add(1, Ordering::Relaxed); Instant::now() });
+                    blocked = Some((req, since));
+                    break;
+                }
+            }
             tick += 1;
             last_use[li] = tick;
             let mut pf = 0usize;
@@ -500,7 +653,8 @@ fn worker(g: GpuModel, mut ws: Work, mut lanes: Vec<Lane>, rx: Receiver<Req>, eo
             } else if let Some((pidx, p)) = pool_hit {
                 // Archive outgoing lane entry before overwriting `lanes[li]` with the pooled entry.
                 if let Some(e) = cache[li].take() {
-                    let archived = if prefix_on && pfx_pool.on() && !e.toks.is_empty() && !pfx_pool.contains(&e.toks) {
+                    let covered = lazy.as_ref().is_none_or(|kv| kv.covers(li, e.toks.len()));
+                    let archived = if covered && prefix_on && pfx_pool.on() && !e.toks.is_empty() && !pfx_pool.contains(&e.toks) {
                         if let Ok(full) = g.save_full_kv(&lanes[li], e.toks.len()) {
                             let bytes = e.snap.bytes().saturating_add(full.bytes());
                             if let Some(ev) = pfx_pool.make_room(bytes, e.toks.len()) {
@@ -572,7 +726,8 @@ fn worker(g: GpuModel, mut ws: Work, mut lanes: Vec<Lane>, rx: Receiver<Req>, eo
             // If this lane held another prompt and wasn't archived above, archive it into the cross-lane pool!
             if let Some(e) = cache[li].take() {
                 let mut kept_in_pool = false;
-                if hit.is_none() && prefix_on && pfx_pool.on() && !e.toks.is_empty() && !pfx_pool.contains(&e.toks) {
+                let covered = lazy.as_ref().is_none_or(|kv| kv.covers(li, e.toks.len()));
+                if covered && hit.is_none() && prefix_on && pfx_pool.on() && !e.toks.is_empty() && !pfx_pool.contains(&e.toks) {
                     if let Ok(full) = g.save_full_kv(&lanes[li], e.toks.len()) {
                         let bytes = e.snap.bytes().saturating_add(full.bytes());
                         if let Some(ev) = pfx_pool.make_room(bytes, e.toks.len()) {
@@ -600,6 +755,10 @@ fn worker(g: GpuModel, mut ws: Work, mut lanes: Vec<Lane>, rx: Receiver<Req>, eo
                 }
                 let _ = kept_in_pool;
             }
+            if let Some(kv) = lazy.as_mut() {
+                // Trim any retired suffix pages AFTER cross-lane archive finished reading old KV rows.
+                pool_try!(kv.trim(li, end));
+            }
             lanes[li].pos = pf;
             if let Some(s) = spec.as_mut() { s.admit(li); }
             let cs = if copy_span_on {
@@ -611,6 +770,21 @@ fn worker(g: GpuModel, mut ws: Work, mut lanes: Vec<Lane>, rx: Receiver<Req>, eo
             let tb = req.think_budget.clone();
             let schema = req.schema.clone().map(crate::json_schema::SchemaTracker::new);
             act[li] = Some(Active { req, gen: 0, next: 0, step: 1, pf, copy_span: cs, gen_toks: Vec::new(), think_budget: tb, schema });
+        }
+        // KV pool: every decoding lane needs its next row mapped before any forward (Sarathi piggyback included),
+        // else it ends cleanly with finish=length.
+        if let Some(kv) = lazy.as_mut() {
+            let mut busy: Vec<bool> = act.iter().map(Option::is_some).collect();
+            for i in 0..n {
+                if !act[i].as_ref().is_some_and(|a| a.pf == a.req.prompt.len()) { continue; }
+                let next = lanes[i].pos + 1;
+                if !pool_try!(ensure_with_eviction(kv, i, next, &busy, &mut cache, &mut spare)) {
+                    busy[i] = false;
+                    kv_vmm::LENGTH_ENDS.fetch_add(1, Ordering::Relaxed);
+                    let a = act[i].take().unwrap();
+                    let _ = a.req.out.send(Ev::Done(Ok(End::Length)));
+                }
+            }
         }
         // one prefill chunk (Wave 7 C42 Kelly-Stall lane pick + C32a Sarathi adaptive chunk / decode piggybacking!)
         let dec_live: Vec<usize> = (0..n).filter(|&i| act[i].as_ref().is_some_and(|a| a.pf == a.req.prompt.len())).collect();
@@ -629,6 +803,12 @@ fn worker(g: GpuModel, mut ws: Work, mut lanes: Vec<Lane>, rx: Receiver<Req>, eo
             };
             let m = (len - i0).min(chunk);
             let last = i0 + m == len;
+            if let Some(kv) = lazy.as_mut() {
+                if !pool_try!(kv.ensure(li, lanes[li].pos + m)) {
+                    crate::reprintln!("inkling2 KV pool worker stopped: a prefill chunk exceeded its admitted KV extent");
+                    return;
+                }
+            }
             // True Sarathi-Serve multi-segment decode piggybacking: fuse active decode rows directly into `g.forward`
             // when plain decode (`spec.is_none()`) and Ulysses SP is not active on this chunk (`world == 1` or `m < 64`)!
             let can_piggyback = chunk_mode == crate::kelly_sched::ChunkedPrefillMode::Sarathi
@@ -827,8 +1007,18 @@ fn worker(g: GpuModel, mut ws: Work, mut lanes: Vec<Lane>, rx: Receiver<Req>, eo
         let rows: Vec<usize> = (0..n).filter(|&i| act[i].as_ref().is_some_and(|a| a.pf == a.req.prompt.len())).collect();
         if rows.is_empty() { continue; }
         if let Some(s) = spec.as_mut() {
-            // speculative round (or a plain step through the same verify entry, when the controller says so)
-            if let Err(e) = s.step(&g, &mut ws, &mut lanes, &mut act, &rows, v, &eos, copy_rec.as_mut()) {
+            // KV pool: a speculative round writes up to LANE_ROWS rows per lane. Map ahead for every
+            // active decode lane (including one whose prefill finished above); if any lane cannot grow,
+            // degrade cleanly to a single-row verify (allow_spec = false).
+            let mut allow_spec = true;
+            if let Some(kv) = lazy.as_mut() {
+                let busy: Vec<bool> = act.iter().map(Option::is_some).collect();
+                for &i in &rows {
+                    let ahead = (lanes[i].pos + crate::inkling2::mtp::serve::LANE_ROWS).min(lanes[i].max_ctx);
+                    if !pool_try!(ensure_with_eviction(kv, i, ahead, &busy, &mut cache, &mut spare)) { allow_spec = false; }
+                }
+            }
+            if let Err(e) = s.step(&g, &mut ws, &mut lanes, &mut act, &rows, v, &eos, copy_rec.as_mut(), allow_spec) {
                 tp_fatal(&g, &e);
                 let msg = format!("{e:#}");
                 for &i in &rows { if let Some(a) = act[i].take() { let _ = a.req.out.send(Ev::Done(Err(anyhow!("inkling2 speculative round: {msg}")))); } }
@@ -836,7 +1026,7 @@ fn worker(g: GpuModel, mut ws: Work, mut lanes: Vec<Lane>, rx: Receiver<Req>, eo
             continue;
         }
         // Wave 7 (C6): Inkling-2-Mini Pass-1 Weight-Free Looping Self-Drafting (0 extra VRAM, 100% bit-exact greedy verify!)
-        if g.wfd_active() && !g.decode_tc && rows.len() == 1 {
+        if lazy.is_none() && g.wfd_active() && !g.decode_tc && rows.len() == 1 {
             let li = rows[0];
             let (is_greedy, cur_tok, room) = {
                 let a = act[li].as_ref().unwrap();

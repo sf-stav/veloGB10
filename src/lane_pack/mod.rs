@@ -29,8 +29,8 @@ use crate::wp24::RQ_ROW;
 
 /// Requests per packed verify in v1 (pairs).
 pub(crate) const PACK_K: usize = 2;
-/// Maximum requests per packed verify (pairs + triples, matches `PACK_SEG_MAX = 3`).
-pub(crate) const PACK_K_MAX: usize = 3;
+/// Maximum requests per packed verify (pairs + triples + quads, matches `PACK_SEG_MAX = 4`).
+pub(crate) const PACK_K_MAX: usize = 4;
 /// The packed verify's row ceiling (the batch-invariance limit of the serving GEMM, AGENTS 2.4).
 pub(crate) const PACK_ROWS_MAX: usize = 16;
 /// The deepest draft chain one request brings to a pair: the lone verify's own ceiling
@@ -49,9 +49,10 @@ pub(crate) fn pack_depth_cap(n: usize) -> usize {
 pub(crate) const PACK_SEG_ROWS_MAX: usize = PACK_DEPTH_MAX + 1;
 const _: () = assert!(PACK_K * PACK_SEG_ROWS_MAX <= PACK_ROWS_MAX && PACK_SEG_ROWS_MAX <= MTP_MAX_K + 1,
                       "a pair of maximal segments must fit the packed verify and never exceed the lone verify's width");
-/// The packed widths a boot precaptures for pairs (2 + 2 ..= 8 + 8) and triples (2 + 2 + 2 ..= 5 + 5 + 5 + 1).
+/// The packed widths a boot precaptures for pairs (4..=16), triples (6..=16), and quads (8..=16).
 pub(crate) const PACK_WIDTHS: std::ops::RangeInclusive<usize> = 4..=PACK_ROWS_MAX;
 pub(crate) const PACK_WIDTHS_3: std::ops::RangeInclusive<usize> = 6..=PACK_ROWS_MAX;
+pub(crate) const PACK_WIDTHS_4: std::ops::RangeInclusive<usize> = 8..=PACK_ROWS_MAX;
 
 /// `--lane-pack off|on|2|3` (default ON = pairs + triples + mixed-regime; `2` = pairs only). The registry row
 /// (`opts_table.rs`) holds the default; every reader goes through `LanePack::from_opts`.
@@ -428,7 +429,9 @@ fn partition_23(items: &[&LaneView], rot: u64, out: &mut Vec<Vec<usize>>) {
     let mut pos = 0usize;
     while pos < rem.len() {
         let left = rem.len() - pos;
-        let take = if left == 4 || left == 2 { 2 } else { 3 };
+        // Phase FN1: Pack 4 concurrent requests into ONE 4-lane verify (n=4, k<=3 -> 16 rows)
+        // instead of 2 separate pairs (2x trunk passes), eliminating fallback to unspeculated shared_plain!
+        let take = if left == 4 { 4 } else if left == 2 { 2 } else if left >= 6 && left % 4 == 0 { 4 } else { 3 };
         let mut g: Vec<&LaneView> = rem[pos..pos + take].to_vec();
         g.sort_by_key(|l| (l.regime, l.slot));
         out.push(g.into_iter().map(|l| l.slot).collect());

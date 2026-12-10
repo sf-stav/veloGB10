@@ -997,3 +997,567 @@ fn gpu_vp_topk128_and_sparse_trunc_accept_exact_parity() {
     let max_proj_err = yw.iter().zip(&yt).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(max_proj_err == 0.0, "ink_proj8_tile2 vs ink_proj8_wide must be bit-exact, got max_err={max_proj_err}");
 }
+
+#[test]
+fn synthetic_small_tfq5_pack_shard_plan_and_gpu_parity() {
+    use super::gpu::moe::{self, MoeLayerDev, MoeScratch, Tfq5Luts, TOPK};
+    use super::gpu::{dptr, load_module};
+    use super::pack::Class;
+    use super::tp::shard::inner_range_iblk;
+    use crate::ergo::tfq5::{
+        f32_to_e4m3_fn, f32_to_f16_rne, xxh64, PwV5Header, Tfp5Header, Tfp5TensorMeta,
+        PWV5_LUT_SHIFT, PWV5_LUT_SIZE, PWV5_MAGIC, PWV5_MUL_CONST, PWV5_SEED_INIT, PWV5_VERSION,
+        TFP5_ALIGN, TFP5_FLAG_HAS_SU, TFP5_FLAG_HAS_SV, TFP5_MAGIC, TFP5_VERSION,
+    };
+    use crate::kimi31::tfq5::{
+        load_tables, situ_pair_f32, tfq5_gemv_cpu_f32, tfq5_layer_path, KimiTfp5Reader,
+    };
+    use crate::shard_plan::inkling2_deal;
+    use cudarc::driver::CudaDevice;
+    use std::io::Write;
+
+    let dir = make_temp_dir("tfq5_small");
+    let (nl, d, inter, ne) = (1usize, 256usize, 1024usize, 16usize);
+    let (nh, nkv, hd, d_rel, rel_ext, vocab) = (16usize, 8usize, 16usize, 16usize, 32usize, 64usize);
+
+    // 1. Write valid PWV5 v5 shared codebook (`pw_v5_tables.bin`)
+    let mut lut_fp16 = Vec::with_capacity(PWV5_LUT_SIZE);
+    let mut lut_e4m3 = Vec::with_capacity(PWV5_LUT_SIZE);
+    for i in 0..PWV5_LUT_SIZE {
+        // Smooth symmetric bounded Gaussian-like codebook in [-2.5, 2.5]
+        let u = ((i as f32 + 0.5) / (PWV5_LUT_SIZE as f32)) * 2.0 - 1.0;
+        let v = u * (1.2 + 1.1 * u * u);
+        lut_fp16.push(f32_to_f16_rne(v));
+        lut_e4m3.push(f32_to_e4m3_fn(v));
+    }
+    let mut pw_payload = Vec::with_capacity(PWV5_LUT_SIZE * 3);
+    for &h in &lut_fp16 { pw_payload.extend_from_slice(&h.to_le_bytes()); }
+    pw_payload.extend_from_slice(&lut_e4m3);
+    let pw_hdr = PwV5Header {
+        magic: PWV5_MAGIC,
+        version: PWV5_VERSION,
+        lut_size: PWV5_LUT_SIZE as u32,
+        mul_const: PWV5_MUL_CONST,
+        seed_init: PWV5_SEED_INIT,
+        lut_shift: PWV5_LUT_SHIFT,
+        table_kind: 0,
+        flags: 0,
+        payload_xxh64: xxh64(&pw_payload, 0),
+        reserved: [0u8; 24],
+    };
+    let mut pw_bytes = Vec::with_capacity(64 + pw_payload.len());
+    pw_bytes.extend_from_slice(&pw_hdr.magic.to_le_bytes());
+    pw_bytes.extend_from_slice(&pw_hdr.version.to_le_bytes());
+    pw_bytes.extend_from_slice(&pw_hdr.lut_size.to_le_bytes());
+    pw_bytes.extend_from_slice(&pw_hdr.mul_const.to_le_bytes());
+    pw_bytes.extend_from_slice(&pw_hdr.seed_init.to_le_bytes());
+    pw_bytes.extend_from_slice(&pw_hdr.lut_shift.to_le_bytes());
+    pw_bytes.extend_from_slice(&pw_hdr.table_kind.to_le_bytes());
+    pw_bytes.extend_from_slice(&pw_hdr.flags.to_le_bytes());
+    pw_bytes.extend_from_slice(&pw_hdr.payload_xxh64.to_le_bytes());
+    pw_bytes.extend_from_slice(&pw_hdr.reserved);
+    pw_bytes.extend_from_slice(&pw_payload);
+    std::fs::write(dir.join("pw_v5_tables.bin"), &pw_bytes).unwrap();
+
+    // 2. Write valid TFP5 v5 layer 0 (`moe_L00.tffp5`) mixing all active rates {3, 4, 5, 6, 8}
+    let align_up = |v: u64| (v + TFP5_ALIGN - 1) & !(TFP5_ALIGN - 1);
+    let mut lcg: u64 = 0x517C_C1B7_2722_0A95;
+    let next_u32 = |s: &mut u64| -> u32 {
+        *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*s >> 32) as u32
+    };
+    let next_scale = |s: &mut u64, lo: f32, hi: f32| -> u16 {
+        let u = (next_u32(s) as f32) / (u32::MAX as f32);
+        f32_to_f16_rne(lo + u * (hi - lo))
+    };
+    let next_sign_vec = |s: &mut u64| -> u16 {
+        let u = (next_u32(s) as f32) / (u32::MAX as f32);
+        let mag = 0.5 + 0.5 * ((next_u32(s) as f32) / (u32::MAX as f32));
+        f32_to_f16_rne(if u >= 0.5 { mag } else { -mag })
+    };
+    let rates = [3u32, 4, 5, 6, 8];
+    let num_tensors = ne * 3;
+    let off_meta = 64u64;
+    let off_scales = align_up(off_meta + (num_tensors * 128) as u64);
+    let mut scales_u16: Vec<u16> = Vec::new();
+    let mut su_sv_u16: Vec<u16> = Vec::new();
+    let mut weights_u32: Vec<u32> = Vec::new();
+    let mut metas: Vec<Tfp5TensorMeta> = Vec::with_capacity(num_tensors);
+    for e in 0..ne {
+        for (k, (suffix, r, c)) in [("gate", inter, d), ("up", inter, d), ("down", d, inter)].into_iter().enumerate() {
+            let rx2 = rates[(e * 3 + k) % rates.len()];
+            let n_sc = (r / 128) * (c / 128);
+            let n_w = n_sc * 64 * 4 * (rx2 as usize);
+            let sc_off = scales_u16.len() as u32;
+            for _ in 0..n_sc { scales_u16.push(next_scale(&mut lcg, 0.015, 0.045)); }
+            let su_off = su_sv_u16.len() as u32;
+            for _ in 0..c { su_sv_u16.push(next_sign_vec(&mut lcg)); }
+            let sv_off = su_sv_u16.len() as u32;
+            for _ in 0..r { su_sv_u16.push(next_sign_vec(&mut lcg)); }
+            let word_off = weights_u32.len() as u64;
+            let mut w_bytes = Vec::with_capacity(n_w * 4);
+            for _ in 0..n_w {
+                let w = next_u32(&mut lcg);
+                weights_u32.push(w);
+                w_bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            let tname = format!("e{e:03}.{suffix}");
+            let mut name_arr = [0u8; 56];
+            name_arr[..tname.len()].copy_from_slice(tname.as_bytes());
+            metas.push(Tfp5TensorMeta {
+                name: name_arr,
+                r: r as u32,
+                c: c as u32,
+                orig_r: r as u32,
+                orig_c: c as u32,
+                rate_x2: rx2,
+                flags: TFP5_FLAG_HAS_SU | TFP5_FLAG_HAS_SV,
+                sc_off,
+                su_off,
+                sv_off,
+                snr_db: 18.0,
+                word_off,
+                word_count: n_w as u64,
+                weight_xxh64: xxh64(&w_bytes, 0),
+                block_meta_off: 0,
+            });
+        }
+    }
+    let off_su_sv = align_up(off_scales + (scales_u16.len() * 2) as u64);
+    let off_weights = align_up(off_su_sv + (su_sv_u16.len() * 2) as u64);
+    let tfp_hdr = Tfp5Header {
+        magic: TFP5_MAGIC,
+        version: TFP5_VERSION,
+        num_tensors: num_tensors as u32,
+        flags: 0,
+        off_meta,
+        off_scales,
+        off_su_sv,
+        off_weights,
+        total_scale_halfs: scales_u16.len() as u64,
+        total_weight_words: weights_u32.len() as u64,
+    };
+    let mut tfp_buf = Vec::with_capacity((off_weights + (weights_u32.len() * 4) as u64) as usize);
+    tfp_buf.extend_from_slice(&tfp_hdr.to_bytes());
+    for m in &metas { tfp_buf.extend_from_slice(&m.to_bytes()); }
+    tfp_buf.resize(off_scales as usize, 0);
+    for &s in &scales_u16 { tfp_buf.extend_from_slice(&s.to_le_bytes()); }
+    tfp_buf.resize(off_su_sv as usize, 0);
+    for &s in &su_sv_u16 { tfp_buf.extend_from_slice(&s.to_le_bytes()); }
+    tfp_buf.resize(off_weights as usize, 0);
+    for &w in &weights_u32 { tfp_buf.extend_from_slice(&w.to_le_bytes()); }
+    std::fs::write(tfq5_layer_path(&dir, 0), &tfp_buf).unwrap();
+
+    // 3. Write config.json + nonmoe safetensors + index + quant_manifest.json
+    let cfg_json = serde_json::json!({
+        "model_type": "inkling2",
+        "quantization_config": {
+            "brand": "VeloQ1",
+            "quant_method": "asym_tfq5_chalice_v1",
+            "profile": "inkling2-rtaq-2.00"
+        },
+        "text_config": {
+            "model_type": "inkling2_text",
+            "hidden_size": d,
+            "num_hidden_layers": nl,
+            "vocab_size": vocab,
+            "unpadded_vocab_size": vocab,
+            "layer_types": ["hybrid_sliding"],
+            "num_attention_heads": nh,
+            "num_key_value_heads": nkv,
+            "head_dim": hd,
+            "sliding_window_num_attention_heads": nh,
+            "sliding_window_num_key_value_heads": nkv,
+            "sliding_window_head_dim": hd,
+            "sliding_window_size": rel_ext,
+            "rel_extent": rel_ext,
+            "n_routed_experts": ne,
+            "num_experts_per_tok": TOPK,
+            "moe_intermediate_size": inter,
+            "n_layers_per_attn_res_block": 1,
+            "sconv_kernel_size": 4,
+            "rms_norm_eps": 1e-6,
+            "final_logit_softcapping": 30.0,
+            "mlp_gate_softcap": 4.0,
+            "mlp_up_softcap": 25.0,
+            "max_position_embeddings": 1024,
+            "eos_token_id": [1]
+        }
+    });
+    std::fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&cfg_json).unwrap()).unwrap();
+    std::fs::write(dir.join("quant_manifest.json"), b"{\"brand\":\"VeloQ1\"}\n").unwrap();
+
+    let z_bf16 = |n: usize| vec![0u8; n * 2];
+    let z_f32 = |n: usize| vec![0u8; n * 4];
+    let mut nonmoe_t: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+    let p0 = format!("{P}layers.0.");
+    nonmoe_t.push((format!("{p0}attn.attn_sink_proj.weight"), "BF16", vec![nh, d], z_bf16(nh * d)));
+    nonmoe_t.push((format!("{p0}attn.gate_attn.weight"), "BF16", vec![nh * hd, d], z_bf16(nh * hd * d)));
+    nonmoe_t.push((format!("{p0}attn.q_l2_clip.scale"), "BF16", vec![nh, hd], z_bf16(nh * hd)));
+    nonmoe_t.push((format!("{p0}attn.rel_l2_clip.scale"), "BF16", vec![nh, d_rel], z_bf16(nh * d_rel)));
+    nonmoe_t.push((format!("{p0}attn.rel_logits_proj.proj"), "BF16", vec![d_rel, rel_ext], z_bf16(d_rel * rel_ext)));
+    nonmoe_t.push((format!("{p0}attn.wq_du.weight"), "BF16", vec![nh * hd, d], z_bf16(nh * hd * d)));
+    nonmoe_t.push((format!("{p0}attn.wk_dv.weight"), "BF16", vec![nkv * hd, d], z_bf16(nkv * hd * d)));
+    nonmoe_t.push((format!("{p0}attn.wv_dv.weight"), "BF16", vec![nkv * hd, d], z_bf16(nkv * hd * d)));
+    nonmoe_t.push((format!("{p0}attn.wr_du.weight"), "BF16", vec![nh * d_rel, d], z_bf16(nh * d_rel * d)));
+    nonmoe_t.push((format!("{p0}attn.wo_ud.weight"), "BF16", vec![d, nh * hd], z_bf16(d * nh * hd)));
+    nonmoe_t.push((format!("{p0}attn.k_sconv.weight"), "BF16", vec![nkv * hd, 1, 4], z_bf16(nkv * hd * 4)));
+    nonmoe_t.push((format!("{p0}attn.v_sconv.weight"), "BF16", vec![nkv * hd, 1, 4], z_bf16(nkv * hd * 4)));
+    nonmoe_t.push((format!("{p0}attn_norm.weight"), "BF16", vec![d], z_bf16(d)));
+    nonmoe_t.push((format!("{p0}attn_sconv.weight"), "BF16", vec![d, 1, 4], z_bf16(d * 4)));
+    nonmoe_t.push((format!("{p0}mlp_sconv.weight"), "BF16", vec![d, 1, 4], z_bf16(d * 4)));
+    nonmoe_t.push((format!("{p0}mlp_norm.weight"), "BF16", vec![d], z_bf16(d)));
+    nonmoe_t.push((format!("{p0}mlp.gate.weight"), "BF16", vec![ne, d], z_bf16(ne * d)));
+    nonmoe_t.push((format!("{p0}mlp.gate.bias"), "F32", vec![ne], z_f32(ne)));
+    nonmoe_t.push((format!("{P}attn_res.mlp_queries.0"), "F32", vec![d], z_f32(d)));
+    nonmoe_t.push((format!("{P}attn_res.output_query"), "F32", vec![d], z_f32(d)));
+    nonmoe_t.push((format!("{P}embed.weight"), "BF16", vec![vocab, d], z_bf16(vocab * d)));
+    nonmoe_t.push((format!("{P}unembed.weight"), "BF16", vec![vocab, d], z_bf16(vocab * d)));
+    nonmoe_t.push((format!("{P}embed_norm.weight"), "BF16", vec![d], z_bf16(d)));
+    nonmoe_t.push((format!("{P}norm.weight"), "BF16", vec![d], z_bf16(d)));
+    let mut weight_map = BTreeMap::new();
+    for (n, _, _, _) in &nonmoe_t {
+        weight_map.insert(n.clone(), "nonmoe-00001-of-00002.safetensors".to_string());
+    }
+    let refs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = nonmoe_t.iter().map(|(n, dt, s, b)| (n.as_str(), *dt, s.clone(), b.clone())).collect();
+    write_st(&dir.join("nonmoe-00001-of-00002.safetensors"), &refs);
+    std::fs::write(
+        dir.join("model.safetensors.index.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({"metadata": {}, "weight_map": weight_map})).unwrap(),
+    ).unwrap();
+
+    // 4. Verify pack detection, full-pack census (before adding dummy visual tensor), and CPU dense dequant == tfq5_gemv_cpu_f32
+    assert_eq!(detect_format(&dir), Some(ShardFormat::Inkling2));
+    assert_eq!(inkling2_deal(&dir).unwrap(), "tfq5_tp");
+    for w in [2usize, 4, 8] {
+        assert_eq!(applies(&dir, w), Some(ShardFormat::Inkling2), "applies w={w}");
+    }
+    let pack = Inkling2Pack::open(&dir).expect("open TFQ5 pack");
+    assert!(pack.is_tfq5());
+    assert!(!pack.is_exl3());
+    assert_eq!(pack.exp_fmt, vec![ExpFmt::Tfq5]);
+    let (main_census, _) = pack.census().expect("TFQ5 census");
+    assert_eq!(main_census[&Class::ExpertsTfq5].0, ne * 3);
+
+    // Add a visual shard to verify `tfq5_tp` shard_plan strips `model.visual.*` cleanly
+    write_st(&dir.join("nonmoe-00002-of-00002.safetensors"), &[("model.visual.dummy.weight", "BF16", vec![16], z_bf16(16))]);
+    weight_map.insert("model.visual.dummy.weight".into(), "nonmoe-00002-of-00002.safetensors".into());
+    std::fs::write(
+        dir.join("model.safetensors.index.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({"metadata": {}, "weight_map": weight_map})).unwrap(),
+    ).unwrap();
+
+    let tables = load_tables(&dir).expect("load PWV5 tables");
+    let full_rd = KimiTfp5Reader::open(&tfq5_layer_path(&dir, 0)).unwrap();
+    let full_host = full_rd.load_tp_slice(ne, 0, inter, d, inter).unwrap();
+    let rel_l2 = |a: &[f32], b: &[f32]| -> f64 {
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let diff = x as f64 - y as f64;
+            num += diff * diff;
+            den += (y as f64) * (y as f64);
+        }
+        (num / den.max(1e-30)).sqrt()
+    };
+    let test_x: Vec<f32> = (0..d).map(|i| ((i as f32 * 0.37).sin()) * 0.8).collect();
+    for e in [0usize, 1, 2, 3, 4] {
+        let (nr13, nc13, w13) = pack.expert_f32(0, e, "w13").unwrap();
+        assert_eq!((nr13, nc13), (2 * inter, d));
+        let (nr2, nc2, w2) = pack.expert_f32(0, e, "w2").unwrap();
+        assert_eq!((nr2, nc2), (d, inter));
+        let gu_mat = super::cpu::matmul(&test_x, 1, &w13, 2 * inter, d);
+        let n_sc = (inter / 128) * (d / 128);
+        let w1_off = full_host.w1_word_offs[e] as usize;
+        let w1_end = if e + 1 < ne { full_host.w1_word_offs[e + 1] as usize } else { full_host.w1_w.len() };
+        let g_ref = tfq5_gemv_cpu_f32(
+            &full_host.w1_w[w1_off..w1_end],
+            &full_host.w1_scales[e * n_sc..(e + 1) * n_sc],
+            &full_host.w1_su[e * d..(e + 1) * d],
+            &full_host.w1_sv[e * inter..(e + 1) * inter],
+            &tables.lut_f32, full_host.w1_rx2[e] as u32, inter, d, &test_x,
+        );
+        let r_g = rel_l2(&gu_mat[..inter], &g_ref);
+        assert!(r_g < 1e-5, "expert {e} w13 dequant vs gemv_cpu rel_l2={r_g}");
+
+        let mid: Vec<f32> = (0..inter).map(|i| situ_pair_f32(gu_mat[i], gu_mat[inter + i], 4.0, 25.0)).collect();
+        let dn_mat = super::cpu::matmul(&mid, 1, &w2, d, inter);
+        let w2_off = full_host.w2_word_offs[e] as usize;
+        let w2_end = if e + 1 < ne { full_host.w2_word_offs[e + 1] as usize } else { full_host.w2_w.len() };
+        let dn_ref = tfq5_gemv_cpu_f32(
+            &full_host.w2_w[w2_off..w2_end],
+            &full_host.w2_scales[e * n_sc..(e + 1) * n_sc],
+            &full_host.w2_su[e * inter..(e + 1) * inter],
+            &full_host.w2_sv[e * d..(e + 1) * d],
+            &tables.lut_f32, full_host.w2_rx2[e] as u32, d, inter, &mid,
+        );
+        let r_d = rel_l2(&dn_mat, &dn_ref);
+        assert!(r_d < 1e-5, "expert {e} w2 dequant vs gemv_cpu rel_l2={r_d}");
+    }
+
+    // 5. Verify shard_plan (`deal = "tfq5_tp"`) + Tfp5SliceGenSource -> KimiTfp5Reader roundtrip across TP=2,4,8
+    let mut tp2_dirs = Vec::new();
+    for w in [2usize, 4, 8] {
+        for r in 0..w {
+            let (c0, c1) = inner_range_iblk(inter, w, r, 128).unwrap();
+            let plan = shard_plan(&dir, ShardFormat::Inkling2, w, r, "tfq5_tp").unwrap();
+            assert!(plan.files.iter().any(|f| f.logical == "pw_v5_tables.bin"));
+            assert!(plan.files.iter().any(|f| f.logical == "moe_L00.tffp5"));
+            assert!(plan.files.iter().any(|f| f.logical == "quant_manifest.json"));
+            assert!(!plan.tensors().unwrap().contains("model.visual.dummy.weight"));
+
+            let rdir = make_temp_dir(&format!("tfq5_tp_w{w}_r{r}"));
+            for f in &plan.files {
+                let dst = rdir.join(&f.logical);
+                std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+                match &f.src {
+                    PlanSrc::Whole(src) => { std::fs::copy(src, &dst).unwrap(); }
+                    PlanSrc::Bytes(b) => { std::fs::write(&dst, b).unwrap(); }
+                    PlanSrc::Segment(ps) => {
+                        let mut fh = std::fs::File::create(&dst).unwrap();
+                        write_segment(ps, &mut fh).unwrap();
+                    }
+                    PlanSrc::Generated(g) => {
+                        let mut fh = std::fs::File::create(&dst).unwrap();
+                        g.write_to(&mut fh).unwrap();
+                        fh.flush().unwrap();
+                    }
+                }
+            }
+            let rpack = Inkling2Pack::open(&rdir).expect("open tfq5_tp rank dir");
+            assert!(rpack.is_tfq5());
+            assert_eq!(rpack.inner_range(), (c0, c1));
+            rpack.census().expect("tfq5_tp rank dir census");
+
+            let direct = full_rd.load_tp_slice(ne, c0, c1, d, inter).unwrap();
+            let shipped = KimiTfp5Reader::open(&tfq5_layer_path(&rdir, 0))
+                .unwrap()
+                .load_tp_slice(ne, c0, c1, d, inter)
+                .unwrap();
+            assert_eq!(shipped.w1_w, direct.w1_w, "w={w} r={r} w1_w mismatch");
+            assert_eq!(shipped.w3_w, direct.w3_w, "w={w} r={r} w3_w mismatch");
+            assert_eq!(shipped.w2_w, direct.w2_w, "w={w} r={r} w2_w mismatch");
+            assert_eq!(shipped.w1_scales, direct.w1_scales, "w={w} r={r} w1_scales mismatch");
+            assert_eq!(shipped.w3_scales, direct.w3_scales, "w={w} r={r} w3_scales mismatch");
+            assert_eq!(shipped.w2_scales, direct.w2_scales, "w={w} r={r} w2_scales mismatch");
+            assert_eq!(shipped.w1_su, direct.w1_su);
+            assert_eq!(shipped.w1_sv, direct.w1_sv);
+            assert_eq!(shipped.w3_su, direct.w3_su);
+            assert_eq!(shipped.w3_sv, direct.w3_sv);
+            assert_eq!(shipped.w2_su, direct.w2_su);
+            assert_eq!(shipped.w2_sv, direct.w2_sv);
+            assert_eq!(shipped.w1_rx2, direct.w1_rx2);
+            assert_eq!(shipped.w3_rx2, direct.w3_rx2);
+            assert_eq!(shipped.w2_rx2, direct.w2_rx2);
+
+            if w == 2 {
+                tp2_dirs.push((rdir, c0, c1));
+            } else {
+                let _ = std::fs::remove_dir_all(&rdir);
+            }
+        }
+    }
+
+    // 6. GPU vs exact CPU FP32 oracle parity (m=1, m=8 FP16 TC; m=64 FP8 SB Q15.16 both f32 & f16; TP=2 partial sum!)
+    let dev = CudaDevice::new(0).expect("CudaDevice::new(0)");
+    load_module(&dev).expect("load gpu_inkling2");
+    let luts = Tfq5Luts::load(&dev, &dir).unwrap();
+    let lay_full = MoeLayerDev::load_tfq5(&dev, &pack, 0, 0, inter, Some(luts.clone())).unwrap();
+    let max_m = 64usize;
+    let rk_solo = Rank::solo_for_cfg(&pack.cfg);
+    let mut sc = MoeScratch::new_for_pack(&dev, &pack.cfg, &rk_solo, max_m, false, true).unwrap();
+
+    // Construct 64 input tokens and routing covering BOTH hot experts (len >= 17 -> wide_fp8_sb)
+    // and cold experts (len <= 16 -> narrow_fp8_sb)!
+    let mut x_host = vec![0.0f32; max_m * d];
+    let mut xh_host = vec![0u16; max_m * d];
+    for t in 0..max_m {
+        for j in 0..d {
+            let v = (((t * 17 + j * 13) as f32) * 0.11).sin() * 0.7 + (((t + j * 3) as f32) * 0.05).cos() * 0.3;
+            x_host[t * d + j] = v;
+            xh_host[t * d + j] = f32_to_f16_rne(v);
+        }
+    }
+    let mut ids_host = vec![0i32; max_m * TOPK];
+    let mut wts_host = vec![0.0f32; max_m * TOPK];
+    for t in 0..max_m {
+        // 4 hot experts (0..4: 64 hits -> wide), 3 warm experts (4..10: ~32 hits -> wide),
+        // and 1 cold expert (10..16: 10..11 hits <= 16 -> exercises narrow_fp8_sb too!).
+        let picks = [
+            0i32, 1, 2, 3,
+            4 + ((t % 6) as i32),
+            4 + (((t + 1) % 6) as i32),
+            4 + (((t + 2) % 6) as i32),
+            10 + ((t % 6) as i32),
+        ];
+        // Ensure distinct ascending picks per token
+        let mut set: Vec<i32> = picks.to_vec();
+        set.sort_unstable();
+        set.dedup();
+        let mut cand = 4i32;
+        while set.len() < TOPK {
+            if !set.contains(&cand) { set.push(cand); }
+            cand += 1;
+        }
+        set.sort_unstable();
+        for s in 0..TOPK {
+            ids_host[t * TOPK + s] = set[s];
+            wts_host[t * TOPK + s] = 0.5 + 0.15 * (s as f32);
+        }
+    }
+    // Exact CPU FP32 reference for all 64 tokens
+    let n_sc = (inter / 128) * (d / 128);
+    let mut cpu_ref = vec![0.0f32; max_m * d];
+    for t in 0..max_m {
+        let xr = &x_host[t * d..(t + 1) * d];
+        let mut acc = vec![0.0f64; d];
+        for s in 0..TOPK {
+            let e = ids_host[t * TOPK + s] as usize;
+            let rw = wts_host[t * TOPK + s];
+            let w1_o = full_host.w1_word_offs[e] as usize;
+            let w1_e = if e + 1 < ne { full_host.w1_word_offs[e + 1] as usize } else { full_host.w1_w.len() };
+            let w3_o = full_host.w3_word_offs[e] as usize;
+            let w3_e = if e + 1 < ne { full_host.w3_word_offs[e + 1] as usize } else { full_host.w3_w.len() };
+            let w2_o = full_host.w2_word_offs[e] as usize;
+            let w2_e = if e + 1 < ne { full_host.w2_word_offs[e + 1] as usize } else { full_host.w2_w.len() };
+            let g = tfq5_gemv_cpu_f32(
+                &full_host.w1_w[w1_o..w1_e], &full_host.w1_scales[e * n_sc..(e + 1) * n_sc],
+                &full_host.w1_su[e * d..(e + 1) * d], &full_host.w1_sv[e * inter..(e + 1) * inter],
+                &tables.lut_f32, full_host.w1_rx2[e] as u32, inter, d, xr,
+            );
+            let u = tfq5_gemv_cpu_f32(
+                &full_host.w3_w[w3_o..w3_e], &full_host.w3_scales[e * n_sc..(e + 1) * n_sc],
+                &full_host.w3_su[e * d..(e + 1) * d], &full_host.w3_sv[e * inter..(e + 1) * inter],
+                &tables.lut_f32, full_host.w3_rx2[e] as u32, inter, d, xr,
+            );
+            let mid: Vec<f32> = g.iter().zip(&u).map(|(&gv, &uv)| situ_pair_f32(gv, uv, 4.0, 25.0)).collect();
+            let y = tfq5_gemv_cpu_f32(
+                &full_host.w2_w[w2_o..w2_e], &full_host.w2_scales[e * n_sc..(e + 1) * n_sc],
+                &full_host.w2_su[e * inter..(e + 1) * inter], &full_host.w2_sv[e * d..(e + 1) * d],
+                &tables.lut_f32, full_host.w2_rx2[e] as u32, d, inter, &mid,
+            );
+            for j in 0..d { acc[j] += (y[j] * rw) as f64; }
+        }
+        for j in 0..d { cpu_ref[t * d + j] = acc[j] as f32; }
+    }
+
+    let d_x = dev.htod_sync_copy(&x_host).unwrap();
+    dev.htod_sync_copy_into(&xh_host, &mut sc.xh).unwrap();
+    dev.htod_sync_copy_into(&ids_host, &mut sc.ids).unwrap();
+    dev.htod_sync_copy_into(&wts_host, &mut sc.wts).unwrap();
+    let d_out = dev.alloc_zeros::<f32>(max_m * d).unwrap();
+
+    let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            dot += (x as f64) * (y as f64);
+            na += (x as f64) * (x as f64);
+            nb += (y as f64) * (y as f64);
+        }
+        dot / (na.sqrt() * nb.sqrt()).max(1e-30)
+    };
+
+    // 6a. Decode m=1 (FP16 TC)
+    moe::experts_tfq5(&dev, &lay_full, &sc, dptr(&d_x, 0), dptr(&d_out, 0), 1).unwrap();
+    dev.synchronize().unwrap();
+    let out_m1 = dev.dtoh_sync_copy(&d_out).unwrap();
+    let e_m1 = rel_l2(&out_m1[..d], &cpu_ref[..d]);
+    let c_m1 = cos_sim(&out_m1[..d], &cpu_ref[..d]);
+    assert!(e_m1 < 2e-3 && c_m1 > 0.99999, "TFQ5 GPU decode m=1 rel_l2={e_m1:.3e} cos={c_m1:.6}");
+
+    // 6b. Verify m=8 (FP16 TC) + strict bitwise batch invariance on row 0 vs m=1
+    moe::experts_tfq5(&dev, &lay_full, &sc, dptr(&d_x, 0), dptr(&d_out, 0), 8).unwrap();
+    dev.synchronize().unwrap();
+    let out_m8 = dev.dtoh_sync_copy(&d_out).unwrap();
+    let mut e_m8 = 0.0f64;
+    let mut c_m8 = 1.0f64;
+    for t in 0..8 {
+        e_m8 = e_m8.max(rel_l2(&out_m8[t * d..(t + 1) * d], &cpu_ref[t * d..(t + 1) * d]));
+        c_m8 = c_m8.min(cos_sim(&out_m8[t * d..(t + 1) * d], &cpu_ref[t * d..(t + 1) * d]));
+    }
+    assert!(e_m8 < 2e-3 && c_m8 > 0.99999, "TFQ5 GPU verify m=8 rel_l2={e_m8:.3e} cos={c_m8:.6}");
+    for j in 0..d {
+        assert_eq!(out_m8[j].to_bits(), out_m1[j].to_bits(), "row0 batch invariance failed at j={j}");
+    }
+
+    // 6c. Prefill m=64 (FP8 TC super-batched Q15.16, f32 input; exercises BOTH narrow<=16 & wide>=17!)
+    moe::experts_tfq5(&dev, &lay_full, &sc, dptr(&d_x, 0), dptr(&d_out, 0), 64).unwrap();
+    dev.synchronize().unwrap();
+    let out_m64 = dev.dtoh_sync_copy(&d_out).unwrap();
+    let mut e_m64 = 0.0f64;
+    let mut c_m64 = 1.0f64;
+    for t in 0..64 {
+        e_m64 = e_m64.max(rel_l2(&out_m64[t * d..(t + 1) * d], &cpu_ref[t * d..(t + 1) * d]));
+        c_m64 = c_m64.min(cos_sim(&out_m64[t * d..(t + 1) * d], &cpu_ref[t * d..(t + 1) * d]));
+    }
+    assert!(e_m64 < 9e-2 && c_m64 > 0.997, "TFQ5 GPU prefill m=64 (f32) rel_l2={e_m64:.3e} cos={c_m64:.6}");
+
+    // 6d. SP Prefill m=64 (FP8 TC super-batched Q15.16, f16 xh input via forward_routed; verifies self-zeroing + bit-exactness vs f32 of exact f16 values!)
+    moe::forward_routed(&dev, &lay_full, &sc, dptr(&d_out, 0), 64).unwrap();
+    dev.synchronize().unwrap();
+    let out_sp = dev.dtoh_sync_copy(&d_out).unwrap();
+    let mut e_sp = 0.0f64;
+    let mut c_sp = 1.0f64;
+    for t in 0..64 {
+        e_sp = e_sp.max(rel_l2(&out_sp[t * d..(t + 1) * d], &cpu_ref[t * d..(t + 1) * d]));
+        c_sp = c_sp.min(cos_sim(&out_sp[t * d..(t + 1) * d], &cpu_ref[t * d..(t + 1) * d]));
+    }
+    assert!(e_sp < 9e-2 && c_sp > 0.997, "TFQ5 GPU SP prefill m=64 (f16) rel_l2={e_sp:.3e} cos={c_sp:.6}");
+    let x_f16_exact_f32: Vec<f32> = xh_host.iter().map(|&h| crate::ergo::tfq5::f16_to_f32(h)).collect();
+    let d_x_f16_f32 = dev.htod_sync_copy(&x_f16_exact_f32).unwrap();
+    moe::experts_tfq5(&dev, &lay_full, &sc, dptr(&d_x_f16_f32, 0), dptr(&d_out, 0), 64).unwrap();
+    dev.synchronize().unwrap();
+    let out_sp_ref = dev.dtoh_sync_copy(&d_out).unwrap();
+    for i in 0..64 * d {
+        assert_eq!(out_sp[i].to_bits(), out_sp_ref[i].to_bits(), "SP f16 vs f32(f16) bit mismatch at {i}");
+    }
+
+    // 6e. TP=2 inner-TP shipped shards partial-sum parity across m=1, m=8, m=64!
+    let mut tp2_sum_1 = vec![0.0f32; d];
+    let mut tp2_sum_8 = vec![0.0f32; 8 * d];
+    let mut tp2_sum_64 = vec![0.0f32; 64 * d];
+    for (rdir, c0, c1) in &tp2_dirs {
+        let rpack = Inkling2Pack::open(rdir).unwrap();
+        let rk = Rank::for_pack(0, 2, &pack.cfg, false, true).unwrap();
+        let lay_r = MoeLayerDev::load_tfq5(&dev, &rpack, 0, *c0, *c1, Some(luts.clone())).unwrap();
+        let mut sc_r = MoeScratch::new_for_pack(&dev, &pack.cfg, &rk, max_m, false, true).unwrap();
+        dev.htod_sync_copy_into(&ids_host, &mut sc_r.ids).unwrap();
+        dev.htod_sync_copy_into(&wts_host, &mut sc_r.wts).unwrap();
+        let d_out_r = dev.alloc_zeros::<f32>(max_m * d).unwrap();
+
+        moe::experts_tfq5(&dev, &lay_r, &sc_r, dptr(&d_x, 0), dptr(&d_out_r, 0), 1).unwrap();
+        dev.synchronize().unwrap();
+        let o1 = dev.dtoh_sync_copy(&d_out_r).unwrap();
+        for i in 0..d { tp2_sum_1[i] += o1[i]; }
+
+        moe::experts_tfq5(&dev, &lay_r, &sc_r, dptr(&d_x, 0), dptr(&d_out_r, 0), 8).unwrap();
+        dev.synchronize().unwrap();
+        let o8 = dev.dtoh_sync_copy(&d_out_r).unwrap();
+        for i in 0..8 * d { tp2_sum_8[i] += o8[i]; }
+
+        moe::experts_tfq5(&dev, &lay_r, &sc_r, dptr(&d_x, 0), dptr(&d_out_r, 0), 64).unwrap();
+        dev.synchronize().unwrap();
+        let o64 = dev.dtoh_sync_copy(&d_out_r).unwrap();
+        for i in 0..64 * d { tp2_sum_64[i] += o64[i]; }
+
+        let _ = std::fs::remove_dir_all(rdir);
+    }
+    let e_tp2_1 = rel_l2(&tp2_sum_1, &cpu_ref[..d]);
+    assert!(e_tp2_1 < 2e-3, "TP=2 m=1 partial-sum rel_l2={e_tp2_1:.3e} >= 2e-3");
+    let mut e_tp2_8 = 0.0f64;
+    for t in 0..8 {
+        e_tp2_8 = e_tp2_8.max(rel_l2(&tp2_sum_8[t * d..(t + 1) * d], &cpu_ref[t * d..(t + 1) * d]));
+    }
+    assert!(e_tp2_8 < 2e-3, "TP=2 m=8 partial-sum rel_l2={e_tp2_8:.3e} >= 2e-3");
+    let mut e_tp2_64 = 0.0f64;
+    let mut c_tp2_64 = 1.0f64;
+    for t in 0..64 {
+        e_tp2_64 = e_tp2_64.max(rel_l2(&tp2_sum_64[t * d..(t + 1) * d], &cpu_ref[t * d..(t + 1) * d]));
+        c_tp2_64 = c_tp2_64.min(cos_sim(&tp2_sum_64[t * d..(t + 1) * d], &cpu_ref[t * d..(t + 1) * d]));
+    }
+    assert!(e_tp2_64 < 9e-2 && c_tp2_64 > 0.997, "TP=2 m=64 partial-sum rel_l2={e_tp2_64:.3e} cos={c_tp2_64:.6}");
+    println!(
+        "INK2_TFQ5_SYNTH_OK m1={e_m1:.2e}(cos={c_m1:.6}) m8={e_m8:.2e}(bit-inv=PASS) m64_f32={e_m64:.2e}(cos={c_m64:.5}) m64_sp_f16={e_sp:.2e}(cos={c_sp:.5}) tp2_m1={e_tp2_1:.2e} tp2_m8={e_tp2_8:.2e} tp2_m64={e_tp2_64:.2e}(cos={c_tp2_64:.5})"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

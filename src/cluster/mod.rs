@@ -470,16 +470,27 @@ pub fn generate_shard_hashes(model_dir: &Path, worlds: &[usize], out_path: Optio
     let index_sha256 = hex(&Sha256::digest(&idx_bytes));
 
     let mut whole_rels: BTreeSet<String> = BTreeSet::new();
-    // Always include every top-level file (except shard_hashes.json itself) so whole-file hits never miss.
+    // Always include every top-level file (except shard_hashes.json and README.md so model card edits
+    // never invalidate the pack manifest) so whole-file hits never miss.
     for e in std::fs::read_dir(&canon_dir)? {
         let e = e?;
         let name = e.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') || name == "shard_hashes.json" || !e.path().is_file() { continue; }
+        if name.starts_with('.')
+            || name == "shard_hashes.json"
+            || name.eq_ignore_ascii_case("readme.md")
+            || !e.path().is_file()
+        {
+            continue;
+        }
         whole_rels.insert(name);
     }
 
     // Group synthesized segments across ranks for single-pass NVMe hashing: (world, deal, logical) -> Vec<(seg_key, size, pieces)>.
     let mut seg_batches: BTreeMap<(usize, String, String), Vec<(String, u64, Vec<crate::shard_plan::Piece>)>> = BTreeMap::new();
+    // Collect PlanSrc::Generated rank shards (e.g. Kimi-K3.1 pre-sliced `moe_L{01..92}.tffp5`) ordered by (world, logical, rank)
+    // so all ranks reading the same source layer file stay hot in NVMe/page cache.
+    let mut gen_jobs: BTreeMap<(usize, String, usize), (String, u64, std::sync::Arc<dyn crate::shard_plan::GenSource>)> =
+        BTreeMap::new();
     for &world in worlds {
         if applies(&canon_dir, world).is_none() { continue; }
         let deal = match fmt {
@@ -493,7 +504,7 @@ pub fn generate_shard_hashes(model_dir: &Path, worlds: &[usize], out_path: Optio
             ShardFormat::Ergo => crate::ergo::tp::ship::deal_from_opts(),
             ShardFormat::MiniCpm5 => crate::minicpm5::tp::ship::deal_from_opts(),
             ShardFormat::Flint => crate::flint::tp::ship::DEFAULT_DEAL.to_string(),
-            ShardFormat::Kimi31 => crate::kimi31::tp::ship::DEFAULT_DEAL.to_string(),
+            ShardFormat::Kimi31 => crate::kimi31::tp::ship::deal_for_dir(&canon_dir),
         };
         for rank in 0..world {
             let plan = shard_plan(&canon_dir, fmt, world, rank, &deal)?;
@@ -510,7 +521,12 @@ pub fn generate_shard_hashes(model_dir: &Path, worlds: &[usize], out_path: Optio
                         let sk = format!("{deal}|w{world}|r{rank}|{}", f.logical);
                         seg_batches.entry((world, deal.clone(), f.logical.clone())).or_default().push((sk, sz, pieces.clone()));
                     }
-                    PlanSrc::Bytes(_) | PlanSrc::Generated(_) => {}
+                    PlanSrc::Generated(g) => {
+                        let sz = g.size();
+                        let sk = format!("{deal}|w{world}|r{rank}|{}", f.logical);
+                        gen_jobs.insert((world, f.logical.clone(), rank), (sk, sz, std::sync::Arc::clone(g)));
+                    }
+                    PlanSrc::Bytes(_) => {}
                 }
             }
         }
@@ -548,6 +564,36 @@ pub fn generate_shard_hashes(model_dir: &Path, worlds: &[usize], out_path: Optio
         for ((sk, sz, _), sha256) in batch.into_iter().zip(digests) {
             segments.insert(sk, PackHashEntry { size: sz, sha256 });
         }
+    }
+
+    // Hash PlanSrc::Generated rank shards (e.g. Kimi-K3.1 pre-sliced `moe_L{01..92}.tffp5`) in parallel.
+    let gen_vec: Vec<(String, u64, std::sync::Arc<dyn crate::shard_plan::GenSource>)> =
+        gen_jobs.into_values().collect();
+    if !gen_vec.is_empty() {
+        let gen_out: std::sync::Mutex<BTreeMap<String, PackHashEntry>> = std::sync::Mutex::new(BTreeMap::new());
+        let next_g = std::sync::atomic::AtomicUsize::new(0);
+        let g_errs: std::sync::Mutex<Vec<anyhow::Error>> = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|sc| {
+            for _ in 0..threads.min(gen_vec.len()) {
+                sc.spawn(|| loop {
+                    let i = next_g.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= gen_vec.len() { break; }
+                    let (ref sk, sz, ref g) = gen_vec[i];
+                    let res = match g.known_hash() {
+                        Some(h) => Ok(h),
+                        None => g.hash(),
+                    };
+                    match res {
+                        Ok(sha256) => {
+                            gen_out.lock().unwrap().insert(sk.clone(), PackHashEntry { size: sz, sha256 });
+                        }
+                        Err(e) => g_errs.lock().unwrap().push(e),
+                    }
+                });
+            }
+        });
+        if let Some(e) = g_errs.into_inner().unwrap().into_iter().next() { return Err(e); }
+        segments.extend(gen_out.into_inner().unwrap());
     }
 
     let n_files = files.len();
@@ -614,7 +660,7 @@ pub fn ship_plans_for(model_dir: &Path, world: u32, ranks: &[usize]) -> Result<V
                            ShardFormat::Ergo => crate::ergo::tp::ship::deal_from_opts(),
                            ShardFormat::MiniCpm5 => crate::minicpm5::tp::ship::deal_from_opts(),
                            ShardFormat::Flint => crate::flint::tp::ship::DEFAULT_DEAL.to_string(),
-                           ShardFormat::Kimi31 => crate::kimi31::tp::ship::DEFAULT_DEAL.to_string() };
+                           ShardFormat::Kimi31 => crate::kimi31::tp::ship::deal_for_dir(model_dir) };
     let base = model_dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "model".into());
     let mut plans = Vec::new();
     for &r in ranks { plans.push(shard_plan(model_dir, fmt, world, r, &deal)?); }
@@ -632,7 +678,8 @@ pub fn ship_plans_for(model_dir: &Path, world: u32, ranks: &[usize]) -> Result<V
                     let sz = RankPlan::file_size(f)?;
                     if let Some(ref ph) = pack_hashes {
                         let pre = match &f.src {
-                            crate::shard_plan::PlanSrc::Segment(_) => {
+                            crate::shard_plan::PlanSrc::Segment(_)
+                            | crate::shard_plan::PlanSrc::Generated(_) => {
                                 let sk = format!("{}|w{}|r{}|{}", deal, p.world, p.rank, f.logical);
                                 ph.segments.get(&sk).filter(|e| e.size == sz && e.sha256.len() == 64)
                             }
@@ -658,6 +705,7 @@ pub fn ship_plans_for(model_dir: &Path, world: u32, ranks: &[usize]) -> Result<V
         }
     }
     if pack_hits > 0 {
+        crate::deprintln!("[head] B32: loaded {} precomputed shard SHA-256(s) from pack shard_hashes.json", pack_hits);
         hash_cache_save(&cache);
     }
     if !todo.is_empty() {
@@ -695,11 +743,17 @@ pub fn ship_plans_for(model_dir: &Path, world: u32, ranks: &[usize]) -> Result<V
             }
             let mut seg_groups: std::collections::BTreeMap<String, Vec<(String, Vec<crate::shard_plan::Piece>)>> =
                 std::collections::BTreeMap::new();
+            let mut gen_groups: std::collections::BTreeMap<PathBuf, Vec<(String, std::sync::Arc<dyn crate::shard_plan::GenSource>)>> =
+                std::collections::BTreeMap::new();
             let mut jobs: Vec<HashJob> = Vec::new();
             for (logical, key, src, _sz) in work_todo {
                 match src {
                     crate::shard_plan::PlanSrc::Segment(pieces) => {
                         seg_groups.entry(logical).or_default().push((key, pieces));
+                    }
+                    crate::shard_plan::PlanSrc::Generated(g) if g.source_path().is_some() => {
+                        let sp = g.source_path().unwrap().to_path_buf();
+                        gen_groups.entry(sp).or_default().push((key, g));
                     }
                     other => {
                         let sk = match &other {
@@ -734,26 +788,77 @@ pub fn ship_plans_for(model_dir: &Path, world: u32, ranks: &[usize]) -> Result<V
             // 3 workers = ~7.3 GB/s ARMv8 HW SHA-256 capacity, saturating NVMe without 8-thread seek thrashing.
             let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(3).min(3);
             let prog = Progress::new("hashing the shard files (first ship; cached afterwards)", hashed, Unit::Bytes);
-            std::thread::scope(|sc| {
-                for _ in 0..threads.min(jobs.len()) {
-                    sc.spawn(|| loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= jobs.len() { break; }
-                        let res: Result<Vec<(String, String)>> = match &jobs[i] {
-                            HashJob::SegBatch { items, .. } => {
-                                let refs: Vec<&[crate::shard_plan::Piece]> = items.iter().map(|(_, ps)| ps.as_slice()).collect();
-                                crate::shard_plan::hash_segments_single_pass(&refs, |n| prog.add(n)).map(|hs| {
-                                    items.iter().zip(hs).map(|((k, _), h)| (k.clone(), h)).collect()
-                                })
-                            }
-                            HashJob::Single { key, src, .. } => {
-                                hash_plan_src(src, Some(&prog)).map(|h| vec![(key.clone(), h)])
-                            }
-                        };
-                        out.lock().unwrap().push(res);
+            if !jobs.is_empty() {
+                std::thread::scope(|sc| {
+                    for _ in 0..threads.min(jobs.len()) {
+                        sc.spawn(|| loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= jobs.len() { break; }
+                            let res: Result<Vec<(String, String)>> = match &jobs[i] {
+                                HashJob::SegBatch { items, .. } => {
+                                    let refs: Vec<&[crate::shard_plan::Piece]> = items.iter().map(|(_, ps)| ps.as_slice()).collect();
+                                    crate::shard_plan::hash_segments_single_pass(&refs, |n| prog.add(n)).map(|hs| {
+                                        items.iter().zip(hs).map(|((k, _), h)| (k.clone(), h)).collect()
+                                    })
+                                }
+                                HashJob::Single { key, src, .. } => {
+                                    hash_plan_src(src, Some(&prog)).map(|h| vec![(key.clone(), h)])
+                                }
+                            };
+                            out.lock().unwrap().push(res);
+                        });
+                    }
+                });
+            }
+            // Multi-rank generated shards backed by the same source file (e.g. TP-sharded moe_L{01..92}.tffp5):
+            // hash ONE source file at a time with all rank slices in parallel so each 7 GiB file is read
+            // ONCE sequentially from NVMe into page cache, hashed at aggregate ARMv8 HW SHA-256 speed,
+            // and immediately evicted once all ranks finish.
+            if !gen_groups.is_empty() {
+                SHIP_FANOUT_ACTIVE.fetch_add(1, Ordering::Relaxed);
+                let mut gen_res: Result<()> = Ok(());
+                for (src_path, items) in gen_groups {
+                    let batch_out: std::sync::Mutex<Vec<Result<(String, String)>>> = std::sync::Mutex::new(Vec::new());
+                    std::thread::scope(|sc| {
+                        for (k, g) in &items {
+                            let batch_out = &batch_out;
+                            let prog = &prog;
+                            sc.spawn(move || {
+                                let r = match g.known_hash() {
+                                    Some(h) => Ok(h),
+                                    None => g.hash(),
+                                };
+                                let r = r.map(|h| {
+                                    prog.add(g.size());
+                                    (k.clone(), h)
+                                });
+                                batch_out.lock().unwrap().push(r);
+                            });
+                        }
                     });
+                    crate::kimi31::tfq5::evict_tfq5_ship_cache_path(&src_path);
+                    if let Ok(f) = std::fs::File::open(&src_path) {
+                        evict_file_cache(&f, 0, 0);
+                    }
+                    let mut pairs = Vec::with_capacity(items.len());
+                    for r in batch_out.into_inner().unwrap() {
+                        match r {
+                            Ok(pair) => pairs.push(pair),
+                            Err(e) => {
+                                gen_res = Err(e);
+                                break;
+                            }
+                        }
+                    }
+                    if gen_res.is_err() {
+                        break;
+                    }
+                    out.lock().unwrap().push(Ok(pairs));
                 }
-            });
+                SHIP_FANOUT_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+                crate::kimi31::tfq5::clear_tfq5_ship_cache();
+                gen_res?;
+            }
             prog.finish();
             for r in out.into_inner().unwrap() {
                 for (k, h) in r? {
@@ -792,6 +897,12 @@ pub fn ship_plans_for(model_dir: &Path, world: u32, ranks: &[usize]) -> Result<V
 /// pages in Linux page cache so all `world - 1` peer threads share each strided read instead of
 /// thrashing slow USB/HDD mounts (`evict_dir_page_cache` reclaims the cache once all peers finish).
 pub(super) static SHIP_FANOUT_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Returns true while multi-peer parallel shipping or multi-rank single-pass hashing is active,
+/// so source-file streaming generators keep the shared Linux page cache hot across sibling ranks.
+pub fn ship_fanout_active() -> bool {
+    SHIP_FANOUT_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
 
 /// Send one artifact's bytes: from its B32 plan source when there is one, else the model dir's file.
 fn send_artifact(s: &mut impl Write, model_dir: &Path, a: &Artifact,

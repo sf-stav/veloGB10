@@ -339,6 +339,7 @@ pub fn run_head_retain(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, disc
         Ok(out)
     });
     if nodes.len() > 1 { SHIP_FANOUT_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed); }
+    crate::kimi31::tfq5::clear_tfq5_ship_cache();
     evict_dir_page_cache(model_dir);
     let streams = ship_res?;
     // keep build_id_tests source-text pin explicit: cfg, draft.as_ref(), srcs)
@@ -480,6 +481,7 @@ pub fn run_head_session(model_dir: &Path, explicit: Option<Vec<SocketAddr>>, dis
         Ok(out)
     });
     if nodes.len() > 1 { SHIP_FANOUT_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed); }
+    crate::kimi31::tfq5::clear_tfq5_ship_cache();
     let streams = ship_res?;
     anyhow::ensure!(streams.len() == need,
         "expected {need} retained serving control stream(s), got {}", streams.len());

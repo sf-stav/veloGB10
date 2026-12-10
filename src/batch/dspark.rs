@@ -299,15 +299,26 @@ impl BatchScheduler {
         verify_input.extend(drafts.iter().copied());
         let penalty = self.make_penalty(i, rep_pen, presence_pen, freq_pen, has_penalty);
         let verify_t0 = std::time::Instant::now();
-        let (preds, vout) = self.gpu.verify_forward(
-            &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
-            Some(snapshot), penalty);
+        let relax_on = self.gpu.spec_relax_packed().0 != 0 && self.gpu.spec_verify_block_enabled();
+        let (preds, nacc, bonus, vout) = if relax_on {
+            let qprobs = vec![1.0f32; drafts.len()];
+            let seeds = vec![0u32; verify_input.len()];
+            let (vsample, vout) = self.gpu.verify_forward_sample(
+                &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                Some(snapshot), penalty, &drafts, &qprobs,
+                0.0f32, 1usize, 1.0f32, 0.0f32, &seeds, None);
+            let (na, bn) = vsample.block_result.expect("dspark relax_on requires block_result");
+            (Vec::new(), na, bn, vout)
+        } else {
+            let (preds, vout) = self.gpu.verify_forward(
+                &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                Some(snapshot), penalty);
+            let mut na = 0usize;
+            while na < drafts.len() && preds[na] == drafts[na] { na += 1; }
+            let bn = preds[na];
+            (preds, na, bn, vout)
+        };
         let verify_ms = verify_t0.elapsed().as_secs_f32() * 1e3;
-
-        // ---- Accept longest prefix (greedy) + bonus. ----
-        let mut nacc = 0usize;
-        while nacc < drafts.len() && preds[nacc] == drafts[nacc] { nacc += 1; }
-        let bonus = preds[nacc];
 
         // ---- GDN rollback on partial reject. ----
         if nacc + 1 != 8 {
@@ -498,22 +509,28 @@ impl BatchScheduler {
             &drafts, &qprobs, temperature, top_k, top_p, min_p, &verify_seeds, None);
         let verify_ms = verify_t0.elapsed().as_secs_f32() * 1e3;
 
-        // ---- Rejection-sampling accept loop (q = 1). ----
+        // ---- Rejection-sampling accept loop (Sun Alg. 2 block verify / opt-in fast, or q = 1 token). ----
         let mut nacc = 0usize;
         let mut emitted: Vec<u32> = Vec::with_capacity(8);
-        let mut rejected = false;
-        for j in 0..drafts.len() {
-            let ru = rng_uniform(step_key, RNG_DOM_ACCEPT, j);
-            if ru < vsample.p_of_draft[j] {
-                emitted.push(drafts[j]);
-                nacc += 1;
-            } else {
-                emitted.push(vsample.resid_tok[j]);
-                rejected = true;
-                break;
+        if let Some((na, bn)) = vsample.block_result {
+            emitted.extend_from_slice(&drafts[..na]);
+            emitted.push(bn);
+            nacc = na;
+        } else {
+            let mut rejected = false;
+            for j in 0..drafts.len() {
+                let ru = rng_uniform(step_key, RNG_DOM_ACCEPT, j);
+                if ru < vsample.p_of_draft[j] {
+                    emitted.push(drafts[j]);
+                    nacc += 1;
+                } else {
+                    emitted.push(vsample.resid_tok[j]);
+                    rejected = true;
+                    break;
+                }
             }
+            if !rejected { emitted.push(vsample.bonus_tok); }
         }
-        if !rejected { emitted.push(vsample.bonus_tok); }
 
         // ---- GDN rollback + tap inject. ----
         if nacc + 1 != 8 {

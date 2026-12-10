@@ -42,6 +42,7 @@ extern "C" {
     fn net_set_parent(c: *mut NetCtx, parent: *mut NetCtx);
     fn net_oneshot_on(c: *mut NetCtx) -> c_int;   // P3-1: the ctx's one-shot selector (single source of truth)
     fn net_set_recv_mode(c: *mut NetCtx, gpu: c_int) -> c_int;
+    fn net_mark_proxy_starting(c: *mut NetCtx);
     fn net_rx_done(c: *mut NetCtx) -> u64;
     fn net_ctx_dptr(c: *mut NetCtx) -> *mut c_void;
     fn net_peer_ip(c: *mut NetCtx) -> *const c_char;
@@ -79,6 +80,7 @@ extern "C" {
     fn net_gpu_ts(c: *mut NetCtx) -> *mut u64;
     fn net_counters(c: *mut NetCtx, posted: *mut u64, retired: *mut u64,
                     released: *mut u64, tail_fires: *mut u64);
+    fn net_request_flush(c: *mut NetCtx, target_epoch: u64);
     fn net_agree(c: *mut NetCtx, val: u64, step_mask: u64, step_val: u64) -> u64;
     fn net_exchange_one(c: *mut NetCtx, peer_rank: c_int, nbytes: c_int) -> c_int;
     fn net_exchange_one_dl(c: *mut NetCtx, peer_rank: c_int, nbytes: c_int, deadline_ns: u64) -> c_int;
@@ -629,11 +631,16 @@ pub fn drain_sends(timeout: std::time::Duration) -> anyhow::Result<()> {
     if c == 0 { return Ok(()); }
     let c = c as *mut NetCtx;
     let t0 = std::time::Instant::now();
+    let mut flushed = false;
     loop {
         let e = unsafe { net_device_epoch(c) };
         let (mut p, mut r) = (0u64, 0u64);
         unsafe { net_counters(c, &mut p, &mut r, std::ptr::null_mut(), std::ptr::null_mut()) };
         if p >= e && r >= e { return Ok(()); }
+        if p >= e && r < e && !flushed {
+            unsafe { net_request_flush(c, e) };
+            flushed = true;
+        }
         if t0.elapsed() > timeout {
             anyhow::bail!("TP drain: the proxy has not retired the device's epochs (device {e}, posted {p}, retired {r}) within {:?}", timeout);
         }
@@ -667,6 +674,7 @@ pub fn spawn_proxy(ctx_addr: usize, core: i32) -> std::thread::JoinHandle<()> {
     // Register the ctx for the whole process: `agree()` and the trace accessors need it on EVERY TP run,
     // not just traced ones.
     TRACE_CTX.store(ctx_addr, std::sync::atomic::Ordering::Relaxed);
+    unsafe { net_mark_proxy_starting(ctx_addr as *mut NetCtx); }
     std::thread::spawn(move || {
         let ctx = ctx_addr as *mut NetCtx;
         unsafe { net_proxy_loop(ctx, core as c_int); }
@@ -676,6 +684,7 @@ pub fn spawn_proxy(ctx_addr: usize, core: i32) -> std::thread::JoinHandle<()> {
 /// TP-F: spawn the proxy of an AUXILIARY link (the dual-rail prefill transport's second rail).
 /// Unlike `spawn_proxy` it does NOT register the ctx as the process's agree/trace link.
 pub fn spawn_proxy_aux(ctx_addr: usize, core: i32) -> std::thread::JoinHandle<()> {
+    unsafe { net_mark_proxy_starting(ctx_addr as *mut NetCtx); }
     std::thread::spawn(move || {
         let ctx = ctx_addr as *mut NetCtx;
         unsafe { net_proxy_loop(ctx, core as c_int); }

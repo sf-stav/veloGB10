@@ -3,7 +3,7 @@
 use super::shard::Rank;
 use super::xport::Xport;
 use super::{Op, TpRank};
-use crate::kimi31::config::{CoreView, Kimi31Config};
+use crate::kimi31::config::{CoreView, Kimi31Config, KimiBf16PackMode, KimiHeadDtype};
 use crate::kimi31::gpu::Kimi31Kernels;
 use crate::kimi31::model::GpuModel;
 use anyhow::{bail, ensure, Context, Result};
@@ -96,9 +96,19 @@ pub fn boot_head(args: &[String], model_dir: &Path, world: usize, max_seq_len: u
     let x = Xport::attach(&dev, ctx, cfg.hidden_size)?;
     watch.disarm(&streams);
 
+    let bf16_pack = KimiBf16PackMode::from_args(args)?;
+    let head_dtype = KimiHeadDtype::from_args(args)?;
     let rank = Rank::new(0, world, &cfg)?;
     let describe = format!("{}; {}", rank.describe(), x.describe);
-    let mut model = GpuModel::load_rank(&dir_abs, &dev, Some(rank), requested_view, max_seq_len)?;
+    let mut model = GpuModel::load_rank_with_modes(
+        &dir_abs,
+        &dev,
+        Some(rank),
+        requested_view,
+        max_seq_len,
+        bf16_pack,
+        head_dtype,
+    )?;
     if let Some(ref dd) = draft_abs {
         model.attach_dspark(dd)?;
     }
@@ -136,6 +146,10 @@ pub fn run_node(
     let max_seq_len: usize = crate::arg_value(&argv, "--max-seq-len")
         .and_then(|s| s.parse().ok())
         .unwrap_or(crate::kimi31::serve::DEFAULT_CTX);
+    let lanes: usize = crate::arg_value(&argv, "--max-batch")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1usize)
+        .clamp(1, crate::kimi31::model::state::MAX_LANES);
     let kv_mode = crate::kimi31::model::DsaKvMode::parse(
         crate::opt_or_arg(&argv, "--kv-cache").as_deref(),
     );
@@ -167,7 +181,15 @@ pub fn run_node(
         Ok(r) => r,
         Err(e) => return Err(fail(&mut stream, e)),
     };
-    let mut model = match GpuModel::load_rank(dir, &dev, Some(rank), None, max_seq_len) {
+    let bf16_pack = match KimiBf16PackMode::from_args(&argv) {
+        Ok(m) => m,
+        Err(e) => return Err(fail(&mut stream, e)),
+    };
+    let head_dtype = match KimiHeadDtype::from_args(&argv) {
+        Ok(m) => m,
+        Err(e) => return Err(fail(&mut stream, e)),
+    };
+    let mut model = match GpuModel::load_rank_with_modes(dir, &dev, Some(rank), None, max_seq_len, bf16_pack, head_dtype) {
         Ok(m) => m,
         Err(e) => return Err(fail(&mut stream, e)),
     };
@@ -180,16 +202,16 @@ pub fn run_node(
         Ok(t) => t,
         Err(e) => return Err(fail(&mut stream, e)),
     });
-    let mut state = match model.alloc_state_with_kv_mode(max_seq_len, kv_mode) {
+    let mut states = match model.alloc_lane_states_with_kv_mode(lanes, max_seq_len, kv_mode) {
         Ok(s) => s,
         Err(e) => return Err(fail(&mut stream, e)),
     };
-    let mut prefix_cache = crate::kimi31::model::PrefixCache::new(4);
+    let mut prefix_cache = crate::kimi31::model::PrefixCache::new(24);
     crate::thermal::start();
     crate::tp_serve::send_serving(&mut stream, &crate::tp_serve::ServingMsg::Ready)?;
     let _ = stream.set_nodelay(true);
     crate::boot_report::notice(&format!(
-        "kimi31-node rank {}: Ready (ctx={max_seq_len}, kv={}) — replaying head",
+        "kimi31-node rank {}: Ready (ctx={max_seq_len}, lanes={lanes}, kv={}) — replaying head",
         model.weights.rank.rank,
         kv_mode.label()
     ));
@@ -197,27 +219,35 @@ pub fn run_node(
     // Lockstep worker loop
     loop {
         match TpRank::recv_op(&mut stream)? {
-            Op::Reset => state.reset(model.k)?,
-            Op::ForwardChunk { tokens, topk_k, penalties, schema_bits } => {
+            Op::Reset => states[0].reset(model.k)?,
+            Op::ForwardChunk { tokens, topk_k, penalties, schema_bits, vis_positions } => {
                 let sm = schema_bits.as_ref().map(|(w, f, nw)| (w.as_slice(), f.as_slice(), *nw));
-                let _ = model.forward_chunk_topk_with(&mut state, &tokens, topk_k, penalties.as_ref(), sm)?;
+                let vis = (!vis_positions.is_empty()).then_some(crate::kimi31::model::VisionChunkSplice {
+                    positions: &vis_positions,
+                    embs_bf16: None, // Non-zero ranks zero these rows before Layer-0 embed AllReduce
+                });
+                let _ = model.forward_chunk_topk_with_vision(&mut states[0], &tokens, topk_k, penalties.as_ref(), sm, vis)?;
             }
             Op::Verify { tokens, topk_k, penalties, schema_bits } => {
                 let sm = schema_bits.as_ref().map(|(w, f, nw)| (w.as_slice(), f.as_slice(), *nw));
-                let _ = model.forward_verify_topk_with(&mut state, &tokens, topk_k, penalties.as_ref(), sm)?;
+                let _ = model.forward_verify_topk_with(&mut states[0], &tokens, topk_k, penalties.as_ref(), sm)?;
             }
             Op::CommitVerify { kept, total } => {
-                model.commit_verify(&mut state, kept, total)?;
+                model.commit_verify(&mut states[0], kept, total)?;
             }
             Op::DsparkPropose { anchor, sample } => {
-                let _ = model.dspark_propose(&mut state, anchor, sample.as_ref(), None)?;
+                let _ = model.dspark_propose(&mut states[0], anchor, sample.as_ref(), None)?;
+            }
+            Op::CommitAndPropose { kept, total, anchor, sample } => {
+                model.commit_verify(&mut states[0], kept, total)?;
+                let _ = model.dspark_propose(&mut states[0], anchor, sample.as_ref(), None)?;
             }
             Op::SavePrefix { slot } => {
-                if state.seq_len > 0 {
+                if states[0].seq_len > 0 {
                     let snap = crate::kimi31::model::prefix::Snap::capture(
                         &model.dev,
                         model.k,
-                        &state,
+                        &states[0],
                         Vec::new(),
                         0,
                     )?;
@@ -226,14 +256,110 @@ pub fn run_node(
             }
             Op::RestorePrefix { slot } => {
                 if let Some(snap) = prefix_cache.get(slot) {
-                    snap.restore(model.k, &mut state)?;
+                    snap.restore(model.k, &mut states[0])?;
                 }
             }
             Op::EvictPrefix { slots } => {
                 prefix_cache.drop_slots(&slots);
                 crate::uma_mem::trim(&model.dev);
             }
+            Op::SetFreeLong(on) => {
+                model.dspark_freelong = on;
+            }
+            Op::ResetLane { lane, kv_base, max_seq_len: lane_cap } => {
+                ensure!(lane < states.len(), "kimi31 node ResetLane {lane} >= {}", states.len());
+                states[lane].set_kv_slab(kv_base, lane_cap);
+                states[lane].reset(model.k)?;
+            }
+            Op::ForwardChunkLane { lane, tokens, topk_k, penalties, schema_bits, vis_positions } => {
+                ensure!(lane < states.len(), "kimi31 node ForwardChunkLane {lane} >= {}", states.len());
+                let sm = schema_bits.as_ref().map(|(w, f, nw)| (w.as_slice(), f.as_slice(), *nw));
+                let vis = (!vis_positions.is_empty()).then_some(crate::kimi31::model::VisionChunkSplice {
+                    positions: &vis_positions,
+                    embs_bf16: None,
+                });
+                let _ = model.forward_chunk_topk_with_vision(&mut states[lane], &tokens, topk_k, penalties.as_ref(), sm, vis)?;
+            }
+            Op::VerifyPacked { lanes: lane_toks, topk_k, penalties, schema_bits } => {
+                let sm = schema_bits.as_ref().map(|(w, f, nw)| (w.as_slice(), f.as_slice(), *nw));
+                let mut idxs: Vec<usize> = Vec::with_capacity(lane_toks.len());
+                let mut toks_refs: Vec<&[u32]> = Vec::with_capacity(lane_toks.len());
+                for (l, t) in &lane_toks {
+                    ensure!(*l < states.len(), "kimi31 node VerifyPacked lane {l} >= {}", states.len());
+                    ensure!(!idxs.contains(l), "kimi31 node VerifyPacked duplicate lane {l}");
+                    idxs.push(*l);
+                    toks_refs.push(t.as_slice());
+                }
+                let mut ptrs: Vec<*mut crate::kimi31::model::SeqState> = idxs
+                    .iter()
+                    .map(|&l| &mut states[l] as *mut crate::kimi31::model::SeqState)
+                    .collect();
+                let mut mut_refs: Vec<&mut crate::kimi31::model::SeqState> = ptrs
+                    .iter_mut()
+                    .map(|p| unsafe { &mut **p })
+                    .collect();
+                let _ = model.forward_packed_verify_topk_with(
+                    &mut mut_refs,
+                    &toks_refs,
+                    topk_k,
+                    penalties.as_ref(),
+                    sm,
+                )?;
+            }
+            Op::CommitAndProposePacked { ops } => {
+                for &(l, _, _, _) in &ops {
+                    ensure!(l < states.len(), "kimi31 node CommitAndProposePacked lane {l} >= {}", states.len());
+                }
+                let empty = std::collections::HashMap::new();
+                let _ = model.commit_and_propose_packed(&mut states, &ops, &empty)?;
+            }
+            Op::SavePrefixLane { lane, slot } => {
+                ensure!(lane < states.len(), "kimi31 node SavePrefixLane {lane} >= {}", states.len());
+                if states[lane].seq_len > 0 {
+                    let snap = crate::kimi31::model::prefix::Snap::capture(
+                        &model.dev,
+                        model.k,
+                        &states[lane],
+                        Vec::new(),
+                        0,
+                    )?;
+                    prefix_cache.store_slot(slot, snap);
+                }
+            }
+            Op::RestorePrefixLane { lane, slot } => {
+                ensure!(lane < states.len(), "kimi31 node RestorePrefixLane {lane} >= {}", states.len());
+                if let Some(snap) = prefix_cache.get(slot) {
+                    snap.restore(model.k, &mut states[lane])?;
+                }
+            }
+            Op::DsparkProposeLane { lane, anchor, sample } => {
+                ensure!(lane < states.len(), "kimi31 node DsparkProposeLane {lane} >= {}", states.len());
+                let _ = model.dspark_propose(&mut states[lane], anchor, sample.as_ref(), None)?;
+            }
+            Op::TreeVerifyLane { lane, tokens, parents, depths, anc_masks, topk_k, penalties, schema_bits } => {
+                ensure!(lane < states.len(), "kimi31 node TreeVerifyLane {lane} >= {}", states.len());
+                let draft_probs = vec![1.0f32; tokens.len()];
+                let tree = crate::kimi31::dspark::SpecTree {
+                    tokens,
+                    parents,
+                    depths,
+                    anc_masks,
+                    draft_probs,
+                };
+                let sm = schema_bits.as_ref().map(|(w, f, nw)| (w.as_slice(), f.as_slice(), *nw));
+                let _ = model.forward_tree_topk_with(&mut states[lane], &tree, topk_k, penalties.as_ref(), sm)?;
+            }
+            Op::CommitTreeAndProposeLane { lane, base_pos, accepted_path, prop } => {
+                ensure!(lane < states.len(), "kimi31 node CommitTreeAndProposeLane {lane} >= {}", states.len());
+                model.commit_tree_path(&mut states[lane], base_pos, &accepted_path)?;
+                if let Some((anchor, sample)) = prop {
+                    let _ = model.dspark_propose(&mut states[lane], anchor, sample.as_ref(), None)?;
+                }
+            }
             Op::Shutdown => break,
+        }
+        if let Some(ref tp) = model.tp {
+            tp.xport.check_healthy()?;
         }
     }
     Ok(())

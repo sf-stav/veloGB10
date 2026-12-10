@@ -446,20 +446,25 @@ static inline volatile uint64_t* peer_committed_flagp(NetCtx* c, int peer_rank);
 static inline volatile uint64_t* tx_retired_flagp(NetCtx* c, int peer_rank);
 static inline volatile uint64_t* cpu_done_flagp(NetCtx* c, int peer_rank);
 static void wdog_dump(NetCtx* c, uint64_t posted, uint64_t matched) {
-    char path[128];
-    snprintf(path, sizeof(path), "/tmp/tp_wdog.rank%d.dump", c->rank);
+    // Write a per-context file (`os<oneshot_uniform>_p<has_parent>`) so an idle primary ctx
+    // (`posted == 0`) can never overwrite the active single-stage ctx's 4096-epoch trace!
+    char path[160];
+    snprintf(path, sizeof(path), "/tmp/tp_wdog.rank%d.os%d_p%d.dump",
+             c->rank, c->oneshot_uniform ? 1 : 0, c->parent ? 1 : 0);
     FILE* f = fopen(path, "w");
     if (!f) return;
-    fprintf(f, "# rank %d world %d rounds %d slot_stride %u recv_gpu %d xchg_gen %llu (slot %llu)\n",
+    fprintf(f, "# rank %d world %d rounds %d slot_stride %u recv_gpu %d os_uni %d has_parent %d hbuf %p dbuf %p xchg_gen %llu (slot %llu)\n",
             c->rank, c->world, c->rounds, c->slot_stride, c->recv_gpu,
+            c->oneshot_uniform ? 1 : 0, c->parent ? 1 : 0, c->hbuf, c->dbuf,
             (unsigned long long)c->gen, (unsigned long long)(c->gen & (TP_RING_SLOTS - 1)));
     fprintf(f, "# posted %llu matched %llu retired %llu released %llu device_epoch %llu\n",
             (unsigned long long)posted, (unsigned long long)matched,
             (unsigned long long)c->retired_epochs, (unsigned long long)c->released_epochs,
             (unsigned long long)(c->dev_ctx_h ? c->dev_ctx_h->epoch : 0));
-    fprintf(f, "# gpu_ready %llu rx_done %llu abort %llu\n",
+    fprintf(f, "# gpu_ready %llu rx_done %llu abort %llu (%#018llx)\n",
             (unsigned long long)*flagp(c, TP_F_GPU_READY),
             (unsigned long long)*flagp(c, TP_F_RX_DONE),
+            (unsigned long long)*flagp(c, TP_F_ABORT),
             (unsigned long long)*flagp(c, TP_F_ABORT));
     for (int p = 0; p < c->world && p < TP_NWAY_MAX_WORLD; p++) {
         fprintf(f, "# peer %d: peer_committed %llu tx_retired %llu cpu_done %llu\n", p,

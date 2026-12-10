@@ -34,6 +34,7 @@ pub struct TensorInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinearStorage {
     Exl3 { codebook: Codebook, bits: usize },
+    Nvfp4,
     Bf16,
     Mxfp4,
 }
@@ -57,6 +58,18 @@ impl Kimi31Pack {
         let mut tensors = HashMap::new();
         for sf in &shard_files {
             read_safetensors_header(dir, sf, &mut tensors)?;
+        }
+        if cfg.pack_format.is_tfq5() {
+            ensure!(
+                dir.join("pw_v5_tables.bin").is_file(),
+                "kimi31 AsymTfq5 pack missing pw_v5_tables.bin in {}",
+                dir.display()
+            );
+            ensure!(
+                dir.join("moe_L01.tffp5").is_file(),
+                "kimi31 AsymTfq5 pack missing moe_L01.tffp5 in {}",
+                dir.display()
+            );
         }
         let reader = ShardReader::with_window(&dir.to_string_lossy(), KIMI31_PREFETCH_WINDOW_UMA);
         Ok(Self {
@@ -100,13 +113,19 @@ impl Kimi31Pack {
             };
             return Ok(LinearStorage::Exl3 { codebook, bits });
         }
+        if self.has(&format!("{prefix}.weight"))
+            && self.has(&format!("{prefix}.weight_scale"))
+            && self.has(&format!("{prefix}.weight_scale_2"))
+        {
+            return Ok(LinearStorage::Nvfp4);
+        }
         if self.has(&format!("{prefix}.weight_packed")) && self.has(&format!("{prefix}.weight_scale")) {
             return Ok(LinearStorage::Mxfp4);
         }
         if self.has(&format!("{prefix}.weight")) {
             return Ok(LinearStorage::Bf16);
         }
-        bail!("kimi31 pack: projection '{prefix}' has neither .trellis, .weight_packed, nor .weight")
+        bail!("kimi31 pack: projection '{prefix}' has neither .trellis, ModelOpt NVFP4, .weight_packed, nor .weight")
     }
 
     /// Read raw tensor bytes from disk via `ShardReader` (cached FDs + UMA page-cache window).
@@ -192,6 +211,21 @@ impl Kimi31Pack {
             out.push_str(&format!(
                 "  dtype={dt:6} count={cnt:7} bytes={:.2} GiB\n",
                 bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            ));
+        }
+        if self.cfg.pack_format.is_tfq5() {
+            let mut n_tfp5 = 0usize;
+            let mut tfp5_bytes = 0u64;
+            for l in 1..self.cfg.num_hidden_layers {
+                let p = super::tfq5::tfq5_layer_path(&self.dir, l);
+                if let Ok(md) = std::fs::metadata(&p) {
+                    n_tfp5 += 1;
+                    tfp5_bytes += md.len();
+                }
+            }
+            out.push_str(&format!(
+                "  tfq5_layers={n_tfp5} bytes={:.2} GiB (pw_v5_tables.bin present)\n",
+                tfp5_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
             ));
         }
         out

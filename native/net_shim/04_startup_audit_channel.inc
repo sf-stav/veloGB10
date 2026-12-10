@@ -30,18 +30,35 @@ int net_exchange(NetCtx* c, int nbytes) {
     // Tail tag BEFORE the post: it ships inside the same WRITE_WITH_IMM payload.
     *(uint64_t*)((char*)net_send_hptr(c) + nbytes - TP_TAIL_BYTES) = g;
 
-    struct ibv_sge sge; memset(&sge,0,sizeof(sge));
-    sge.addr=(uint64_t)net_send_hptr(c); sge.length=nbytes; sge.lkey=c->mr->lkey;
-    struct ibv_send_wr wr, *bad; memset(&wr,0,sizeof(wr));
-    wr.sg_list=&sge; wr.num_sge=1; wr.opcode=IBV_WR_RDMA_WRITE_WITH_IMM; wr.send_flags=IBV_SEND_SIGNALED;
-    wr.imm_data=(uint32_t)g;
-    wr.wr_id=TP_XCHG_WR_ID;   // drain_cq hands this CQE over via xchg_send_done (see the define)
-    // Control QP (head<->node): world==2 it is the single QP; world>2 it is the rank-0<->rank-1 QP
-    // (net_exchange/net_agree stay pairwise on the control QP in P3 — P5 makes them N-way).
-    wr.wr.rdma.remote_addr = xchg_remote_slot(c, g);   // peer's exchange slot for gen g (world 2: ctrl ring)
-    wr.wr.rdma.rkey=control_remote_rkey(c);
     __atomic_store_n(&c->xchg_send_done, 0, __ATOMIC_RELEASE);
-    if (ibv_post_send(control_qp(c),&wr,&bad)){ LOGE("post_send"); return -1; }
+    if (c->world == 2 && c->qpx) {
+        if (__atomic_load_n(&c->proxy_running, __ATOMIC_ACQUIRE)) {
+            // Phase 1C: route send through proxy thread so IBV_THREAD_DOMAIN stays single-threaded!
+            c->xchg_req_nbytes = nbytes;
+            c->xchg_req_gen = g;
+            c->xchg_req_rc = 0;
+            __atomic_store_n(&c->xchg_post_req, 1, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&c->xchg_post_req, __ATOMIC_ACQUIRE)) {
+                if (c->aborted) return -2;
+                cpu_relax();
+            }
+            if (c->xchg_req_rc) { LOGE("post_send(proxy qpx rc=%d)", c->xchg_req_rc); return -1; }
+        } else {
+            if (w2_post_xchg_send(c, nbytes, g)) { LOGE("post_send(qpx)"); return -1; }
+        }
+    } else {
+        struct ibv_sge sge; memset(&sge,0,sizeof(sge));
+        sge.addr=(uint64_t)net_send_hptr(c); sge.length=nbytes; sge.lkey=c->mr->lkey;
+        struct ibv_send_wr wr, *bad; memset(&wr,0,sizeof(wr));
+        wr.sg_list=&sge; wr.num_sge=1; wr.opcode=IBV_WR_RDMA_WRITE_WITH_IMM; wr.send_flags=IBV_SEND_SIGNALED;
+        wr.imm_data=(uint32_t)g;
+        wr.wr_id=TP_XCHG_WR_ID;   // drain_cq hands this CQE over via xchg_send_done (see the define)
+        // Control QP (head<->node): world==2 it is the single QP; world>2 it is the rank-0<->rank-1 QP
+        // (net_exchange/net_agree stay pairwise on the control QP in P3 — P5 makes them N-way).
+        wr.wr.rdma.remote_addr = xchg_remote_slot(c, g);   // peer's exchange slot for gen g (world 2: ctrl ring)
+        wr.wr.rdma.rkey=control_remote_rkey(c);
+        if (ibv_post_send(control_qp(c),&wr,&bad)){ LOGE("post_send"); return -1; }
+    }
 
     int got_send=0, got_recv=0;
     const uint64_t t0 = now_ns();
@@ -91,8 +108,12 @@ int net_exchange(NetCtx* c, int nbytes) {
                 return -3;
             }
             got_recv = 1;
-            struct ibv_recv_wr rw, *rb; memset(&rw,0,sizeof(rw)); rw.num_sge=0;   // replenish
-            if (ibv_post_recv(control_qp(c),&rw,&rb)){ LOGE("post_recv replenish"); return -1; }
+            if (c->world == 2 && c->qpx && __atomic_load_n(&c->proxy_running, __ATOMIC_ACQUIRE)) {
+                __atomic_fetch_add(&c->xchg_recv_replenish, 1, __ATOMIC_RELEASE);
+            } else {
+                struct ibv_recv_wr rw, *rb; memset(&rw,0,sizeof(rw)); rw.num_sge=0;   // replenish
+                if (ibv_post_recv(control_qp(c),&rw,&rb)){ LOGE("post_recv replenish"); return -1; }
+            }
         } else if (wc.wr_id == TP_XCHG_WR_ID) {
             got_send = 1;
         } else {

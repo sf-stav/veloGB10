@@ -20,10 +20,10 @@ extern "C" __global__ void gqa_attn_splitk_k8v4(
     const int nkv = nh_packed & 0x3FF;
     const float scale = 1.0f / sqrtf((float)hd);
     const int gqa_ratio = nh / nkv;
-    const int stride  = (int)(bs_packed & 0x7FFFF);
-    const int ns_grid = (int)((bs_packed >> 19) & 0x3F);
-    const int B       = (int)((bs_packed >> 25) & 0x3F);
-    const long long q_pitch = (bs_packed >> 31) & 0x7FFFF;   // F0: q row pitch (mtot fused view / nh*hd split)
+    const int stride  = (int)(bs_packed & 0xFFFFF);
+    const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
+    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    const long long q_pitch = (bs_packed >> 32) & 0xFFFFF;   // F0: q row pitch (mtot fused view / nh*hd split)
 
     const int blk = blockIdx.x;
     // R2.1: b INNERMOST => the B verify columns of one (qh, split) are co-scheduled and share the
@@ -175,11 +175,11 @@ __device__ __forceinline__ void gqa_splitk_q4_gq_impl(
     const int nkv = nh_packed & 0x3FF;
     const float scale = 1.0f / sqrtf((float)hd);
     const int gqa_ratio = nh / nkv;
-    const int stride  = (int)(bs_packed & 0x7FFFF);
-    const int ns_grid = (int)((bs_packed >> 19) & 0x3F);
-    const int B       = (int)((bs_packed >> 25) & 0x3F);
-    // F0: the q row pitch (bits 31-49) — the fused qkv mtot for offset views, nh*hd for packed.
-    const long long q_pitch = (bs_packed >> 31) & 0x7FFFF;
+    const int stride  = (int)(bs_packed & 0xFFFFF);
+    const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
+    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    // F0: the q row pitch (bits 32-51) — the fused qkv mtot for offset views, nh*hd for packed.
+    const long long q_pitch = (bs_packed >> 32) & 0xFFFFF;
 
     const int blk = blockIdx.x;
     // R2.1: b INNERMOST => the B verify columns of one (kvh, split) are co-scheduled and share the
@@ -403,10 +403,10 @@ __device__ __forceinline__ void gqa_splitk_k8v4_gq_impl(
     const int nkv = nh_packed & 0x3FF;
     const float scale = 1.0f / sqrtf((float)hd);
     const int gqa_ratio = nh / nkv;
-    const int stride  = (int)(bs_packed & 0x7FFFF);
-    const int ns_grid = (int)((bs_packed >> 19) & 0x3F);
-    const int B       = (int)((bs_packed >> 25) & 0x3F);
-    const long long q_pitch = (bs_packed >> 31) & 0x7FFFF;   // F0: q row pitch (mtot fused view / nh*hd split)
+    const int stride  = (int)(bs_packed & 0xFFFFF);
+    const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
+    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    const long long q_pitch = (bs_packed >> 32) & 0xFFFFF;   // F0: q row pitch (mtot fused view / nh*hd split)
 
     const int blk = blockIdx.x;
     // R2.1: b INNERMOST => the B verify columns of one (kvh, split) are co-scheduled and share the
@@ -633,10 +633,10 @@ extern "C" __global__ void gqa_attn_splitk_k8v8(
     const int nkv = nh_packed & 0x3FF;
     const float scale = 1.0f / sqrtf((float)hd);
     const int gqa_ratio = nh / nkv;
-    const int stride  = (int)(bs_packed & 0x7FFFF);
-    const int ns_grid = (int)((bs_packed >> 19) & 0x3F);
-    const int B       = (int)((bs_packed >> 25) & 0x3F);
-    const long long q_pitch = (bs_packed >> 31) & 0x7FFFF;   // F0: q row pitch (mtot fused view / nh*hd split)
+    const int stride  = (int)(bs_packed & 0xFFFFF);
+    const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
+    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    const long long q_pitch = (bs_packed >> 32) & 0xFFFFF;   // F0: q row pitch (mtot fused view / nh*hd split)
 
     const int blk = blockIdx.x;
     // R2.1: b INNERMOST => the B verify columns of one (qh, split) are co-scheduled and share the
@@ -773,10 +773,10 @@ __device__ __forceinline__ void gqa_splitk_k8v8_gq_impl(
     const int nkv = nh_packed & 0x3FF;
     const float scale = 1.0f / sqrtf((float)hd);
     const int gqa_ratio = nh / nkv;
-    const int stride  = (int)(bs_packed & 0x7FFFF);
-    const int ns_grid = (int)((bs_packed >> 19) & 0x3F);
-    const int B       = (int)((bs_packed >> 25) & 0x3F);
-    const long long q_pitch = (bs_packed >> 31) & 0x7FFFF;   // F0: q row pitch (mtot fused view / nh*hd split)
+    const int stride  = (int)(bs_packed & 0xFFFFF);
+    const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
+    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    const long long q_pitch = (bs_packed >> 32) & 0xFFFFF;   // F0: q row pitch (mtot fused view / nh*hd split)
 
     const int blk = blockIdx.x;
     // R2.1: b INNERMOST => the B verify columns of one (kvh, split) are co-scheduled and share the
@@ -1003,9 +1003,9 @@ extern "C" __global__ void gqa_attn_splitk_tq(
     const int nkv = nh_packed & 0x3FF;
     const int hd  = TQ_HD;                              // fixed by the layout contract
     const int gqa_ratio = nh / nkv;
-    const int stride  = (int)(bs_packed & 0x7FFFF);
-    const int ns_grid = (int)((bs_packed >> 19) & 0x3F);
-    const int B       = (int)((bs_packed >> 25) & 0x3F);
+    const int stride  = (int)(bs_packed & 0xFFFFF);
+    const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
+    const int B       = (int)((bs_packed >> 26) & 0x3F);
 
     const int blk = blockIdx.x;
     // R2.1: b INNERMOST => the B verify columns of one (qh, split) are co-scheduled and share the

@@ -5,12 +5,13 @@
 //! sequential `GB10STG1` file under `<tp-cache>/stage_v1/` for ~6.6 GB/s O_DIRECT fast reboots.
 
 use super::dp;
+use super::vmm::{VmmArena, WeightBuf};
 use super::weights::{
     AttentionWeights, AttnResNormPair, DenseMlpWeights, DsaLayerWeights, KdaLayerWeights,
     Kimi31Weights, LatentMoeWeights, LayerWeights, LinearWeight, MlpWeights, RoutedExpertsBank,
 };
 use crate::exl3::Codebook;
-use crate::kimi31::config::Kimi31Config;
+use crate::kimi31::config::{Kimi31Config, KimiBf16PackMode, KimiHeadDtype};
 use crate::kimi31::tp::shard::Rank;
 use crate::stage_cache::{self, StageMode, StageReader, StageWriter};
 use anyhow::{bail, Result};
@@ -21,11 +22,15 @@ use std::sync::Arc;
 
 #[derive(Serialize, Deserialize, Debug)]
 struct LinMeta {
-    kind: u8, // 0 = Exl3, 1 = Bf16
+    kind: u8, // 0 = Exl3, 1 = Bf16, 2 = Nvfp4, 3 = Bf12
     in_features: usize,
     out_features: usize,
     bits: usize,
     codebook: u8, // 0 = Mul1, 1 = Mcg
+    #[serde(default)]
+    gs: f32,
+    #[serde(default)]
+    eb: u32,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -75,6 +80,11 @@ enum RoutedBankMeta {
         w2_p_offs: Vec<u64>,
         w2_s_offs: Vec<u64>,
     },
+    Tfq5 {
+        i_local: usize,
+        e0: usize,
+        e1: usize,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -85,6 +95,7 @@ enum MlpMeta {
         down_proj: LinMeta,
     },
     LatentMoe {
+        gate_w: LinMeta,
         gate_in_local: usize,
         routed_down: LinMeta,
         routed_up: LinMeta,
@@ -105,6 +116,8 @@ struct LayerMeta {
 struct Kimi31StageMeta {
     n_layers: usize,
     hidden_size: usize,
+    #[serde(default)]
+    has_tfq5_luts: bool,
     lm_head: LinMeta,
     layers: Vec<LayerMeta>,
 }
@@ -124,7 +137,7 @@ fn u8_to_cb(v: u8) -> Result<Codebook> {
     }
 }
 
-fn rank_words(rank: &Rank) -> [u64; 12] {
+fn rank_words(rank: &Rank) -> [u64; 14] {
     [
         rank.world as u64,
         rank.rank as u64,
@@ -132,6 +145,8 @@ fn rank_words(rank: &Rank) -> [u64; 12] {
         rank.h1 as u64,
         rank.e0 as u64,
         rank.e1 as u64,
+        rank.mi0 as u64,
+        rank.mi1 as u64,
         rank.d0 as u64,
         rank.d1 as u64,
         rank.s0 as u64,
@@ -141,8 +156,14 @@ fn rank_words(rank: &Rank) -> [u64; 12] {
     ]
 }
 
-fn stage_tag(cfg: &Kimi31Config) -> String {
-    format!("kimi31-{}-L{}", cfg.pack_format.label(), cfg.num_hidden_layers)
+fn stage_tag(cfg: &Kimi31Config, bf16_pack: KimiBf16PackMode, head_dtype: KimiHeadDtype) -> String {
+    format!(
+        "kimi31-v3-tpmoe-{}-L{}-{}-{}",
+        cfg.pack_format.label(),
+        cfg.num_hidden_layers,
+        bf16_pack.label(),
+        head_dtype.label(),
+    )
 }
 
 fn plan_lin(l: &LinearWeight, lens: &mut Vec<usize>) -> LinMeta {
@@ -165,6 +186,8 @@ fn plan_lin(l: &LinearWeight, lens: &mut Vec<usize>) -> LinMeta {
                 out_features: *out_features,
                 bits: *bits,
                 codebook: cb_to_u8(*codebook),
+                gs: 0.0,
+                eb: 0,
             }
         }
         LinearWeight::Bf16 {
@@ -179,6 +202,48 @@ fn plan_lin(l: &LinearWeight, lens: &mut Vec<usize>) -> LinMeta {
                 out_features: *out_features,
                 bits: 0,
                 codebook: 0,
+                gs: 0.0,
+                eb: 0,
+            }
+        }
+        LinearWeight::Nvfp4 {
+            w,
+            s,
+            gs,
+            in_features,
+            out_features,
+        } => {
+            lens.push(w.len());
+            lens.push(s.len());
+            LinMeta {
+                kind: 2,
+                in_features: *in_features,
+                out_features: *out_features,
+                bits: 4,
+                codebook: 0,
+                gs: *gs,
+                eb: 0,
+            }
+        }
+        LinearWeight::Bf12 {
+            w12,
+            esc_off,
+            esc_kv,
+            eb,
+            in_features,
+            out_features,
+        } => {
+            lens.push(w12.len());
+            lens.push(esc_off.len() * 4);
+            lens.push(esc_kv.len() * 8);
+            LinMeta {
+                kind: 3,
+                in_features: *in_features,
+                out_features: *out_features,
+                bits: 12,
+                codebook: 0,
+                gs: 0.0,
+                eb: *eb,
             }
         }
     }
@@ -192,10 +257,19 @@ fn write_lin(wr: &mut StageWriter, dev: &Arc<CudaDevice>, l: &LinearWeight) -> R
             wr.write_slice(dev, svh)
         }
         LinearWeight::Bf16 { weight, .. } => wr.write_slice(dev, weight),
+        LinearWeight::Nvfp4 { w, s, .. } => {
+            w.write_stage(wr, dev)?;
+            wr.write_slice(dev, s)
+        }
+        LinearWeight::Bf12 { w12, esc_off, esc_kv, .. } => {
+            w12.write_stage(wr, dev)?;
+            wr.write_slice(dev, esc_off)?;
+            wr.write_slice(dev, esc_kv)
+        }
     }
 }
 
-fn read_lin(rd: &mut StageReader, dev: &Arc<CudaDevice>, m: &LinMeta) -> Result<LinearWeight> {
+fn read_lin(rd: &mut StageReader, dev: &Arc<CudaDevice>, vmm: Option<&Arc<VmmArena>>, m: &LinMeta) -> Result<LinearWeight> {
     match m.kind {
         0 => Ok(LinearWeight::Exl3 {
             trellis: rd.next_slice::<u32>(dev)?,
@@ -208,6 +282,21 @@ fn read_lin(rd: &mut StageReader, dev: &Arc<CudaDevice>, m: &LinMeta) -> Result<
         }),
         1 => Ok(LinearWeight::Bf16 {
             weight: rd.next_slice::<u16>(dev)?,
+            in_features: m.in_features,
+            out_features: m.out_features,
+        }),
+        2 => Ok(LinearWeight::Nvfp4 {
+            w: WeightBuf::from_stage(rd, dev, vmm)?,
+            s: rd.next_slice::<u8>(dev)?,
+            gs: m.gs,
+            in_features: m.in_features,
+            out_features: m.out_features,
+        }),
+        3 => Ok(LinearWeight::Bf12 {
+            w12: WeightBuf::from_stage(rd, dev, vmm)?,
+            esc_off: rd.next_slice::<i32>(dev)?,
+            esc_kv: rd.next_slice::<u64>(dev)?,
+            eb: m.eb,
             in_features: m.in_features,
             out_features: m.out_features,
         }),
@@ -249,12 +338,19 @@ pub fn try_load(
     cfg: &Kimi31Config,
     dev: &Arc<CudaDevice>,
     rank: &Rank,
+    bf16_pack: KimiBf16PackMode,
+    head_dtype: KimiHeadDtype,
 ) -> Result<Option<Kimi31Weights>> {
     let mode = stage_cache::mode();
     if mode == StageMode::Off {
         return Ok(None);
     }
-    let fp = stage_cache::compute_fingerprint(dir, "kimi31", &rank_words(rank), &stage_tag(cfg));
+    let fp = stage_cache::compute_fingerprint(
+        dir,
+        "kimi31",
+        &rank_words(rank),
+        &stage_tag(cfg, bf16_pack, head_dtype),
+    );
     let path = stage_cache::stage_path("kimi31", rank.world, rank.rank, &fp);
     if !path.is_file() {
         return Ok(None);
@@ -272,7 +368,13 @@ pub fn try_load(
         return Ok(None);
     }
 
-    let embed_tokens = rd.next_slice::<u16>(dev)?;
+    let vmm = VmmArena::new(dev).ok();
+    let (tfq5_lut_fp16, tfq5_lut_e4m3) = if meta.has_tfq5_luts {
+        (Some(rd.next_slice::<u16>(dev)?), Some(rd.next_slice::<u8>(dev)?))
+    } else {
+        (None, None)
+    };
+    let embed_tokens = WeightBuf::from_stage(&mut rd, dev, vmm.as_ref())?;
     let mut layers = Vec::with_capacity(meta.n_layers);
     for lm in &meta.layers {
         let pre_attn_res = read_pair(&mut rd, dev)?;
@@ -288,14 +390,14 @@ pub fn try_load(
                 b_proj,
                 o_proj,
             } => AttentionWeights::Kda(KdaLayerWeights {
-                q_proj: read_lin(&mut rd, dev, q_proj)?,
-                k_proj: read_lin(&mut rd, dev, k_proj)?,
-                v_proj: read_lin(&mut rd, dev, v_proj)?,
-                g_proj: read_lin(&mut rd, dev, g_proj)?,
-                f_a_proj: read_lin(&mut rd, dev, f_a_proj)?,
-                f_b_proj: read_lin(&mut rd, dev, f_b_proj)?,
-                b_proj: read_lin(&mut rd, dev, b_proj)?,
-                o_proj: read_lin(&mut rd, dev, o_proj)?,
+                q_proj: read_lin(&mut rd, dev, vmm.as_ref(), q_proj)?,
+                k_proj: read_lin(&mut rd, dev, vmm.as_ref(), k_proj)?,
+                v_proj: read_lin(&mut rd, dev, vmm.as_ref(), v_proj)?,
+                g_proj: read_lin(&mut rd, dev, vmm.as_ref(), g_proj)?,
+                f_a_proj: read_lin(&mut rd, dev, vmm.as_ref(), f_a_proj)?,
+                f_b_proj: read_lin(&mut rd, dev, vmm.as_ref(), f_b_proj)?,
+                b_proj: read_lin(&mut rd, dev, vmm.as_ref(), b_proj)?,
+                o_proj: read_lin(&mut rd, dev, vmm.as_ref(), o_proj)?,
                 q_conv1d: rd.next_slice::<f32>(dev)?,
                 k_conv1d: rd.next_slice::<f32>(dev)?,
                 v_conv1d: rd.next_slice::<f32>(dev)?,
@@ -313,18 +415,18 @@ pub fn try_load(
                 idx_wk,
                 idx_weights_proj,
             } => AttentionWeights::Dsa(DsaLayerWeights {
-                q_a_proj: read_lin(&mut rd, dev, q_a_proj)?,
+                q_a_proj: read_lin(&mut rd, dev, vmm.as_ref(), q_a_proj)?,
                 q_a_norm: rd.next_slice::<u16>(dev)?,
-                q_b_proj: read_lin(&mut rd, dev, q_b_proj)?,
-                kv_a_proj: read_lin(&mut rd, dev, kv_a_proj)?,
+                q_b_proj: read_lin(&mut rd, dev, vmm.as_ref(), q_b_proj)?,
+                kv_a_proj: read_lin(&mut rd, dev, vmm.as_ref(), kv_a_proj)?,
                 kv_a_norm: rd.next_slice::<u16>(dev)?,
                 w_uk: rd.next_slice::<u16>(dev)?,
                 w_uv: rd.next_slice::<u16>(dev)?,
-                g_proj: read_lin(&mut rd, dev, g_proj)?,
-                o_proj: read_lin(&mut rd, dev, o_proj)?,
-                idx_wq_b: read_lin(&mut rd, dev, idx_wq_b)?,
-                idx_wk: read_lin(&mut rd, dev, idx_wk)?,
-                idx_weights_proj: read_lin(&mut rd, dev, idx_weights_proj)?,
+                g_proj: read_lin(&mut rd, dev, vmm.as_ref(), g_proj)?,
+                o_proj: read_lin(&mut rd, dev, vmm.as_ref(), o_proj)?,
+                idx_wq_b: read_lin(&mut rd, dev, vmm.as_ref(), idx_wq_b)?,
+                idx_wk: read_lin(&mut rd, dev, vmm.as_ref(), idx_wk)?,
+                idx_weights_proj: read_lin(&mut rd, dev, vmm.as_ref(), idx_weights_proj)?,
                 idx_k_norm_w: rd.next_slice::<u16>(dev)?,
                 idx_k_norm_b: rd.next_slice::<u16>(dev)?,
             }),
@@ -335,11 +437,12 @@ pub fn try_load(
                 up_proj,
                 down_proj,
             } => MlpWeights::Dense(DenseMlpWeights {
-                gate_proj: read_lin(&mut rd, dev, gate_proj)?,
-                up_proj: read_lin(&mut rd, dev, up_proj)?,
-                down_proj: read_lin(&mut rd, dev, down_proj)?,
+                gate_proj: read_lin(&mut rd, dev, vmm.as_ref(), gate_proj)?,
+                up_proj: read_lin(&mut rd, dev, vmm.as_ref(), up_proj)?,
+                down_proj: read_lin(&mut rd, dev, vmm.as_ref(), down_proj)?,
             }),
             MlpMeta::LatentMoe {
+                gate_w,
                 gate_in_local,
                 routed_down,
                 routed_up,
@@ -348,14 +451,14 @@ pub fn try_load(
                 shared_down,
                 experts,
             } => {
-                let gate_w = rd.next_slice::<u16>(dev)?;
+                let gate_w = read_lin(&mut rd, dev, vmm.as_ref(), gate_w)?;
                 let gate_bias = rd.next_slice::<f32>(dev)?;
-                let routed_down = read_lin(&mut rd, dev, routed_down)?;
+                let routed_down = read_lin(&mut rd, dev, vmm.as_ref(), routed_down)?;
                 let routed_norm = rd.next_slice::<u16>(dev)?;
-                let routed_up = read_lin(&mut rd, dev, routed_up)?;
-                let shared_gate = read_lin(&mut rd, dev, shared_gate)?;
-                let shared_up = read_lin(&mut rd, dev, shared_up)?;
-                let shared_down = read_lin(&mut rd, dev, shared_down)?;
+                let routed_up = read_lin(&mut rd, dev, vmm.as_ref(), routed_up)?;
+                let shared_gate = read_lin(&mut rd, dev, vmm.as_ref(), shared_gate)?;
+                let shared_up = read_lin(&mut rd, dev, vmm.as_ref(), shared_up)?;
+                let shared_down = read_lin(&mut rd, dev, vmm.as_ref(), shared_down)?;
                 let experts = match experts {
                     RoutedBankMeta::Exl3 {
                         codebook,
@@ -446,6 +549,29 @@ pub fn try_load(
                             w2_s_ptrs,
                         }
                     }
+                    RoutedBankMeta::Tfq5 { i_local, e0, e1 } => RoutedExpertsBank::Tfq5 {
+                        i_local: *i_local,
+                        e0: *e0,
+                        e1: *e1,
+                        w1_w_slab: WeightBuf::from_stage(&mut rd, dev, vmm.as_ref())?,
+                        w1_word_offs: rd.next_slice::<u64>(dev)?,
+                        w1_rx2: rd.next_slice::<u8>(dev)?,
+                        w1_scales: rd.next_slice::<u16>(dev)?,
+                        w1_su: rd.next_slice::<u16>(dev)?,
+                        w1_sv: rd.next_slice::<u16>(dev)?,
+                        w3_w_slab: WeightBuf::from_stage(&mut rd, dev, vmm.as_ref())?,
+                        w3_word_offs: rd.next_slice::<u64>(dev)?,
+                        w3_rx2: rd.next_slice::<u8>(dev)?,
+                        w3_scales: rd.next_slice::<u16>(dev)?,
+                        w3_su: rd.next_slice::<u16>(dev)?,
+                        w3_sv: rd.next_slice::<u16>(dev)?,
+                        w2_w_slab: WeightBuf::from_stage(&mut rd, dev, vmm.as_ref())?,
+                        w2_word_offs: rd.next_slice::<u64>(dev)?,
+                        w2_rx2: rd.next_slice::<u8>(dev)?,
+                        w2_scales: rd.next_slice::<u16>(dev)?,
+                        w2_su: rd.next_slice::<u16>(dev)?,
+                        w2_sv: rd.next_slice::<u16>(dev)?,
+                    },
                 };
                 MlpWeights::LatentMoe(LatentMoeWeights {
                     gate_w,
@@ -469,13 +595,20 @@ pub fn try_load(
         });
     }
     let output_res = read_pair(&mut rd, dev)?;
-    let lm_head = read_lin(&mut rd, dev, &meta.lm_head)?;
+    let lm_head = read_lin(&mut rd, dev, vmm.as_ref(), &meta.lm_head)?;
     let total_bytes = rd.total_payload_bytes;
     rd.finish()?;
     let dt = t0.elapsed().as_secs_f64();
     crate::uma_mem::trim(dev);
+    let vmm_msg = vmm
+        .as_ref()
+        .map(|a| {
+            let (u, m) = a.stats_bytes();
+            format!(", vmm_2m={:.2}/{:.2} GiB", u as f64 / (1u64 << 30) as f64, m as f64 / (1u64 << 30) as f64)
+        })
+        .unwrap_or_default();
     crate::boot_report::notice(&format!(
-        "kimi31 stage_cache HIT rank {}/{}: {:.2} GiB in {:.2}s ({:.2} GB/s O_DIRECT)",
+        "kimi31 stage_cache HIT rank {}/{}: {:.2} GiB in {:.2}s ({:.2} GB/s O_DIRECT{vmm_msg})",
         rank.rank,
         rank.world,
         total_bytes as f64 / (1u64 << 30) as f64,
@@ -485,6 +618,10 @@ pub fn try_load(
     Ok(Some(Kimi31Weights {
         cfg: cfg.clone(),
         rank: rank.clone(),
+        bf16_pack,
+        head_dtype,
+        tfq5_lut_fp16,
+        tfq5_lut_e4m3,
         embed_tokens,
         layers,
         output_res,
@@ -499,14 +636,24 @@ pub fn save(dir: &Path, dev: &Arc<CudaDevice>, w: &Kimi31Weights) {
     if mode == StageMode::Off {
         return;
     }
-    let fp = stage_cache::compute_fingerprint(dir, "kimi31", &rank_words(&w.rank), &stage_tag(&w.cfg));
+    let fp = stage_cache::compute_fingerprint(
+        dir,
+        "kimi31",
+        &rank_words(&w.rank),
+        &stage_tag(&w.cfg, w.bf16_pack, w.head_dtype),
+    );
     let path = stage_cache::stage_path("kimi31", w.rank.world, w.rank.rank, &fp);
     if mode == StageMode::Auto && path.is_file() {
         return;
     }
 
     let res: Result<()> = (|| {
-        let mut lens: Vec<usize> = Vec::with_capacity(w.layers.len() * 32 + 8);
+        let mut lens: Vec<usize> = Vec::with_capacity(w.layers.len() * 40 + 12);
+        let has_tfq5_luts = w.tfq5_lut_fp16.is_some() && w.tfq5_lut_e4m3.is_some();
+        if let (Some(l16), Some(l8)) = (&w.tfq5_lut_fp16, &w.tfq5_lut_e4m3) {
+            lens.push(l16.len() * 2);
+            lens.push(l8.len());
+        }
         lens.push(w.embed_tokens.len() * 2);
         let mut layer_metas = Vec::with_capacity(w.layers.len());
         for l in &w.layers {
@@ -573,7 +720,7 @@ pub fn save(dir: &Path, dev: &Arc<CudaDevice>, w: &Kimi31Weights) {
                     down_proj: plan_lin(&d.down_proj, &mut lens),
                 },
                 MlpWeights::LatentMoe(m) => {
-                    lens.push(m.gate_w.len() * 2);
+                    let gate_w = plan_lin(&m.gate_w, &mut lens);
                     lens.push(m.gate_bias.len() * 4);
                     let routed_down = plan_lin(&m.routed_down, &mut lens);
                     lens.push(m.routed_norm.len() * 2);
@@ -656,8 +803,56 @@ pub fn save(dir: &Path, dev: &Arc<CudaDevice>, w: &Kimi31Weights) {
                                 w2_s_offs: rel_offs(dev, dp(_w2_s_slab), w2_s_ptrs)?,
                             }
                         }
+                        RoutedExpertsBank::Tfq5 {
+                            i_local,
+                            e0,
+                            e1,
+                            w1_w_slab,
+                            w1_word_offs,
+                            w1_rx2,
+                            w1_scales,
+                            w1_su,
+                            w1_sv,
+                            w3_w_slab,
+                            w3_word_offs,
+                            w3_rx2,
+                            w3_scales,
+                            w3_su,
+                            w3_sv,
+                            w2_w_slab,
+                            w2_word_offs,
+                            w2_rx2,
+                            w2_scales,
+                            w2_su,
+                            w2_sv,
+                        } => {
+                            lens.push(w1_w_slab.len() * 4);
+                            lens.push(w1_word_offs.len() * 8);
+                            lens.push(w1_rx2.len());
+                            lens.push(w1_scales.len() * 2);
+                            lens.push(w1_su.len() * 2);
+                            lens.push(w1_sv.len() * 2);
+                            lens.push(w3_w_slab.len() * 4);
+                            lens.push(w3_word_offs.len() * 8);
+                            lens.push(w3_rx2.len());
+                            lens.push(w3_scales.len() * 2);
+                            lens.push(w3_su.len() * 2);
+                            lens.push(w3_sv.len() * 2);
+                            lens.push(w2_w_slab.len() * 4);
+                            lens.push(w2_word_offs.len() * 8);
+                            lens.push(w2_rx2.len());
+                            lens.push(w2_scales.len() * 2);
+                            lens.push(w2_su.len() * 2);
+                            lens.push(w2_sv.len() * 2);
+                            RoutedBankMeta::Tfq5 {
+                                i_local: *i_local,
+                                e0: *e0,
+                                e1: *e1,
+                            }
+                        }
                     };
                     MlpMeta::LatentMoe {
+                        gate_w,
                         gate_in_local: m.gate_in_local,
                         routed_down,
                         routed_up,
@@ -676,13 +871,18 @@ pub fn save(dir: &Path, dev: &Arc<CudaDevice>, w: &Kimi31Weights) {
         let meta = Kimi31StageMeta {
             n_layers: w.layers.len(),
             hidden_size: w.cfg.hidden_size,
+            has_tfq5_luts,
             lm_head,
             layers: layer_metas,
         };
         let Some(mut wr) = StageWriter::create(&path, &fp, &meta, lens, true)? else {
             return Ok(());
         };
-        wr.write_slice(dev, &w.embed_tokens)?;
+        if let (Some(l16), Some(l8)) = (&w.tfq5_lut_fp16, &w.tfq5_lut_e4m3) {
+            wr.write_slice(dev, l16)?;
+            wr.write_slice(dev, l8)?;
+        }
+        w.embed_tokens.write_stage(&mut wr, dev)?;
         for l in &w.layers {
             write_pair(&mut wr, dev, &l.pre_attn_res)?;
             write_pair(&mut wr, dev, &l.pre_mlp_res)?;
@@ -727,7 +927,7 @@ pub fn save(dir: &Path, dev: &Arc<CudaDevice>, w: &Kimi31Weights) {
                     write_lin(&mut wr, dev, &d.down_proj)?;
                 }
                 MlpWeights::LatentMoe(m) => {
-                    wr.write_slice(dev, &m.gate_w)?;
+                    write_lin(&mut wr, dev, &m.gate_w)?;
                     wr.write_slice(dev, &m.gate_bias)?;
                     write_lin(&mut wr, dev, &m.routed_down)?;
                     wr.write_slice(dev, &m.routed_norm)?;
@@ -773,6 +973,46 @@ pub fn save(dir: &Path, dev: &Arc<CudaDevice>, w: &Kimi31Weights) {
                             wr.write_slice(dev, _w3_s_slab)?;
                             wr.write_slice(dev, _w2_p_slab)?;
                             wr.write_slice(dev, _w2_s_slab)?;
+                        }
+                        RoutedExpertsBank::Tfq5 {
+                            w1_w_slab,
+                            w1_word_offs,
+                            w1_rx2,
+                            w1_scales,
+                            w1_su,
+                            w1_sv,
+                            w3_w_slab,
+                            w3_word_offs,
+                            w3_rx2,
+                            w3_scales,
+                            w3_su,
+                            w3_sv,
+                            w2_w_slab,
+                            w2_word_offs,
+                            w2_rx2,
+                            w2_scales,
+                            w2_su,
+                            w2_sv,
+                            ..
+                        } => {
+                            w1_w_slab.write_stage(&mut wr, dev)?;
+                            wr.write_slice(dev, w1_word_offs)?;
+                            wr.write_slice(dev, w1_rx2)?;
+                            wr.write_slice(dev, w1_scales)?;
+                            wr.write_slice(dev, w1_su)?;
+                            wr.write_slice(dev, w1_sv)?;
+                            w3_w_slab.write_stage(&mut wr, dev)?;
+                            wr.write_slice(dev, w3_word_offs)?;
+                            wr.write_slice(dev, w3_rx2)?;
+                            wr.write_slice(dev, w3_scales)?;
+                            wr.write_slice(dev, w3_su)?;
+                            wr.write_slice(dev, w3_sv)?;
+                            w2_w_slab.write_stage(&mut wr, dev)?;
+                            wr.write_slice(dev, w2_word_offs)?;
+                            wr.write_slice(dev, w2_rx2)?;
+                            wr.write_slice(dev, w2_scales)?;
+                            wr.write_slice(dev, w2_su)?;
+                            wr.write_slice(dev, w2_sv)?;
                         }
                     }
                 }

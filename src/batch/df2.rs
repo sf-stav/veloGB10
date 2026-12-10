@@ -38,15 +38,40 @@ pub fn dwarp_pick_action_prof_ex(
     cal_scale: f32,
     pass2: bool,
 ) -> DwarpAction {
+    dwarp_pick_action_prof_full(
+        conf_probs, block, profile, pos, allow_tree2, rem_q, max_alt_q, cal_scale, pass2, None, false,
+    )
+}
+
+pub fn dwarp_pick_action_prof_full(
+    conf_probs: &[f32],
+    block: usize,
+    profile: (f32, f32, f32),
+    pos: usize,
+    allow_tree2: bool,
+    rem_q: f32,
+    max_alt_q: f32,
+    cal_scale: f32,
+    pass2: bool,
+    moe_budget_cap: Option<usize>,
+    relaxed_accept: bool,
+) -> DwarpAction {
     let cands: &[usize] = if block >= 16 { &[3, 4, 5, 6, 8, 12, 16] } else { &[3, 4, 5, 6, 8] };
-    let cal = cal_scale.clamp(0.85, 1.03);
+    let cal_hi = if relaxed_accept { 1.35f32 } else { 1.03f32 };
+    let cal = cal_scale.clamp(0.85, cal_hi);
     let (fixed_ms, ms_per_exp, attn_8k_ms) = profile;
     // Physical 256-expert top-8 MoE active-expert model + true linear KV context scaling up to 256K:
     //   E_active(M) = 256 * (1 - (248/256)^M)
+    // When `--moe-budget` is active, distinct active experts are capped at `moe_budget_cap`,
+    // making wider verify blocks (`M=6..8`) dramatically cheaper per token!
     let cost_ms = |m: usize, tree_overhead: f32| -> f32 {
-        let e_act = 256.0f32 * (1.0f32 - (248.0f32 / 256.0f32).powi(m as i32));
+        let mut e_act = 256.0f32 * (1.0f32 - (248.0f32 / 256.0f32).powi(m as i32));
+        if let Some(cap) = moe_budget_cap {
+            e_act = e_act.min(cap as f32);
+        }
+        let col_overhead = if moe_budget_cap.is_some() { 0.35f32 * (m as f32) } else { 0.0f32 };
         let attn = attn_8k_ms * (pos as f32 / 8192.0f32).min(32.0f32) * (m as f32 / 8.0f32);
-        fixed_ms + e_act * ms_per_exp + attn + tree_overhead
+        fixed_ms + e_act * ms_per_exp + col_overhead + attn + tree_overhead
     };
     let mut best_act = DwarpAction::Chain(cands[0].min(block).max(2));
     let mut best_score = -1.0f32;
@@ -338,7 +363,7 @@ fn greedy_root_alt_stats(a1: u32, ids: &[u32], scores: &[f32]) -> (f32, f32, Opt
 impl BatchScheduler {
     /// SPMD-identical live `conf_head` calibration scale (`a0_real / p0_pred` slow EMA, clamped to `[0.85, 1.03]`).
     #[inline]
-    fn dwarp_cal_scale(&self) -> f32 {
+    pub(super) fn dwarp_cal_scale(&self) -> f32 {
         (self.dwarp_cal_a0 / self.dwarp_cal_p0.max(1e-3)).clamp(0.85, 1.03)
     }
 
@@ -351,6 +376,7 @@ impl BatchScheduler {
             self.dwarp_cal_p0 = self.dwarp_cal_p0 * 0.996 + p0.clamp(0.0, 1.0);
             self.dwarp_cal_a0 = self.dwarp_cal_a0 * 0.996 + a0_hit;
         }
+        self.df2_ema_yield = self.df2_ema_yield * 0.95 + (nacc as f32 + 1.0) * 0.05;
         let cal = self.dwarp_cal_scale();
         record_adapt_telemetry(action, conf_probs, nacc, b_rescued, cal, eff_block, used_pass2);
     }
@@ -713,15 +739,22 @@ impl BatchScheduler {
             && drafts.len() >= 4;
         let cal_scale = self.dwarp_cal_scale();
         let cost_prof = self.gpu.dwarp_cost_profile();
+        let eff_pos = if self.gpu.cfg().is_q4() && self.gpu.cfg().indexer_budget > 0 {
+            main_pos.min(self.gpu.qsa_limit())
+        } else {
+            main_pos
+        };
+        let relax_on = self.gpu.spec_relax_packed().0 != 0 && self.gpu.spec_verify_block_enabled();
+        let moe_bgt = self.gpu.moe_budget_c1();
         let action = match &conf_probs {
-            Some(cp) => dwarp_pick_action_prof_ex(
-                cp, eff_block, cost_prof, main_pos,
-                allow_tree2, rem_q, max_alt_q, cal_scale, has_pass2,
+            Some(cp) => dwarp_pick_action_prof_full(
+                cp, eff_block, cost_prof, eff_pos,
+                allow_tree2 && !relax_on, rem_q, max_alt_q, cal_scale, has_pass2,
+                moe_bgt, relax_on,
             ),
             None => DwarpAction::Chain(1 + drafts.len()),
         };
 
-        let penalty = self.make_penalty(i, rep_pen, presence_pen, freq_pen, has_penalty);
         let verify_t0 = std::time::Instant::now();
         let cov_on = self.cov_trace && !has_penalty;
 
@@ -744,6 +777,9 @@ impl BatchScheduler {
                 tokens.extend_from_slice(&drafts[..a_len]);
                 tokens.push(b1);
                 tokens.extend_from_slice(&b_tail[..b_cont]);
+                let penalty = self.make_penalty_tree2(
+                    i, &drafts[..a_len], b1, &b_tail[..b_cont],
+                    rep_pen, presence_pen, freq_pen, has_penalty);
                 let (preds, vout) = self.gpu.verify_forward_tree2(
                     &mut self.pool, &tokens, &mut self.state, phys, kv_stride, main_pos,
                     Some(snapshot), penalty, a_len);
@@ -800,10 +836,12 @@ impl BatchScheduler {
                 let mut verify_input = Vec::with_capacity(1 + v_drafts);
                 verify_input.push(committed_tok);
                 verify_input.extend_from_slice(&drafts[..v_drafts]);
+                let penalty = self.make_penalty_drafts(
+                    i, &drafts[..v_drafts], rep_pen, presence_pen, freq_pen, has_penalty);
                 // PLAN/25 Phase 0 (cov_on): keep the verify logits and derive preds + the per-column
                 // target top-4/p1/top1−top2 margin host-side (the bench_accept readback; the eager core
                 // is exactly what the E13 graph captures, so preds are identical to the non-dump path).
-                let (preds, vout, cov_tgt) = if cov_on {
+                let (preds, vout, cov_tgt, relax_res) = if cov_on {
                     let (logits, vout) = self.gpu.verify_forward_keep_logits(
                         &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
                         Some(snapshot));
@@ -831,17 +869,32 @@ impl BatchScheduler {
                         tids.extend_from_slice(&ids); tlog.extend_from_slice(&vals);
                         tp1.push(p1); tmar.push(margin);
                     }
-                    (preds, vout, Some((tids, tlog, tp1, tmar)))
+                    (preds, vout, Some((tids, tlog, tp1, tmar)), None)
+                } else if relax_on {
+                    // Phase Q4 opt-in `--spec-profile fast` relaxed greedy accept (`accept_top_k / accept_margin`)
+                    // inside the CUDA-graphed `spec_verify_dist_b` + `spec_block_verify_b` path!
+                    let seeds = vec![0u32; verify_input.len()];
+                    let (vsample, vout) = self.gpu.verify_forward_sample_rq_dev(
+                        &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                        Some(snapshot), penalty, &drafts[..v_drafts], 16,
+                        0.0f32, 1usize, 1.0f32, 0.0f32, &seeds, None,
+                    );
+                    let (na, bn) = vsample.block_result.expect("relax_on requires block_result");
+                    (Vec::new(), vout, None, Some((na, bn)))
                 } else {
                     let (preds, vout) = self.gpu.verify_forward(
                         &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
                         Some(snapshot), penalty);
-                    (preds, vout, None)
+                    (preds, vout, None, None)
                 };
-                // ---- Accept longest prefix (greedy: drafts[i] accepted iff preds[i]==drafts[i]). ----
-                let mut nacc = 0usize;
-                while nacc < v_drafts && preds[nacc] == drafts[nacc] { nacc += 1; }
-                let bonus = preds[nacc];
+                // ---- Accept longest prefix (exact argmax by default, or opt-in relaxed greedy). ----
+                let (nacc, bonus) = if let Some((na, bn)) = relax_res {
+                    (na, bn)
+                } else {
+                    let mut na = 0usize;
+                    while na < v_drafts && preds[na] == drafts[na] { na += 1; }
+                    (na, preds[na])
+                };
                 if conf_probs.is_some() {
                     self.dwarp_note_step(DwarpAction::Chain(verify_input.len()), conf_probs.as_deref(), nacc, false, eff_block, false);
                 }
@@ -1122,10 +1175,18 @@ impl BatchScheduler {
 
         // ---- Build verify input (adaptive via conf_head when enabled) + per-column device seeds. ----
         let cal_scale = self.dwarp_cal_scale();
+        let cost_prof = self.gpu.dwarp_cost_profile();
+        let eff_pos = if self.gpu.cfg().is_q4() && self.gpu.cfg().indexer_budget > 0 {
+            main_pos.min(self.gpu.qsa_limit())
+        } else {
+            main_pos
+        };
+        let relax_on = self.gpu.spec_relax_packed().0 != 0 && self.gpu.spec_verify_block_enabled();
+        let moe_bgt = self.gpu.moe_budget_c1();
         let m_ver = match &conf_probs {
-            Some(cp) => match dwarp_pick_action_cal(
-                cp, crate::dflash2::block(), self.gpu.tp_world() as usize, main_pos,
-                false, 0.0, 0.0, cal_scale,
+            Some(cp) => match dwarp_pick_action_prof_full(
+                cp, crate::dflash2::block(), cost_prof, eff_pos,
+                false, 0.0, 0.0, cal_scale, false, moe_bgt, relax_on,
             ) {
                 DwarpAction::Chain(m) => m,
                 DwarpAction::Tree2 { n, .. } => n,
@@ -1140,8 +1201,8 @@ impl BatchScheduler {
             (0..verify_input.len()).map(|j| rng_u32(step_key, RNG_DOM_VERIFY, j)).collect();
         let qprobs: Vec<f32> = vec![1.0; v_drafts];   // greedy draft = point mass (S3T2 b1)
 
-        // ---- Verify with stochastic output (the eager spec_verify_b path). ----
-        let penalty = self.make_penalty(i, rep_pen, presence_pen, freq_pen, has_penalty);
+        // ---- Verify with stochastic output (Sun Alg. 2 block verify / opt-in fast, or spec_verify_b). ----
+        let penalty = self.make_penalty_drafts(i, &drafts[..v_drafts], rep_pen, presence_pen, freq_pen, has_penalty);
         let verify_t0 = std::time::Instant::now();
         let mut t20: Vec<u64> = Vec::new();
         let (vsample, vout) = self.gpu.verify_forward_sample(
@@ -1151,22 +1212,28 @@ impl BatchScheduler {
             if self.cov_trace { Some(&mut t20) } else { None });
         let verify_ms = verify_t0.elapsed().as_secs_f32() * 1e3;
 
-        // ---- Speculative rejection sampling accept loop (q = 1 ⇒ ratio = p(x)). ----
+        // ---- Speculative rejection sampling accept loop (Sun Alg. 2 block verify / opt-in fast, or q = 1 token). ----
         let mut nacc = 0usize;
         let mut emitted: Vec<u32> = Vec::with_capacity(verify_input.len());
-        let mut rejected = false;
-        for j in 0..v_drafts {
-            let ru = rng_uniform(step_key, RNG_DOM_ACCEPT, j);
-            if ru < vsample.p_of_draft[j] {
-                emitted.push(drafts[j]);
-                nacc += 1;
-            } else {
-                emitted.push(vsample.resid_tok[j]);
-                rejected = true;
-                break;
+        if let Some((na, bn)) = vsample.block_result {
+            emitted.extend_from_slice(&drafts[..na]);
+            emitted.push(bn);
+            nacc = na;
+        } else {
+            let mut rejected = false;
+            for j in 0..v_drafts {
+                let ru = rng_uniform(step_key, RNG_DOM_ACCEPT, j);
+                if ru < vsample.p_of_draft[j] {
+                    emitted.push(drafts[j]);
+                    nacc += 1;
+                } else {
+                    emitted.push(vsample.resid_tok[j]);
+                    rejected = true;
+                    break;
+                }
             }
+            if !rejected { emitted.push(vsample.bonus_tok); }
         }
-        if !rejected { emitted.push(vsample.bonus_tok); }
         if conf_probs.is_some() {
             self.dwarp_note_step(
                 DwarpAction::Chain(verify_input.len()), conf_probs.as_deref(), nacc, false,
@@ -1421,15 +1488,22 @@ impl BatchScheduler {
             && drafts.len() >= 4;
         let cal_scale = self.dwarp_cal_scale();
         let cost_prof = self.gpu.dwarp_cost_profile();
+        let eff_pos = if self.gpu.cfg().is_q4() && self.gpu.cfg().indexer_budget > 0 {
+            main_pos.min(self.gpu.qsa_limit())
+        } else {
+            main_pos
+        };
+        let relax_on = self.gpu.spec_relax_packed().0 != 0 && self.gpu.spec_verify_block_enabled();
+        let moe_bgt = self.gpu.moe_budget_c1();
         let action = match &conf_probs {
-            Some(cp) => dwarp_pick_action_prof_ex(
-                cp, eff_block, cost_prof, main_pos,
-                allow_tree2, rem_q, max_alt_q, cal_scale, has_pass2,
+            Some(cp) => dwarp_pick_action_prof_full(
+                cp, eff_block, cost_prof, eff_pos,
+                allow_tree2 && !relax_on, rem_q, max_alt_q, cal_scale, has_pass2,
+                moe_bgt, relax_on,
             ),
             None => DwarpAction::Chain(1 + drafts.len()),
         };
 
-        let penalty = self.make_penalty(i, rep_pen, presence_pen, freq_pen, has_penalty);
         let verify_t0 = std::time::Instant::now();
         let mut t20: Vec<u64> = Vec::new();
         let eps = 1e-12f32;
@@ -1492,6 +1566,9 @@ impl BatchScheduler {
                 self.gpu.pack_sv_cand_from_df2(1 + a_len, walk_b_ptrs.0, walk_b_ptrs.1, b_src_off, b_cont, sel_k);
 
                 let verify_seeds: Vec<u32> = (0..n).map(|j| rng_u32(step_key, RNG_DOM_VERIFY, j)).collect();
+                let penalty = self.make_penalty_tree2(
+                    i, &drafts[..a_len], b1_tok, &b_toks[..b_cont],
+                    rep_pen, presence_pen, freq_pen, has_penalty);
                 let (vtree, vout) = self.gpu.verify_forward_sample_rq_tree2_dev(
                     &mut self.pool, &tokens, &mut self.state, phys, kv_stride, main_pos,
                     Some(snapshot), penalty,
@@ -1571,6 +1648,8 @@ impl BatchScheduler {
                 let mut verify_input = Vec::with_capacity(1 + v_drafts);
                 verify_input.push(committed_tok);
                 verify_input.extend_from_slice(&drafts[..v_drafts]);
+                let penalty = self.make_penalty_drafts(
+                    i, &drafts[..v_drafts], rep_pen, presence_pen, freq_pen, has_penalty);
                 let verify_seeds: Vec<u32> =
                     (0..verify_input.len()).map(|j| rng_u32(step_key, RNG_DOM_VERIFY, j)).collect();
                 let (vsample, vout) = if !need_full_cand {
@@ -1590,23 +1669,31 @@ impl BatchScheduler {
                         temperature, top_k, top_p, min_p, &verify_seeds,
                         if self.cov_trace { Some(&mut t20) } else { None })
                 };
-                let mut nacc = 0usize;
-                let mut emitted: Vec<u32> = Vec::with_capacity(verify_input.len());
-                let mut rejected = false;
-                for j in 0..v_drafts {
-                    let q = q_rows[j];
-                    let ratio = if q < eps { 1.0 } else { (vsample.p_of_draft[j] / q).min(1.0) };
-                    let ru = rng_uniform(step_key, RNG_DOM_ACCEPT, j);
-                    if ru < ratio {
-                        emitted.push(drafts[j]);
-                        nacc += 1;
-                    } else {
-                        emitted.push(vsample.resid_tok[j]);
-                        rejected = true;
-                        break;
+                let (nacc, emitted) = if let Some((b_nacc, b_term)) = vsample.block_result {
+                    let mut em = Vec::with_capacity(b_nacc + 1);
+                    em.extend_from_slice(&drafts[..b_nacc]);
+                    em.push(b_term);
+                    (b_nacc, em)
+                } else {
+                    let mut nacc = 0usize;
+                    let mut emitted: Vec<u32> = Vec::with_capacity(verify_input.len());
+                    let mut rejected = false;
+                    for j in 0..v_drafts {
+                        let q = q_rows[j];
+                        let ratio = if q < eps { 1.0 } else { (vsample.p_of_draft[j] / q).min(1.0) };
+                        let ru = rng_uniform(step_key, RNG_DOM_ACCEPT, j);
+                        if ru < ratio {
+                            emitted.push(drafts[j]);
+                            nacc += 1;
+                        } else {
+                            emitted.push(vsample.resid_tok[j]);
+                            rejected = true;
+                            break;
+                        }
                     }
-                }
-                if !rejected { emitted.push(vsample.bonus_tok); }
+                    if !rejected { emitted.push(vsample.bonus_tok); }
+                    (nacc, emitted)
+                };
                 if conf_probs.is_some() {
                     self.dwarp_note_step(DwarpAction::Chain(verify_input.len()), conf_probs.as_deref(), nacc, false, eff_block, false);
                 }
@@ -1728,22 +1815,21 @@ impl BatchScheduler {
         finished
     }
 
-    /// Wave 3 (#3): Concurrent Multi-Lane Packed DWarp (`b = 2..=4`) across TP=1..8 for BOTH
-    /// `T > 0` (exact Leviathan real-q rejection sampling) and `T == 0` (exact greedy), including
-    /// mixed-temperature batches!
+    /// Wave 3 (#3) + Cadence (`c = 2..=8`): Concurrent Multi-Lane Packed DWarp across TP=1..8 for
+    /// BOTH `T > 0` (exact Leviathan real-q rejection sampling) and `T == 0` (exact greedy),
+    /// including mixed-temperature batches!
     ///
-    /// Each lane swaps in its own per-slot ring (`slot_rings[phys]`), drafts on the cheap `B=8`
-    /// graph, picks adaptive width `m_l <= MAX_VERIFY / p` (`b=2 -> <=8`, `b=3 -> <=5`, `b=4 -> <=4`),
-    /// and packs its candidate rows directly into `gpu.sv_cand` on GPU. ONE packed forest verify
-    /// (`verify_forward_forest_sample_rq_dev`) judges all `p` lanes in a single trunk pass, then
-    /// each lane rolls back GDN+PLE (`snapshot + start + nacc`), injects its accepted taps in
-    /// reverse order (halving ring swaps!), and streams tokens.
+    /// For `p = 2..=4`: `m_cap = min(8, MAX_VERIFY / p)` (`b=2->8, b=3->5, b=4->4`).
+    /// For `p = 5..=8` (Cadence): delay-budgeted column allocation uses the full `MAX_VERIFY = 16`
+    /// budget (`b=5->[4,3,3,3,3]`, `b=6->[3,3,3,3,2,2]`, `b=7->[3,3,2,2,2,2,2]`, `b=8->[2×8]`)
+    /// with dynamic low-confidence (`p0*cal < 0.22`) fallback to `m_l = 1` (`v_drafts = 0`) so
+    /// unused columns redistribute to higher-confidence lanes in the same verify batch.
     pub(super) fn df2_packed_step(&mut self, lane_idxs: &[usize]) -> Vec<(usize, bool)> {
         crate::tel::note_step();
         let step_t0 = std::time::Instant::now();
         let p = lane_idxs.len();
-        assert!(p >= 2 && p <= 4, "df2_packed_step expects 2..=4 lanes, got {p}");
-        let m_cap = (crate::gpu::MAX_VERIFY / p).min(8);
+        assert!(p >= 2 && p <= 8, "df2_packed_step expects 2..=8 lanes, got {p}");
+        let m_cap_base = (crate::gpu::MAX_VERIFY / p).min(8);
         let snapshot = self.mtp_snapshot_slot;
         let kv_stride = self.kv_stride;
         let sel_k = crate::dflash2::selector_top_k();
@@ -1753,7 +1839,7 @@ impl BatchScheduler {
             let d = self.df2.as_ref().unwrap();
             (d.has_dual_b8(), d.has_packed_b4(), d.stream_raw())
         };
-        let req_eff_block = if m_cap <= 4 && has_packed_b4 {
+        let req_eff_block = if (m_cap_base <= 4 || p >= 5) && has_packed_b4 {
             4
         } else if crate::dflash2::block() >= 16 && has_dual_b8 {
             8
@@ -1791,10 +1877,20 @@ impl BatchScheduler {
             carry_cand_k: usize,
         }
 
-        // ---- Stage A: per-lane B=8 DWarp draft + GPU-direct sv_cand pack ----
+        // ---- Stage A: per-lane B=8/B=4 DWarp draft + GPU-direct sv_cand pack ----
         let mut ls: Vec<PL> = Vec::with_capacity(p);
         let mut global = 0usize;
-        for &i in lane_idxs {
+        for (lane_ord, &i) in lane_idxs.iter().enumerate() {
+            let rem_after = p - 1 - lane_ord;
+            let m_cap = if p <= 4 {
+                m_cap_base
+            } else {
+                // Cadence dynamic delay-budgeted cap: distribute the full MAX_VERIFY=16 budget
+                // across all `p` lanes while reserving at least 2 cols for each remaining lane.
+                let avail = crate::gpu::MAX_VERIFY.saturating_sub(global + rem_after * 2);
+                let fair = (crate::gpu::MAX_VERIFY - global).div_ceil(p - lane_ord);
+                avail.min(fair.max(2)).min(4).max(1)
+            };
             let (phys, committed, main_pos, generated, max_new, ignore_eos, min_new, greedy,
                  temperature, top_k, top_p, min_p, rep_pen, presence_pen, freq_pen, step_key, carry_tail) = {
                 let l = self.lanes[i].as_ref().unwrap();
@@ -1849,17 +1945,34 @@ impl BatchScheduler {
             };
             let eff_l = drafts.len();
             let eff_block = eff_l + 1;
-            let m_l = match &conf_probs {
-                Some(cp) => match dwarp_pick_action_prof_ex(
-                    cp, m_cap, cost_prof, main_pos, false, 0.0, 0.0, cal_scale, false,
-                ) {
-                    DwarpAction::Chain(m) => m.min(m_cap),
-                    DwarpAction::Tree2 { n, .. } => n.min(m_cap),
-                },
-                None => m_cap,
-            }.min(1 + eff_l).max(2);
+            let m_l = if p >= 5
+                && conf_probs.as_ref().and_then(|cp| cp.first()).map_or(false, |&p0| p0 * cal_scale < 0.22)
+            {
+                // Cadence low-confidence prune: skip drafting on very uncertain lanes at c=5..8
+                // so their verify column flows to higher-confidence peers (100% lossless!).
+                1usize
+            } else {
+                let eff_pos = if self.gpu.cfg().is_q4() && self.gpu.cfg().indexer_budget > 0 {
+                    main_pos.min(self.gpu.qsa_limit())
+                } else {
+                    main_pos
+                };
+                let relax_on = self.gpu.spec_relax_packed().0 != 0 && self.gpu.spec_verify_block_enabled();
+                let bgt_total = self.gpu.moe_budget_for_lanes(p);
+                let lane_bgt = if bgt_total > 0 { Some((bgt_total / p.max(1)).max(8)) } else { None };
+                match &conf_probs {
+                    Some(cp) => match dwarp_pick_action_prof_full(
+                        cp, m_cap, cost_prof, eff_pos, false, 0.0, 0.0, cal_scale, false,
+                        lane_bgt, relax_on,
+                    ) {
+                        DwarpAction::Chain(m) => m.min(m_cap),
+                        DwarpAction::Tree2 { n, .. } => n.min(m_cap),
+                    },
+                    None => m_cap,
+                }.min(1 + eff_l).max(if p >= 5 && m_cap == 1 { 1 } else { 2 })
+            };
             let v_drafts = m_l - 1;
-            if !greedy {
+            if !greedy && v_drafts > 0 {
                 self.gpu.pack_sv_cand_from_df2(global, walk_out_ptrs.0, walk_out_ptrs.1, eff_l, v_drafts, sel_k);
                 // Wave 4A: GPU-only cross-stream event dependency (zero host CPU stall!) ensures
                 // `pack_df2_cand_b` on `gpu.stream` finishes reading `df2.walk_out_*` before the
@@ -1928,10 +2041,23 @@ impl BatchScheduler {
         let penalty = self.make_forest_penalty(&ls_pen);
 
         let verify_t0 = std::time::Instant::now();
-        let (p_of_draft, resid_tok) = self.gpu.verify_forward_forest_sample_rq_dev(
-            &mut self.pool, &tokens, &mut self.state, kv_stride, pos_start_max, Some(snapshot),
-            penalty, &topo, &col_drafts, sel_k, &temps, &top_ks, &top_ps, &min_ps, &seeds,
-        );
+        let (blk_res, p_of_draft, resid_tok) = if self.gpu.spec_verify_block_enabled() {
+            let l_starts: Vec<usize> = ls.iter().map(|l| l.start).collect();
+            let l_lens: Vec<usize>   = ls.iter().map(|l| l.n).collect();
+            let l_seeds: Vec<u32>    = ls.iter().map(|l| rng_u32(l.step_key, RNG_DOM_ACCEPT, 0)).collect();
+            let br = self.gpu.verify_forward_forest_sample_rq_dev_block(
+                &mut self.pool, &tokens, &mut self.state, kv_stride, pos_start_max, Some(snapshot),
+                penalty, &topo, &col_drafts, sel_k, &temps, &top_ks, &top_ps, &min_ps, &seeds,
+                &l_starts, &l_lens, &l_seeds,
+            );
+            (Some(br), Vec::new(), Vec::new())
+        } else {
+            let (p_v, r_v) = self.gpu.verify_forward_forest_sample_rq_dev(
+                &mut self.pool, &tokens, &mut self.state, kv_stride, pos_start_max, Some(snapshot),
+                penalty, &topo, &col_drafts, sel_k, &temps, &top_ks, &top_ps, &min_ps, &seeds,
+            );
+            (None, p_v, r_v)
+        };
         let verify_ms = verify_t0.elapsed().as_secs_f32() * 1e3;
 
         let wide_sink = if ntot <= crate::dflash2::block() {
@@ -1947,8 +2073,14 @@ impl BatchScheduler {
         let eps = 1e-12f32;
         let mut results: Vec<(usize, bool)> = Vec::with_capacity(p);
         let mut total_emitted_step = 0usize;
-        for l in ls.iter().rev() {
-            let (nacc, emitted) = if l.greedy {
+        for (l_idx, l) in ls.iter().enumerate().rev() {
+            let (nacc, emitted) = if let Some(ref br) = blk_res {
+                let (b_nacc, b_term) = br[l_idx];
+                let mut em = Vec::with_capacity(b_nacc + 1);
+                em.extend_from_slice(&l.drafts[..b_nacc]);
+                em.push(b_term);
+                (b_nacc, em)
+            } else if l.greedy {
                 let mut nacc = 0usize;
                 while nacc < l.v_drafts && resid_tok[l.start + nacc] == l.drafts[nacc] { nacc += 1; }
                 let mut em = Vec::with_capacity(nacc + 1);
@@ -2072,6 +2204,19 @@ impl BatchScheduler {
                 "[df2-packed] steps={ps} lanes={p} avg_cols={:.1} avg_tok_per_verify={:.2}",
                 pc as f64 / ps as f64, pe as f64 / ps as f64,
             );
+        }
+        // Cadence break-even monitor (p >= 5): SPMD-identical EWMA of emitted tokens per lane.
+        // Plain batched decode emits 1.0 tok/lane; packed DWarp at p >= 5 adds `p` cheap B=4 draft
+        // rounds (~5–6% of verify each -> break-even ~1.0 + 0.055 * p). If sustained yield falls
+        // below break-even, cool down for 64 steps on plain batched decode then re-probe.
+        if p >= 5 {
+            let y_lane = total_emitted_step as f32 / p as f32;
+            self.cadence_ema_yield = self.cadence_ema_yield * 0.90 + y_lane * 0.10;
+            let break_even = 1.0 + 0.055 * p as f32;
+            if self.cadence_ema_yield < break_even {
+                self.cadence_cooldown = 64;
+                self.cadence_ema_yield = break_even + 0.35; // optimistic reset for next re-probe
+            }
         }
         results
     }

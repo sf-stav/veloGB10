@@ -366,3 +366,26 @@ extern "C" __global__ __launch_bounds__(256) void k31_apply_schema_mask(
         logits[(size_t)r * (size_t)vn + (size_t)c] = __float2bfloat16_rn(-1.0e32f);
     }
 }
+
+// K10: Zero-host-bounce GPU pack of local top-K `(val, bits(id))` pairs into `[world, m, k, 2]` FP32
+// AllReduce buffer (zeros all non-local rank slots on-GPU, eliminating 2x dtoh + 1x htod + host alloc!).
+// grid: ((world * m * k + 255) / 256, 1), block: 256
+extern "C" __global__ __launch_bounds__(256) void k31_pack_topk_ar(
+        const float* __restrict__ local_vals,     // [m * k] F32
+        const int* __restrict__ local_idxs,       // [m * k] I32
+        float* __restrict__ ar_buf,               // [world * m * k * 2] F32
+        int rank, int world, int mk) {
+    K31_PDL_ENTRY();
+    const int idx = blockIdx.x * 256 + threadIdx.x;
+    const int total = world * mk;
+    if (idx >= total) return;
+    const int r = idx / mk;
+    const int j = idx - r * mk;
+    if (r == rank) {
+        ar_buf[(size_t)idx * 2 + 0] = local_vals[j];
+        ar_buf[(size_t)idx * 2 + 1] = __uint_as_float((uint32_t)local_idxs[j]);
+    } else {
+        ar_buf[(size_t)idx * 2 + 0] = 0.0f;
+        ar_buf[(size_t)idx * 2 + 1] = 0.0f;
+    }
+}

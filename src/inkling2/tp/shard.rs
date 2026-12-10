@@ -107,21 +107,38 @@ pub struct Rank {
     pub vn: usize,
 }
 
-/// The inner-channel range of `rank` of `world` over `inner` channels, in whole `IBLK` blocks.
+/// The inner-channel range of `rank` of `world` over `inner` channels, in whole `IBLK` (64) blocks.
 /// Respects `--shard-balance` (`LightHead` default puts remainder blocks on non-head ranks `world - rem .. world`,
 /// cutting head Rank-0 MoE compute -20% and head warm boot -12 GiB on Inkling-2-Small TP=8) and `--tp-heavy-ranks`.
 pub fn inner_range(inner: usize, world: usize, rank: usize) -> Result<(usize, usize)> {
-    inner_range_with(inner, world, rank, shard_balance(), heavy_ranks_mask())
+    inner_range_iblk(inner, world, rank, IBLK)
+}
+
+/// The inner-channel range of `rank` of `world` over `inner` channels, in whole `iblk`-channel blocks
+/// (`iblk = 64` for NVFP4/MXFP8; `iblk = 128` for TFQ5 / VeloQ1 `128x128` Hadamard blocks).
+pub fn inner_range_iblk(inner: usize, world: usize, rank: usize, iblk: usize) -> Result<(usize, usize)> {
+    inner_range_with_iblk(inner, world, rank, iblk, shard_balance(), heavy_ranks_mask())
 }
 
 pub fn inner_range_with(inner: usize, world: usize, rank: usize, bal: ShardBalance, heavy_mask: u8) -> Result<(usize, usize)> {
-    ensure!(inner % IBLK == 0, "MoE inner {inner} is not a multiple of {IBLK}");
-    let nb = inner / IBLK;
-    ensure!(nb >= world, "MoE inner {inner}: {nb} blocks cannot split over {world} ranks");
+    inner_range_with_iblk(inner, world, rank, IBLK, bal, heavy_mask)
+}
+
+pub fn inner_range_with_iblk(
+    inner: usize,
+    world: usize,
+    rank: usize,
+    iblk: usize,
+    bal: ShardBalance,
+    heavy_mask: u8,
+) -> Result<(usize, usize)> {
+    ensure!(iblk > 0 && inner % iblk == 0, "MoE inner {inner} is not a multiple of {iblk}");
+    let nb = inner / iblk;
+    ensure!(nb >= world, "MoE inner {inner}: {nb} blocks of {iblk} cannot split over {world} ranks");
     let (base, rem) = (nb / world, nb % world);
     let start: usize = (0..rank).map(|r| base + moe_has_rem(world, rem, r, bal, heavy_mask) as usize).sum();
     let n = base + moe_has_rem(world, rem, rank, bal, heavy_mask) as usize;
-    Ok((start * IBLK, (start + n) * IBLK))
+    Ok((start * iblk, (start + n) * iblk))
 }
 
 /// Contiguous expert-parallel range `[e0, e1)` of `rank` of `world` over `n_experts` (EXL3 Small: 384 divides evenly by 1/2/3/4/6/8).
@@ -156,10 +173,35 @@ impl Rank {
         Self::with_geom(rank, world, QH, KVH, 128, inner, vocab, false)
     }
     pub fn for_cfg(rank: usize, world: usize, cfg: &crate::inkling2::config::Inkling2Config, ep_experts: bool) -> Result<Rank> {
-        Self::with_geom(rank, world, cfg.heads, cfg.kv_heads, cfg.n_experts, cfg.inter, cfg.unpadded_vocab, ep_experts)
+        Self::with_geom_iblk(rank, world, cfg.heads, cfg.kv_heads, cfg.n_experts, cfg.inter, cfg.unpadded_vocab, ep_experts, IBLK)
+    }
+    pub fn for_pack(
+        rank: usize,
+        world: usize,
+        cfg: &crate::inkling2::config::Inkling2Config,
+        is_exl3: bool,
+        is_tfq5: bool,
+    ) -> Result<Rank> {
+        let ep_experts = is_exl3 && !is_tfq5;
+        let iblk = if is_tfq5 { 128 } else { IBLK };
+        Self::with_geom_iblk(rank, world, cfg.heads, cfg.kv_heads, cfg.n_experts, cfg.inter, cfg.unpadded_vocab, ep_experts, iblk)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn with_geom(rank: usize, world: usize, qh: usize, kvh: usize, n_experts: usize, inner: usize, vocab: usize, ep_experts: bool) -> Result<Rank> {
+        Self::with_geom_iblk(rank, world, qh, kvh, n_experts, inner, vocab, ep_experts, IBLK)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_geom_iblk(
+        rank: usize,
+        world: usize,
+        qh: usize,
+        kvh: usize,
+        n_experts: usize,
+        inner: usize,
+        vocab: usize,
+        ep_experts: bool,
+        iblk: usize,
+    ) -> Result<Rank> {
         ensure!(matches!(world, 1 | 2 | 3 | 4 | 6 | 8) && rank < world, "inkling2 TP: rank {rank} of world {world} (TP1 / TP2 / TP3 / TP4 / TP6 / TP8)");
         ensure!(qh % kvh == 0 && kvh == KVH, "inkling2 TP: unsupported attention geometry {qh}Q/{kvh}KV (expected 8 KV heads)");
         let gqa = qh / kvh;
@@ -175,7 +217,7 @@ impl Rank {
             let (e0, e1) = expert_range(n_experts, world, rank)?;
             (0, inner, e0, e1)
         } else {
-            let (c0, c1) = inner_range(inner, world, rank)?;
+            let (c0, c1) = inner_range_iblk(inner, world, rank, iblk)?;
             (c0, c1, 0, n_experts)
         };
         let (v0, vn) = vocab_range(vocab, world, rank);
@@ -289,5 +331,54 @@ mod tests {
         assert!(Rank::new(0, 7, 1152, 200058).is_err());
         assert_eq!(cols(&[1., 2., 3., 4., 5., 6.], 3, 1, 3), vec![2., 3., 5., 6.]);
         assert_eq!(byte_cols(&[1, 2, 3, 4], 2, 1, 2), vec![2, 4]);
+    }
+
+    #[test]
+    fn inner_split_128_blocks_tfq5() {
+        for bal in [ShardBalance::LightHead, ShardBalance::Uniform] {
+            for w in [1usize, 2, 3, 4, 6, 8] {
+                let ranges: Vec<(usize, usize)> = (0..w)
+                    .map(|r| inner_range_with_iblk(2304, w, r, 128, bal, 0).unwrap())
+                    .collect();
+                let mut cur = 0usize;
+                for &(c0, c1) in &ranges {
+                    assert_eq!(c0, cur, "gap/overlap for w={w} bal={bal:?}");
+                    assert_eq!(c0 % 128, 0);
+                    assert_eq!((c1 - c0) % 128, 0);
+                    assert!(c1 > c0);
+                    cur = c1;
+                }
+                assert_eq!(cur, 2304, "incomplete coverage for w={w} bal={bal:?}");
+                if matches!(w, 1 | 2 | 3 | 6) {
+                    let widths: Vec<usize> = ranges.iter().map(|&(a, b)| b - a).collect();
+                    assert!(widths.iter().all(|&x| x == 2304 / w), "w={w} expected exact balance, got {widths:?}");
+                }
+            }
+        }
+        // LightHead check for TP=4 and TP=8 on Inkling-2-Small (inter=2304 = 18 * 128):
+        let w4: Vec<usize> = (0..4).map(|r| {
+            let (a, b) = inner_range_with_iblk(2304, 4, r, 128, ShardBalance::LightHead, 0).unwrap();
+            b - a
+        }).collect();
+        assert_eq!(w4, vec![512, 512, 640, 640]);
+        let w8: Vec<usize> = (0..8).map(|r| {
+            let (a, b) = inner_range_with_iblk(2304, 8, r, 128, ShardBalance::LightHead, 0).unwrap();
+            b - a
+        }).collect();
+        assert_eq!(w8, vec![256, 256, 256, 256, 256, 256, 384, 384]);
+        // Non-128-aligned inner must be rejected
+        assert!(inner_range_iblk(2304 - 64, 2, 0, 128).is_err());
+        // Rank::with_geom_iblk for Inkling-2-Small TFQ5 (48Q/8KV, 384E, 2304 inner)
+        for w in [1usize, 2, 3, 4, 6, 8] {
+            let rks: Vec<Rank> = (0..w)
+                .map(|r| Rank::with_geom_iblk(r, w, 48, 8, 384, 2304, 200_058, false, 128).unwrap())
+                .collect();
+            for rk in &rks {
+                assert_eq!((rk.e0, rk.e1), (0, 384));
+                assert_eq!(rk.c0 % 128, 0);
+                assert_eq!(rk.inner() % 128, 0);
+            }
+            assert_eq!(rks.last().unwrap().c1, 2304);
+        }
     }
 }

@@ -131,6 +131,34 @@ pub fn qwen35_card(model_dir: &str) -> Option<(SamplingDefaults, f32)> {
     })
 }
 
+/// Default `presence_penalty` for `/v1/chat/completions` when a request omits it:
+/// - Qwen3.5 / 3.6 / 3.8 small (0.8B/2B): `2.0`; larger Qwen3.5 / 3.6 / 3.8: `1.5` (`qwen35_card`).
+/// - Qwen4 (`qwen4_moe`, `qwen4_exp`, `qwen4`): `0.0` (matching official `generation_config.json`
+///   and our EXL3 Flash-Next server; applying 1.5 to Qwen4 both hurts multi-step
+///   agentic/tool reliability and slashes DWarp-v2 speculative acceptance).
+/// - Legacy fallback for other families: `1.5`.
+pub fn default_presence_penalty_for(model_dir: &str) -> f32 {
+    if let Some((_, p)) = qwen35_card(model_dir) {
+        return p;
+    }
+    let path = format!("{}/config.json", model_dir.trim_end_matches('/'));
+    if let Ok(txt) = std::fs::read_to_string(&path) {
+        if let Ok(j) = serde_json::from_str::<serde_json::Value>(&txt) {
+            let mt = j.get("model_type").and_then(|v| v.as_str()).unwrap_or("");
+            let tmt = j.get("text_config")
+                .and_then(|t| t.get("model_type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if matches!(mt, "qwen4_moe" | "qwen4_exp" | "qwen4")
+                || matches!(tmt, "qwen4_moe" | "qwen4_exp" | "qwen4_text" | "qwen4_moe_text")
+            {
+                return 0.0;
+            }
+        }
+    }
+    1.5
+}
+
 #[derive(Clone)]
 pub struct AppState {
     /// Per-mode fallback sampling (a request's explicit values always win).

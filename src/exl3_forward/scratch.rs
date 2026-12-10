@@ -111,6 +111,17 @@ impl Scratch {
             offs_d: dev.alloc_zeros::<u64>(emax)?,
             idxmap: dev.alloc_zeros::<i32>(emax)?,
             esel: dev.alloc_zeros::<i32>(1)?,
+            rmask: dev.alloc_zeros::<u32>(emax)?,
+            moe_budget_dev: {
+                let sp = crate::gpu::spec_profile_cfg(true);
+                let b0 = if sp.moe_budget_active() { sp.budget_for_lanes(1) as i32 } else { 0 };
+                dev.htod_sync_copy(&[b0])?
+            },
+            moe_budget_cur: {
+                let sp = crate::gpu::spec_profile_cfg(true);
+                if sp.moe_budget_active() { sp.budget_for_lanes(1) as i32 } else { 0 }
+            },
+            moe_emax_cap: 0,
             xh_e: dev.alloc_zeros::<u16>(emax * w * 2560)?,
             ygu_raw: dev.alloc_zeros::<u16>(emax * w * 1280)?,
             ygu: dev.alloc_zeros::<u16>(emax * w * 1280)?,
@@ -223,6 +234,7 @@ impl Scratch {
             vmask: dev.htod_sync_copy(&vec![0u32; w.max(1) * vmask_words(cfg.vocab_size)])?,
             vmask_flags: dev.htod_sync_copy(&vec![0i32; w.max(1)])?,
             vmask_live: false,
+            vspec: None,
             lp_live: false,
             pen_hist: dev.htod_sync_copy(&vec![0i32; w.max(1) * PEN_RING])?,
             pen_draft_i: None,
@@ -300,6 +312,15 @@ impl Scratch {
 }
 
 impl FwdModel {
+    /// Phase FN2: stage the 1-int device MoE budget cap on `sc` (cached in `sc.moe_budget_cur`, 0 upload when unchanged).
+    pub(crate) fn set_moe_budget(&self, sc: &mut Scratch, budget: i32) -> Result<()> {
+        if sc.moe_budget_cur != budget {
+            self.dev.htod_copy_into(vec![budget], &mut sc.moe_budget_dev)?;
+            sc.moe_budget_cur = budget;
+        }
+        Ok(())
+    }
+
     /// NIGHT1 (forum report by jetspark 2026-11-14: `--gpu-wait` did nothing on EXL3 / FP4-Local): every host wait
     /// of this model first waits for the COMPUTE stream through `host_wait` (`--gpu-wait`: hybrid sleeps until just
     /// before the call site's predicted end and finishes by polling; spin / block as before), THEN keeps the original

@@ -261,9 +261,9 @@ struct Lane {
     logprobs: Option<u8>,
     // W2-EXL3: the request's compiled JSON-schema FSM (None = unconstrained), its current
     // state, and whether the constraint is live yet (false while the lane is still inside the
-    // think block its prompt opened: the mask arms on the think-close token). A schema lane
-    // never speculates (mtp = None for its whole life), so every token it emits comes from a
-    // masked plain step.
+    // think block its prompt opened: the mask arms on the think-close token). SCHEMA-SPEC: with
+    // opt-in `--json-schema-mtp on`, a TP=1 schema lane (T=0 or T>0) speculates on the masked
+    // lone verify path and round_emit advances the machine on every emitted token.
     schema: Option<std::sync::Arc<crate::json_schema::SchemaMask>>,
     schema_state: u32,
     schema_armed: bool,
@@ -751,6 +751,15 @@ impl Exl3Scheduler {
     fn tp_round_with(t: &mut TpSync, model: &crate::exl3_forward::FwdModel, dsc: Option<&crate::exl3_forward::Scratch>,
                      what: &str, a: usize, m: usize, words: &[u32], ms: f64, plain_ms: f64, captured: bool)
                      -> Result<(f64, f64, bool)> {
+        // KVPOOL under TP: include free pool pages in every round's lockstep digest when lazy pool
+        // is active, catching any cross-rank page-table/eviction drift immediately (no-op when off).
+        let words_buf;
+        let words = if model.vmm_lazy() {
+            words_buf = [words, &[0x4B56_4650, model.vmm_free_pages().unwrap_or(0) as u32]].concat();
+            &words_buf[..]
+        } else {
+            words
+        };
         if t.world > 2 {
             // TP-4D: ONE merged head-hub op (tp_lockstep::RND) instead of agree / exchange / agree
             let mut x = crate::net::link_hub(t.deadline_ms)?;

@@ -148,8 +148,78 @@ fn xtml_arg_type(v: &Value) -> &'static str {
     }
 }
 
+/// Original dimensions & expanded token count for one image in Kimi-K3.1 chat rendering
+/// (`<|media_begin|>image {orig_w}x{orig_h}<|media_content|><|media_pad|><|media_end|>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImagePromptSpec {
+    pub orig_w: usize,
+    pub orig_h: usize,
+    pub num_tokens: usize,
+}
+
+const IMAGE_PLACEHOLDER: &str = "<|kimi_image_placeholder|>";
+
+/// Extract image URLs/paths from OpenAI-style `messages` in exact message/part traversal order.
+/// Supports `{"type":"image_url","image_url":{"url":"..."}}`, `{"type":"image_url","image_url":"..."}`,
+/// and `{"type":"image","image":"..."}` / `{"type":"image","url":"..."}`.
+pub fn extract_image_urls(messages: &[ChatMessage]) -> Vec<String> {
+    let mut urls = Vec::new();
+    for msg in messages {
+        if let Value::Array(arr) = &msg.content {
+            for part in arr {
+                let ty = part.get("type").and_then(Value::as_str).unwrap_or("text");
+                if ty == "image_url" || ty == "image" {
+                    let url = part
+                        .get("image_url")
+                        .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
+                        .or_else(|| part.get("image").and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str))))
+                        .or_else(|| part.get("url").and_then(Value::as_str))
+                        .unwrap_or("");
+                    urls.push(url.to_string());
+                }
+            }
+        }
+    }
+    urls
+}
+
 /// Render an OpenAI chat conversation into exact Kimi-K3.1 XTML `EncodeSegment`s (`encoding_k3.py`).
 pub fn render_chat_segments(messages: &[ChatMessage], opts: &RenderOpts) -> Vec<EncodeSegment> {
+    render_chat_segments_with_sys_boundary(messages, opts).0
+}
+
+/// Same as `render_chat_segments`, also returning `sys_seg_end`: the segment index immediately
+/// following the shared system/tool preamble (tool declarations + thinking-effort + leading
+/// `system`/`developer` messages) for K6 non-evictable prefix pinning (`2612.00909`).
+pub fn render_chat_segments_with_sys_boundary(
+    messages: &[ChatMessage],
+    opts: &RenderOpts,
+) -> (Vec<EncodeSegment>, usize) {
+    let (segs, sys_end, _) = render_chat_segments_with_boundaries(messages, opts);
+    (segs, sys_end)
+}
+
+/// Same as `render_chat_segments`, returning `(segs, sys_seg_end, turn_seg_ends)`:
+///   - `sys_seg_end`: end of shared system/tool preamble (K6 non-evictable prefix pinning)
+///   - `turn_seg_ends`: segment indices immediately following each completed non-system
+///     message (`<|close|>message<|sep|>`) for K16 `FrontierReplay` (`2611.26020`) checkpoints.
+pub fn render_chat_segments_with_boundaries(
+    messages: &[ChatMessage],
+    opts: &RenderOpts,
+) -> (Vec<EncodeSegment>, usize, Vec<usize>) {
+    render_chat_segments_with_boundaries_and_images(messages, opts, &[])
+}
+
+/// Full multimodal Kimi-K3.1 XTML renderer emitting official K3 image framing
+/// (`<|media_begin|>image {w}x{h}<|media_content|><|media_pad|><|media_end|>`) for each
+/// image in `image_specs` (exact parity with `kimi_k3_vision_processing.py::make_image_prompt`
+/// & `encoding_k3.py`). When `image_specs` is empty, falls back to bare `<|media_pad|>`.
+pub fn render_chat_segments_with_boundaries_and_images(
+    messages: &[ChatMessage],
+    opts: &RenderOpts,
+    image_specs: &[ImagePromptSpec],
+) -> (Vec<EncodeSegment>, usize, Vec<usize>) {
+    let mut img_cursor = 0usize;
     let mut out = Vec::new();
 
     // 1. Optional initial tool declaration system message
@@ -174,14 +244,25 @@ pub fn render_chat_segments(messages: &[ChatMessage], opts: &RenderOpts) -> Vec<
         }
     }
 
+    let mut sys_seg_end = out.len();
+    let mut in_leading_sys = true;
+    let mut turn_seg_ends: Vec<usize> = Vec::new();
+
     // 3. Conversation turns
     let mut last_tool_calls: Vec<String> = Vec::new();
     let mut tool_index: usize = 0;
 
     for msg in messages {
         let role = msg.role.as_str();
+        let is_sys_msg = matches!(role, "system" | "developer");
+        if !is_sys_msg {
+            in_leading_sys = false;
+        }
         if role == "system" && msg.tools.as_ref().map_or(false, |t| !t.is_empty()) {
             render_tool_declare(&mut out, msg.tools.as_deref().unwrap_or(&[]), true);
+            if in_leading_sys {
+                sys_seg_end = out.len();
+            }
             continue;
         }
         if role == "tool" {
@@ -201,8 +282,9 @@ pub fn render_chat_segments(messages: &[ChatMessage], opts: &RenderOpts) -> Vec<
                     ("index", tool_index.to_string()),
                 ],
             );
-            render_content_value(&msg.content, &mut out);
+            render_content_value(&msg.content, &mut out, image_specs, &mut img_cursor);
             push_end_message(&mut out);
+            turn_seg_ends.push(out.len());
             continue;
         }
 
@@ -227,7 +309,7 @@ pub fn render_chat_segments(messages: &[ChatMessage], opts: &RenderOpts) -> Vec<
                 push_close(&mut out, "think");
             }
             push_open(&mut out, "response", &[]);
-            render_content_value(&msg.content, &mut out);
+            render_content_value(&msg.content, &mut out, image_specs, &mut img_cursor);
             push_close(&mut out, "response");
 
             if let Some(ref tcs) = msg.tool_calls {
@@ -281,9 +363,14 @@ pub fn render_chat_segments(messages: &[ChatMessage], opts: &RenderOpts) -> Vec<
                 }
             }
         } else {
-            render_content_value(&msg.content, &mut out);
+            render_content_value(&msg.content, &mut out, image_specs, &mut img_cursor);
         }
         push_end_message(&mut out);
+        if in_leading_sys {
+            sys_seg_end = out.len();
+        } else {
+            turn_seg_ends.push(out.len());
+        }
     }
 
     // 4. Optional tool_choice & response_format internal system messages
@@ -334,25 +421,63 @@ pub fn render_chat_segments(messages: &[ChatMessage], opts: &RenderOpts) -> Vec<
     // 5. Generation prompt for assistant (matches encoding_k3.py:678-680!)
     push_open(&mut out, "message", &[("role", "assistant".into())]);
     push_open(&mut out, if opts.enable_thinking { "think" } else { "response" }, &[]);
-    out
+    (out, sys_seg_end, turn_seg_ends)
 }
 
-fn render_content_value(val: &Value, out: &mut Vec<EncodeSegment>) {
+fn push_image_framing(out: &mut Vec<EncodeSegment>, image_specs: &[ImagePromptSpec], img_cursor: &mut usize) {
+    if let Some(spec) = image_specs.get(*img_cursor) {
+        *img_cursor += 1;
+        out.push(EncodeSegment::special("<|media_begin|>"));
+        out.push(EncodeSegment::plain(format!("image {}x{}", spec.orig_w, spec.orig_h)));
+        out.push(EncodeSegment::special("<|media_content|>"));
+        out.push(EncodeSegment::special("<|media_pad|>"));
+        out.push(EncodeSegment::special("<|media_end|>"));
+    } else {
+        out.push(EncodeSegment::special("<|media_pad|>"));
+    }
+}
+
+fn push_text_with_placeholders(
+    s: &str,
+    out: &mut Vec<EncodeSegment>,
+    image_specs: &[ImagePromptSpec],
+    img_cursor: &mut usize,
+) {
+    if s.is_empty() {
+        return;
+    }
+    if image_specs.is_empty() || !s.contains(IMAGE_PLACEHOLDER) {
+        out.push(EncodeSegment::plain(s));
+        return;
+    }
+    let parts: Vec<&str> = s.split(IMAGE_PLACEHOLDER).collect();
+    for (i, part) in parts.iter().enumerate() {
+        if !part.is_empty() {
+            out.push(EncodeSegment::plain(*part));
+        }
+        if i + 1 < parts.len() {
+            push_image_framing(out, image_specs, img_cursor);
+        }
+    }
+}
+
+fn render_content_value(
+    val: &Value,
+    out: &mut Vec<EncodeSegment>,
+    image_specs: &[ImagePromptSpec],
+    img_cursor: &mut usize,
+) {
     match val {
         Value::String(s) => {
-            if !s.is_empty() {
-                out.push(EncodeSegment::plain(s.clone()));
-            }
+            push_text_with_placeholders(s, out, image_specs, img_cursor);
         }
         Value::Array(arr) => {
             for part in arr {
                 let ty = part.get("type").and_then(Value::as_str).unwrap_or("text");
                 if ty == "image" || ty == "image_url" {
-                    out.push(EncodeSegment::special("<|media_pad|>"));
+                    push_image_framing(out, image_specs, img_cursor);
                 } else if let Some(txt) = part.get("text").and_then(Value::as_str) {
-                    if !txt.is_empty() {
-                        out.push(EncodeSegment::plain(txt));
-                    }
+                    push_text_with_placeholders(txt, out, image_specs, img_cursor);
                 }
             }
         }
@@ -809,5 +934,39 @@ mod tests {
         let segs = render_chat_segments(&msgs, &RenderOpts { enable_thinking: false, ..Default::default() });
         let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
         assert!(joined.ends_with("<|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>"));
+    }
+
+    #[test]
+    fn multimodal_extract_urls_and_k3_media_framing() {
+        let msgs = vec![ChatMessage {
+            role: "user".into(),
+            content: serde_json::json!([
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                {"type": "text", "text": "Compare with:"},
+                {"type": "image", "image": "/tmp/foo.jpg"}
+            ]),
+            reasoning_content: None,
+            reasoning: None,
+            tool_call_id: None,
+            name: None,
+            tool: None,
+            tool_calls: None,
+            tools: None,
+        }];
+        let urls = extract_image_urls(&msgs);
+        assert_eq!(urls, vec!["data:image/png;base64,AAA", "/tmp/foo.jpg"]);
+        let specs = [
+            ImagePromptSpec { orig_w: 1024, orig_h: 768, num_tokens: 100 },
+            ImagePromptSpec { orig_w: 640, orig_h: 480, num_tokens: 40 },
+        ];
+        let (segs, _, _) = render_chat_segments_with_boundaries_and_images(
+            &msgs,
+            &RenderOpts { enable_thinking: false, ..Default::default() },
+            &specs,
+        );
+        let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
+        assert!(joined.contains("<|media_begin|>image 1024x768<|media_content|><|media_pad|><|media_end|>"));
+        assert!(joined.contains("Compare with:"));
+        assert!(joined.contains("<|media_begin|>image 640x480<|media_content|><|media_pad|><|media_end|>"));
     }
 }

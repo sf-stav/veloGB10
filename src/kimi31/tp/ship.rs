@@ -14,13 +14,24 @@
 use super::shard::Rank;
 use crate::kimi31::config::{CoreView, Kimi31Config};
 use crate::kimi31::pack::{discover_shard_files, dtype_bytes};
+use crate::kimi31::tfq5::{tfq5_layer_path, Tfp5SliceGenSource};
 use crate::shard_plan::{Piece, PlanFile, PlanSrc, RankPlan, ShardFormat, ShardInfo, PLAN_VERSION, SHARD_FILE};
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 pub const DEFAULT_DEAL: &str = "kimi31-ep-k6-v1";
+pub const TFQ5_DEAL: &str = "kimi31-tp-tfq5-v2";
 const MAX_SEG_BYTES: u64 = 2 << 30; // 2 GiB segments for parallel RoCEv2 shipping & blob dedup
+
+pub fn deal_for_dir(dir: &Path) -> String {
+    if dir.join("pw_v5_tables.bin").is_file() && dir.join("moe_L01.tffp5").is_file() {
+        TFQ5_DEAL.to_string()
+    } else {
+        DEFAULT_DEAL.to_string()
+    }
+}
 
 pub fn applies(dir: &Path, world: usize) -> bool {
     matches!(world, 2 | 4 | 8) && Kimi31Config::is_kimi31_dir(dir)
@@ -36,9 +47,9 @@ enum SliceAction {
     Dim1(usize, usize),
 }
 
-/// Classify how tensor `name` (with `shape`) is partitioned onto `rank`.
-fn classify_slice(name: &str, shape: &[usize], cfg: &Kimi31Config, r: &Rank) -> SliceAction {
-    // 1. Vision stays exclusively on rank 0 (head .18)
+/// Classify how tensor `name` (with `dtype` & `shape`) is partitioned onto `rank`.
+fn classify_slice(name: &str, dtype: &str, shape: &[usize], cfg: &Kimi31Config, r: &Rank) -> SliceAction {
+    // 1. Vision stays exclusively on rank 0 (head)
     if name.starts_with("vision_tower.") || name.starts_with("mm_projector.") {
         return if r.rank == 0 { SliceAction::Whole } else { SliceAction::Skip };
     }
@@ -48,7 +59,7 @@ fn classify_slice(name: &str, shape: &[usize], cfg: &Kimi31Config, r: &Rank) -> 
         return SliceAction::Dim0(r.v0, r.v1);
     }
     if let Some(suf) = name.strip_prefix("language_model.lm_head.") {
-        return slice_exl3_or_bf16_out(suf, shape, r.v0, r.v1);
+        return slice_linear_out(suf, dtype, shape, r.v0, r.v1);
     }
 
     // 3. Top-level norms & output AttnRes replicated
@@ -62,13 +73,28 @@ fn classify_slice(name: &str, shape: &[usize], cfg: &Kimi31Config, r: &Rank) -> 
         return SliceAction::Whole;
     };
 
-    // 4. Layer norms, AttnRes, routers, latent down/up/norm replicated
-    if tail.contains("layernorm")
-        || tail.contains("_res_norm")
-        || tail.contains("_res_proj")
-        || tail.starts_with("block_sparse_moe.gate.")
-        || tail.starts_with("block_sparse_moe.routed_expert_")
-    {
+    // 4. Layer norms & AttnRes replicated; for AsymTfq5 also pre-slice K-sharded router & latent down/up!
+    if tail.contains("layernorm") || tail.contains("_res_norm") || tail.contains("_res_proj") {
+        return SliceAction::Whole;
+    }
+    if tail.starts_with("block_sparse_moe.gate.") || tail.starts_with("block_sparse_moe.routed_expert_") {
+        if cfg.pack_format.is_tfq5() {
+            let ru_local = cfg.hidden_size / r.world;
+            let ru0 = r.rank * ru_local;
+            let ru1 = ru0 + ru_local;
+            if let Some(suf) = tail.strip_prefix("block_sparse_moe.gate.") {
+                if suf == "weight" {
+                    return slice_linear_in(suf, dtype, shape, ru0, ru1);
+                }
+                return SliceAction::Whole;
+            }
+            if let Some(suf) = tail.strip_prefix("block_sparse_moe.routed_expert_down_proj.") {
+                return slice_linear_in(suf, dtype, shape, ru0, ru1);
+            }
+            if let Some(suf) = tail.strip_prefix("block_sparse_moe.routed_expert_up_proj.") {
+                return slice_linear_out(suf, dtype, shape, ru0, ru1);
+            }
+        }
         return SliceAction::Whole;
     }
 
@@ -89,20 +115,20 @@ fn classify_slice(name: &str, shape: &[usize], cfg: &Kimi31Config, r: &Rank) -> 
     // 6. Shared experts (TP on intermediate dim `6144 -> [s0, s1)`)
     if let Some(sh) = tail.strip_prefix("block_sparse_moe.shared_experts.") {
         if let Some(suf) = sh.strip_prefix("gate_proj.").or_else(|| sh.strip_prefix("up_proj.")) {
-            return slice_exl3_or_bf16_out(suf, shape, r.s0, r.s1);
+            return slice_linear_out(suf, dtype, shape, r.s0, r.s1);
         }
         if let Some(suf) = sh.strip_prefix("down_proj.") {
-            return slice_exl3_or_bf16_in(suf, shape, r.s0, r.s1);
+            return slice_linear_in(suf, dtype, shape, r.s0, r.s1);
         }
     }
 
     // 7. Layer 0 dense MLP (TP on `33792 -> [d0, d1)`)
     if let Some(ml) = tail.strip_prefix("mlp.") {
         if let Some(suf) = ml.strip_prefix("gate_proj.").or_else(|| ml.strip_prefix("up_proj.")) {
-            return slice_exl3_or_bf16_out(suf, shape, r.d0, r.d1);
+            return slice_linear_out(suf, dtype, shape, r.d0, r.d1);
         }
         if let Some(suf) = ml.strip_prefix("down_proj.") {
-            return slice_exl3_or_bf16_in(suf, shape, r.d0, r.d1);
+            return slice_linear_in(suf, dtype, shape, r.d0, r.d1);
         }
     }
 
@@ -121,15 +147,15 @@ fn classify_slice(name: &str, shape: &[usize], cfg: &Kimi31Config, r: &Rank) -> 
                 return SliceAction::Whole;
             }
             if let Some(suf) = at.strip_prefix("b_proj.") {
-                return slice_exl3_or_bf16_out(suf, shape, r.h0, r.h1);
+                return slice_linear_out(suf, dtype, shape, r.h0, r.h1);
             }
             for p in ["q_proj.", "k_proj.", "v_proj.", "g_proj.", "f_b_proj."] {
                 if let Some(suf) = at.strip_prefix(p) {
-                    return slice_exl3_or_bf16_out(suf, shape, c0, c1);
+                    return slice_linear_out(suf, dtype, shape, c0, c1);
                 }
             }
             if let Some(suf) = at.strip_prefix("o_proj.") {
-                return slice_exl3_or_bf16_in(suf, shape, c0, c1);
+                return slice_linear_in(suf, dtype, shape, c0, c1);
             }
         } else {
             // DSA / NoPE MLA
@@ -138,17 +164,17 @@ fn classify_slice(name: &str, shape: &[usize], cfg: &Kimi31Config, r: &Rank) -> 
             }
             if let Some(suf) = at.strip_prefix("q_b_proj.") {
                 let qk = cfg.qk_head_dim(); // 192
-                return slice_exl3_or_bf16_out(suf, shape, r.h0 * qk, r.h1 * qk);
+                return slice_linear_out(suf, dtype, shape, r.h0 * qk, r.h1 * qk);
             }
             if at == "kv_b_proj.weight" {
                 let kvb = cfg.qk_nope_head_dim + cfg.v_head_dim; // 256
                 return SliceAction::Dim0(r.h0 * kvb, r.h1 * kvb);
             }
             if let Some(suf) = at.strip_prefix("g_proj.") {
-                return slice_exl3_or_bf16_out(suf, shape, c0, c1);
+                return slice_linear_out(suf, dtype, shape, c0, c1);
             }
             if let Some(suf) = at.strip_prefix("o_proj.") {
-                return slice_exl3_or_bf16_in(suf, shape, c0, c1);
+                return slice_linear_in(suf, dtype, shape, c0, c1);
             }
         }
     }
@@ -156,24 +182,25 @@ fn classify_slice(name: &str, shape: &[usize], cfg: &Kimi31Config, r: &Rank) -> 
     SliceAction::Whole
 }
 
-/// Output-dim (row) slice for either EXL3 (`trellis [kb, nb, 16*bits]`, `svh [N]`, `suh [K]`, `mcg`/`mul1`) or BF16 (`weight [N, K]`).
-fn slice_exl3_or_bf16_out(suf: &str, shape: &[usize], r0: usize, r1: usize) -> SliceAction {
+/// Output-dim (row) slice for EXL3, ModelOpt NVFP4 (`weight U8`, `weight_scale F8_E4M3`, `weight_scale_2 F32`), or BF16.
+fn slice_linear_out(suf: &str, _dtype: &str, shape: &[usize], r0: usize, r1: usize) -> SliceAction {
     match suf {
-        "weight" => SliceAction::Dim0(r0, r1),
-        "svh" => SliceAction::Dim0(r0, r1),
+        "weight" | "weight_scale" | "svh" => SliceAction::Dim0(r0, r1),
         "trellis" if shape.len() == 3 => SliceAction::Dim1(r0 / 16, r1 / 16),
-        "suh" | "mcg" | "mul1" => SliceAction::Whole,
+        "suh" | "mcg" | "mul1" | "weight_scale_2" | "input_scale" => SliceAction::Whole,
         _ => SliceAction::Whole,
     }
 }
 
-/// Input-dim (col) slice for either EXL3 (`trellis [kb, nb, 16*bits]`, `suh [K]`, `svh [N]`, `mcg`/`mul1`) or BF16 (`weight [N, K]`).
-fn slice_exl3_or_bf16_in(suf: &str, shape: &[usize], c0: usize, c1: usize) -> SliceAction {
+/// Input-dim (col) slice for EXL3, ModelOpt NVFP4 (`weight U8 [N, K/2]`, `weight_scale F8_E4M3 [N, K/16]`, `weight_scale_2`), or BF16.
+fn slice_linear_in(suf: &str, dtype: &str, shape: &[usize], c0: usize, c1: usize) -> SliceAction {
     match suf {
+        "weight" if shape.len() == 2 && dtype == "U8" => SliceAction::Dim1(c0 / 2, c1 / 2),
         "weight" if shape.len() == 2 => SliceAction::Dim1(c0, c1),
+        "weight_scale" if shape.len() == 2 => SliceAction::Dim1(c0 / 16, c1 / 16),
         "suh" => SliceAction::Dim0(c0, c1),
         "trellis" if shape.len() == 3 => SliceAction::Dim0(c0 / 16, c1 / 16),
-        "svh" | "mcg" | "mul1" => SliceAction::Whole,
+        "svh" | "mcg" | "mul1" | "weight_scale_2" | "input_scale" => SliceAction::Whole,
         _ => SliceAction::Whole,
     }
 }
@@ -245,7 +272,7 @@ pub fn plan_rank_with_view(
                 }
             }
             let eb = dtype_bytes(&e.dtype) as u64;
-            let action = classify_slice(name, &e.shape, &cfg, &r);
+            let action = classify_slice(name, &e.dtype, &e.shape, &cfg, &r);
             let piece = match action {
                 SliceAction::Skip => continue,
                 SliceAction::Whole => Piece {
@@ -334,7 +361,39 @@ pub fn plan_rank_with_view(
         src: PlanSrc::Bytes(index_json),
     });
 
-    let deal_s = if deal.is_empty() { DEFAULT_DEAL } else { deal };
+    // For AsymTfq5 packs: ship pw_v5_tables.bin whole + stream TP-sharded moe_L{01..92}.tffp5
+    // (all 896 experts sliced to mi0..mi1 = 3072/W -> strict 1.000x load balance across ranks!).
+    if cfg.pack_format.is_tfq5() {
+        let pw = dir.join("pw_v5_tables.bin");
+        ensure!(pw.is_file(), "kimi31 ship: missing {}", pw.display());
+        files.push(PlanFile {
+            logical: "pw_v5_tables.bin".to_string(),
+            src: PlanSrc::Whole(pw),
+        });
+        for l in 1..cfg.num_hidden_layers {
+            let src_path = tfq5_layer_path(dir, l);
+            ensure!(src_path.is_file(), "kimi31 ship: missing {}", src_path.display());
+            let gen = Tfp5SliceGenSource::build_tp(
+                &src_path,
+                cfg.num_experts,
+                r.mi0,
+                r.mi1,
+                cfg.routed_expert_hidden_size,
+                cfg.moe_intermediate_size,
+            )?;
+            files.push(PlanFile {
+                logical: format!("moe_L{l:02}.tffp5"),
+                src: PlanSrc::Generated(Arc::new(gen)),
+            });
+            presliced.push(format!("moe_L{l:02}.tffp5:mi{}..{}", r.mi0, r.mi1));
+        }
+    }
+
+    let deal_s = if deal.is_empty() {
+        if cfg.pack_format.is_tfq5() { TFQ5_DEAL } else { DEFAULT_DEAL }
+    } else {
+        deal
+    };
     let info = ShardInfo {
         plan_version: PLAN_VERSION,
         format: ShardFormat::Kimi31.name().to_string(),
@@ -376,28 +435,42 @@ mod tests {
         let r5 = Rank::new(5, 8, &cfg).unwrap();
 
         // Vision: rank 0 only
-        assert_eq!(classify_slice("vision_tower.encoder.blocks.0.wo.weight", &[1024, 1536], &cfg, &r0), SliceAction::Whole);
-        assert_eq!(classify_slice("vision_tower.encoder.blocks.0.wo.weight", &[1024, 1536], &cfg, &r5), SliceAction::Skip);
+        assert_eq!(classify_slice("vision_tower.encoder.blocks.0.wo.weight", "BF16", &[1024, 1536], &cfg, &r0), SliceAction::Whole);
+        assert_eq!(classify_slice("vision_tower.encoder.blocks.0.wo.weight", "BF16", &[1024, 1536], &cfg, &r5), SliceAction::Skip);
 
         // Routed experts EP: rank 0 owns 0..112, rank 5 owns 560..672
-        assert_eq!(classify_slice("language_model.model.layers.1.block_sparse_moe.experts.0.w1.trellis", &[224, 192, 32], &cfg, &r0), SliceAction::Whole);
-        assert_eq!(classify_slice("language_model.model.layers.1.block_sparse_moe.experts.0.w1.trellis", &[224, 192, 32], &cfg, &r5), SliceAction::Skip);
-        assert_eq!(classify_slice("language_model.model.layers.1.block_sparse_moe.experts.560.w1.trellis", &[224, 192, 32], &cfg, &r5), SliceAction::Whole);
+        assert_eq!(classify_slice("language_model.model.layers.1.block_sparse_moe.experts.0.w1.trellis", "I16", &[224, 192, 32], &cfg, &r0), SliceAction::Whole);
+        assert_eq!(classify_slice("language_model.model.layers.1.block_sparse_moe.experts.0.w1.trellis", "I16", &[224, 192, 32], &cfg, &r5), SliceAction::Skip);
+        assert_eq!(classify_slice("language_model.model.layers.1.block_sparse_moe.experts.560.w1.trellis", "I16", &[224, 192, 32], &cfg, &r5), SliceAction::Whole);
 
         // KDA q_proj EXL3 trellis [7168/16=448, 12288/16=768, 96]: rank 5 gets nb 480..576
-        assert_eq!(classify_slice("language_model.model.layers.0.self_attn.q_proj.trellis", &[448, 768, 96], &cfg, &r5), SliceAction::Dim1(480, 576));
+        assert_eq!(classify_slice("language_model.model.layers.0.self_attn.q_proj.trellis", "I16", &[448, 768, 96], &cfg, &r5), SliceAction::Dim1(480, 576));
         // KDA o_proj EXL3 trellis [12288/16=768, 7168/16=448, 96]: rank 5 gets kb 480..576
-        assert_eq!(classify_slice("language_model.model.layers.0.self_attn.o_proj.trellis", &[768, 448, 96], &cfg, &r5), SliceAction::Dim0(480, 576));
+        assert_eq!(classify_slice("language_model.model.layers.0.self_attn.o_proj.trellis", "I16", &[768, 448, 96], &cfg, &r5), SliceAction::Dim0(480, 576));
         // KDA A_log [128]: rank 5 gets heads 60..72
-        assert_eq!(classify_slice("language_model.model.layers.0.self_attn.A_log", &[128], &cfg, &r5), SliceAction::Dim0(60, 72));
+        assert_eq!(classify_slice("language_model.model.layers.0.self_attn.A_log", "F32", &[128], &cfg, &r5), SliceAction::Dim0(60, 72));
         // DSA q_b_proj [96, 1152, 96]: rank 5 gets nb 720..864 (12*192/16 = 144)
-        assert_eq!(classify_slice("language_model.model.layers.3.self_attn.q_b_proj.trellis", &[96, 1152, 96], &cfg, &r5), SliceAction::Dim1(720, 864));
+        assert_eq!(classify_slice("language_model.model.layers.3.self_attn.q_b_proj.trellis", "I16", &[96, 1152, 96], &cfg, &r5), SliceAction::Dim1(720, 864));
         // DSA indexer replicated
-        assert_eq!(classify_slice("language_model.model.layers.3.self_attn.indexer.wq_b.weight", &[4096, 1536], &cfg, &r5), SliceAction::Whole);
+        assert_eq!(classify_slice("language_model.model.layers.3.self_attn.indexer.wq_b.weight", "BF16", &[4096, 1536], &cfg, &r5), SliceAction::Whole);
         // Shared experts EXL3
-        assert_eq!(classify_slice("language_model.model.layers.1.block_sparse_moe.shared_experts.gate_proj.trellis", &[448, 384, 96], &cfg, &r5), SliceAction::Dim1(240, 288));
+        assert_eq!(classify_slice("language_model.model.layers.1.block_sparse_moe.shared_experts.gate_proj.trellis", "I16", &[448, 384, 96], &cfg, &r5), SliceAction::Dim1(240, 288));
         // Vocab-sharded lm_head EXL3
-        assert_eq!(classify_slice("language_model.lm_head.trellis", &[448, 10240, 96], &cfg, &r5), SliceAction::Dim1(6400, 7680));
+        assert_eq!(classify_slice("language_model.lm_head.trellis", "I16", &[448, 10240, 96], &cfg, &r5), SliceAction::Dim1(6400, 7680));
+
+        // AsymTfq5 + ModelOpt NVFP4 slicing rules:
+        let tcfg = Kimi31Config::canonical_pro(Kimi31PackFormat::AsymTfq5);
+        // KDA q_proj NVFP4 U8 [12288, 3584] -> col-split Dim0(7680, 9216); weight_scale [12288, 448] -> Dim0(7680, 9216); weight_scale_2 -> Whole
+        assert_eq!(classify_slice("language_model.model.layers.0.self_attn.q_proj.weight", "U8", &[12288, 3584], &tcfg, &r5), SliceAction::Dim0(7680, 9216));
+        assert_eq!(classify_slice("language_model.model.layers.0.self_attn.q_proj.weight_scale", "F8_E4M3", &[12288, 448], &tcfg, &r5), SliceAction::Dim0(7680, 9216));
+        assert_eq!(classify_slice("language_model.model.layers.0.self_attn.q_proj.weight_scale_2", "F32", &[1], &tcfg, &r5), SliceAction::Whole);
+        // KDA o_proj NVFP4 U8 [7168, 6144] -> row-split Dim1(3840, 4608); weight_scale [7168, 768] -> Dim1(480, 576)
+        assert_eq!(classify_slice("language_model.model.layers.0.self_attn.o_proj.weight", "U8", &[7168, 6144], &tcfg, &r5), SliceAction::Dim1(3840, 4608));
+        assert_eq!(classify_slice("language_model.model.layers.0.self_attn.o_proj.weight_scale", "F8_E4M3", &[7168, 768], &tcfg, &r5), SliceAction::Dim1(480, 576));
+        // TFQ5 pre-sliced router gate.weight & routed_down/up along H/8 = 896 (rank 5 -> 4480..5376)
+        assert_eq!(classify_slice("language_model.model.layers.1.block_sparse_moe.gate.weight", "BF16", &[896, 7168], &tcfg, &r5), SliceAction::Dim1(4480, 5376));
+        assert_eq!(classify_slice("language_model.model.layers.1.block_sparse_moe.routed_expert_down_proj.weight", "BF16", &[3584, 7168], &tcfg, &r5), SliceAction::Dim1(4480, 5376));
+        assert_eq!(classify_slice("language_model.model.layers.1.block_sparse_moe.routed_expert_up_proj.weight", "BF16", &[7168, 3584], &tcfg, &r5), SliceAction::Dim0(4480, 5376));
     }
 
     #[test]

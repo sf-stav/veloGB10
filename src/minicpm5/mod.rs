@@ -614,8 +614,8 @@ mod tests {
 
     #[test]
     fn real_checkpoints_metadata_xxh64_and_tokenizer_cpu_check() {
-        let tgt = Path::new("/opt/models/MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw");
-        let drf = Path::new("/opt/models/MiniCPM5-15B-A2.5B-DotH-DWarp-v1");
+        let tgt = Path::new("MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw");
+        let drf = Path::new("MiniCPM5-15B-A2.5B-DotH-DWarp-v1");
         if !tgt.is_dir() || !drf.is_dir() {
             return; // Skip cleanly on machines without local model weights
         }

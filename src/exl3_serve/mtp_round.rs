@@ -162,6 +162,17 @@ sparse switch (depth {k_eff} -> {kd}; --qsa-row-regime 0 = rounds may straddle i
         // WP15: the same penalty params on every row of the round (and the draft mirror's row 0).
         self.model.set_penalties(&mut self.sc, &vec![pen; if plain_step { 1 } else { k + 1 }])?;
         }
+        // SCHEMA-SPEC: a schema lane's FSM for this round's verify (one-shot; mtp_verify takes it).
+        let (schema_spec, schema_row) = {
+            let lane = self.lanes[s].as_ref().unwrap();
+            match lane.schema.as_ref() {
+                Some(sm) => (Some((sm.clone(), lane.schema_state, lane.schema_armed)),
+                             if lane.schema_armed { Some(sm.allowed(lane.schema_state)) } else { None }),
+                None => (None, None),
+            }
+        };
+        let is_schema = schema_spec.is_some();
+        self.model.set_vspec(&mut self.sc, if plain_step { None } else { schema_spec });
         let t0 = std::time::Instant::now();
         let g0 = self.model.graph_count(); // WP23: a round that captures a graph is not cost-fit
         let mut df2_served = false;
@@ -201,6 +212,8 @@ sparse switch (depth {k_eff} -> {kd}; --qsa-row-regime 0 = rounds may straddle i
             } else {
                 t0
             };
+            // SCHEMA-SPEC: the plain/control step of a schema lane is the masked plain step.
+            self.model.set_vmask(&mut self.sc, &[schema_row.as_deref().map(|v| &v[..])])?;
             let ids = self.model.forward_step(&mut self.sc, &[b], &[p], &[s], None)?;
             let ms = tc.elapsed().as_secs_f64() * 1e3;
             if ctrl_new {
@@ -234,7 +247,7 @@ sparse switch (depth {k_eff} -> {kd}; --qsa-row-regime 0 = rounds may straddle i
                 }
             }
             (self.model.copy_round(&mut self.sc, head, s, b, p, tap_row, drafts, t0)?, 0.0, Vec::new())
-        } else if solo && self.df2.as_ref().is_some_and(|r| r.nprev() + 1 == p) {
+        } else if solo && !is_schema && self.df2.as_ref().is_some_and(|r| r.nprev() + 1 == p) {
             // ISSUES[94] DF2 (Fix1, 2026-10-16): the DFlash2 chain round owns the solo
             // speculative step whenever it is armed and its ring is fresh — INCLUDING under
             // `draft_conf > 0`: the WP23 adaptive draft-stop is pack-MTP-head machinery (it
@@ -363,7 +376,25 @@ sparse switch (depth {k_eff} -> {kd}; --qsa-row-regime 0 = rounds may straddle i
                 // `exl3_df2_fallback_mtp_total` — never a silent skip.
                 df2_count_fallback_mtp();
             }
-            (self.model.mtp_round(&mut self.sc, head, s, k_eff, b, p, tap_row)?, 0.0, Vec::new())
+            let k_neural = if crate::gpu::spec_profile_cfg(true).fast {
+                // Zero-sync EMA AcceptanceDepth (TP-SPMD-safe: ema_tok is replicated).
+                // Stays on the m=8 hardware tile boundary (k=7) for normal prose/code, steps down to k=5 on
+                // hard low-acceptance streams, and opens to k=10 on high-acceptance code/image streams.
+                let ema_tok = self.lanes[s].as_ref().map_or(0.0, |l| l.ema_tok);
+                let target_k = if ema_tok <= 0.0 {
+                    7
+                } else if ema_tok >= 6.0 {
+                    10
+                } else if ema_tok < 2.8 {
+                    5
+                } else {
+                    7
+                };
+                k_eff.min(target_k)
+            } else {
+                k_eff
+            };
+            (self.model.mtp_round(&mut self.sc, head, s, k_neural, b, p, tap_row)?, 0.0, Vec::new())
         };
         // EXL27C-DF2-Fix2: after any NON-DF2 solo round (plain/control, adaptive or MTP
         // fallback), re-prime the DF2 ring from the taps that round's target forward captured
@@ -712,11 +743,29 @@ ms/tok vs plain {:.2}; backoff reset to {}", cfg.probe_window, cost, plain_ref, 
                     || (self.eos.contains(&t) && !lane.ignore_eos && lane.generated >= lane.min_new);
                 let rsn = if lane.generated >= lane.max_new { "length" }
                     else if fin { "stop" } else { "" };
-                // WP08: a loop ends the round mid-list like a stop token (rest dropped).
-                if !fin && lane.loop_feed(t) {
+                if fin {
+                    (fin, rsn.to_string(), lane.generated)
+                } else if let Some(sm) = lane.schema.clone().filter(|_| lane.schema_armed) {
+                    // SCHEMA-SPEC: step_plain's rule — the document's end ends the turn mid-round
+                    // (the rest of the list is dropped); no loop detector on an armed lane.
+                    match schema_feed(&sm, &mut lane.schema_state, &mut lane.schema_armed, t) {
+                        SchemaStep::Continue => (false, String::new(), lane.generated),
+                        SchemaStep::Complete => (true, "stop".to_string(), lane.generated),
+                        SchemaStep::Invalid => {
+                            crate::reprintln!("[schema] slot {s}: token {t} leaves no valid continuation \
+                                               — ending the turn with an error");
+                            (true, SCHEMA_DEAD_END.to_string(), lane.generated)
+                        }
+                    }
+                } else if lane.loop_feed(t) {
+                    // WP08: a loop ends the round mid-list like a stop token (rest dropped).
                     (true, "loop_detected".to_string(), lane.generated)
                 } else {
-                    (fin, rsn.to_string(), lane.generated)
+                    if let Some(sm) = lane.schema.clone() {
+                        // not armed yet (reasoning): this token may be the one that arms it
+                        schema_feed(&sm, &mut lane.schema_state, &mut lane.schema_armed, t);
+                    }
+                    (false, String::new(), lane.generated)
                 }
             };
             if let Some(lane) = self.lanes[s].as_mut() {

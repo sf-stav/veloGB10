@@ -473,12 +473,13 @@ pub(crate) fn byte_model(layers: &[LayerDev], hc_mixer: &HcDev, lm_head: &Quad, 
     b
 }
 
-/// The NVFP4 PLE table's shard geometry: (files, nibble offsets, scale offsets, rows/shard, gs).
-pub(crate) fn fx_ple_table(fp: &Fp4lPack, ple_key: &str) -> Result<(Vec<std::fs::File>, PleFx, i64)> {
+/// The NVFP4 PLE table's shard geometry: (files, source paths, nibble/scale offsets, rows/shard, gs).
+pub(crate) fn fx_ple_table(fp: &Fp4lPack, ple_key: &str) -> Result<(Vec<std::fs::File>, Vec<std::path::PathBuf>, PleFx, i64)> {
     let pre = format!("{ple_key}.ple_embedding.ngram_embedding");
     let gs = fp.scalar_f32(&format!("{pre}.weight_scale_2"))?;
     anyhow::ensure!(gs.is_finite() && gs > 0.0, "FP4L PLE weight_scale_2 {gs}");
     let mut files = Vec::new();
+    let mut paths = Vec::new();
     let (mut w_off, mut s_off) = (Vec::new(), Vec::new());
     let mut rows = 0i64;
     for s in 0..128usize {
@@ -490,10 +491,11 @@ pub(crate) fn fx_ple_table(fp: &Fp4lPack, ple_key: &str) -> Result<(Vec<std::fs:
         if s == 0 { rows = w.shape[0] as i64; }
         anyhow::ensure!(w.shape[0] as i64 == rows, "FP4L PLE shard {s}: {} rows, shard 0 has {rows}", w.shape[0]);
         files.push(fp.files[w.file as usize].try_clone()?);
+        paths.push(fp.dir.join(&fp.file_names[w.file as usize]));
         w_off.push(w.off);
         s_off.push(sc.off);
     }
-    Ok((files, PleFx { w_off, s_off, gs }, rows))
+    Ok((files, paths, PleFx { w_off, s_off, gs }, rows))
 }
 
 /// Decode one FP4L PLE row (90 B: nibbles then scales) into 160 f16 bits: e2m1 * e4m3 * gs, one RN.

@@ -627,7 +627,7 @@ extern "C" __global__ void xq_moe_combine_ep(float* __restrict__ out, const __ha
         float acc = add_shared ? __fmul_rn(sgv, xq_h2f(y_sh[(long long)m * h + i])) : 0.0f;
         for (int j = 0; j < k; j++) {
             int e = ids[(long long)m * k + j];
-            int slot = slotmap[e];
+            int slot = (e >= 0) ? slotmap[e] : -1;
             if (slot >= 0)
                 acc = __fmaf_rn(wts[(long long)m * k + j], xq_h2f(y_d[((long long)slot * M + m) * h + i]), acc);
         }
@@ -845,5 +845,103 @@ extern "C" __global__ void __launch_bounds__(320) xq_moe_combine_rows_ep2_k16(fl
         int k, int h, int M, int add_shared) {
     XQ_PDL_ENTRY();
     xq_moe_combine_ep2_body<16>(out, yd, ysh, cand, wts, sg, x, k, h, M, add_shared);
+}
+
+// Opt-in vectorised TP=1 prefill MoE combine (--pf-moe-combine2 on): xq_moe_combine_rows (f16 out)
+// using the ep2 layout — 16-B vector loads/stores, k gathers issued up front, 320 threads each
+// owning 8 consecutive columns, with cr[j] >= 0 guard for negative cand safety. Preserves
+// xq_moe_combine_rows's exact FMUL/FFMA order and 1024-lane halving sgv tree => bitwise identical.
+// Requires h == 2560, k <= KM, 16-B alignment.
+template <int KM>
+__device__ __forceinline__ void xq_moe_combine_v2_body(__half* __restrict__ out, const __half* __restrict__ yd,
+        const __half* __restrict__ ysh, const int* __restrict__ cand, const float* __restrict__ wts,
+        const __half* __restrict__ sg, const __half* __restrict__ x, int k, int h, int M) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    __shared__ float sm[1024];
+    __shared__ float sgv_s;
+    const int tid = threadIdx.x;
+    int cr[KM];
+    float wv[KM];
+    #pragma unroll
+    for (int j = 0; j < KM; ++j) {
+        cr[j] = -1; wv[j] = 0.0f;
+        if (j < k) { cr[j] = cand[(long long)m * k + j]; wv[j] = wts[(long long)m * k + j]; }
+    }
+    uint4 yv[KM];
+    #pragma unroll
+    for (int j = 0; j < KM; ++j)
+        if (cr[j] >= 0) yv[j] = *reinterpret_cast<const uint4*>(yd + (long long)cr[j] * h + tid * 8);
+    const uint4 sv = *reinterpret_cast<const uint4*>(ysh + (long long)m * h + tid * 8);
+    if (tid < 128) {
+        float part[8];
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) part[u] = 0.0f;
+        for (int c0 = tid * 8; c0 < h; c0 += 1024) {
+            float xf[8], gf[8];
+            xq_u4_f8(*reinterpret_cast<const uint4*>(x + (long long)m * h + c0), xf);
+            xq_u4_f8(*reinterpret_cast<const uint4*>(sg + c0), gf);
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) part[u] = __fmaf_rn(gf[u], xf[u], part[u]);
+        }
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) sm[tid * 8 + u] = part[u];
+    }
+    __syncthreads();
+    if (tid < 32) {
+        float a[32];
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) a[j] = sm[tid + 32 * j];
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) a[j] = a[j] + a[j + 16];   // s2 = 512
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) a[j] = a[j] + a[j + 8];     // s2 = 256
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) a[j] = a[j] + a[j + 4];     // s2 = 128
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) a[j] = a[j] + a[j + 2];     // s2 = 64
+        float val = a[0] + a[1];                                // s2 = 32
+        #pragma unroll
+        for (int s2 = 16; s2 > 0; s2 >>= 1) val = val + __shfl_down_sync(0xFFFFFFFFu, val, s2);
+        if (tid == 0) sgv_s = xq_sig(val);
+    }
+    __syncthreads();
+    const float sgv = sgv_s;
+    float acc[8];
+    {
+        float sf[8];
+        xq_u4_f8(sv, sf);
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) acc[u] = __fmul_rn(sf[u], sgv);
+    }
+    #pragma unroll
+    for (int j = 0; j < KM; ++j) {
+        if (cr[j] >= 0) {
+            float yf[8];
+            xq_u4_f8(yv[j], yf);
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) acc[u] = __fmaf_rn(wv[j], yf[u], acc[u]);
+        }
+    }
+    uint4 o;
+    __half2 h0 = __floats2half2_rn(acc[0], acc[1]), h1 = __floats2half2_rn(acc[2], acc[3]);
+    __half2 h2 = __floats2half2_rn(acc[4], acc[5]), h3 = __floats2half2_rn(acc[6], acc[7]);
+    o.x = *reinterpret_cast<uint32_t*>(&h0); o.y = *reinterpret_cast<uint32_t*>(&h1);
+    o.z = *reinterpret_cast<uint32_t*>(&h2); o.w = *reinterpret_cast<uint32_t*>(&h3);
+    *reinterpret_cast<uint4*>(out + (long long)m * h + tid * 8) = o;
+}
+extern "C" __global__ void __launch_bounds__(320) xq_moe_combine_rows_v2_k10(__half* __restrict__ out,
+        const __half* __restrict__ yd, const __half* __restrict__ ysh, const int* __restrict__ cand,
+        const float* __restrict__ wts, const __half* __restrict__ sg, const __half* __restrict__ x,
+        int k, int h, int M) {
+    XQ_PDL_ENTRY();
+    xq_moe_combine_v2_body<10>(out, yd, ysh, cand, wts, sg, x, k, h, M);
+}
+extern "C" __global__ void __launch_bounds__(320) xq_moe_combine_rows_v2_k16(__half* __restrict__ out,
+        const __half* __restrict__ yd, const __half* __restrict__ ysh, const int* __restrict__ cand,
+        const float* __restrict__ wts, const __half* __restrict__ sg, const __half* __restrict__ x,
+        int k, int h, int M) {
+    XQ_PDL_ENTRY();
+    xq_moe_combine_v2_body<16>(out, yd, ysh, cand, wts, sg, x, k, h, M);
 }
 

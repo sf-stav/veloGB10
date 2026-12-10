@@ -634,6 +634,53 @@ impl PleDev {
         Ok(())
     }
 
+    /// Stage the PLE table into a flat local NVMe cache file (`ple_cache`) when streaming from
+    /// slow/remote storage (NAS or rotational HDD) or when `--ple-local-cache on` is set.
+    /// No-op when RAM-resident, already staged, or when `--model-dir` is already on local NVMe.
+    pub(super) fn ensure_local_ssd_cache(&self) -> Result<()> {
+        if self.ram.get().is_some() || self.local_ssd.get().is_some() || self.shard_paths.is_empty() {
+            return Ok(());
+        }
+        let staged = if let Some(fx) = self.fx.as_ref() {
+            let srcs: Vec<crate::ple_cache::Fp4lShardSrc> = (0..self.shard_paths.len())
+                .map(|s| crate::ple_cache::Fp4lShardSrc {
+                    path: self.shard_paths[s].clone(),
+                    w_off: fx.w_off[s],
+                    s_off: fx.s_off[s],
+                    rows: self.rows_per_shard as usize,
+                })
+                .collect();
+            crate::ple_cache::stage_fp4l_interleaved(
+                "fp4l-nvfp4",
+                &srcs,
+                &[self.shards.len() as u64, self.rows_per_shard as u64, self.row_bytes as u64],
+            )?
+        } else {
+            let per = self.rows_per_shard as u64 * self.row_bytes as u64;
+            let ranges: Vec<crate::ple_cache::ByteRangeSrc> = (0..self.shard_paths.len())
+                .map(|s| crate::ple_cache::ByteRangeSrc {
+                    path: self.shard_paths[s].clone(),
+                    offset: self.shard_data_off[s],
+                    len: per,
+                })
+                .collect();
+            crate::ple_cache::stage_byte_ranges(
+                "exl3-trellis",
+                &ranges,
+                &[
+                    self.shards.len() as u64,
+                    self.rows_per_shard as u64,
+                    self.row_bytes as u64,
+                    self.row_k as u64,
+                ],
+            )?
+        };
+        if let Some(s) = staged {
+            let _ = self.local_ssd.set(s);
+        }
+        Ok(())
+    }
+
     /// PERFFIX1: start the SSD reads of these rows NOW (posix_fadvise WILLNEED: the kernel queues them all at once)
     /// so the sequential `fetch_row` preads that follow find them in the page cache instead of each waiting for its
     /// own drive round trip (TP=1 posture, table on SSD: ~128 preads per verify round were ~2.5 ms of host time
@@ -643,6 +690,16 @@ impl PleDev {
         if self.ram.get().is_some() { return; }
         use std::os::unix::io::AsRawFd;
         let rb = self.row_bytes as i64;
+        if let Some(local) = self.local_ssd.get() {
+            let fd = local.file.as_raw_fd();
+            let max_uid = self.rows_per_shard * self.shards.len() as i64;
+            for &uid in uids {
+                if uid < 0 || uid >= max_uid { continue; }
+                // SAFETY: a valid fd and advisory range; the call reads or writes no memory of ours.
+                unsafe { libc::posix_fadvise(fd, uid * rb, rb, libc::POSIX_FADV_WILLNEED); }
+            }
+            return;
+        }
         for &uid in uids {
             let shard = (uid / self.rows_per_shard) as usize;
             if shard >= self.shards.len() { continue; }
@@ -672,12 +729,18 @@ impl PleDev {
     pub(super) fn warm_ahead(&self, prompt: &[u32], from: usize, to: usize) {
         if self.ram.get().is_some() || from >= to || to > prompt.len() { return; }
         let tok = |i: usize| -> i32 { prompt[i] as i32 };
+        let use_local = self.local_ssd.get();
         let mut reqs: Vec<(u32, u64, u8)> = Vec::with_capacity((to - from) * 32);
+        let max_uid = self.rows_per_shard * self.shards.len() as i64;
         for i in from..to {
             let h = [if i >= 2 { tok(i - 2) } else { self.eos }, if i >= 1 { tok(i - 1) } else { self.eos }, tok(i)];
             for uid in self.ngram_uids(&h) {
+                if uid < 0 || uid >= max_uid { continue; }
+                if use_local.is_some() {
+                    reqs.push((0u32, uid as u64 * self.row_bytes as u64, self.row_bytes as u8));
+                    continue;
+                }
                 let shard = (uid / self.rows_per_shard) as usize;
-                if shard >= self.shards.len() { continue; }
                 let local = (uid - shard as i64 * self.rows_per_shard) as u64;
                 if let Some(fx) = self.fx.as_ref() {
                     reqs.push((shard as u32, fx.w_off[shard] + local * 80, 80));
@@ -691,9 +754,16 @@ impl PleDev {
         reqs.sort_unstable_by_key(|r| (r.0, r.1));
         reqs.dedup_by_key(|r| (r.0, r.1 >> 12, (r.1 + r.2 as u64 - 1) >> 12));
         crate::metrics::ple_warm_ahead(((to - from) * 16) as u64, reqs.len() as u64); // engagement receipt (owner_check)
-        let files: Vec<std::fs::File> = match self.shards.iter().map(|f| f.try_clone()).collect::<std::io::Result<_>>() {
-            Ok(v) => v,
-            Err(_) => return,
+        let files: Vec<std::fs::File> = if let Some(local) = use_local {
+            match local.file.try_clone() {
+                Ok(f) => vec![f],
+                Err(_) => return,
+            }
+        } else {
+            match self.shards.iter().map(|f| f.try_clone()).collect::<std::io::Result<_>>() {
+                Ok(v) => v,
+                Err(_) => return,
+            }
         };
         let nt = (reqs.len() / 256).clamp(1, 16);
         std::thread::spawn(move || {
@@ -746,6 +816,9 @@ impl PleDev {
         if let Some(ram) = self.ram.get() {
             let o = (local * rb as u64) as usize;
             raw[..rb].copy_from_slice(&ram[shard][o..o + rb]);
+        } else if let Some(local_ssd) = self.local_ssd.get() {
+            local_ssd.file.read_exact_at(&mut raw[..rb], uid as u64 * rb as u64)
+                .with_context(|| format!("ple local-nvme read row {uid}"))?;
         } else if let Some(fx) = self.fx.as_ref() {
             // FP4L: the nibbles and the scales are separate tensors — two positioned reads
             self.shards[shard].read_exact_at(&mut raw[..80], fx.w_off[shard] + local * 80)

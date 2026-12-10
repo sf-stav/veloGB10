@@ -27,6 +27,7 @@ pub mod pack;
 pub mod cpu;
 pub mod tok;
 pub mod gpu;
+mod kv;
 pub mod model;
 pub mod mtp;
 pub mod chat;

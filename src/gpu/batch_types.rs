@@ -66,6 +66,27 @@ pub struct SealKvLayer {
     pub blk_bytes: usize,
 }
 
+/// Milestone 4 (Item #7): Per-slot 512-token circular recording ring for `FrontierReplay`
+/// (`--frontier-replay auto|on|off`, requires `--prefix-cache on`). Stores pre-conv GDN inputs
+/// `(qkv, b, a)` per LinearAttention layer and Qwen4 PLE `gvn` for the most recent
+/// `FRONTIER_REPLAY_CAP = 512` prefilled tokens so any prefix-cache ring hit (`reuse = 512*k < live`)
+/// can replay `[reuse .. target)` state-only in ~2-5 ms instead of re-prefilling all 40 layers!
+pub const FRONTIER_REPLAY_CAP: usize = 512;
+
+pub struct FrontierReplaySlot {
+    /// Contiguous absolute token range `[valid_start, valid_end)` currently held in the ring.
+    pub valid_start: usize,
+    pub valid_end: usize,
+    /// Per-layer `[FRONTIER_REPLAY_CAP * conv_dim]` pre-conv `qkv` bf16 (None on FullAttention).
+    pub gdn_qkv: Vec<Option<B>>,
+    /// Per-layer `[FRONTIER_REPLAY_CAP * lin_nh]` `b` bf16 (None on FullAttention).
+    pub gdn_b: Vec<Option<B>>,
+    /// Per-layer `[FRONTIER_REPLAY_CAP * lin_nh]` `a` bf16 (None on FullAttention).
+    pub gdn_a: Vec<Option<B>>,
+    /// Qwen4 PLE `[FRONTIER_REPLAY_CAP * resid_width]` `gvn` bf16 (None on non-PLE models).
+    pub ple_gvn: Option<B>,
+}
+
 pub struct BatchGpuState {
     pub k_cache: Vec<Option<B>>,
     pub v_cache: Vec<Option<B>>,
@@ -112,6 +133,11 @@ pub struct BatchGpuState {
     /// qwen4_exp QSA raw-key cache per full-attention layer, `[kv_slots][stride][hd_idx]` bf16,
     /// addressed exactly like the KV cache (None on GDN layers / when the indexer is off).
     pub qsa_keys: Vec<Option<B>>,
+    /// Milestone 4 (Item #7): Lazily populated per-slot `FrontierReplay` rings (indexed by `kv_slot`,
+    /// empty/None unless `--prefix-cache on` and `--frontier-replay` is enabled).
+    pub frontier_replay: Vec<Option<FrontierReplaySlot>>,
+    /// Max number of physical slots allowed to hold a `FrontierReplaySlot` (0 = disabled).
+    pub frontier_replay_slots: usize,
 }
 
 impl BatchGpuState {
@@ -379,6 +405,9 @@ pub struct VerifySample {
     pub p_of_draft: Vec<f32>, // [depth-1] p_j(drafted_token) — target prob of drafted token
     pub resid_tok:  Vec<u32>, // [depth-1] token ~ normalize(max(0, p_j \ {draft}))
     pub bonus_tok:  u32,      // token ~ p_{depth-1} (all-accept bonus)
+    /// Phase Q3: When Sun et al. Exact Block Verification (`--spec-verify block`) ran on device,
+    /// holds `Some((nacc, terminal_tok))` directly (0 extra syncs; exact Sun Alg. 2).
+    pub block_result: Option<(usize, u32)>,
 }
 
 /// Output of 2-branch Pivot-Tree real-q verification (`verify_forward_sample_rq_tree2`).

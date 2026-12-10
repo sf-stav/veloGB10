@@ -3,7 +3,7 @@
 //!      attention, NeoX RoPE `theta=5e6`, NO `qk_norm`, exact FP32 bias-corrected sigmoid
 //!      top-16 router * `3.66`, ungated `shared_experts`, L0 dense SwiGLU, 5 DWarp taps).
 //!   2. `MiniCpm5DwarpCpuModel` (`MiniCPM5-15B-A2.5B-DotH-DWarp-v1` + stock `DSpark`, exact
-//!      1:1 match to the reference `minicpm5_dwarp_model.py` conversion script including
+//!      1:1 match to `minicpm5_dwarp_prep/work/minicpm5_dwarp_model.py` including
 //!      `slot_pos_embed`, Carry-Over Edit, Pivot-Tree `commit_embed`, `encode_sampling`,
 //!      CP Trilinear `delta_down`/`pair_gate`, and `confidence_head([h_fin; w1[prev]])`).
 //!   3. First-class **`temperature > 0`** OpenAI sampling (`temperature`, `top_p`, `top_k`,
@@ -412,7 +412,7 @@ impl MiniCpm5CpuModel {
 
 // =============================================================================
 // 2. `MiniCPM5-15B-A2.5B-DotH-DWarp-v1` Exact CPU Reference Oracle
-//    Matches the reference `minicpm5_dwarp_model.py` conversion script!
+//    Matches `minicpm5_dwarp_prep/work/minicpm5_dwarp_model.py`!
 // =============================================================================
 
 pub struct CpuDwarpLayer {

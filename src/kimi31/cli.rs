@@ -31,12 +31,13 @@ pub fn try_dispatch(args: &[String]) -> Option<Result<()>> {
                 .ok_or_else(|| anyhow::anyhow!("--probe-kimi31-shard-plan requires --model-dir <DIR>"))?;
             let world: usize = crate::arg_value(args, "--tp").and_then(|s| s.parse().ok()).unwrap_or(8);
             let view = parse_core_view(args)?;
+            let deal = super::tp::ship::deal_for_dir(Path::new(dir));
             for r in 0..world {
                 let plan = super::tp::ship::plan_rank_with_view(
                     Path::new(dir),
                     world,
                     r,
-                    super::tp::ship::DEFAULT_DEAL,
+                    &deal,
                     view,
                 )?;
                 let gib = plan.total_bytes()? as f64 / (1024.0 * 1024.0 * 1024.0);

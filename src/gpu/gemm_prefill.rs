@@ -563,6 +563,13 @@ impl GpuModel {
                 blaunch!(self, "dequant_fp8_blk_tiled_b", (grid,1,1), (256,1,1), 0,
                     (ptr, *data.device_ptr() as u64, d(blk_scale), *nb_k as i32, outn as i32, inn as i32));
             }
+            W::Bf12 { buf, esc_off, esc_kv, e_base, ntiles, .. } => {
+                let g_cnt = inn / 32;
+                blaunch!(self, "dequant_bf12_tiled_b",
+                    (*ntiles as u32, g_cnt.div_ceil(8) as u32, 1), (256, 1, 1), 0,
+                    (ptr, *buf.device_ptr() as u64, *esc_off.device_ptr() as u64,
+                     *esc_kv.device_ptr() as u64, *e_base, outn as i32, inn as i32));
+            }
             W::Nvfp4Raw { .. } => unreachable!("Nvfp4Raw is MoE-experts-only"),
             W::Bf16(_) => unreachable!(),
         }

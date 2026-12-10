@@ -158,8 +158,26 @@ impl FwdModel {
             xqlaunch!(l, "xq_gemm_f16_f32", ((ne as u32) / 128, c as u32, 1), (128, 1, 1), 0,
                      (&mut psc.logits_r, &moe.router, &psc.x, c as i32, ne as i32, h as i32))?;
         }
+        let sp_cfg = crate::gpu::spec_profile_cfg(true);
+        let budget_pf = psc.in_wide_verify
+            && sp_cfg.moe_budget_active()
+            && c >= 2 && c <= 64
+            && ne <= 512 && topk <= 16;
+        if budget_pf {
+            let cand_ptr = if moe.ep.is_some() { 0u64 } else { *psc.cand.device_ptr() as u64 };
+            xqlaunch_raw!(l, "xq_moe_route_budget", (1u32, 1, 1), (256, 1, 1), 0,
+                (*psc.logits_r.device_ptr() as u64,
+                 *psc.ids.device_ptr() as u64, *psc.wts.device_ptr() as u64,
+                 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+                 cand_ptr,
+                 *psc.moe_budget_dev.device_ptr() as u64,
+                 c as i32, ne as i32, topk as i32, sp_cfg.moe_keep as i32,
+                 sp_cfg.moe_parseval_beta, i32::from(sp_cfg.moe_parseval),
+                 moe.gu_words, moe.d_words))?;
+        } else {
         xqlaunch!(l, "xq_router_topk", (c as u32, 1, 1), (256, 1, 1), ((256 + ne + 512) * 4) as u32,
                  (&mut psc.ids, &mut psc.wts, &psc.logits_r, ne as i32, topk as i32, c as i32))?;
+        }
         }
         // S-A3-u D: device-side routing (no host sync) whenever no expert reconstructs (the
         // default). --exl3-moe-devroute=0 = the host routing A/B.
@@ -280,14 +298,14 @@ velogb10_exl3_frac_pf_wide_rows_total{{k2=\"{}\"}} counts the expert rows", exl3
             }
             xqlaunch!(l, "xq_moe_pf_place", (ne as u32, 1, 1), (256, 1, 1), 0,
                      (ids_route, r as i32, topk as i32, &psc.offs_row, &mut psc.row_tok, &mut psc.row_eidx, &mut psc.cand))?;
-            if ep.is_some() {
-                // rows [offs_row[ne_l], r) hold no local pick: give them a valid index (see kernel)
+            let sparse_ids = ep.is_some() || (psc.in_wide_verify && crate::gpu::spec_profile_cfg(true).moe_budget_active() && c >= 2 && c <= 64 && ne <= 512 && topk <= 16);
+            if sparse_ids {
+                // rows [offs_row[ne], r) hold no pick (EP remote or --moe-budget dropped): fill valid dummy mapping
                 xqlaunch!(l, "xq_moe_pf_ep_fill", (r.div_ceil(256).min(1024) as u32, 1, 1), (256, 1, 1), 0,
                          (&psc.offs_row, ne as i32, r as i32, &mut psc.row_tok, &mut psc.row_eidx))?;
             }
-            if ep.is_some() {
-                // TP-4M1: only rows [0, offs_row[ne_l]) are ever read (the rest hold the ep_fill dummy mapping); the live-row
-                // twin skips the dead ones and moves 8 B per lane. Same per-element arithmetic (bitwise equal on live rows).
+            if sparse_ids {
+                // TP-4M1 / Phase FN2: only rows [0, offs_row[ne]) are live; skip dead rows.
                 let live_end = *psc.offs_row.device_ptr() as u64 + (ne * 4) as u64;
                 let nitem = (r * 20) as u64;
                 let blocks = nitem.div_ceil(8 * XQ_HSL_U as u64).min(XQ_HSL_BLOCKS as u64).max(1) as u32;
@@ -398,7 +416,12 @@ lists (the device-routed path serves 3-, 4- and 5-bit)", moe.bits);
         let mut cursor = offs_row[..esel].to_vec();
         for t in 0..c {
             for j in 0..topk {
-                let e = ids_h[t * topk + j] as usize;
+                let ei = ids_h[t * topk + j];
+                if ei < 0 || (ei as usize) >= ne {
+                    cand[t * topk + j] = -1;
+                    continue;
+                }
+                let e = ei as usize;
                 let s = slot_of[e] as usize;
                 let i = cursor[s] as usize;
                 cursor[s] += 1;
@@ -602,9 +625,16 @@ lists (the device-routed path serves 3-, 4- and 5-bit)", moe.bits);
             return self.ep_combine_reduce_rows(l, psc, moe, ep, c);
         }
         let gx = self.gate_x_rows(psc, moe);
-        xqlaunch!(l, "xq_moe_combine_rows", (c as u32, 1, 1), (1024, 1, 1), 4096,
-                 (&mut psc.moe_out, &psc.yd, &psc.ysh, &psc.cand, &psc.wts, &moe.sg, gx,
-                  topk as i32, h as i32, c as i32))?;
+        if moe_combine2() && h == 2560 && topk <= 16 {
+            xqlaunch!(l, if topk <= 10 { "xq_moe_combine_rows_v2_k10" } else { "xq_moe_combine_rows_v2_k16" },
+                     (c as u32, 1, 1), (320, 1, 1), 0,
+                     (&mut psc.moe_out, &psc.yd, &psc.ysh, &psc.cand, &psc.wts, &moe.sg, gx,
+                      topk as i32, h as i32, c as i32))?;
+        } else {
+            xqlaunch!(l, "xq_moe_combine_rows", (c as u32, 1, 1), (1024, 1, 1), 4096,
+                     (&mut psc.moe_out, &psc.yd, &psc.ysh, &psc.cand, &psc.wts, &moe.sg, gx,
+                      topk as i32, h as i32, c as i32))?;
+        }
         // TP-B xtp diagnostic (eager TP=1 reference only): the reduction-site ulp floor, prefill rows.
         if xtp::moe_ulp_armed() && self.tp.is_none() && !stream_capturing(l) {
             self.moe_ulp_perturb_buf(&mut psc.moe_out, c)?;

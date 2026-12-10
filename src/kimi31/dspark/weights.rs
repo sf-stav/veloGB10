@@ -3,6 +3,8 @@
 
 use super::config::DsparkConfig;
 use crate::exl3::Codebook;
+use crate::flint::pack::nv4_frag_into;
+use crate::kimi31::gpu::vmm::WeightBuf;
 use crate::kimi31::gpu::weights::LinearWeight;
 use crate::kimi31::tp::shard::Rank;
 use anyhow::{anyhow, ensure, Context, Result};
@@ -114,8 +116,8 @@ fn load_bf16_scalar_f32(st: &mut SingleSafetensors, name: &str) -> Result<f32> {
     }
 }
 
-/// Polymorphic loader for one DSpark linear projection (BF16 `.weight` or EXL3-K6 `.trellis/.suh/.svh/.mul1`),
-/// with optional row (`out`) or column (`in`) TP sharding.
+/// Polymorphic loader for one DSpark linear projection (ModelOpt NVFP4 `.weight/.weight_scale/.weight_scale_2`,
+/// EXL3-K6 `.trellis/.suh/.svh/.mul1`, or BF16 `.weight`), with optional row (`out`) or column (`in`) TP sharding.
 fn load_linear(
     st: &mut SingleSafetensors,
     dev: &Arc<CudaDevice>,
@@ -123,6 +125,75 @@ fn load_linear(
     row_range: Option<(usize, usize)>,
     col_range: Option<(usize, usize)>,
 ) -> Result<LinearWeight> {
+    let w_key = format!("{prefix}.weight");
+    let ws_key = format!("{prefix}.weight_scale");
+    let ws2_key = format!("{prefix}.weight_scale_2");
+    if st.has(&w_key) && st.has(&ws_key) && st.has(&ws2_key) {
+        let (disk_n, disk_k) = {
+            let mw = st.meta(&w_key)?;
+            ensure!(mw.shape.len() == 2 && mw.dtype == "U8", "{w_key}: expected 2D U8 NVFP4");
+            let ms = st.meta(&ws_key)?;
+            ensure!(
+                ms.shape == [mw.shape[0], mw.shape[1] / 8],
+                "{ws_key}: shape {:?} != [{}, {}]",
+                ms.shape,
+                mw.shape[0],
+                mw.shape[1] / 8
+            );
+            (mw.shape[0], mw.shape[1] * 2)
+        };
+        let (r0, r1) = row_range.unwrap_or((0, disk_n));
+        let (c0, c1) = col_range.unwrap_or((0, disk_k));
+        let want_n = r1 - r0;
+        let want_k = c1 - c0;
+        ensure!(
+            want_n % 16 == 0 && want_k % 64 == 0 && c0 % 16 == 0 && c1 % 16 == 0,
+            "{prefix}: NVFP4 slice must satisfy N%16==0, K%64==0, c%16==0 (got rows {r0}..{r1}, cols {c0}..{c1})"
+        );
+        let disk_k2 = disk_k / 2;
+        let disk_k16 = disk_k / 16;
+        let want_k2 = want_k / 2;
+        let want_k16 = want_k / 16;
+        let codes = if c0 == 0 && c1 == disk_k {
+            st.read_range(&w_key, (r0 * disk_k2) as u64, want_n * disk_k2)?
+        } else {
+            let raw = st.read_range(&w_key, (r0 * disk_k2) as u64, want_n * disk_k2)?;
+            let mut out = vec![0u8; want_n * want_k2];
+            let c0_b = c0 / 2;
+            let c1_b = c1 / 2;
+            for r in 0..want_n {
+                out[r * want_k2..(r + 1) * want_k2]
+                    .copy_from_slice(&raw[r * disk_k2 + c0_b..r * disk_k2 + c1_b]);
+            }
+            out
+        };
+        let scales = if c0 == 0 && c1 == disk_k {
+            st.read_range(&ws_key, (r0 * disk_k16) as u64, want_n * disk_k16)?
+        } else {
+            let raw = st.read_range(&ws_key, (r0 * disk_k16) as u64, want_n * disk_k16)?;
+            let mut out = vec![0u8; want_n * want_k16];
+            let c0_s = c0 / 16;
+            let c1_s = c1 / 16;
+            for r in 0..want_n {
+                out[r * want_k16..(r + 1) * want_k16]
+                    .copy_from_slice(&raw[r * disk_k16 + c0_s..r * disk_k16 + c1_s]);
+            }
+            out
+        };
+        let gs = load_bf16_scalar_f32(st, &ws2_key)?;
+        ensure!(gs.is_finite() && gs > 0.0, "{ws2_key}: invalid weight_scale_2={gs}");
+        let mut w_frag = vec![0u8; codes.len()];
+        let mut s_frag = vec![0u8; scales.len()];
+        nv4_frag_into(&codes, &scales, want_n, want_k, &mut w_frag, &mut s_frag);
+        return Ok(LinearWeight::Nvfp4 {
+            w: WeightBuf::upload(dev, None, &w_frag)?,
+            s: dev.htod_sync_copy(&s_frag)?,
+            gs,
+            in_features: want_k,
+            out_features: want_n,
+        });
+    }
+
     let tr_key = format!("{prefix}.trellis");
     if st.has(&tr_key) {
         let suh_key = format!("{prefix}.suh");
@@ -240,16 +311,20 @@ pub struct DsparkWeights {
     pub fc_in_start: usize,
     pub fc_in_local: usize,
     pub is_exl3: bool,
+    pub is_nvfp4: bool,
     pub fc: LinearWeight,                  // [H, (n_taps * H) / world] (col-sharded!)
     pub hidden_norm: CudaSlice<u16>,       // [H]
     pub norm: CudaSlice<u16>,              // [H]
     pub layers: Vec<DsparkLayerWeights>,   // 5 layers
     pub markov_w1: CudaSlice<u16>,         // [V, R] BF16 (replicated)
     pub markov_w2: LinearWeight,           // [v_local, R] BF16 or EXL3 (row-sharded matching rank.v0..v1!)
-    /// Full `[V, R]` BF16 `markov_w2` resident ONLY on rank 0 (167 MB) for zero-RDMA Rank-0 Top-256
-    /// Shortlist Markov (`k31_dspark_shortlist_markov_bf16`). Loaded directly for BF16 checkpoints,
-    /// or materialized once at startup from EXL3-K6 by `GpuModel::attach_dspark`.
+    /// Temporary full `[V, R]` BF16 `markov_w2` loaded on rank 0 before one-shot GPU quantization
+    /// to row-wise scaled FP8 E4M3 (`markov_w2_full_fp8`, `83.9 MB` = `2x` smaller than `167.8 MB` BF16).
     pub markov_w2_full_bf16: Option<CudaSlice<u16>>,
+    /// Row-wise scaled OCP FP8 E4M3 `markov_w2` `[V, R]` on rank 0 (`83.9 MB` vs `167.8 MB` BF16).
+    pub markov_w2_full_fp8: Option<CudaSlice<u8>>,
+    /// Per-row FP32 dequant scales `[V]` (`amax / 448.0`) for `markov_w2_full_fp8`.
+    pub markov_w2_full_scale: Option<CudaSlice<f32>>,
     pub conf_w: Option<CudaSlice<u16>>,    // [H + R] BF16
     pub conf_b: f32,
 }
@@ -281,6 +356,7 @@ impl DsparkWeights {
         let st_path = dir.join("model.safetensors");
         let mut st = SingleSafetensors::open(&st_path)?;
         let is_exl3 = st.has("fc.trellis");
+        let is_nvfp4 = st.has("fc.weight_scale_2");
 
         let fc = load_linear(&mut st, dev, "fc", None, Some((fc_in_start, fc_in_start + fc_in_local)))?;
         let hidden_norm = load_bf16_vec(&mut st, dev, "hidden_norm.weight")?;
@@ -335,6 +411,7 @@ impl DsparkWeights {
             fc_in_start,
             fc_in_local,
             is_exl3,
+            is_nvfp4,
             fc,
             hidden_norm,
             norm,
@@ -342,6 +419,8 @@ impl DsparkWeights {
             markov_w1,
             markov_w2,
             markov_w2_full_bf16,
+            markov_w2_full_fp8: None,
+            markov_w2_full_scale: None,
             conf_w,
             conf_b,
         })

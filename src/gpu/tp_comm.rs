@@ -341,7 +341,36 @@ impl GpuModel {
                     (0u64, *data.device_ptr() as u64, d(row_scale),
                      d(x), outn as i32, inn as i32, batch as i32, d(out)));
             }
-            _ => panic!("FP32-preserving TP partials require NVFP4 or FP8 row-parallel weights at batch<={};                        got another format. Disable --tp-fp32-partials for this model.", MAX_VERIFY),
+            W::Fp8Blk { data, blk_scale, .. } if batch <= MAX_VERIFY => {
+                blaunch!(self, "gemm_mma_fp8_blk_b", ((outn / 16) as u32,1,1), (256,1,1), 0,
+                    (0u64, *data.device_ptr() as u64, d(blk_scale),
+                     d(x), outn as i32, inn as i32, batch as i32, d(out)));
+            }
+            W::Bf12 { buf, esc_off, esc_kv, e_base, ntiles, .. } if batch <= MAX_VERIFY => {
+                let grid_x = ntiles.div_ceil(2) as u32;
+                let grid_y = batch.div_ceil(16) as u32;
+                blaunch!(self, "gemm_bf12_f32_b", (grid_x, grid_y, 1), (256, 1, 1), 0,
+                    (d(out), *buf.device_ptr() as u64, *esc_off.device_ptr() as u64,
+                     *esc_kv.device_ptr() as u64, *e_base, d(x),
+                     outn as i32, inn as i32, batch as i32, *ntiles as i32));
+            }
+            W::Bf16(wb) if batch <= MAX_VERIFY => {
+                use cudarc::cublas::sys::{cudaDataType, cublasComputeType_t, cublasGemmAlgo_t};
+                let (one, zero) = (1.0f32, 0.0f32);
+                unsafe {
+                    cudarc::cublas::result::gemm_ex(*self.blas.handle(),
+                        OP::CUBLAS_OP_T, OP::CUBLAS_OP_N,
+                        outn as i32, batch as i32, inn as i32,
+                        &one as *const f32 as *const _,
+                        *wb.device_ptr() as *const _, cudaDataType::CUDA_R_16BF, inn as i32,
+                        d(x) as *const _, cudaDataType::CUDA_R_16BF, inn as i32,
+                        &zero as *const f32 as *const _,
+                        d(out) as *mut _, cudaDataType::CUDA_R_32F, outn as i32,
+                        cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                        cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT).expect("gemm_act_f32 bf16");
+                }
+            }
+            _ => panic!("FP32-preserving TP partials require NVFP4, FP8, or BF16 row-parallel weights at batch<={}; got another format. Disable --tp-fp32-partials for this model.", MAX_VERIFY),
         }
     }
 

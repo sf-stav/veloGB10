@@ -17,8 +17,13 @@ pub(super) fn build_serve(args: &[String], model_dir: &str, tp: Option<crate::ex
     crate::family_defaults::resolve_exl3(model_dir, tp_world as usize);
     let _ = crate::kelly_sched::set_from_args(args)?;
     debug_assert!(crate::elastic_pool::supports_family("exl3/fp4l"));
-    // KVPOOL (veloGB10 #43): a TP rank serves the stock per-lane KV allocation even when --kv-pool is asked (said at bind)
-    if tp_world > 1 { crate::kv_vmm::note_tp_role(); }
+    // KVPOOL (veloGB10 #43/#67): a TP rank serves the shared pool when every rank's position planes
+    // have identical geometry (`kv_heads_uniform`), checked before the fit plan so fit prices the pool.
+    if tp_world > 1 {
+        crate::kv_vmm::note_tp_role();
+        crate::kv_vmm::note_tp_shards(super::fit::pack_kv_heads(model_dir)
+            .map_or(false, |nkv| crate::exl3_forward::xtp::kv_heads_uniform(nkv, tp_world as usize)));
+    }
     // v0.7.3 ("tel"): --otel-* on the EXL3 server, the SAME shared parser as the NVFP4 path
     // (otel::config_from_args). Parsed + refused on EVERY rank BEFORE the model load (a bad
     // endpoint aborts the boot); the SINK is built later, only where the HTTP API lives.
@@ -375,7 +380,11 @@ pub(super) fn build_serve(args: &[String], model_dir: &str, tp: Option<crate::ex
     // Default 0.4, not the reference implementation's 0.6: our draft pass is cheaper relative to a verify row, so
     // longer drafts pay (sweep 2026-09-25, k5 greedy 1024 tok: 0.4 -> ansic 87.9 / python 77.6 /
     // prose 55.8; 0.6 -> 85.2 / 74.2 / 55.6; 0.2-0.7 all within +-2).
-    let draft_conf: f64 = arg(args, "--draft-confidence").and_then(|s| s.parse().ok()).unwrap_or(0.4);
+    let draft_conf: f64 = match arg(args, "--draft-confidence").and_then(|s| s.parse().ok()) {
+        Some(v) => v,
+        None if crate::gpu::spec_profile_cfg(true).fast => 0.0,
+        None => 0.4,
+    };
     anyhow::ensure!((0.0..1.0).contains(&draft_conf), "--draft-confidence must be in [0, 1)");
     // WP08 (owner decision 2026-09-26): the reference implementation's streaming loop detector, ON by default at its
     // launcher setting stop_on_loop = (300, 3) (chat.py -lw 300 -lmr 3): a response whose last
@@ -660,7 +669,11 @@ the free memory that matters is the 'after the boot' figure of the PLE line belo
     // CF-P1d: every lane's KV, the scratch, graphs and the vision tower now exist — `--ple-ram auto` decides RAM vs
     // SSD for the n-gram table on the memory that is actually left (each rank for itself; identical output either way).
     model.ple_promote_auto()?;
-    let spec_policy = SpecLanes::parse(crate::opt_or_arg(args, "--spec-lanes-max").as_deref())?;
+    let spec_lanes_raw = crate::opt_or_arg(args, "--spec-lanes-max");
+    let spec_policy = match spec_lanes_raw.as_deref() {
+        None if crate::gpu::spec_profile_cfg(true).fast => SpecLanes::Over(4),
+        other => SpecLanes::parse(other)?,
+    };
     // CF-FCFS: --lane-order reaches every rank through the SPMD option registry (Scope::Spmd), so
     // the head's value is installed on the nodes before the scheduler is built. The `arg()` read is
     // the TP=1 path's own value; under TP both ranks see the head's shipped value (identical).

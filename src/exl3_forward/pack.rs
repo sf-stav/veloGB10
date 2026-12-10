@@ -312,6 +312,11 @@ impl FwdModel {
         // a capture: the raw-module handles of the R16 router fold and hc fuse (and the 10..16-row
         // expert epilogues; the served precapture resolves the rest of its list).
         for f in ["xq_router_fold_c_r16", "xq_hc_fuse_i8_rbk_r16", "xq_moe_gu_epi_c2", "xq_moe_gu_epi_c4",
+                  "xq_moe_gu_epi_m", "xq_moe_gu_epi_c2_m", "xq_moe_gu_epi_c4_m", "xq_moe_gu_epi_f_m", "xq_moe_dn_epi_k10_m",
+                  "xq_moe_gu_epi_b4_m", "xq_moe_gu_epi_b4_c2_m", "xq_moe_gu_epi_b4_c4_m", "xq_moe_dn_epi_b4_k10_m",
+                  "xq_moe_gu_epi_b2_m", "xq_moe_gu_epi_b2_c2_m", "xq_moe_gu_epi_b2_c4_m", "xq_moe_dn_epi_b2_k10_m",
+                  "xq_moe_route_budget", "xq_router_gemv_c_r16", "xq_greedy_relax_rows", "xq_sample_rows_rq_relax",
+                  "xq_gdn_commit_all_seg",
                   "xq_moe_gu_epi_b4_c2", "xq_moe_gu_epi_b4_c4", "xq_moe_dn_epi_k10", "xq_moe_dn_epi_b4_k10"] {
             let _ = xq_raw_fn(f);
         }
@@ -355,6 +360,18 @@ its packed graph set will differ from its peer's — the TP boot agree must refu
                             n += 1;
                         }
                     }
+                    if self.width >= 4 {
+                        for r in crate::lane_pack::PACK_WIDTHS_4 {
+                            let key = self.pack_fam_key_ex(scp, r, 4, sparse, qb, 0, fam);
+                            if self.graphs.lock().unwrap().contains_key(&key) { continue; }
+                            scp.qsa_grid_nblk = qg;
+                            self.capture_verify_graph_packed(&l, scp, r, 4, sparse, key);
+                            anyhow::ensure!(self.graphs.lock().unwrap().contains_key(&key),
+                                            "lane-pack: the 4-lane packed verify graph at R = {r} ({} regime, {} family) did not capture — boot with --lane-pack 2",
+                                            if sparse { "sparse" } else { "dense" }, fam.label());
+                            n += 1;
+                        }
+                    }
                 }
             }
             Ok(())
@@ -383,7 +400,9 @@ its packed graph set will differ from its peer's — the TP boot agree must refu
         let ok2 = crate::lane_pack::PACK_WIDTHS.clone().all(|r| g.contains_key(&self.pack_fam_key(scp, r, sparse, qb, fam)));
         let ok3 = self.width < 3
             || crate::lane_pack::PACK_WIDTHS_3.clone().all(|r| g.contains_key(&self.pack_fam_key_ex(scp, r, 3, sparse, qb, 0, fam)));
-        ok2 && ok3
+        let ok4 = self.width < 4
+            || crate::lane_pack::PACK_WIDTHS_4.clone().all(|r| g.contains_key(&self.pack_fam_key_ex(scp, r, 4, sparse, qb, 0, fam)));
+        ok2 && ok3 && ok4
     }
 
     /// S-B9-CF-PACK5: the packed graph set this rank holds, as (graphs present, FNV digest of the
@@ -413,6 +432,16 @@ its packed graph set will differ from its peer's — the TP boot agree must refu
                         let present = g.contains_key(&self.pack_fam_key_ex(scp, r, 3, sparse, qb, 0, fam));
                         have += present as usize;
                         for b in [fi as u8, sparse as u8, 3u8, r as u8, present as u8] {
+                            h ^= b as u32;
+                            h = h.wrapping_mul(0x0100_0193);
+                        }
+                    }
+                }
+                if self.width >= 4 {
+                    for r in crate::lane_pack::PACK_WIDTHS_4 {
+                        let present = g.contains_key(&self.pack_fam_key_ex(scp, r, 4, sparse, qb, 0, fam));
+                        have += present as usize;
+                        for b in [fi as u8, sparse as u8, 4u8, r as u8, present as u8] {
                             h ^= b as u32;
                             h = h.wrapping_mul(0x0100_0193);
                         }
@@ -739,6 +768,10 @@ its packed graph set will differ from its peer's — the TP boot agree must refu
         seg_flat.resize(scp.seg.len(), 0);
         self.dev.htod_copy_into(seg_flat, &mut scp.seg)?;
         scp.qsa_grid_nblk = qg;
+        let sp_cfg = crate::gpu::spec_profile_cfg(true);
+        if sp_cfg.moe_budget_active() {
+            self.set_moe_budget(scp, sp_cfg.budget_for_lanes(k_seg) as i32)?;
+        }
         self.pack_eager_tail_pre(&l, scp, &meta.segs)?;
         let tv1 = std::time::Instant::now();
         self.graphs.lock().unwrap().get(&pkey).unwrap().launch();

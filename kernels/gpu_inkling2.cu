@@ -66,6 +66,7 @@ __device__ __forceinline__ void ink2_l2_prefetch(const void* p, unsigned bytes) 
 #include "gpu_inkling2/65_lm_head.cuh"
 #include "gpu_inkling2/66_experts_verify.cuh"
 #include "gpu_inkling2/67_experts_exl3.cuh"
+#include "gpu_inkling2/68_experts_tfq5.cuh"
 #include "gpu_inkling2/85_lanes.cuh"
 #include "gpu_inkling2/b0_vit.cuh"      // S5 vision tower (band b0-bf)
 #include "gpu_inkling2/c0_actq_common.cuh"

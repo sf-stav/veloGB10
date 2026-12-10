@@ -614,6 +614,35 @@ extern "C" __global__ void xq_had_suh_multi(const __half* __restrict__ x, const 
     for (int r = 0; r < 4; r++) xh[base_out + r] = xq_f2h(v[r]);
 }
 
+// Phase FN1: Active-rows-only twin of `xq_had_suh_multi` — skips inactive (e, m) pairs via `rmask[e]`.
+// 100% bit-identical to `xq_had_suh_multi` on every active row (skips ~82% of Hadamard warps & DRAM writes).
+extern "C" __global__ void xq_had_suh_multi_m(const __half* __restrict__ x, const __half* __restrict__ suh_all,
+                                              const int* __restrict__ idxmap,
+                                              __half* __restrict__ xh, int M, int K,
+                                              const int* __restrict__ esel,
+                                              int per_expert_in,
+                                              const unsigned int* __restrict__ rmask) {
+    XQ_PDL_ENTRY();
+    int nblk = K >> 7;
+    int blk = blockIdx.x % nblk;
+    long long em = blockIdx.x / nblk;
+    int m = (int)(em % M);
+    int e = (int)(em / M);
+    if (e >= *esel) return;
+    if (rmask && (((rmask[e] >> m) & 1u) == 0u)) return;
+    int lane = threadIdx.x & 31;
+    long long base_in = (long long)(per_expert_in ? e : 0) * M * K + (long long)m * K
+                      + (long long)blk * 128 + lane * 4;
+    long long base_out = ((long long)e * M + m) * K + (long long)blk * 128 + lane * 4;
+    const __half* sr = suh_all + (long long)idxmap[e] * K + (long long)blk * 128 + lane * 4;
+    float v[4];
+    #pragma unroll
+    for (int r = 0; r < 4; r++) v[r] = xq_h2f(x[base_in + r]) * xq_h2f(sr[r]);
+    exl3_had128(v, lane);
+    #pragma unroll
+    for (int r = 0; r < 4; r++) xh[base_out + r] = xq_f2h(v[r]);
+}
+
 // ---- S-A3-z lever 2: FUSED routing (decode / verify, M <= 8). Bit-identical to the path it
 // replaces: xq_router_ks (ks = 64 K-slices) + xq_router_combine, then xq_router_topk + xq_moe_route.
 // (a) xq_router_fused: block = 4 experts x 64 slices; thread (e, s) reads its 40-wide weight slice

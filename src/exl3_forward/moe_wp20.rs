@@ -163,9 +163,50 @@ impl FwdModel {
             });
         }
         let gu_fold = gu_fold && sel.gu == wp20_gu_fn(true) && xq_raw_fn(WP20_GU_FOLD_FN).is_some();
+        // Phase FN1: Active-rows-only (`rmask`) masked WP20 path for 2/3/4-bit top-10 MoE at m >= 2
+        // (100% bit-identical on active rows; skips ~82% inactive Hadamard/SVH/SiLU/DRAM traffic!).
+        let use_rmask = m >= 2 && m <= 16 && matches!(moe.bits, 2 | 3 | 4) && sel.topk == 10 && gu_pk.is_none() && dn_pk.is_none()
+            && !wp20_check_on();
+        let gu_m_name = if use_rmask {
+            let cand = if gu_fold {
+                "xq_moe_gu_epi_f_m"
+            } else {
+                match sel.gu {
+                    "xq_moe_gu_epi" => "xq_moe_gu_epi_m",
+                    "xq_moe_gu_epi_c2" => "xq_moe_gu_epi_c2_m",
+                    "xq_moe_gu_epi_c4" => "xq_moe_gu_epi_c4_m",
+                    "xq_moe_gu_epi_b4" => "xq_moe_gu_epi_b4_m",
+                    "xq_moe_gu_epi_b4_c2" => "xq_moe_gu_epi_b4_c2_m",
+                    "xq_moe_gu_epi_b4_c4" => "xq_moe_gu_epi_b4_c4_m",
+                    "xq_moe_gu_epi_b2" => "xq_moe_gu_epi_b2_m",
+                    "xq_moe_gu_epi_b2_c2" => "xq_moe_gu_epi_b2_c2_m",
+                    "xq_moe_gu_epi_b2_c4" => "xq_moe_gu_epi_b2_c4_m",
+                    _ => "",
+                }
+            };
+            if !cand.is_empty() && xq_raw_fn(cand).is_some() { Some(cand) } else { None }
+        } else {
+            None
+        };
+        let dn_m_name = if use_rmask {
+            let cand = match sel.dn {
+                "xq_moe_dn_epi_k10" => "xq_moe_dn_epi_k10_m",
+                "xq_moe_dn_epi_b4_k10" => "xq_moe_dn_epi_b4_k10_m",
+                "xq_moe_dn_epi_b2_k10" => "xq_moe_dn_epi_b2_k10_m",
+                _ => "",
+            };
+            if !cand.is_empty() && xq_raw_fn(cand).is_some() { Some(cand) } else { None }
+        } else {
+            None
+        };
         if !fold_live && !gu_fold {
-            xqlaunch!(l, "xq_had_suh_multi", ((emax * m as i32 * (h as i32 / 128)) as u32, 1, 1), (32, 1, 1), 0,
-                     (&sc.x, &moe.suh_gu, &sc.idxmap, &mut sc.xh_e, m as i32, h as i32, &sc.esel, 0i32))?;
+            if gu_m_name.is_some() {
+                xqlaunch!(l, "xq_had_suh_multi_m", ((emax * m as i32 * (h as i32 / 128)) as u32, 1, 1), (32, 1, 1), 0,
+                         (&sc.x, &moe.suh_gu, &sc.idxmap, &mut sc.xh_e, m as i32, h as i32, &sc.esel, 0i32, &sc.rmask))?;
+            } else {
+                xqlaunch!(l, "xq_had_suh_multi", ((emax * m as i32 * (h as i32 / 128)) as u32, 1, 1), (32, 1, 1), 0,
+                         (&sc.x, &moe.suh_gu, &sc.idxmap, &mut sc.xh_e, m as i32, h as i32, &sc.esel, 0i32))?;
+            }
         }
         let cnt = *sc.moe_cnt.device_ptr() as u64;
         let cnt_dn = cnt + (emax as u64) * (mi as u64 / 128) * 4;
@@ -178,25 +219,48 @@ impl FwdModel {
                           *sc.xhd.device_ptr() as u64, cnt, xp, *moe.sg.device_ptr() as u64,
                           *sc.moe_sgv.device_ptr() as u64, il | if fold_live { MPK_FLAG_FOLD } else { 0 })?;
         } else {
-            // (gu_fold: xh = sc.x, ignored by the kernel; the 17th param is the gate/up suh table)
             let mut a = [*moe.gu_tr.device_ptr() as u64, *sc.offs_gu.device_ptr() as u64,
                          if gu_fold { *sc.x.device_ptr() as u64 } else { *sc.xh_e.device_ptr() as u64 },
                          *sc.ygu.device_ptr() as u64];
             let mut d = [m as i32, h as i32, (2 * mi) as i32];
             let mut b = [*sc.esel.device_ptr() as u64, *sc.idxmap.device_ptr() as u64, *moe.svh_gu.device_ptr() as u64,
                          *moe.suh_d.device_ptr() as u64, *sc.xhd.device_ptr() as u64, cnt, *sc.x.device_ptr() as u64,
-                         *moe.sg.device_ptr() as u64, *sc.moe_sgv.device_ptr() as u64, *moe.suh_gu.device_ptr() as u64];
-            let mut p: [*mut std::ffi::c_void; 17] = [
-                &mut a[0] as *mut u64 as *mut _, &mut a[1] as *mut u64 as *mut _, &mut a[2] as *mut u64 as *mut _,
-                &mut a[3] as *mut u64 as *mut _, &mut d[0] as *mut i32 as *mut _, &mut d[1] as *mut i32 as *mut _,
-                &mut d[2] as *mut i32 as *mut _, &mut b[0] as *mut u64 as *mut _, &mut b[1] as *mut u64 as *mut _,
-                &mut b[2] as *mut u64 as *mut _, &mut b[3] as *mut u64 as *mut _, &mut b[4] as *mut u64 as *mut _,
-                &mut b[5] as *mut u64 as *mut _, &mut b[6] as *mut u64 as *mut _, &mut b[7] as *mut u64 as *mut _,
-                &mut b[8] as *mut u64 as *mut _, &mut b[9] as *mut u64 as *mut _,
-            ];
-            let (gfn, np) = if gu_fold { (WP20_GU_FOLD_FN, 17) } else { (sel.gu, 16) };
-            let gsm = gu_chunk(m, h, true, moe.bits).filter(|c| c.0 == gfn).map_or(a1_smem(m, h), |c| c.1);
-            unsafe { wp20_launch(l.stream.stream, gfn, emax as u32 * (2 * mi as u32 / 128), gsm, &mut p[..np])?; }
+                         *moe.sg.device_ptr() as u64, *sc.moe_sgv.device_ptr() as u64, *moe.suh_gu.device_ptr() as u64,
+                         *sc.rmask.device_ptr() as u64];
+            let (gfn, np, mut p_arr) = if let Some(gm) = gu_m_name {
+                if gu_fold {
+                    (gm, 18usize, [
+                        &mut a[0] as *mut u64 as *mut _, &mut a[1] as *mut u64 as *mut _, &mut a[2] as *mut u64 as *mut _,
+                        &mut a[3] as *mut u64 as *mut _, &mut d[0] as *mut i32 as *mut _, &mut d[1] as *mut i32 as *mut _,
+                        &mut d[2] as *mut i32 as *mut _, &mut b[0] as *mut u64 as *mut _, &mut b[1] as *mut u64 as *mut _,
+                        &mut b[2] as *mut u64 as *mut _, &mut b[3] as *mut u64 as *mut _, &mut b[4] as *mut u64 as *mut _,
+                        &mut b[5] as *mut u64 as *mut _, &mut b[6] as *mut u64 as *mut _, &mut b[7] as *mut u64 as *mut _,
+                        &mut b[8] as *mut u64 as *mut _, &mut b[9] as *mut u64 as *mut _, &mut b[10] as *mut u64 as *mut _,
+                    ])
+                } else {
+                    (gm, 17usize, [
+                        &mut a[0] as *mut u64 as *mut _, &mut a[1] as *mut u64 as *mut _, &mut a[2] as *mut u64 as *mut _,
+                        &mut a[3] as *mut u64 as *mut _, &mut d[0] as *mut i32 as *mut _, &mut d[1] as *mut i32 as *mut _,
+                        &mut d[2] as *mut i32 as *mut _, &mut b[0] as *mut u64 as *mut _, &mut b[1] as *mut u64 as *mut _,
+                        &mut b[2] as *mut u64 as *mut _, &mut b[3] as *mut u64 as *mut _, &mut b[4] as *mut u64 as *mut _,
+                        &mut b[5] as *mut u64 as *mut _, &mut b[6] as *mut u64 as *mut _, &mut b[7] as *mut u64 as *mut _,
+                        &mut b[8] as *mut u64 as *mut _, &mut b[10] as *mut u64 as *mut _, std::ptr::null_mut(),
+                    ])
+                }
+            } else {
+                let (nm, np0) = if gu_fold { (WP20_GU_FOLD_FN, 17usize) } else { (sel.gu, 16usize) };
+                (nm, np0, [
+                    &mut a[0] as *mut u64 as *mut _, &mut a[1] as *mut u64 as *mut _, &mut a[2] as *mut u64 as *mut _,
+                    &mut a[3] as *mut u64 as *mut _, &mut d[0] as *mut i32 as *mut _, &mut d[1] as *mut i32 as *mut _,
+                    &mut d[2] as *mut i32 as *mut _, &mut b[0] as *mut u64 as *mut _, &mut b[1] as *mut u64 as *mut _,
+                    &mut b[2] as *mut u64 as *mut _, &mut b[3] as *mut u64 as *mut _, &mut b[4] as *mut u64 as *mut _,
+                    &mut b[5] as *mut u64 as *mut _, &mut b[6] as *mut u64 as *mut _, &mut b[7] as *mut u64 as *mut _,
+                    &mut b[8] as *mut u64 as *mut _, &mut b[9] as *mut u64 as *mut _, std::ptr::null_mut(),
+                ])
+            };
+            let base_gu = if gu_fold { WP20_GU_FOLD_FN } else { sel.gu };
+            let gsm = gu_chunk(m, h, true, moe.bits).filter(|c| c.0 == base_gu).map_or(a1_smem(m, h), |c| c.1);
+            unsafe { wp20_launch(l.stream.stream, gfn, emax as u32 * (2 * mi as u32 / 128), gsm, &mut p_arr[..np])?; }
         }
         // Shared expert AHEAD of the routed down (its ysh feeds the down's combine epilogue) —
         // the old path's gate|up pair + silu + down (W4/DENSE: two DENSE launches, the silu folded
@@ -244,17 +308,20 @@ impl FwdModel {
             let mut d = [m as i32, mi as i32, h as i32];
             let mut b = [*sc.esel.device_ptr() as u64, *sc.idxmap.device_ptr() as u64, *moe.svh_d.device_ptr() as u64,
                          cnt_dn, *sc.ysh.device_ptr() as u64, *sc.ids.device_ptr() as u64, *sc.wts.device_ptr() as u64,
-                         *sc.slotmap.device_ptr() as u64, *sc.moe_sgv.device_ptr() as u64, *sc.moe_out.device_ptr() as u64];
+                         *sc.slotmap.device_ptr() as u64, *sc.moe_sgv.device_ptr() as u64, *sc.moe_out.device_ptr() as u64,
+                         *sc.rmask.device_ptr() as u64];
             let mut k = sel.topk as i32;                // the instance's TOPK (the kernel traps on a mismatch)
-            let mut p: [*mut std::ffi::c_void; 18] = [
+            let mut p: [*mut std::ffi::c_void; 19] = [
                 &mut a[0] as *mut u64 as *mut _, &mut a[1] as *mut u64 as *mut _, &mut a[2] as *mut u64 as *mut _,
                 &mut a[3] as *mut u64 as *mut _, &mut d[0] as *mut i32 as *mut _, &mut d[1] as *mut i32 as *mut _,
                 &mut d[2] as *mut i32 as *mut _, &mut b[0] as *mut u64 as *mut _, &mut b[1] as *mut u64 as *mut _,
                 &mut b[2] as *mut u64 as *mut _, &mut b[3] as *mut u64 as *mut _, &mut b[4] as *mut u64 as *mut _,
                 &mut b[5] as *mut u64 as *mut _, &mut b[6] as *mut u64 as *mut _, &mut b[7] as *mut u64 as *mut _,
                 &mut b[8] as *mut u64 as *mut _, &mut b[9] as *mut u64 as *mut _, &mut k as *mut i32 as *mut _,
+                &mut b[10] as *mut u64 as *mut _,
             ];
-            unsafe { wp20_launch(l.stream.stream, sel.dn, emax as u32 * (h as u32 / 128), a1_smem(m, mi), &mut p)?; }
+            let (dfn, np) = if let Some(dm) = dn_m_name { (dm, 19usize) } else { (sel.dn, 18usize) };
+            unsafe { wp20_launch(l.stream.stream, dfn, emax as u32 * (h as u32 / 128), a1_smem(m, mi), &mut p[..np])?; }
         }
         Ok(())
     }

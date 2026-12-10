@@ -1,22 +1,24 @@
-# Qwen4-35B-A3B (`Asym-TFQ5` Quality Ladder & `RadixArk` NVFP4) + `DotH-DWarp-v2` / `DFlash2` / Native `MTP` — step-by-step setup
+# Qwen4-35B-A3B (`VeloQ1-2.26bpw`, `Asym-TFQ5` Quality Ladder, Stock `FP8`, Stock `BF16` & `RadixArk` NVFP4) + `DotH-DWarp-v2` / `DFlash2` / Native `MTP` — step-by-step setup
 
-This guide walks through bringing up **[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** on **veloGB10** (`gb10_inference`) across **all 6 Velo-Fabric topologies — TP=1, TP=2, TP=3, TP=4, TP=6, and TP=8** — using our **5-tier Sensitivity-Asymmetric `L=16` Trellis (`Asym-TFQ5`) quality packs**, **[RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)** (ModelOpt mixed-precision), or raw **BF16** (`--ple-offload ssd`), paired with our recommended pre-baked **[`doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4`](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4)** causal drafter (`448 MiB`, ready out of the box; unquantized BF16 source at [`doth4580/Qwen4-35B-A3B-DotH-DWarp-v2`](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2); auto-enables calibrated `conf_head` adaptive depth, Dual-Block `B=8`/`B=16` + `B=4` packed CUDA graphs, lossless Pass-2 `B=4` 2-Branch Pivot-Tree, shortlist-gated Carry-Over Edit, persistent cross-slot GPU `PrefixPool` with DWarp ring carry, CUDA-graphed concurrent `b=2..4` packed DWarp, and seamless `c >= 5` burst survival), our pre-baked **[`doth4580/Qwen4-35B-A3B-Dflash2-NVFP4`](https://huggingface.co/doth4580/Qwen4-35B-A3B-Dflash2-NVFP4)**, or the model's bundled **Native `MTP.0` head**.
+This guide walks through bringing up **[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** on **veloGB10** (`gb10_inference`) across **all 6 Velo-Fabric topologies — TP=1, TP=2, TP=3, TP=4, TP=6, and TP=8** — using our latest **`VeloQ1-2.26bpw`** variable-rate RTAQ + CHALICE-NVFP4 hybrid pack ([`doth4580/Qwen4-35B-A3B-VeloQ1-2.26bpw`](https://huggingface.co/doth4580/Qwen4-35B-A3B-VeloQ1-2.26bpw), **`25 GiB`**), our **5-tier Sensitivity-Asymmetric `L=16` Trellis (`Asym-TFQ5`) quality ladder**, **[Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)** (official stock 128×128 block-scaled FP8 MoE + FP8 PLE + lossless BF16 dense, GPU-resident on 1× GB10), **[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** (official stock unquantized BF16: `--ple-offload ssd` on 1× GB10 with zero-config local NVMe caching, or 100% GPU-resident with full CUDA graphs on TP=2..8), or **[RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)** (ModelOpt mixed-precision), paired with our recommended pre-baked **[`doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4`](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4)** causal drafter (`448 MiB`, ready out of the box; unquantized BF16 source at [`doth4580/Qwen4-35B-A3B-DotH-DWarp-v2`](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2); auto-enables calibrated `conf_head` adaptive depth, Dual-Block `B=8`/`B=16` + `B=4` packed CUDA graphs, lossless Pass-2 `B=4` 2-Branch Pivot-Tree, shortlist-gated Carry-Over Edit, persistent cross-slot GPU `PrefixPool` with DWarp ring carry, CUDA-graphed concurrent `b=2..4` packed DWarp, and seamless `c >= 5` burst survival), our pre-baked **[`doth4580/Qwen4-35B-A3B-Dflash2-NVFP4`](https://huggingface.co/doth4580/Qwen4-35B-A3B-Dflash2-NVFP4)**, or the model's bundled **Native `MTP.0` head**.
 
-> **100% Lossless Sampled (`T > 0`) Speculation:** All `Asym-TFQ5`, `RadixArk-NVFP4`, and raw `BF16` paths run CUDA-graphed **exact Leviathan / 2-stage without-replacement Pivot-Tree rejection sampling** at `temperature > 0` (`T=1.0`, `top_p=0.95`, `top_k=20`, full OpenAI penalties) — across both `b=1` and concurrent `b=2..4` packed multi-lane DWarp, plus distributed vocab-parallel top-64 verification (`1-RTT` gather, zero full-vocab all-gather) — with **zero greedy-only gating**. All hardware verification gates (`--probe-state` `0.0000000` `N=1..=8`, `--bench-mtp` `LOSSLESS_OK`, `--bench-mtp-sample` / `--bench-df2-sample-realq` `DISTRIBUTION_OK`), `ptx_local_spill_ratchet` (`0` new spills), and `compute-sanitizer --tool memcheck` (`0` errors) pass on NVIDIA GB10 (`sm_121a`).
+> **100% Lossless Sampled (`T > 0`) Speculation:** All `VeloQ1`, `Asym-TFQ5`, `Stock FP8`, `Stock BF16`, and `RadixArk-NVFP4` paths run CUDA-graphed **exact Leviathan / 2-stage without-replacement Pivot-Tree rejection sampling** at `temperature > 0` (`T=1.0`, `top_p=0.95`, `top_k=20`, full OpenAI penalties) — across both `b=1` and concurrent `b=2..4` packed multi-lane DWarp, plus distributed vocab-parallel top-64 verification (`1-RTT` gather, zero full-vocab all-gather) — with **zero greedy-only gating**. All hardware verification gates (`--probe-state` `0.0000000` `N=1..=8`, `--bench-mtp` `LOSSLESS_OK`, `--bench-mtp-sample` / `--bench-df2-sample-realq` `DISTRIBUTION_OK`), `ptx_local_spill_ratchet` (`0` new spills), and `compute-sanitizer --tool memcheck` (`0` errors) pass on NVIDIA GB10 (`sm_121a`).
 
-### Recommended Checkpoints & Quality Ladder (Best Fidelity → Smallest Footprint)
+### Recommended Checkpoints & Quality Ladder (Latest VeloQ1 + All Alternatives)
 
-| Hugging Face Repo | Format & Tier | Routed MoE (`gate / up / down`) | Disk Size | `KL(T=1.0)` ↓ | Top-1 ↑ | TP=1 `T=1.0` Think-OFF Mean (Math / Code) |
+| Hugging Face Repo | Format & Tier | Routed MoE (`gate / up / down`) | Disk Size | `KL(T=1.0)` ↓ | Top-1 ↑ | TP=1 `T=1.0` (`DWarp-v2`) / TP=4 `T=1.0` |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **[`doth4580/Qwen4-35B-A3B-Asym-TFQ5-4.00bpw`](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-4.00bpw)** | `Asym-TFQ5` **Ultra** *(Best Quality)* | `4.0 / 4.0 / 4.0` (`4.00`) | **`34.88 GB`** | **`0.07273`** | **`92.51%`** | `102.7` (`151.2` / `102.0`) tok/s |
+| **[`doth4580/Qwen4-35B-A3B-VeloQ1-2.26bpw`](https://huggingface.co/doth4580/Qwen4-35B-A3B-VeloQ1-2.26bpw)** | **`VeloQ1` 2.26 bpw** *(Latest — Smallest & Fastest Hybrid)* | Variable `RTAQ` `rx2 ∈ [3..8]` (`2.26` avg) + CHALICE-NVFP4/BF16 dense | **`25.0 GB`** | `0.1684` (`bf16`) / `0.1722` (`auto`) | `87.48%` / `87.27%` | **`107–149`** (`170.7` `c=4`) / **`158.3`** (`308.8` `c=4`) tok/s |
+| **[`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B)** | **Stock `BF16`** *(Gold Full Precision, Prod)* | `16.0 bpw` BF16 (`41 GB` BF16 PLE) | `113.68 GB` | **`0`** | **`100.00%`** | **`36.7`** (`58.8` `c=4`) / **`72.6`** (`85.7` `T=0`, `112.1` `c=4`) tok/s |
+| **[`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)** | **Stock `FP8`** *(128×128 Block-FP8 + BF16 Dense, Prod)* | `8.0 bpw` FP8 (`20.5 GB` FP8 PLE) | `60.16 GB` | Near-BF16 | Near-100% | **`47.9`** (`50.0` `T=0`, `84.9` `c=4`) / **`101.1`** (`162.6` `c=4`) tok/s |
+| **[`doth4580/Qwen4-35B-A3B-Asym-TFQ5-4.00bpw`](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-4.00bpw)** | `Asym-TFQ5` **Ultra** *(Best Quantized Quality)* | `4.0 / 4.0 / 4.0` (`4.00`) | **`34.88 GB`** | **`0.07273`** | **`92.51%`** | `102.7` (`151.2` / `102.0`) tok/s |
 | **[`doth4580/Qwen4-35B-A3B-Asym-TFQ5-3.33bpw`](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-3.33bpw)** | `Asym-TFQ5` **Pro** *(High Fidelity)* | `3.0 / 3.5 / 3.5` (`3.33`) | **`32.13 GB`** | **`0.09584`** | **`91.15%`** | **`113.5`** (`142.6` / `129.0`) tok/s |
-| **[`doth4580/Qwen4-35B-A3B-Asym-TFQ5-3.00bpw`](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-3.00bpw)** | `Asym-TFQ5` **Balanced** *(Primary Recommended)* | `2.5 / 3.0 / 3.5` (`3.00`) | **`30.75 GB`** | **`0.11060`** | **`90.28%`** | **`108.4`** (`144.7` / `121.2`) tok/s |
+| **[`doth4580/Qwen4-35B-A3B-Asym-TFQ5-3.00bpw`](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-3.00bpw)** | `Asym-TFQ5` **Balanced** *(Uniform TFQ5 Sweet Spot)* | `2.5 / 3.0 / 3.5` (`3.00`) | **`30.75 GB`** | **`0.11060`** | **`90.28%`** | **`108.4`** (`144.7` / `121.2`) / **`206.2`** tok/s |
 | **[`doth4580/Qwen4-35B-A3B-Asym-TFQ5-2.67bpw`](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-2.67bpw)** | `Asym-TFQ5` **Compact** *(+ Boundary/MTP Prot.)* | `2.0 / 2.5 / 3.5` (`2.68`) | **`29.48 GB`** | `0.14763` | `88.74%` | `106.0` (`135.4` / `127.5`) tok/s |
-| **[`doth4580/Qwen4-35B-A3B-Asym-TFQ5-2.33bpw`](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-2.33bpw)** | `Asym-TFQ5` **Eco** *(Smallest, + Boundary/MTP Prot.)* | `2.0 / 2.0 / 3.0` (`2.37`) | **`28.17 GB`** | `0.17015` | `87.80%` | `99.6` (`121.6` / `124.2`) tok/s |
+| **[`doth4580/Qwen4-35B-A3B-Asym-TFQ5-2.33bpw`](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-2.33bpw)** | `Asym-TFQ5` **Eco** *(+ Boundary/MTP Prot.)* | `2.0 / 2.0 / 3.0` (`2.37`) | **`28.17 GB`** | `0.17015` | `87.80%` | `99.6` (`121.6` / `124.2`) tok/s |
 | **[`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)** | NVIDIA ModelOpt `NVFP4` + `FP8` PLE | `4.5 bpw` NVFP4 (`FP8` PLE) | `46.92 GB` | `0.09428` | `91.35%` | `82.4` (`97.3` / `97.3`) tok/s |
-| **[`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B)** | Original Gold `BF16` *(reference)* | `16.0 bpw` BF16 | `113.68 GB` | `0` | `100.00%` | Use `--ple-offload ssd` on 1× GB10 |
 
-- **Why `Asym-TFQ5` wins on both quality and speed:** `Asym-TFQ5-4.00bpw` (`34.88 GB`) delivers **`22.9%` lower Forward-KL** (`0.07273` vs `0.09428`) and **`+1.17%` higher Top-1 agreement** (`92.51%` vs `91.35%`) than `46.92 GB` `RadixArk/Qwen4-35B-A3B-NVFP4` while being **`25.7%` smaller** and **`+25%`–`+55%` faster**. Even `Asym-TFQ5-3.33bpw` (`32.13 GB`, `31.6%` smaller) beats `RadixArk-NVFP4` on both `math_think` (`0.12650` vs `0.13396` KL) and `code_tools` (`0.11378` vs `0.11397` KL) while running **`113.5 tok/s` mean** on a single GB10!
+- **Why `VeloQ1-2.26bpw` & `Asym-TFQ5` stand out:** `VeloQ1-2.26bpw` (`25.0 GB`, `9.48 GB` MoE total / `1.47 GB`/rank at `TP=8`) combines variable-rate per-expert RTAQ `TFP5 v5` (`rx2 ∈ [3..8]`) with mixed CHALICE-NVFP4 / Gold-BF16 dense layers and `ΔPPL = -0.024` to `-0.091` vs Gold BF16 (`KL = 0.1684–0.1722 nats`, beating `2.33bpw` at a smaller `25 GB` footprint while hitting **`107–149 tok/s`** solo / **`170.7 tok/s`** `c=4` on 1× GB10 and **`308.8 tok/s`** `c=4` on TP=4). For maximum quantized fidelity, `Asym-TFQ5-4.00bpw` (`34.88 GB`) delivers **`22.9%` lower Forward-KL** (`0.07273` vs `0.09428`) and **`+1.17%` higher Top-1 agreement** (`92.51%` vs `91.35%`) than `46.92 GB` `RadixArk/Qwen4-35B-A3B-NVFP4` while being **`25.7%` smaller** and **`+25%`–`+55%` faster**. Even `Asym-TFQ5-3.33bpw` (`32.13 GB`, `31.6%` smaller) beats `RadixArk-NVFP4` on both `math_think` (`0.12650` vs `0.13396` KL) and `code_tools` (`0.11378` vs `0.11397` KL) while running **`113.5 tok/s` mean** on a single GB10!
 - **Architecture:** `40` layers (`30` Gated DeltaNet `GDN` + `10` sparse `QSA` full attention), hidden `2048`, **4-stream Hyper-Connections (`hc_count=4`, `8192` wide residual)**, `24` Q heads / `2` KV heads (`head_dim 256`, partial RoPE `64`), `16` GDN K-heads / `48` GDN V-heads (`hd=128`), `256` routed SwiGLU experts top-8 (`moe_inter 512`) + gated shared SwiGLU expert (`1024`), vocab `248,320`, `128`-dim Per-Layer Embedding (`PLE`) n-gram table at layer `L01` (`160,003,584 × 128`: `11.52 GB` NVFP4 in `Asym-TFQ5`, `20.48 GB` FP8 in `RadixArk-NVFP4`, `40.96 GB` BF16 in raw BF16), bundled `MTP.0` drafter, and 27-layer BF16 Vision ViT (`model.visual.*`).
 - **Full context:** Trained up to **1,048,576 tokens (1M)** via QSA sparse attention (`2,051`-token dense window + top-K compressed page selection). Verified `100%` (8/8) exact Needle-in-a-Haystack recall across `5K / 20K / 40K` on TP=1 and TP=4 (`1,894 tok/s` cold prefill, `75,374 eff_tok/s` warm prefix hit at `262.6 ms` TTFT).
 - **Multimodal, Tools & Reasoning:** 27-layer Vision ViT image inputs (`image_url`), native Qwen4 `<tool_call><function=...>...</function></tool_call>` XML tool calling, `<think>...</think>` reasoning split into `reasoning_content`, and 5-level `reasoning_effort` (`none` / `minimal` / `low` / `medium` / `high`) are all live-verified on both `Asym-TFQ5` and `RadixArk-NVFP4`.
@@ -37,24 +39,31 @@ This guide walks through bringing up **[Qwen/Qwen4-35B-A3B](https://huggingface.
 Download **one** pack onto the **head** machine using the Hugging Face CLI (`pip install -U huggingface_hub`):
 
 ```bash
-# Option A (Primary Recommended — 30.75 GB Asym-TFQ5 3.00 bpw: best speed/size/quality sweet spot)
-hf download doth4580/Qwen4-35B-A3B-Asym-TFQ5-3.00bpw \
-  --local-dir ./Qwen4-35B-A3B-Asym-TFQ5-3.00bpw
+# Option A (Latest Recommended — 25.0 GB VeloQ1 2.26 bpw: variable-rate RTAQ TFP5 v5 + CHALICE-NVFP4/BF16 dense)
+hf download doth4580/Qwen4-35B-A3B-VeloQ1-2.26bpw \
+  --local-dir ./Qwen4-35B-A3B-VeloQ1-2.26bpw
 
-# Option B (Best Quality — 34.88 GB Asym-TFQ5 4.00 bpw: 22.9% lower KL than RadixArk-NVFP4)
+# Option B (Uniform Asym-TFQ5 Balanced — 30.75 GB 3.00 bpw)
+# hf download doth4580/Qwen4-35B-A3B-Asym-TFQ5-3.00bpw \
+#   --local-dir ./Qwen4-35B-A3B-Asym-TFQ5-3.00bpw
+
+# Option C (Best Quantized Quality — 34.88 GB Asym-TFQ5 4.00 bpw: 22.9% lower KL than RadixArk-NVFP4)
 # hf download doth4580/Qwen4-35B-A3B-Asym-TFQ5-4.00bpw \
 #   --local-dir ./Qwen4-35B-A3B-Asym-TFQ5-4.00bpw
 
-# Option C (High Fidelity — 32.13 GB Asym-TFQ5 3.33 bpw; or Compact 2.67bpw / Eco 2.33bpw)
+# Option D (Other Uniform Asym-TFQ5 Tiers — 3.33bpw / 2.67bpw / 2.33bpw)
 # hf download doth4580/Qwen4-35B-A3B-Asym-TFQ5-3.33bpw --local-dir ./Qwen4-35B-A3B-Asym-TFQ5-3.33bpw
 # hf download doth4580/Qwen4-35B-A3B-Asym-TFQ5-2.67bpw --local-dir ./Qwen4-35B-A3B-Asym-TFQ5-2.67bpw
 # hf download doth4580/Qwen4-35B-A3B-Asym-TFQ5-2.33bpw --local-dir ./Qwen4-35B-A3B-Asym-TFQ5-2.33bpw
 
-# Option D (NVIDIA ModelOpt NVFP4 + FP8 PLE — 46.92 GB)
-# hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./Qwen4-35B-A3B-NVFP4
+# Option E (Official Stock 128x128 FP8 + BF16 Dense — 60.16 GB; 100% GPU-resident on 1x GB10!)
+# hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir ./Qwen4-35B-A3B-FP8
 
-# Option E (Original Gold BF16 — 113.68 GB; use --ple-offload ssd on a single 128 GiB GB10)
+# Option F (Official Stock Gold BF16 — 113.68 GB; --ple-offload ssd on 1x GB10, 100% GPU-resident on TP=2..8!)
 # hf download Qwen/Qwen4-35B-A3B --local-dir ./Qwen4-35B-A3B
+
+# Option G (NVIDIA ModelOpt NVFP4 + FP8 PLE — 46.92 GB)
+# hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./Qwen4-35B-A3B-NVFP4
 ```
 
 ### Recommended Drafter (peak single-user & `c=2..4` speed): [`DotH-DWarp-v2-NVFP4`](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4) (or `DFlash2-NVFP4`)
@@ -110,7 +119,39 @@ Nodes require **no model path and no other flags**. The head preslices **2D `(EP
 
 ## 3. Bring up the server on the head
 
-### Single machine (TP=1) — Recommended `DotH-DWarp-v2-NVFP4` (`112.6` Macro / `133–145` `c=2..4` `T=1.0`, `2.06K tok/s` QSA prefill, `PrefixPool` + `df2_carry` auto-ON)
+### Latest `VeloQ1-2.26bpw` Launch Commands (`256K`–`320K` Context / `64K` Output, TP=1 / TP=4 / TP=8)
+
+```bash
+# TP=1 (single box — 25.0 GB, 107-149 tok/s T=1.0, 170.7 c=4, 256K ctx / 64K output)
+./gb10_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./Qwen4-35B-A3B-VeloQ1-2.26bpw \
+  --spec-source dwarp --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
+  --kv-cache k8v4 --dense-dtype auto \
+  --max-batch 8 --max-seq-len 262144 --max-tokens 65536 \
+  --prefix-cache on --prefix-pool-gb 32 --thermal-guard off
+
+# TP=4 (3 nodes + head — 2.67 GB/rank MoE, 158.3 T=1.0, 308.8 c=4, 256K ctx / 64K output)
+./gb10_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./Qwen4-35B-A3B-VeloQ1-2.26bpw \
+  --spec-source dwarp --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
+  --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
+  --kv-cache k8v4 --dense-dtype auto \
+  --max-batch 8 --max-seq-len 262144 --max-tokens 65536 \
+  --prefix-cache on --prefix-pool-gb 32 --thermal-guard off
+
+# TP=8 (7 nodes + head — 1.47 GB/rank MoE, 320K full 256K prompt + 64K output simultaneously)
+./gb10_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./Qwen4-35B-A3B-VeloQ1-2.26bpw \
+  --spec-source dwarp --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
+  --tp 8 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
+  --kv-cache k8v4 --dense-dtype auto \
+  --max-batch 8 --max-seq-len 327680 --max-tokens 65536 \
+  --prefix-cache on --prefix-pool-gb 32 --thermal-guard off
+```
+
+*(Omit `--spec-source dwarp --draft-dir ...` to run the bundled variable-rate `moe_mtp.tffp5` `MTP.0` head with zero external drafter, or pass `--dense-dtype bf16` for exact-Gold-QDA dense precision (`KL = 0.1684 nats`). TP=2, TP=3, and TP=6 use identical flags.)*
+
+### Alternative: Uniform `Asym-TFQ5` (`3.00bpw` / `4.00bpw`) — Single Machine (TP=1) with `DotH-DWarp-v2-NVFP4` (`112.6` Macro / `133–145` `c=2..4` `T=1.0`, `2.06K tok/s` QSA prefill, `PrefixPool` + `df2_carry` auto-ON)
 
 ```bash
 ./gb10_inference --server --port 9000 \
@@ -207,13 +248,47 @@ Nodes require **no model path and no other flags**. The head preslices **2D `(EP
   --prefix-cache on --thermal-guard off
 ```
 
-### Original Gold `Qwen/Qwen4-35B-A3B` (`113.68 GB` BF16 on 1× GB10 via `--ple-offload ssd`)
+### Official Stock `Qwen/Qwen4-35B-A3B-FP8` (`60.16 GB` — 100% Stock FP8 MoE + FP8 PLE + Lossless BF16 Dense, Production)
+
+Fits **100% GPU-resident with full trunk + DWarp CUDA graphs on a single GB10** (`~60 GB` weights + PLE, `--kv-cache bf16` lossless KV cache), and scales seamlessly across TP=2/3/4/6/8 via automatic 2D `(EP × Inner-TP)` presliced shard shipping (`32.73 GiB/rank` at TP=4). Boot automatically skips the 10 PLE-only safetensors shards during trunk load (`-19.20 GB`).
 
 ```bash
+# TP=1 (1x GB10 — 47.9 tok/s T=1.0 / 50.0 tok/s T=0.0, 84.9 agg tok/s c=4, 100% GPU-resident + CUDA graphs)
+./gb10_inference --server --port 9000 \
+  --model-dir ./Qwen4-35B-A3B-FP8 \
+  --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2 \
+  --kv-cache bf16 --max-batch 4 --max-seq-len 131072 --max-tokens 32768 \
+  --prefix-cache on --thermal-guard off
+
+# TP=4 (4x GB10 — 101.1 tok/s T=1.0 / 97.1 tok/s T=0.0, 162.6 agg tok/s c=4, 1,573 tok/s prefill, 169 ms prefix-hit)
+./gb10_inference --server --port 9000 \
+  --model-dir ./Qwen4-35B-A3B-FP8 \
+  --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2 \
+  --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
+  --kv-cache bf16 --max-batch 4 --max-seq-len 131072 --max-tokens 32768 \
+  --prefix-cache on --thermal-guard off
+```
+*(You can also pair with `--draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4` for identical lossless output with lower drafter overhead, or omit `--draft-dir` to use the checkpoint's bundled FP8 `MTP.0` head.)*
+
+### Official Stock Gold `Qwen/Qwen4-35B-A3B` (`113.68 GB` Unquantized BF16 — Production, TP=1 & TP=2..8)
+
+Runs **100% unquantized stock BF16 weights everywhere** (zero load-time quantization: `--dense-dtype auto` stays `bf16` on stock BF16/FP8) with our `234–285 GB/s` 128-bit `uint4` vectorized BF16 MoE & 16-column BF16 dense GEMM kernels. Boot automatically skips the 10 PLE-only shards (`-38.40 GB`). On 1× GB10, pass `--ple-offload ssd` (auto-staged to local NVMe when served from NAS/HDD); on **TP=2/4/8**, the entire 40.96 GB BF16 PLE table stays **100% GPU-resident with full CUDA graphs** (`60.04 GiB/rank` at TP=4 via 2D `EP × IT` preslicing)!
+
+```bash
+# TP=1 (1x GB10 — 36.7 tok/s T=1.0 / 32.4 tok/s T=0.0, 58.8 agg tok/s c=4; auto-caches PLE to local NVMe if on NAS)
 ./gb10_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B \
-  --ple-offload ssd \
-  --max-batch 2 --max-seq-len 32768 --max-tokens 8192 \
+  --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2 \
+  --ple-offload ssd --kv-cache bf16 \
+  --max-batch 4 --max-seq-len 131072 --max-tokens 32768 \
+  --prefix-cache on --thermal-guard off
+
+# TP=4 (4x GB10 — 72.6 tok/s T=1.0 / 85.7 tok/s T=0.0, 112.1 agg tok/s c=4, 100% GPU-resident BF16 PLE + CUDA graphs!)
+./gb10_inference --server --port 9000 \
+  --model-dir ./Qwen4-35B-A3B \
+  --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2 \
+  --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
+  --kv-cache bf16 --max-batch 4 --max-seq-len 131072 --max-tokens 32768 \
   --prefix-cache on --thermal-guard off
 ```
 
@@ -223,7 +298,7 @@ Nodes require **no model path and no other flags**. The head preslices **2D `(EP
 curl -s http://127.0.0.1:9000/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "Qwen4-35B-A3B-Asym-TFQ5-3.00bpw",
+    "model": "Qwen4-35B-A3B-VeloQ1-2.26bpw",
     "temperature": 1.0,
     "top_p": 0.95,
     "top_k": 20,
@@ -237,7 +312,21 @@ curl -s http://127.0.0.1:9000/v1/chat/completions \
 
 ## 4. Performance & Fidelity
 
-### A. Full 6-World Live OpenAI `--server` Scaling Matrix (`TP=1` → `TP=8`, `T=1.0` & `T=0.0`, `c=1 / c=4 / c=8`, `QSA 5.5K`)
+### A0. Latest `VeloQ1-2.26bpw` Live Serving Throughput (`256K` Context / `64K` Output, `k8v4`, `--dense-dtype auto`)
+
+Measured live with `--max-seq-len 262144 --max-tokens 65536 --max-batch 8 --kv-cache k8v4` (`compute-sanitizer --tool memcheck`: `0 errors`, exact bit-identical greedy `none == mtp == dwarp`, `b=4` batch invariance `True`, `31,488 / 31,488` XXH64 verified, 4-domain held-out `KL(T=1.0) = 0.1684 nats` `bf16` / `0.1722 nats` `fp8-gdn`, `Top-1 = 87.5%` / `87.3%`, `ΔPPL = -0.024` to `-0.091` vs Gold BF16):
+
+| Topology | Spec Mode | MoE / Box (`2D` layout) | Greedy `b=1` | `T=0.7` + pen `b=1` / `c=4` agg | `T=1.0` `b=1` (Code / Math) | `T=1.0` `c=4` agg |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **TP=1** (`1× GB10`) | `mtp` (bundled) | `9.48 GB` (`1×EP × 1×IT`) | `77.2` / `86.4` tok/s | `81.6` / `147.1` tok/s | `73.0` / `81.3` tok/s | `150.4` tok/s |
+| **TP=1** (`1× GB10`) | **`dwarp`** (`DWarp-v2-NVFP4`) | `9.48 GB` (`1×EP × 1×IT`) | **`110.4` / `153.6`** tok/s | **`104.5` / `167.0`** tok/s | **`107.3` / `149.1`** tok/s | **`170.7`** tok/s |
+| **TP=2** (`2× GB10`) | `mtp` (bundled) | `4.94 GB` (`1×EP × 2×IT`) | `111.2` tok/s | `109.4` tok/s | `104.0` tok/s | `199.8` tok/s |
+| **TP=2** (`2× GB10`) | **`dwarp`** (`DWarp-v2-NVFP4`) | `4.94 GB` (`1×EP × 2×IT`) | **`149.3`** tok/s | **`118.4`** tok/s | **`127.8`** tok/s | **`232.9`** tok/s |
+| **TP=4** (`4× GB10`) | **`dwarp`** (`DWarp-v2-NVFP4`) | `2.67 GB` (`1×EP × 4×IT`) | **`259.2`** tok/s | **`131.8`** tok/s | **`158.3`** tok/s | **`308.8`** tok/s |
+
+*(TP=8 stages `1.47 GB`/rank MoE in `2D = 2×EP × 4×IT` with `ctx=327680` × `batch=8` and all DWarp CUDA graphs captured: `B16`, `B8`, `B4_packed`, `edit_twins`, `pass2_B4`, `draft-round`.)*
+
+### A. Full 6-World Live OpenAI `--server` Scaling Matrix (`Asym-TFQ5-3.00bpw`, `RadixArk-NVFP4`, `Stock FP8`, `Stock BF16`)
 
 Measured live over HTTP on NVIDIA GB10 (`sm_121a`, dual-rail 200GbE ConnectX-7 RoCEv2, `ctx=8192` + `131072` `k8v4`, `--max-batch 8`, `--dense-dtype auto` = `fp8-gdn`, `200`-token `c=1` prompts at `T=1.0, top_p=0.95, top_k=20`, `c=4`/`c=8` concurrent `160`-token `T=1.0` batches, `T=0.0` greedy code, and `5,536`-token QSA needle prefill):
 
@@ -254,6 +343,10 @@ Measured live over HTTP on NVIDIA GB10 (`sm_121a`, dual-rail 200GbE ConnectX-7 R
 | **TP=8** · Native `MTP.0` *(no drafter)* | **`12.88 ms`** | `192.8` (`165.3`) tok/s | `182.1 tok/s` | **`302.1`** (**`340.3`** / **`75.5/u`**) | **`488.9`** (`588.6` / `61.1/u`) | **`1.41 s`** |
 | **TP=1** · `RadixArk-NVFP4` + `dflash2` | `~44 ms` | `98–110` (`53.3`) tok/s | `94.4 tok/s` | `124.9` (`31.2/u`) | `161.6` (`20.2/u`) | `3.26 s` |
 | **TP=8** · `RadixArk-NVFP4` + `dflash2` | **`17.27 ms`** | **`261.4`** (`137.2`) tok/s | **`217.5 tok/s`** | **`294.7`** (`336.4` / `73.7/u`) | **`454.8`** (`558.2` / `56.8/u`) | **`1.47 s`** |
+| **TP=1** · **Stock `FP8`** (`Qwen4-35B-A3B-FP8` + `DWarp-v2`, `kv=bf16`, GPU PLE + graphs) | `~53 ms` | **`47.9 tok/s`** | **`50.0 tok/s`** | **`84.9`** (`21.2/u`) | — | `4.66 s` (`2.8K`) |
+| **TP=4** · **Stock `FP8`** (`Qwen4-35B-A3B-FP8` + `DWarp-v2`, `kv=bf16`, GPU PLE + graphs) | **`25.5 ms`** | **`101.1 tok/s`** | **`97.1 tok/s`** | **`162.6`** (`40.6/u`) | — | **`1.78 s`** (`2.8K`, `169 ms` hit) |
+| **TP=1** · **Stock `BF16`** (`Qwen4-35B-A3B` + `DWarp-v2`, `kv=bf16`, `--ple-offload ssd`) | `~65 ms` | **`36.7 tok/s`** | **`32.4 tok/s`** | **`58.8`** (`14.7/u`) | — | `6.09 s` (`2.8K`) |
+| **TP=4** · **Stock `BF16`** (`Qwen4-35B-A3B` + `DWarp-v2`, `kv=bf16`, **GPU PLE + graphs**) | **`25.5–29.9 ms`** | **`72.6 tok/s`** | **`85.7 tok/s`** | **`112.1`** (`28.0/u`) | — | **`2.32 s`** (`2.8K`, `222 ms` hit) |
 
 *Before vs After Speed Campaign on TP=8 (`Asym-TFQ5-3.00bpw` + `DFlash2-NVFP4`): `T=1.0` single-stream `131–166 -> 275–299.9 tok/s` (`+80%–109%`), `dflash2-rq` `88.9 -> 299.9 tok/s` (`+237%` / `3.37×`), `T=0.0` greedy `121.3 -> 280.5–298.8 tok/s` (`+131%–146%`), `c=4` `191.0 -> 302.1 tok/s` (`+58%`), `c=8` `490.6 agg tok/s` (`589.4 dec tok/s`), and `5.5K` QSA prefill TTFT `4.13 s -> 1.40 s` (`3.0×` faster)!*
 
@@ -370,7 +463,7 @@ Because all non-MoE dense weights are stored in **100% lossless BF16** inside `A
 ### Key flags & notes
 
 - **`--dense-dtype auto|bf16|fp8-gdn|nvfp4`:** Default **`auto`** selects `fp8-gdn` on `qwen4_moe`, giving `+48%` throughput over `bf16` at just `+0.045` PPL while keeping all QSA attention, routers, HC-4 mixers, shared experts, Vision ViT, and `lm_head` in exact BF16.
-- **`--ple-offload auto|ram|ssd`:** Default **`auto`** keeps the `11.52 GB` NVFP4 PLE (`Asym-TFQ5`) or `20.48 GB` FP8 PLE (`RadixArk-NVFP4`) device-resident for zero-overhead lookup. Pass `--ple-offload ssd` to stream PLE rows directly from NVMe (saves `11.5–41.0 GB` UMA RAM; required for `113.68 GB` raw BF16 on 1× GB10; verified `LOSSLESS_OK` on both `RadixArk-NVFP4` and raw `BF16`).
+- **`--ple-offload none|auto|ssd` & automatic local-NVMe PLE cache (`--ple-local-cache auto|on|off`, `--ple-cache-dir`):** Default **`none`** keeps the `11.52 GB` NVFP4 PLE (`Asym-TFQ5`) or `20.48 GB` FP8 PLE (`RadixArk-NVFP4`) device-resident for zero-overhead lookup and full CUDA graphs. Pass `--ple-offload ssd` (or `--ple-offload auto`, which stays device-resident when it fits and offloads only if RAM is tight) to stream PLE rows from disk (saves `11.5–41.0 GB` UMA RAM; required for `113.68 GB` raw BF16 on 1× GB10; verified `LOSSLESS_OK`). **Zero-config NAS / HDD support:** `--ple-local-cache auto` (on by default across Qwen4, EXL3, and FP4L) automatically detects remote mounts (NFS, SMB/CIFS, FUSE, Ceph, 9P, Lustre) and rotational HDDs (`queue/rotational == 1`), stages the PLE table once to local NVMe under `<tp-cache>/ple_v1` (or `--ple-cache-dir`) with automatic LRU eviction (preserving `25 GiB` headroom) and `flock` active-server protection, and serves all warm boots in `< 1 ms` from local NVMe with zero NAS traffic during inference. No-op when `--model-dir` is already on local NVMe.
 - **`--spec-source auto|mtp|dflash2|dflash2-rq|dflash2-auto|dwarp`:** `auto` uses `DFlash2` / `DWarp-v1` / `DWarp-v2` whenever `--draft-dir` is passed and falls back cleanly to bundled `MTP.0` otherwise. `DWarp` artifacts (`dwarp_version: "qwen4-dwarp-v1"`) are auto-detected (even if `--spec-source dflash2` is kept), run CUDA-graphed lossless Top-64 / 2-stage without-replacement Pivot-Tree Leviathan rejection sampling at `T > 0`, auto-enable `--df2-carry on`, `--df2-adapt on`, `--df2-dual-block on`, `--df2-tree-adapt on`, `--df2-tree-pass2 on` (`DWarp-v2`), and `--df2-edit auto` (`DWarp-v2`; `off` on `DWarp-v1`), with TP-aware block sizing (`B=8` on TP=1, `B=16` on TP≥2), CUDA-graphed `b=2..4` packed multi-lane verify (`B=4` tiny graphs at `c=4`), and seamless `c >= 5` burst survival (lazy Phase-B tap staging + batched flush, `0` MTP fallbacks). All flags ride `TpConfig` cleanly to zero-config `--node` workers.
 - **`--prefix-pool-gb <GiB>` (default `32`) & `--prefix-pool-floor-gb <GiB>` (default `20` on TP=1) & `--qsa-scalar`:** With `--prefix-cache on`, evicted physical slots are archived into a persistent cross-slot GPU `PrefixPool` (KV + QSA raw keys + GDN + PLE + DWarp `SavedSlotRing` snapshots for both prompt-end checkpoint and verbatim frontier) and restored onto any free slot in `0.40–0.64 ms` with full `df2_carry=true` (`--prefix-pool-gb 0` disables; TP>1 enforces deterministic cap-only SPMD eviction). SM121a BF16 Tensor-Core QSA sparse prefill (`gqa_attn_sel_prefill_tc`) is enabled by default (`--qsa-scalar` forces the scalar fallback).
 - **OpenAI API surface:** Full `/v1/chat/completions`, `/v1/completions`, `tools` (Qwen4 XML `<tool_call><function=...>...</function></tool_call>`), `image_url` Vision ViT, `chat_template_kwargs: {"enable_thinking": false|true}`, `reasoning_effort: "none"|"minimal"|"low"|"medium"|"high"`, `stop` sequences, and Prometheus `/metrics` (inspectable with `scripts/owner_check.py --base http://127.0.0.1:9000`).
@@ -381,7 +474,7 @@ Because all non-MoE dense weights are stored in **100% lossless BF16** inside `A
 ## 6. Credits & References
 
 - **Base Model:** Qwen Team (Alibaba) — [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Apache-2.0).
-- **Recommended `DotH-DWarp-v2` Drafter:** DotH — pre-baked NVFP4 [`doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4`](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4) (`448 MiB`) and BF16 source [`doth4580/Qwen4-35B-A3B-DotH-DWarp-v2`](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2) (`765 MiB`, Apache-2.0; warm-started from `RadixArk/Qwen4-35B-A3B-Dflash2`).
+- **Latest `VeloQ1` Pack & `DotH-DWarp-v2` Drafter:** DotH — [`doth4580/Qwen4-35B-A3B-VeloQ1-2.26bpw`](https://huggingface.co/doth4580/Qwen4-35B-A3B-VeloQ1-2.26bpw) (`25.0 GB`), uniform `Asym-TFQ5` 5-tier ladder (`2.33`–`4.00 bpw`), pre-baked NVFP4 [`doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4`](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4) (`448 MiB`), and BF16 source [`doth4580/Qwen4-35B-A3B-DotH-DWarp-v2`](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2) (`765 MiB`, Apache-2.0; warm-started from `RadixArk/Qwen4-35B-A3B-Dflash2`).
 - **ModelOpt NVFP4 & Stock Causal `DFlash2` Drafter:** RadixArk — [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) and [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (pre-baked NVFP4: [`doth4580/Qwen4-35B-A3B-Dflash2-NVFP4`](https://huggingface.co/doth4580/Qwen4-35B-A3B-Dflash2-NVFP4)).
 - **Mixed-Readout `DFlash2` Tap Insight for Qwen4 HC-4:** `drowzeys` — [`keys-TF-Qwen4-35B-NVFP4-DFlash2-DGX-Spark`](https://github.com/drowzeys/keys-TF-Qwen4-35B-NVFP4-DFlash2-DGX-Spark).
 - **`Asym-TFQ5` Methodology & Trellis Lineage:** *SealKV* (Yang, Dao, Netravali, Saha, & Balın, [`arXiv:2612.02036`](https://arxiv.org/abs/2612.02036), 2026); *CPTC* (Balın, [`arXiv:2611.22019`](https://arxiv.org/abs/2611.22019), 2026); *QTIP* & *QuIP#* (Tseng et al., NeurIPS/ICML 2024); *QuIP* (Chee et al., NeurIPS 2023); *GPTQ* (Frantar et al., ICLR 2023); *QuaRot* (Ashkboos et al., NeurIPS 2024); Ledoit & Wolf (2004); `TFP5` v5 / `PWV5` v5 container specification (Ash Hart / `TensorFold`); Speculative Decoding (Leviathan, Kalman, & Matias, ICML 2023).

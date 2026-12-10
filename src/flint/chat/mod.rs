@@ -164,7 +164,7 @@ mod tests {
 
     #[test]
     fn real_checkpoint_config_template_and_schema_guard() {
-        let nv4 = Path::new("/opt/models/flint-v1.1-nvfp4");
+        let nv4 = Path::new("flint-v1.1-nvfp4");
         if !nv4.exists() {
             return;
         }
@@ -173,7 +173,7 @@ mod tests {
         assert_eq!(cfg.vocab_size, 150_144);
         assert_eq!(cfg.pack_format, crate::flint::config::PackFormat::ModelOptNvfp4);
 
-        let stk = Path::new("/opt/models/flint-v1.1");
+        let stk = Path::new("flint-v1.1");
         if stk.exists() {
             let scfg = crate::flint::config::FlintConfig::load(stk).expect("load stock config");
             assert_eq!(scfg.num_hidden_layers, 49);

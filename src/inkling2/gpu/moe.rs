@@ -276,6 +276,48 @@ pub struct Exl3ExpertsDev {
     pub svh_d: CudaSlice<u16>,
 }
 
+/// Shared 6 KiB PWV5 codebook tables (`lut_fp16[2048]` + `lut_e4m3[2048]`) uploaded once per model.
+pub struct Tfq5Luts {
+    pub lut_fp16: CudaSlice<u16>,
+    pub lut_e4m3: CudaSlice<u8>,
+}
+
+impl Tfq5Luts {
+    pub fn load(dev: &Arc<CudaDevice>, dir: &std::path::Path) -> Result<Arc<Self>> {
+        let tables = crate::kimi31::tfq5::load_tables(dir)?;
+        Ok(Arc::new(Self {
+            lut_fp16: dev.htod_sync_copy(&tables.lut_fp16)?,
+            lut_e4m3: dev.htod_sync_copy(&tables.lut_e4m3)?,
+        }))
+    }
+}
+
+/// Variable-rate Asymmetric TFQ5 routed experts held by this rank (128-block inner-TP `[c0, c1)` across all `n_experts`).
+pub struct Tfq5ExpertsDev {
+    pub w1_w: CudaSlice<u32>,
+    pub w1_word_offs: CudaSlice<u64>,
+    pub w1_rx2: CudaSlice<u8>,
+    pub w1_scales: CudaSlice<u16>,
+    pub w1_su: CudaSlice<u16>,
+    pub w1_sv: CudaSlice<u16>,
+    pub w3_w: CudaSlice<u32>,
+    pub w3_word_offs: CudaSlice<u64>,
+    pub w3_rx2: CudaSlice<u8>,
+    pub w3_scales: CudaSlice<u16>,
+    pub w3_su: CudaSlice<u16>,
+    pub w3_sv: CudaSlice<u16>,
+    pub w2_w: CudaSlice<u32>,
+    pub w2_word_offs: CudaSlice<u64>,
+    pub w2_rx2: CudaSlice<u8>,
+    pub w2_scales: CudaSlice<u16>,
+    pub w2_su: CudaSlice<u16>,
+    pub w2_sv: CudaSlice<u16>,
+    pub avg_bpw: f32,
+    pub gate_softcap: f32,
+    pub up_softcap: f32,
+    pub luts: Arc<Tfq5Luts>,
+}
+
 impl ExpertsDev {
     /// Weight bytes one expert streams per use (gate|up, down; codes + scales).
     pub fn bytes_per_expert(&self) -> (usize, usize) {
@@ -285,6 +327,10 @@ impl ExpertsDev {
             ExpFmt::Exl3 { k_gu, k_dn } => (
                 2 * ((4608 / 16) * (2304 / 16) * k_gu * 2 + (4608 + 2304) * 2),
                 (2304 / 16) * (4608 / 16) * k_dn * 2 + (2304 + 4608) * 2,
+            ),
+            ExpFmt::Tfq5 => (
+                2 * (2304 * 4608 / 4 + (2304 / 128) * (4608 / 128) * 2 + (4608 + 2304) * 2),
+                4608 * 2304 / 4 + (4608 / 128) * (2304 / 128) * 2 + (2304 + 4608) * 2,
             ),
         }
     }
@@ -298,7 +344,9 @@ pub struct MoeLayerDev {
     pub ex: ExpertsDev,
     /// EXL3 `mul1` expert tensors (Some iff `ex.fmt` is `ExpFmt::Exl3`).
     pub exl3: Option<Exl3ExpertsDev>,
-    /// inner channels held (INTER at TP1 / EXL3 EP; a TP rank's whole-64-block slice [c0, c1) on Mini)
+    /// Variable-rate Asymmetric TFQ5 expert tensors (Some iff `ex.fmt` is `ExpFmt::Tfq5`).
+    pub tfq5: Option<Tfq5ExpertsDev>,
+    /// inner channels held (INTER at TP1 / EXL3 EP; a TP rank's whole-block slice [c0, c1))
     pub inner: usize,
     pub hidden: usize,
     pub n_experts: usize,
@@ -326,10 +374,107 @@ impl MoeLayerDev {
     }
 
     pub fn load_for_rank(dev: &Arc<CudaDevice>, pack: &Inkling2Pack, l: usize, rk: &Rank) -> Result<MoeLayerDev> {
+        Self::load_for_rank_with_tfq5_luts(dev, pack, l, rk, None)
+    }
+
+    pub fn load_for_rank_with_tfq5_luts(
+        dev: &Arc<CudaDevice>,
+        pack: &Inkling2Pack,
+        l: usize,
+        rk: &Rank,
+        luts: Option<Arc<Tfq5Luts>>,
+    ) -> Result<MoeLayerDev> {
         match pack.exp_fmt[l] {
             ExpFmt::Exl3 { k_gu, k_dn } => Self::load_exl3(dev, pack, l, rk.e0, rk.e1, k_gu, k_dn),
+            ExpFmt::Tfq5 => Self::load_tfq5(dev, pack, l, rk.c0, rk.c1, luts),
             ExpFmt::Nvfp4 | ExpFmt::Mxfp8 => Self::load_range(dev, pack, l, rk.c0, rk.c1),
         }
+    }
+
+    /// Load variable-rate Asymmetric TFQ5 routed experts (`moe_L{l:02}.tffp5`), inner-TP slice `[c0, c1)` (128-aligned).
+    pub fn load_tfq5(
+        dev: &Arc<CudaDevice>,
+        pack: &Inkling2Pack,
+        l: usize,
+        c0: usize,
+        c1: usize,
+        luts: Option<Arc<Tfq5Luts>>,
+    ) -> Result<MoeLayerDev> {
+        let c = &pack.cfg;
+        let (h, inter, ne) = (c.hidden, c.inter, c.n_experts);
+        ensure!(
+            h % 128 == 0 && inter % 128 == 0 && c.topk == TOPK && ne <= 512,
+            "inkling2 TFQ5 MoE: unsupported shape hidden={h} inter={inter} experts={ne} topk={}",
+            c.topk
+        );
+        ensure!(
+            c0 < c1 && c1 <= inter && c0 % 128 == 0 && c1 % 128 == 0,
+            "inkling2 TFQ5 MoE: inner slice [{c0}, {c1}) not whole 128-blocks of {inter}"
+        );
+        let inner = c1 - c0;
+        let st = &pack.st;
+        let p = format!("{P}layers.{l}.mlp.");
+        let router_w = dev.htod_sync_copy(&bf16_bits(st, &format!("{p}gate.weight"))?)?;
+        let router_b = dev.htod_sync_copy(&pack.plain(&format!("{p}gate.bias"))?)?;
+        let luts = match luts {
+            Some(x) => x,
+            None => Tfq5Luts::load(dev, &pack.dir)?,
+        };
+        let lp = crate::kimi31::tfq5::tfq5_layer_path(&pack.dir, l);
+        let rd = crate::kimi31::tfq5::KimiTfp5Reader::open(&lp)?;
+        let host = rd.load_tp_slice(ne, c0, c1, h, inter)?;
+        drop(rd);
+
+        let rx2_sum: u64 = host.w1_rx2.iter().chain(&host.w3_rx2).chain(&host.w2_rx2).map(|&r| r as u64).sum();
+        let avg_bpw = (rx2_sum as f64 / (6.0 * ne as f64)) as f32;
+
+        let tfq5 = Tfq5ExpertsDev {
+            w1_w: dev.htod_sync_copy(&host.w1_w)?,
+            w1_word_offs: dev.htod_sync_copy(&host.w1_word_offs)?,
+            w1_rx2: dev.htod_sync_copy(&host.w1_rx2)?,
+            w1_scales: dev.htod_sync_copy(&host.w1_scales)?,
+            w1_su: dev.htod_sync_copy(&host.w1_su)?,
+            w1_sv: dev.htod_sync_copy(&host.w1_sv)?,
+            w3_w: dev.htod_sync_copy(&host.w3_w)?,
+            w3_word_offs: dev.htod_sync_copy(&host.w3_word_offs)?,
+            w3_rx2: dev.htod_sync_copy(&host.w3_rx2)?,
+            w3_scales: dev.htod_sync_copy(&host.w3_scales)?,
+            w3_su: dev.htod_sync_copy(&host.w3_su)?,
+            w3_sv: dev.htod_sync_copy(&host.w3_sv)?,
+            w2_w: dev.htod_sync_copy(&host.w2_w)?,
+            w2_word_offs: dev.htod_sync_copy(&host.w2_word_offs)?,
+            w2_rx2: dev.htod_sync_copy(&host.w2_rx2)?,
+            w2_scales: dev.htod_sync_copy(&host.w2_scales)?,
+            w2_su: dev.htod_sync_copy(&host.w2_su)?,
+            w2_sv: dev.htod_sync_copy(&host.w2_sv)?,
+            avg_bpw,
+            gate_softcap: c.gate_softcap,
+            up_softcap: c.up_softcap,
+            luts,
+        };
+        drop(host);
+        if (l + 1) % 8 == 0 {
+            crate::dsv41::tp::mem::trim(dev);
+        }
+        let dummy_u8 = || dev.alloc_zeros::<u8>(1);
+        let ex = ExpertsDev {
+            fmt: ExpFmt::Tfq5,
+            w13: dummy_u8()?, s13: dummy_u8()?, w2: dummy_u8()?, s2: dummy_u8()?,
+            gs: dev.alloc_zeros::<f32>(1)?,
+        };
+        Ok(MoeLayerDev {
+            layer: l,
+            router_w,
+            router_b,
+            ex,
+            exl3: None,
+            tfq5: Some(tfq5),
+            inner,
+            hidden: h,
+            n_experts: ne,
+            e0: 0,
+            e_local: ne,
+        })
     }
 
     /// Load EXL3 `mul1` routed experts `[e0, e1)` for layer `l`.
@@ -405,7 +550,7 @@ impl MoeLayerDev {
             gs: dev.alloc_zeros::<f32>(1)?,
         };
         let exl3 = Exl3ExpertsDev { k_gu, k_dn, tr_g, suh_g, svh_g, tr_u, suh_u, svh_u, tr_d, suh_d, svh_d };
-        Ok(MoeLayerDev { layer: l, router_w, router_b, ex, exl3: Some(exl3), inner: inter, hidden: h, n_experts: ne, e0, e_local })
+        Ok(MoeLayerDev { layer: l, router_w, router_b, ex, exl3: Some(exl3), tfq5: None, inner: inter, hidden: h, n_experts: ne, e0, e_local })
     }
 
     /// S-INK2-TP2 + Small NVFP4/MXFP8: every expert's inner channels [c0, c1) only (gate / up rows 2c0..2c1 of the
@@ -757,13 +902,36 @@ impl MoeLayerDev {
                 let (w13, s13) = out.pop().unwrap();
                 ExpertsDev { fmt, w13, s13, w2, s2, gs: dev.htod_sync_copy(&vec![1f32; 2 * ne])? }
             }
-            ExpFmt::Exl3 { .. } => bail!("inkling2 MoE load_range called on EXL3 layer {l}; use load_for_rank"),
+            ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => bail!("inkling2 MoE load_range called on EXL3/TFQ5 layer {l}; use load_for_rank"),
         };
         if ne >= 256 && (l + 1) % 8 == 0 {
             crate::dsv41::tp::mem::trim(dev);
         }
-        Ok(MoeLayerDev { layer: l, router_w, router_b, ex, exl3: None, inner, hidden: h, n_experts: ne, e0: 0, e_local: ne })
+        Ok(MoeLayerDev { layer: l, router_w, router_b, ex, exl3: None, tfq5: None, inner, hidden: h, n_experts: ne, e0: 0, e_local: ne })
     }
+}
+
+/// Maximum rows routed through the FP16 TC TFQ5 decode/verify path (matches `VERIFY_MAX_M = 48`:
+/// decode M=1, MTP verify M=8, DWarp M<=16, and 4-lane concurrent verify M<=48 — 100% CUDA-graphable!).
+pub const TFQ5_DEC_MAX_M: usize = VERIFY_MAX_M;
+
+/// TFQ5 per-call Hadamard & grouped/super-batched GEMM scratch buffers (allocated only when `is_tfq5`).
+pub struct Tfq5Scratch {
+    pub sorted_pairs: CudaSlice<i32>, // [cap_m * TOPK]
+    pub tile_loc: CudaSlice<i32>,     // [cap_m * TOPK]
+    pub tile_start: CudaSlice<i32>,   // [cap_m * TOPK]
+    pub tile_len: CudaSlice<i32>,     // [cap_m * TOPK]
+    pub ntiles: CudaSlice<i32>,       // [1]
+    pub in_h128: CudaSlice<u16>,      // max(dec_m * TOPK * hidden, cap_m * TOPK * (hidden / 2))
+    pub in_w3_h128: CudaSlice<u16>,   // max(dec_m * TOPK * hidden, cap_m * TOPK * (hidden / 2))
+    pub in_sc1: CudaSlice<f32>,       // [cap_m * TOPK * (hidden / 128)]
+    pub in_sc3: CudaSlice<f32>,       // [cap_m * TOPK * (hidden / 128)]
+    pub g_raw: CudaSlice<f32>,        // [cap_m * TOPK * inter]
+    pub u_raw: CudaSlice<f32>,        // [cap_m * TOPK * inter]
+    pub mid_h128: CudaSlice<u16>,     // max(dec_m * TOPK * inter, cap_m * TOPK * (inter / 2))
+    pub mid_sc: CudaSlice<f32>,       // [cap_m * TOPK * (inter / 128)]
+    pub w2_raw: CudaSlice<f32>,       // [dec_m * TOPK * hidden]
+    pub out_q1516: CudaSlice<i32>,    // [cap_m * hidden] (self-zeroing in q1516_to_f32_zero)
 }
 
 /// EXL3 per-call Hadamard & intermediate GEMM scratch buffers.
@@ -800,6 +968,7 @@ pub struct MoeScratch {
     pub ntiles: CudaSlice<i32>,
     pub router_done: CudaSlice<i32>, // [1] atomic barrier for single-launch fused decode router (self-resets to 0)
     pub exl3: Option<Exl3Scratch>,
+    pub tfq5: Option<Tfq5Scratch>,
 }
 
 pub fn max_tiles(m: usize) -> usize { m * TOPK / PF_ROWS + E }
@@ -810,16 +979,28 @@ pub fn max_tiles_ep(m: usize, e_local: usize, rows_per_tile: usize) -> usize {
 
 impl MoeScratch {
     pub fn new(dev: &Arc<CudaDevice>, cap_m: usize) -> Result<MoeScratch> {
-        Self::new_with_geom(dev, cap_m, H, INTER, E, E, false)
+        Self::new_with_geom(dev, cap_m, H, INTER, E, E, false, false)
     }
 
     pub fn new_for_cfg(dev: &Arc<CudaDevice>, cfg: &Inkling2Config, rk: &Rank, cap_m: usize, is_exl3: bool) -> Result<MoeScratch> {
-        let inter_alloc = if is_exl3 { cfg.inter } else { rk.inner() };
-        Self::new_with_geom(dev, cap_m, cfg.hidden, inter_alloc, cfg.n_experts, rk.n_local_experts(), is_exl3)
+        Self::new_for_pack(dev, cfg, rk, cap_m, is_exl3, false)
     }
 
+    pub fn new_for_pack(
+        dev: &Arc<CudaDevice>,
+        cfg: &Inkling2Config,
+        rk: &Rank,
+        cap_m: usize,
+        is_exl3: bool,
+        is_tfq5: bool,
+    ) -> Result<MoeScratch> {
+        let inter_alloc = if is_exl3 && !is_tfq5 { cfg.inter } else { rk.inner() };
+        Self::new_with_geom(dev, cap_m, cfg.hidden, inter_alloc, cfg.n_experts, rk.n_local_experts(), is_exl3 && !is_tfq5, is_tfq5)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn new_with_geom(
-        dev: &Arc<CudaDevice>, cap_m: usize, hidden: usize, inter: usize, n_experts: usize, e_local: usize, is_exl3: bool,
+        dev: &Arc<CudaDevice>, cap_m: usize, hidden: usize, inter: usize, n_experts: usize, e_local: usize, is_exl3: bool, is_tfq5: bool,
     ) -> Result<MoeScratch> {
         let dec_slots = (TOPK * 16).min(e_local);
         let rows = (TOPK * cap_m).max(dec_slots * 16);
@@ -837,6 +1018,32 @@ impl MoeScratch {
         } else {
             None
         };
+        let tfq5 = if is_tfq5 {
+            let dec_m = cap_m.min(TFQ5_DEC_MAX_M).max(1);
+            let max_pairs = (cap_m * TOPK).max(1);
+            let in_u16 = (max_pairs * (hidden / 2)).max(dec_m * TOPK * hidden);
+            let mid_u16 = (max_pairs * (inter / 2)).max(dec_m * TOPK * inter);
+            Some(Tfq5Scratch {
+                sorted_pairs: dev.alloc_zeros(max_pairs)?,
+                tile_loc: dev.alloc_zeros(max_pairs)?,
+                tile_start: dev.alloc_zeros(max_pairs)?,
+                tile_len: dev.alloc_zeros(max_pairs)?,
+                ntiles: dev.alloc_zeros(1)?,
+                in_h128: dev.alloc_zeros(in_u16)?,
+                in_w3_h128: dev.alloc_zeros(in_u16)?,
+                in_sc1: dev.alloc_zeros(max_pairs * (hidden / 128).max(1))?,
+                in_sc3: dev.alloc_zeros(max_pairs * (hidden / 128).max(1))?,
+                g_raw: dev.alloc_zeros(max_pairs * inter)?,
+                u_raw: dev.alloc_zeros(max_pairs * inter)?,
+                mid_h128: dev.alloc_zeros(mid_u16)?,
+                mid_sc: dev.alloc_zeros(max_pairs * (inter / 128).max(1))?,
+                w2_raw: dev.alloc_zeros(dec_m * TOPK * hidden)?,
+                out_q1516: dev.alloc_zeros(cap_m * hidden)?,
+            })
+        } else {
+            None
+        };
+        let (din_len, y_len) = if is_tfq5 { (1usize, 1usize) } else { (rows * inter, rows * hidden) };
         Ok(MoeScratch {
             cap_m, hidden, inter, n_experts, e_local,
             xh: dev.alloc_zeros(cap_m * hidden)?,
@@ -846,8 +1053,8 @@ impl MoeScratch {
             rowidx: dev.alloc_zeros(cap_m * TOPK)?,
             idxmap: dev.alloc_zeros(e_local)?,
             esel: dev.alloc_zeros(1)?,
-            din: dev.alloc_zeros(rows * inter)?,
-            y: dev.alloc_zeros(rows * hidden)?,
+            din: dev.alloc_zeros(din_len)?,
+            y: dev.alloc_zeros(y_len)?,
             cnt: dev.alloc_zeros(e_local)?,
             offs: dev.alloc_zeros(e_local)?,
             rowtok: dev.alloc_zeros(TOPK * cap_m)?,
@@ -855,6 +1062,7 @@ impl MoeScratch {
             ntiles: dev.alloc_zeros(1)?,
             router_done: dev.alloc_zeros(1)?,
             exl3,
+            tfq5,
         })
     }
 }
@@ -948,6 +1156,9 @@ pub fn router_slice(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch, x
 /// Drop 2 (#2): prefill MoE dispatch after `sc.xh`, `sc.ids`, `sc.wts` have been all-gathered across `[0..m)`.
 pub fn forward_routed(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch, out: u64, m: usize) -> Result<()> {
     ensure!(m > 16 && m <= sc.cap_m, "inkling2 MoE SP forward_routed: m {m}");
+    if lay.tfq5.is_some() {
+        return experts_tfq5_prefill_sb(dev, lay, sc, dptr(&sc.xh, 0), true, out, m);
+    }
     if lay.exl3.is_some() {
         route_ep(dev, lay, sc, m, PF_ROWS)?;
         experts_exl3_tiles(dev, lay, sc, m, PF_ROWS, false)?;
@@ -956,6 +1167,146 @@ pub fn forward_routed(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch,
     route_prefill(dev, sc, m)?;
     experts_prefill(dev, lay, sc, m, 3)?;
     combine(dev, sc, out, m)
+}
+
+/// Super-batched L2-hot FP8 TC + Q15.16 TFQ5 MoE prefill (`x_is_f16 = false` for `forward()`, `true` for SP `forward_routed()`).
+pub fn experts_tfq5_prefill_sb(
+    dev: &Arc<CudaDevice>,
+    lay: &MoeLayerDev,
+    sc: &MoeScratch,
+    x_ptr: u64,
+    x_is_f16: bool,
+    out: u64,
+    m: usize,
+) -> Result<()> {
+    ensure!(m >= 1 && m <= sc.cap_m, "inkling2 TFQ5 prefill: m {m} vs cap {}", sc.cap_m);
+    let tfq = lay.tfq5.as_ref().ok_or_else(|| anyhow::anyhow!("TFQ5 prefill without tfq5 weights"))?;
+    let stf = sc.tfq5.as_ref().ok_or_else(|| anyhow::anyhow!("TFQ5 prefill without tfq5 scratch"))?;
+    let (h, i_eff, n_loc) = (lay.hidden, lay.inner, lay.e_local);
+    let total_pairs = m * TOPK;
+    let e0_eff = lay.e0 as i32;
+    let e1_eff = (lay.e0 + n_loc) as i32;
+    let n_sb = if n_loc >= 256 { 8usize } else if n_loc >= 128 { 4usize } else { 1usize };
+    let sb_step = n_loc.div_ceil(n_sb);
+    let prep_fn = if x_is_f16 { "ink2_tfq5_moe_prep_w13_fp8_sb_f16" } else { "ink2_tfq5_moe_prep_w13_fp8_sb" };
+
+    for sb in 0..n_sb {
+        let sb_e0 = e0_eff + (sb * sb_step) as i32;
+        if sb_e0 >= e1_eff { break; }
+        let sb_e1 = (sb_e0 + sb_step as i32).min(e1_eff);
+        let n_sb_e = (sb_e1 - sb_e0) as usize;
+        let max_tiles_sb = total_pairs.min(n_sb_e + total_pairs / 64).max(1);
+        let grid_tiles_prep = max_tiles_sb.min(64) as u32;
+        let grid_tiles_w13 = max_tiles_sb.min(128) as u32;
+        let grid_tiles_situ = max_tiles_sb.min(128) as u32;
+        let grid_tiles_w2_narrow = max_tiles_sb.min(64) as u32;
+        let grid_tiles_w2_wide = max_tiles_sb.min(32) as u32;
+
+        ink2_launch!(dev, "ink2_tfq5_moe_plan_w64_sb", (1, 1, 1), (256, 1, 1), 0,
+            (dptr(&sc.ids, 0), dptr(&stf.sorted_pairs, 0), dptr(&stf.tile_loc, 0),
+             dptr(&stf.tile_start, 0), dptr(&stf.tile_len, 0), dptr(&stf.ntiles, 0),
+             total_pairs as i32, e0_eff, sb_e0, sb_e1, max_tiles_sb as i32))?;
+        ink2_launch!(dev, prep_fn, ((h / 128) as u32, grid_tiles_prep, 1), (256, 1, 1), 0,
+            (x_ptr, dptr(&tfq.w1_su, 0), dptr(&tfq.w3_su, 0),
+             dptr(&stf.sorted_pairs, 0), dptr(&stf.tile_loc, 0), dptr(&stf.tile_start, 0),
+             dptr(&stf.tile_len, 0), dptr(&stf.ntiles, 0),
+             dptr(&stf.in_h128, 0), dptr(&stf.in_w3_h128, 0), dptr(&stf.in_sc1, 0), dptr(&stf.in_sc3, 0),
+             TOPK as i32, h as i32))?;
+        ink2_launch!(dev, "ink2_tfq5_moe_w13_narrow_fp8_sb", ((i_eff / 128) as u32, grid_tiles_w13, 2), (256, 1, 1), 0,
+            (dptr(&tfq.w1_w, 0), dptr(&tfq.w1_word_offs, 0), dptr(&tfq.w1_rx2, 0), dptr(&tfq.w1_scales, 0),
+             dptr(&tfq.w3_w, 0), dptr(&tfq.w3_word_offs, 0), dptr(&tfq.w3_rx2, 0), dptr(&tfq.w3_scales, 0),
+             dptr(&tfq.luts.lut_e4m3, 0),
+             dptr(&stf.tile_loc, 0), dptr(&stf.tile_start, 0), dptr(&stf.tile_len, 0), dptr(&stf.ntiles, 0),
+             dptr(&stf.in_h128, 0), dptr(&stf.in_sc1, 0), dptr(&stf.in_w3_h128, 0), dptr(&stf.in_sc3, 0),
+             dptr(&stf.g_raw, 0), dptr(&stf.u_raw, 0), i_eff as i32, h as i32))?;
+        ink2_launch!(dev, "ink2_tfq5_moe_w13_wide_fp8_sb", ((i_eff / 128) as u32, grid_tiles_w13, 2), (256, 1, 1), 0,
+            (dptr(&tfq.w1_w, 0), dptr(&tfq.w1_word_offs, 0), dptr(&tfq.w1_rx2, 0), dptr(&tfq.w1_scales, 0),
+             dptr(&tfq.w3_w, 0), dptr(&tfq.w3_word_offs, 0), dptr(&tfq.w3_rx2, 0), dptr(&tfq.w3_scales, 0),
+             dptr(&tfq.luts.lut_e4m3, 0),
+             dptr(&stf.tile_loc, 0), dptr(&stf.tile_start, 0), dptr(&stf.tile_len, 0), dptr(&stf.ntiles, 0),
+             dptr(&stf.in_h128, 0), dptr(&stf.in_sc1, 0), dptr(&stf.in_w3_h128, 0), dptr(&stf.in_sc3, 0),
+             dptr(&stf.g_raw, 0), dptr(&stf.u_raw, 0), i_eff as i32, h as i32, 17i32))?;
+        ink2_launch!(dev, "ink2_tfq5_moe_situ_prep_w2_fp8_sb", ((i_eff / 128) as u32, grid_tiles_situ, 1), (256, 1, 1), 0,
+            (dptr(&stf.g_raw, 0), dptr(&stf.u_raw, 0),
+             dptr(&tfq.w1_sv, 0), dptr(&tfq.w3_sv, 0), dptr(&tfq.w2_su, 0),
+             dptr(&stf.tile_loc, 0), dptr(&stf.tile_start, 0), dptr(&stf.tile_len, 0), dptr(&stf.ntiles, 0),
+             dptr(&stf.mid_h128, 0), dptr(&stf.mid_sc, 0),
+             i_eff as i32, tfq.gate_softcap, tfq.up_softcap))?;
+        ink2_launch!(dev, "ink2_tfq5_moe_w2_narrow_fp8_q1516_sb", ((h / 128) as u32, grid_tiles_w2_narrow, 1), (256, 1, 1), 0,
+            (dptr(&tfq.w2_w, 0), dptr(&tfq.w2_word_offs, 0), dptr(&tfq.w2_rx2, 0), dptr(&tfq.w2_scales, 0),
+             dptr(&tfq.w2_sv, 0), dptr(&tfq.luts.lut_e4m3, 0),
+             dptr(&stf.sorted_pairs, 0), dptr(&sc.wts, 0),
+             dptr(&stf.tile_loc, 0), dptr(&stf.tile_start, 0), dptr(&stf.tile_len, 0), dptr(&stf.ntiles, 0),
+             dptr(&stf.mid_h128, 0), dptr(&stf.mid_sc, 0), dptr(&stf.out_q1516, 0),
+             h as i32, i_eff as i32, TOPK as i32))?;
+        ink2_launch!(dev, "ink2_tfq5_moe_w2_wide_fp8_q1516_sb", ((h / 128) as u32, grid_tiles_w2_wide, 1), (256, 1, 1), 0,
+            (dptr(&tfq.w2_w, 0), dptr(&tfq.w2_word_offs, 0), dptr(&tfq.w2_rx2, 0), dptr(&tfq.w2_scales, 0),
+             dptr(&tfq.w2_sv, 0), dptr(&tfq.luts.lut_e4m3, 0),
+             dptr(&stf.sorted_pairs, 0), dptr(&sc.wts, 0),
+             dptr(&stf.tile_loc, 0), dptr(&stf.tile_start, 0), dptr(&stf.tile_len, 0), dptr(&stf.ntiles, 0),
+             dptr(&stf.mid_h128, 0), dptr(&stf.mid_sc, 0), dptr(&stf.out_q1516, 0),
+             h as i32, i_eff as i32, TOPK as i32, 17i32))?;
+    }
+
+    let n_elem = m * h;
+    ink2_launch!(dev, "ink2_tfq5_moe_q1516_to_f32_zero", ((((n_elem / 4) + 255) / 256) as u32, 1, 1), (256, 1, 1), 0,
+        (dptr(&stf.out_q1516, 0), out, n_elem as i32))
+}
+
+/// Variable-rate Asymmetric TFQ5 routed expert evaluation (`x [m][H] f32 -> out [m][H] f32`, after `router()`).
+pub fn experts_tfq5(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch, x: u64, out: u64, m: usize) -> Result<()> {
+    ensure!(m >= 1 && m <= sc.cap_m, "inkling2 TFQ5 MoE: m {m} vs cap {}", sc.cap_m);
+    if m > TFQ5_DEC_MAX_M {
+        return experts_tfq5_prefill_sb(dev, lay, sc, x, false, out, m);
+    }
+    let tfq = lay.tfq5.as_ref().ok_or_else(|| anyhow::anyhow!("TFQ5 decode without tfq5 weights"))?;
+    let stf = sc.tfq5.as_ref().ok_or_else(|| anyhow::anyhow!("TFQ5 decode without tfq5 scratch"))?;
+    let (h, i_eff, n_loc) = (lay.hidden, lay.inner, lay.e_local);
+    let total_pairs = m * TOPK;
+    let max_tiles = total_pairs.max(1);
+    let e0_eff = lay.e0 as i32;
+    let e1_eff = (lay.e0 + n_loc) as i32;
+
+    let grid_tiles_prep = max_tiles.min(if m <= 2 { 8 } else { 16 }) as u32;
+    let grid_tiles_w13 = max_tiles.min(if m <= 2 { 16 } else if m <= 8 { 48 } else { 64 }) as u32;
+    let grid_tiles_situ = max_tiles.min(if m <= 2 { 16 } else { 64 }) as u32;
+    let grid_tiles_w2 = max_tiles.min(if m <= 2 { 8 } else { 16 }) as u32;
+
+    ink2_launch!(dev, "ink2_tfq5_moe_plan_dec", (1, 1, 1), (256, 1, 1), 0,
+        (dptr(&sc.ids, 0), dptr(&stf.sorted_pairs, 0), dptr(&stf.tile_loc, 0),
+         dptr(&stf.tile_start, 0), dptr(&stf.tile_len, 0), dptr(&stf.ntiles, 0),
+         total_pairs as i32, e0_eff, e1_eff, max_tiles as i32))?;
+    ink2_launch!(dev, "ink2_tfq5_moe_prep_w13", ((h / 128) as u32, grid_tiles_prep, 2), (256, 1, 1), 0,
+        (x, dptr(&tfq.w1_su, 0), dptr(&tfq.w3_su, 0),
+         dptr(&stf.sorted_pairs, 0), dptr(&stf.tile_loc, 0), dptr(&stf.tile_start, 0),
+         dptr(&stf.tile_len, 0), dptr(&stf.ntiles, 0),
+         dptr(&stf.in_h128, 0), dptr(&stf.in_w3_h128, 0), dptr(&stf.in_sc1, 0), dptr(&stf.in_sc3, 0),
+         TOPK as i32, h as i32))?;
+    ink2_launch!(dev, "ink2_tfq5_moe_w13_grouped", ((i_eff / 128) as u32, grid_tiles_w13, 2), (256, 1, 1), 0,
+        (dptr(&tfq.w1_w, 0), dptr(&tfq.w1_word_offs, 0), dptr(&tfq.w1_rx2, 0), dptr(&tfq.w1_scales, 0),
+         dptr(&tfq.w3_w, 0), dptr(&tfq.w3_word_offs, 0), dptr(&tfq.w3_rx2, 0), dptr(&tfq.w3_scales, 0),
+         dptr(&tfq.luts.lut_fp16, 0),
+         dptr(&stf.sorted_pairs, 0), dptr(&stf.tile_loc, 0), dptr(&stf.tile_start, 0),
+         dptr(&stf.tile_len, 0), dptr(&stf.ntiles, 0),
+         dptr(&stf.in_h128, 0), dptr(&stf.in_sc1, 0), dptr(&stf.in_w3_h128, 0), dptr(&stf.in_sc3, 0),
+         dptr(&stf.g_raw, 0), dptr(&stf.u_raw, 0), i_eff as i32, h as i32))?;
+    ink2_launch!(dev, "ink2_tfq5_moe_situ_prep_w2", ((i_eff / 128) as u32, grid_tiles_situ, 1), (256, 1, 1), 0,
+        (dptr(&stf.g_raw, 0), dptr(&stf.u_raw, 0),
+         dptr(&tfq.w1_sv, 0), dptr(&tfq.w3_sv, 0), dptr(&tfq.w2_su, 0),
+         dptr(&stf.sorted_pairs, 0), dptr(&stf.tile_loc, 0), dptr(&stf.tile_start, 0),
+         dptr(&stf.tile_len, 0), dptr(&stf.ntiles, 0),
+         dptr(&stf.mid_h128, 0), dptr(&stf.mid_sc, 0),
+         i_eff as i32, tfq.gate_softcap, tfq.up_softcap))?;
+    ink2_launch!(dev, "ink2_tfq5_moe_w2_grouped", ((h / 128) as u32, grid_tiles_w2, 1), (256, 1, 1), 0,
+        (dptr(&tfq.w2_w, 0), dptr(&tfq.w2_word_offs, 0), dptr(&tfq.w2_rx2, 0), dptr(&tfq.w2_scales, 0),
+         dptr(&tfq.luts.lut_fp16, 0),
+         dptr(&stf.sorted_pairs, 0), dptr(&stf.tile_loc, 0), dptr(&stf.tile_start, 0),
+         dptr(&stf.tile_len, 0), dptr(&stf.ntiles, 0),
+         dptr(&stf.mid_h128, 0), dptr(&stf.mid_sc, 0), dptr(&stf.w2_raw, 0),
+         h as i32, i_eff as i32))?;
+    ink2_launch!(dev, "ink2_tfq5_moe_post_reduce", ((h / 128) as u32, m as u32, 1), (32, 1, 1), 0,
+        (dptr(&stf.w2_raw, 0), dptr(&sc.ids, 0), dptr(&sc.wts, 0), dptr(&tfq.w2_sv, 0),
+         out, m as i32, TOPK as i32, h as i32, e0_eff, e1_eff))
 }
 
 fn experts_exl3_decode(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch, m: usize, which: u8) -> Result<()> {
@@ -1040,7 +1391,7 @@ pub fn experts_decode(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch,
         ExpFmt::Nvfp4 if nv4_w2 => ("ink2_nv4_gu_dec_w2", "ink2_nv4_dn_dec_w2"),
         ExpFmt::Nvfp4 => ("ink2_nv4_gu_dec", "ink2_nv4_dn_dec"),
         ExpFmt::Mxfp8 => ("ink2_mx8_gu_dec", "ink2_mx8_dn_dec"),
-        ExpFmt::Exl3 { .. } => unreachable!(),
+        ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => unreachable!(),
     };
     let (m_, idx, es) = (m as i32, dptr(&sc.idxmap, 0), dptr(&sc.esel, 0));
     if which & 1 != 0 {
@@ -1051,7 +1402,7 @@ pub fn experts_decode(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch,
                 (dptr(&ex.w13, 0), dptr(&ex.s13, 0), dptr(&ex.gs, 0), dptr(&sc.xh, 0), dptr(&sc.din, 0), idx, es, m_, h as i32, (2 * lay.inner) as i32))?,
             ExpFmt::Mxfp8 => ink2_launch!(dev, gu, (((2 * lay.inner) / 64) as u32, emax, 1), (128, 1, 1), 0,
                 (dptr(&ex.w13, 0), dptr(&ex.s13, 0), dptr(&sc.xh, 0), dptr(&sc.din, 0), idx, es, m_, h as i32, (2 * lay.inner) as i32))?,
-            ExpFmt::Exl3 { .. } => unreachable!(),
+            ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => unreachable!(),
         }
     }
     if which & 2 != 0 {
@@ -1062,7 +1413,7 @@ pub fn experts_decode(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch,
                 (dptr(&ex.w2, 0), dptr(&ex.s2, 0), dptr(&ex.gs, 0), dptr(&sc.din, 0), dptr(&sc.y, 0), idx, es, m_, lay.inner as i32, h as i32))?,
             ExpFmt::Mxfp8 => ink2_launch!(dev, dn, ((h / 64) as u32, emax, 1), (128, 1, 1), 0,
                 (dptr(&ex.w2, 0), dptr(&ex.s2, 0), dptr(&sc.din, 0), dptr(&sc.y, 0), idx, es, m_, lay.inner as i32, h as i32))?,
-            ExpFmt::Exl3 { .. } => unreachable!(),
+            ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => unreachable!(),
         }
     }
     Ok(())
@@ -1104,7 +1455,7 @@ pub fn experts_prefill(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch
             ExpFmt::Mxfp8 => ink2_launch!(dev, "ink2_mx8_gu_pf", (((2 * lay.inner) / 128) as u32, mt, 1), (256, 1, 1), 0,
                 (dptr(&ex.w13, 0), dptr(&ex.s13, 0), dptr(&sc.xh, 0), dptr(&sc.rowtok, 0), dptr(&sc.din, 0),
                  tl, nt, of, cn, h as i32, (2 * lay.inner) as i32))?,
-            ExpFmt::Exl3 { .. } => unreachable!(),
+            ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => unreachable!(),
         }
     }
     if which & 2 != 0 {
@@ -1115,7 +1466,7 @@ pub fn experts_prefill(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch
             ExpFmt::Mxfp8 => ink2_launch!(dev, "ink2_mx8_dn_pf", ((h / 128) as u32, mt, 1), (256, 1, 1), 0,
                 (dptr(&ex.w2, 0), dptr(&ex.s2, 0), dptr(&sc.din, 0), dptr(&sc.y, 0),
                  tl, nt, of, cn, lay.inner as i32, h as i32))?,
-            ExpFmt::Exl3 { .. } => unreachable!(),
+            ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => unreachable!(),
         }
     }
     Ok(())
@@ -1139,7 +1490,7 @@ pub fn experts_verify(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch,
                 (dptr(&ex.w13, 0), dptr(&ex.s13, 0), dptr(&ex.gs, 0), dptr(&sc.xh, 0), rt, dptr(&sc.din, 0), cn, of, h as i32, (2 * lay.inner) as i32))?,
             ExpFmt::Mxfp8 => ink2_launch!(dev, "ink2_mx8_gu_vt", (((2 * lay.inner) / 64) as u32, ne as u32, 1), (128, 1, 1), 0,
                 (dptr(&ex.w13, 0), dptr(&ex.s13, 0), dptr(&sc.xh, 0), rt, dptr(&sc.din, 0), cn, of, h as i32, (2 * lay.inner) as i32))?,
-            ExpFmt::Exl3 { .. } => unreachable!(),
+            ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => unreachable!(),
         }
     }
     if which & 2 != 0 {
@@ -1148,7 +1499,7 @@ pub fn experts_verify(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch,
                 (dptr(&ex.w2, 0), dptr(&ex.s2, 0), dptr(&ex.gs, 0), dptr(&sc.din, 0), dptr(&sc.y, 0), cn, of, lay.inner as i32, h as i32))?,
             ExpFmt::Mxfp8 => ink2_launch!(dev, "ink2_mx8_dn_vt", ((h / 64) as u32, ne as u32, 1), (128, 1, 1), 0,
                 (dptr(&ex.w2, 0), dptr(&ex.s2, 0), dptr(&sc.din, 0), dptr(&sc.y, 0), cn, of, lay.inner as i32, h as i32))?,
-            ExpFmt::Exl3 { .. } => unreachable!(),
+            ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => unreachable!(),
         }
     }
     Ok(())
@@ -1174,6 +1525,9 @@ fn combine_ep(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch, out: u6
 /// The whole MoE block: x [m][H] fp32 -> out [m][H] fp32 (stream-ordered, no host sync).
 pub fn forward(dev: &Arc<CudaDevice>, lay: &MoeLayerDev, sc: &MoeScratch, x: u64, out: u64, m: usize) -> Result<()> {
     router(dev, lay, sc, x, m)?;
+    if lay.tfq5.is_some() {
+        return experts_tfq5(dev, lay, sc, x, out, m);
+    }
     if lay.exl3.is_some() {
         if m <= 3 {
             experts_exl3_decode(dev, lay, sc, m, 3)?;

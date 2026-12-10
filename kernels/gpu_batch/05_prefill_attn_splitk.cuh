@@ -842,7 +842,7 @@ __device__ __forceinline__ int sk_nsplits(int pc) { return min(max(pc / 256, 1),
 // slot-derived pc, which drifts by ulps on a 256-straddle (the third n_splits bug). ONE loop, ONE
 // warp stride, address indirection only: splitting into prefix+draft loops would regroup the per-warp
 // partials and break bit-identity even for a chain.
-// stride is packed into bs_packed to fit the 12-arg launch cap: bits 0-18 stride, 19-24 ns_grid, 25-30 B.
+// stride is packed into bs_packed to fit the 12-arg launch cap: bits 0-19 stride, 20-25 ns_grid, 26-31 B.
 extern "C" __global__ void gqa_attn_splitk(
     float* out_m, float* out_l, float* out_acc,
     const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
@@ -857,11 +857,11 @@ extern "C" __global__ void gqa_attn_splitk(
     const int nkv = nh_packed & 0x3FF;
     const float scale = 1.0f / sqrtf((float)hd);
     const int gqa_ratio = nh / nkv;
-    const int stride  = (int)(bs_packed & 0x7FFFF);
-    const int ns_grid = (int)((bs_packed >> 19) & 0x3F);   // grid fan-out (an UPPER BOUND on every column's ns)
-    const int B       = (int)((bs_packed >> 25) & 0x3F);
-    // F0: the q row pitch (bits 31-49) — the fused qkv mtot for offset views, nh*hd for packed.
-    const long long q_pitch = (bs_packed >> 31) & 0x7FFFF;
+    const int stride  = (int)(bs_packed & 0xFFFFF);
+    const int ns_grid = (int)((bs_packed >> 20) & 0x3F);   // grid fan-out (an UPPER BOUND on every column's ns)
+    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    // F0: the q row pitch (bits 32-51) — the fused qkv mtot for offset views, nh*hd for packed.
+    const long long q_pitch = (bs_packed >> 32) & 0xFFFFF;
 
     const int blk = blockIdx.x;
     // R2.1: b INNERMOST => the B verify columns of one (qh, split) are co-scheduled and share the
@@ -972,11 +972,11 @@ extern "C" __global__ void gqa_attn_splitk_q4(
     const int nkv = nh_packed & 0x3FF;
     const float scale = 1.0f / sqrtf((float)hd);
     const int gqa_ratio = nh / nkv;
-    const int stride  = (int)(bs_packed & 0x7FFFF);
-    const int ns_grid = (int)((bs_packed >> 19) & 0x3F);
-    const int B       = (int)((bs_packed >> 25) & 0x3F);
-    // F0: the q row pitch (bits 31-49) — the fused qkv mtot for offset views, nh*hd for packed.
-    const long long q_pitch = (bs_packed >> 31) & 0x7FFFF;
+    const int stride  = (int)(bs_packed & 0xFFFFF);
+    const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
+    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    // F0: the q row pitch (bits 32-51) — the fused qkv mtot for offset views, nh*hd for packed.
+    const long long q_pitch = (bs_packed >> 32) & 0xFFFFF;
 
     const int blk = blockIdx.x;
     // R2.1: b INNERMOST => the B verify columns of one (qh, split) are co-scheduled and share the

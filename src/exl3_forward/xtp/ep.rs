@@ -221,6 +221,15 @@ pub(in crate::exl3_forward) fn kv_span(nkv: usize, r: usize, w: usize) -> Result
     Ok((r / (w / nkv), 1))
 }
 
+/// KVPOOL: true when every rank's pool-backed position planes are the same size, i.e. when the pool's
+/// page geometry (and so its page table) can be identical on every rank — the precondition for serving
+/// a LAZY pool under TP (see `kv_vmm::resolve_mode`).
+pub(crate) fn kv_heads_uniform(nkv: usize, world: usize) -> bool {
+    if world <= 1 { return true; }
+    let Ok((_, first)) = kv_span(nkv.max(1), 0, world.max(1)) else { return false };
+    (1..world.max(1)).all(|r| matches!(kv_span(nkv.max(1), r, world.max(1)), Ok((_, n)) if n == first))
+}
+
 /// GDN key-head span of rank `r` at world `w` as `(first_k_head, k_head_count)`.
 /// When `nk % w == 0` this is the equal split `(r * nk/w, nk/w)`; when `nk >= w` and `nk % w != 0`
 /// (e.g. `nk = 16` at TP=3 -> `[6, 5, 5]` or TP=6 -> `[3, 3, 3, 3, 2, 2]`), every rank gets whole

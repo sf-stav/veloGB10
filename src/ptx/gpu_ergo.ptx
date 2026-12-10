@@ -283,7 +283,7 @@
 	setp.ne.s32 	%p1, %r3, 0;
 	@%p1 bra 	$L__BB0_2;
 	cvta.to.global.u64 	%rd2, %rd1;
-	mov.b64 	%rd3, 5481735723104152525;
+	mov.b64 	%rd3, -6633906395787881040;
 	st.global.u64 	[%rd2], %rd3;
 $L__BB0_2:
 	ret;

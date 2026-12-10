@@ -25,6 +25,7 @@
 pub mod prefix;
 pub mod probe;
 pub mod probe_s7;
+mod lazy;
 pub mod serve;
 
 use super::config::Inkling2Config;
@@ -36,6 +37,8 @@ use super::tp::kern as tpk;
 use super::tp::shard::{self, Rank};
 use super::tp::{Op, TpRank};
 use super::pack::{Inkling2Pack, P};
+use super::kv::KvPlane;
+use crate::kv_vmm::KvVmm;
 use anyhow::{bail, ensure, Context, Result};
 use cudarc::driver::{sys, CudaDevice, CudaSlice};
 use std::path::Path;
@@ -136,14 +139,20 @@ pub struct Lane {
     pub max_ctx: usize,
     pub kv_fp8: bool,
     pub nkv: usize,
-    kc: Vec<CudaSlice<u16>>,
-    vc: Vec<CudaSlice<u16>>,
+    kc: Vec<KvPlane>,
+    vc: Vec<KvPlane>,
     /// Per-(slot, kv_head) FP32 scales when `kv_fp8` is true (None in FP16 mode)
     ks: Option<Vec<CudaSlice<f32>>>,
     vs: Option<Vec<CudaSlice<f32>>>,
     cap: Vec<usize>,
     /// per slot: k-in, v-in, attn-out, mlp-out conv input rings [32][C]
     ring: Vec<[CudaSlice<f32>; 4]>,
+}
+
+impl Lane {
+    pub(super) fn pooled_planes(&self) -> impl Iterator<Item = super::kv::PoolPlane> + '_ {
+        super::kv::pooled_planes(&self.kc, &self.vc, &self.cap)
+    }
 }
 
 /// A row segment of one call.
@@ -283,8 +292,55 @@ impl Drop for Graphs {
     fn drop(&mut self) {
         unsafe {
             for (g, x) in self.exec.drain(..).flatten() { sys::cuGraphExecDestroy(x); sys::cuGraphDestroy(g); }
-            if !self.stream.is_null() { sys::cuStreamDestroy_v2(self.stream); }
+            let stream = std::mem::replace(&mut self.stream, std::ptr::null_mut());
+            if !stream.is_null() { sys::cuStreamDestroy_v2(stream); }
         }
+    }
+}
+
+/// Close an unfinished capture and restore the kernel launch stream even when a worker unwinds.
+struct GraphCapture<'a> {
+    k: &'a Ink2Kernels,
+    stream: sys::CUstream,
+    previous: sys::CUstream,
+    active: bool,
+}
+
+impl<'a> GraphCapture<'a> {
+    fn begin(k: &'a Ink2Kernels, stream: sys::CUstream) -> Result<Self> {
+        let status = unsafe { sys::cuStreamBeginCapture_v2(stream, sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) };
+        ensure!(status == sys::CUresult::CUDA_SUCCESS, "begin capture: {status:?}");
+        let previous = k.stream.replace(stream);
+        Ok(Self { k, stream, previous, active: true })
+    }
+
+    fn end(&mut self) -> (sys::CUresult, sys::CUgraph) {
+        let mut graph = std::ptr::null_mut();
+        let status = unsafe { sys::cuStreamEndCapture(self.stream, &mut graph) };
+        self.active = false;
+        (status, graph)
+    }
+
+    fn instantiate(mut self) -> Result<(sys::CUgraph, sys::CUgraphExec)> {
+        let (status, graph) = self.end();
+        ensure!(status == sys::CUresult::CUDA_SUCCESS, "end capture: {status:?}");
+        let mut exec = std::ptr::null_mut();
+        let status = unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0) };
+        if status != sys::CUresult::CUDA_SUCCESS {
+            unsafe { sys::cuGraphDestroy(graph); }
+            bail!("graph instantiate: {status:?}");
+        }
+        Ok((graph, exec))
+    }
+}
+
+impl Drop for GraphCapture<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let (_, graph) = self.end();
+            if !graph.is_null() { unsafe { sys::cuGraphDestroy(graph); } }
+        }
+        self.k.stream.set(self.previous);
     }
 }
 
@@ -382,6 +438,7 @@ impl GpuModel {
         let nh = cfg.heads;
         let kvw_full = cfg.kv_heads * HD;
         let is_exl3 = pack.is_exl3();
+        let is_tfq5 = pack.is_tfq5();
         let rk = rank.unwrap_or_else(|| Rank::solo_for_cfg(&cfg));
         let solo = rk.is_solo();
         let (q0, q1, kv0, kv1) = (rk.h0 * HD, (rk.h0 + rk.nq) * HD, rk.g0 * HD, (rk.g0 + rk.nkv) * HD);
@@ -392,13 +449,21 @@ impl GpuModel {
         ensure!((d == 2304 || d == 4608) && cfg.conv_k == 4,
                 "inkling2 GPU model: hidden {} conv_k {} (built for 2304 or 4608 / conv_k 4)", d, cfg.conv_k);
         let k = Ink2Kernels::global(dev)?;
-        let native = if is_exl3 {
+        let native = if is_exl3 || is_tfq5 {
             if super::actq::mode() == super::actq::ExpertAct::Native {
-                crate::boot_report::notice("--inkling2-expert-act native: not applicable to EXL3 packs; using EXL3 expert path");
+                let kind = if is_tfq5 { "VeloQ1 (TFQ5)" } else { "EXL3" };
+                crate::boot_report::notice(&format!(
+                    "--inkling2-expert-act native: not applicable to {kind} packs; using {kind} expert path"
+                ));
             }
             false
         } else {
             super::actq::mode() == super::actq::ExpertAct::Native
+        };
+        let tfq5_luts = if is_tfq5 {
+            Some(super::gpu::moe::Tfq5Luts::load(dev, dir)?)
+        } else {
+            None
         };
         let g = |n: &str| -> Result<Vec<f32>> { pack.plain(&format!("{P}{n}")) };
         let up = |v: &[f32]| -> Result<CudaSlice<f32>> { Ok(dev.htod_sync_copy(v)?) };
@@ -411,7 +476,7 @@ impl GpuModel {
         // adds 9.43 GB/rank (75.4 GB cluster-wide); non-Ulysses SP prefill uses sharded weights + Q8_64 RS with zero extra VRAM.
         let want_ulysses = matches!(rk.world, 3 | 4 | 6 | 8) && cfg.hidden == 2304;
         // Wave 3B (C41 follow-up): fast post-repack flat binary NVMe stage cache for native unlooped Inkling-2 packs.
-        let stage_eligible = !is_exl3 && !want_ulysses && !cfg.is_looped();
+        let stage_eligible = !is_exl3 && !is_tfq5 && !want_ulysses && !cfg.is_looped();
         let attn_dt_cur = attn_dtype();
         let head_bf12_cur = super::gpu::head::lm_head_bf12();
         if stage_eligible {
@@ -496,7 +561,11 @@ impl GpuModel {
                 r_scale: up(&sl_n(g(&format!("{a}rel_l2_clip.scale"))?, DREL, rk.h0, rk.h0 + rk.nq))?,
                 rel_proj: up(&g(&format!("{a}rel_logits_proj.proj"))?)?,
                 norms, mlp_norm: up(&g(&format!("{p}mlp_norm.weight"))?)?, gates,
-                moe: if native { super::actq::load_layer_range(dev, &pack, l, rk.c0, rk.c1)? } else { MoeLayerDev::load_for_rank(dev, &pack, l, &rk)? }, ext: cfg.rel_ext(l),
+                moe: if native {
+                    super::actq::load_layer_range(dev, &pack, l, rk.c0, rk.c1)?
+                } else {
+                    MoeLayerDev::load_for_rank_with_tfq5_luts(dev, &pack, l, &rk, tfq5_luts.clone())?
+                }, ext: cfg.rel_ext(l),
             });
         }
         let attn_q = (0..cfg.layers - 1).map(|i| up(&g(&format!("attn_res.attn_queries.{i}"))?)).collect::<Result<Vec<_>>>()?;
@@ -569,6 +638,10 @@ impl GpuModel {
 
     /// A lane able to hold `max_ctx` positions (full slots cap = next power of two >= max_ctx).
     pub fn new_lane(&self, max_ctx: usize) -> Result<Lane> {
+        self.new_lane_with_pool(max_ctx, None)
+    }
+
+    pub(super) fn new_lane_with_pool(&self, max_ctx: usize, mut pool: Option<&mut KvVmm>) -> Result<Lane> {
         let c = &self.cfg;
         let d = c.hidden;
         let n = c.visits();
@@ -585,10 +658,8 @@ impl GpuModel {
             let kvw = self.rank.kvw();
             // FP8 stores 1 byte per element inside a half-sized u16 slice (exact 2x savings vs FP16).
             let u16_len = if fp8 { (cp * kvw) / 2 } else { cp * kvw };
-            let mut a = dev.alloc_zeros::<u16>(u16_len)?;
-            let mut b = dev.alloc_zeros::<u16>(u16_len)?;
-            dev.memset_zeros(&mut a)?;
-            dev.memset_zeros(&mut b)?;
+            let backing = if c.is_sliding[l] { None } else { pool.as_deref_mut() };
+            let (a, b) = KvPlane::pair(dev, u16_len, backing)?;
             kc.push(a);
             vc.push(b);
             if let (Some(ksv), Some(vsv)) = (ks.as_mut(), vs.as_mut()) {
@@ -620,6 +691,7 @@ impl GpuModel {
         let d = self.cfg.hidden;
         let nh = self.cfg.heads;
         let is_exl3 = self.layers.first().is_some_and(|l| l.moe.exl3.is_some());
+        let is_tfq5 = self.layers.first().is_some_and(|l| l.moe.tfq5.is_some());
         let f = |n: usize| -> Result<CudaSlice<f32>> { let mut x = dev.alloc_zeros::<f32>(n)?; dev.memset_zeros(&mut x)?; Ok(x) };
         let h = |n: usize| -> Result<CudaSlice<u16>> { let mut x = dev.alloc_zeros::<u16>(n)?; dev.memset_zeros(&mut x)?; Ok(x) };
         let cm = CHUNK;
@@ -647,7 +719,7 @@ impl GpuModel {
             finn: f(MAX_OUT * d)?,
             logits: f(MAX_OUT * self.head.n)?,
             hs: HeadScratch::new(dev, &self.head)?,
-            moe: MoeScratch::new_for_cfg(dev, &self.cfg, &self.rank, cm, is_exl3)?,
+            moe: MoeScratch::new_for_pack(dev, &self.cfg, &self.rank, cm, is_exl3, is_tfq5)?,
             smp_max: f(MAX_OUT * SMP_G)?,
             smp_idx: dev.htod_sync_copy(&vec![0i32; MAX_OUT * SMP_G])?,
             smp_seed: dev.htod_sync_copy(&vec![0u64; MAX_OUT])?,
@@ -1050,7 +1122,7 @@ impl GpuModel {
                 full: (!lw.sliding) as i32, log_alpha: c.log_alpha, log_floor: c.log_floor,
                 cw_k: dp(&lw.cw_k), cw_v: dp(&lw.cw_v), conv_div: if lw.sliding { 1.0 / 5f32.sqrt() } else { 1.0 / 3.0 },
                 ring_k: dp(&ring[0]), ring_v: dp(&ring[1]), ring_mask: (RING - 1) as i32, ring_write: rw as i32,
-                kc: dp(&ln.kc[slot]), vc: dp(&ln.vc[slot]), cap_mask: (cap - 1) as u32, eps: c.eps, qf, rf, p0: s.p0 as i32, m: s.m as i32,
+                kc: ln.kc[slot].ptr(), vc: ln.vc[slot].ptr(), cap_mask: (cap - 1) as u32, eps: c.eps, qf, rf, p0: s.p0 as i32, m: s.m as i32,
                 ks: ks_p, vs: vs_p,
             })?;
             if !rw {
@@ -1068,7 +1140,7 @@ impl GpuModel {
                     (lw.og as i32, dp(&ws.att) + ((r0 + j0) * nq * HD * 2) as u64)
                 };
                 tpk::attn_gqa(k, nq, gqa, &AttnArgs {
-                    qf: qf + (j0 * nq * HD * 4) as u64, rf: rf + (j0 * nq * DREL * 4) as u64, kc: dp(&ln.kc[slot]), vc: dp(&ln.vc[slot]),
+                    qf: qf + (j0 * nq * HD * 4) as u64, rf: rf + (j0 * nq * DREL * 4) as u64, kc: ln.kc[slot].ptr(), vc: ln.vc[slot].ptr(),
                     cap_mask: (cap - 1) as u32, proj: dp(&lw.rel_proj), ext: lw.ext as i32,
                     window: window as i32, p0: (s.p0 + j0) as i32, m: mg as i32, chunk: 0, c0: 0,
                     y: ybase + (j0 * ldy * 4) as u64, ldy: ldy as i32, os: lw.os as i32, og: og_arg,
@@ -1175,7 +1247,7 @@ impl GpuModel {
                                         &b4,
                                     )?;
                                 }
-                                super::pack::ExpFmt::Exl3 { .. } => unreachable!(),
+                                super::pack::ExpFmt::Exl3 { .. } | super::pack::ExpFmt::Tfq5 => unreachable!(),
                             }
                             super::actq::forward_prequantized(&self.dev, &lw.moe, &ws.moe, aq, dp(&ws.mo), m)?;
                         } else {
@@ -1267,8 +1339,8 @@ impl GpuModel {
         for (li, ln) in lanes.iter().enumerate() {
             for slot in 0..ns {
                 let e = &mut t[(li * ns + slot) * LANE_SLOT_U64..][..LANE_SLOT_U64];
-                e[0] = dp(&ln.kc[slot]);
-                e[1] = dp(&ln.vc[slot]);
+                e[0] = ln.kc[slot].ptr();
+                e[1] = ln.vc[slot].ptr();
                 for r in 0..4 { e[2 + r] = dp(&ln.ring[slot][r]); }
                 e[6] = (ln.cap[slot] - 1) as u64;
                 e[7] = ln.ks.as_ref().map_or(0, |v| dp(&v[slot]));
@@ -1382,21 +1454,9 @@ impl GpuModel {
                     | if use_mr_tc { 16 } else { 0 });
             if ws.graphs.exec.len() <= gi { ws.graphs.exec.resize_with(gi + 1, || None); }
             if ws.graphs.exec[gi].is_none() {
-                let old = self.k.stream.replace(st);
-                let r = (|| -> Result<(sys::CUgraph, sys::CUgraphExec)> {
-                    ensure!(sys::cuStreamBeginCapture_v2(st, sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) == sys::CUresult::CUDA_SUCCESS, "begin capture");
-                    let r = self.run(ws, &Rows::Lanes(n, runs), n, idp, &outr);
-                    let mut g: sys::CUgraph = std::ptr::null_mut();
-                    let e = sys::cuStreamEndCapture(st, &mut g);
-                    r?;
-                    ensure!(e == sys::CUresult::CUDA_SUCCESS, "end capture: {e:?}");
-                    let mut x: sys::CUgraphExec = std::ptr::null_mut();
-                    let e = sys::cuGraphInstantiateWithFlags(&mut x, g, 0);
-                    ensure!(e == sys::CUresult::CUDA_SUCCESS, "graph instantiate: {e:?}");
-                    Ok((g, x))
-                })();
-                self.k.stream.set(old);
-                ws.graphs.exec[gi] = Some(r?);
+                let capture = GraphCapture::begin(self.k, st)?;
+                self.run(ws, &Rows::Lanes(n, runs), n, idp, &outr)?;
+                ws.graphs.exec[gi] = Some(capture.instantiate()?);
             }
             let (_, x) = ws.graphs.exec[gi].unwrap();
             let e = sys::cuGraphLaunch(x, st);

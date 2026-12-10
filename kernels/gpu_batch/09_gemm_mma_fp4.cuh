@@ -518,9 +518,9 @@ extern "C" __global__ __launch_bounds__(256) void gemm_bf16_mma_det_b(
 
 // ---- 48-SM Vectorized Small-M BF16 GEMV/GEMM (`gemm_bf16_vec_b`):
 // 1 warp per output row (4 rows/block -> 64 blocks for M=256 router, 160 blocks for M=640 QSA,
-// 1 block for M=1 shared_expert_gate), 128-bit `uint4` weight reuse across up to 8 columns per y-tile,
+// 1 block for M=1 shared_expert_gate), 128-bit `uint4` weight reuse across up to 16 columns per y-tile,
 // zero smem, zero `.local` spills, fixed warp-shuffle reduction -> 0.000000e0 batch-invariant across ALL N!
-// Grid: (ceil(M/4), ceil(N/8), 1), Block: (128, 1, 1). Requires K % 8 == 0.
+// Grid: (ceil(M/4), ceil(N/16), 1), Block: (128, 1, 1). Requires K % 8 == 0.
 extern "C" __global__ __launch_bounds__(128, 8) void gemm_bf16_vec_b(
     __nv_bfloat16* __restrict__ C, const __nv_bfloat16* __restrict__ W,
     const __nv_bfloat16* __restrict__ X, int M, int K, int N)
@@ -529,8 +529,8 @@ extern "C" __global__ __launch_bounds__(128, 8) void gemm_bf16_vec_b(
     const int lane = threadIdx.x & 31;
     const int m = blockIdx.x * 4 + warp;
     if (m >= M) return;
-    const int n0 = blockIdx.y * 8;
-    const int n_rem = min(8, N - n0);
+    const int n0 = blockIdx.y * 16;
+    const int n_rem = min(16, N - n0);
     const int k_u4 = K >> 3;
     const uint4* W8 = reinterpret_cast<const uint4*>(W) + (long long)m * k_u4;
     const uint4* X8 = reinterpret_cast<const uint4*>(X);
@@ -576,7 +576,7 @@ extern "C" __global__ __launch_bounds__(128, 8) void gemm_bf16_vec_b(
             if (n_rem > 2) C[(long long)(n0 + 2) * M + m] = f2b(a2);
             if (n_rem > 3) C[(long long)(n0 + 3) * M + m] = f2b(a3);
         }
-    } else {
+    } else if (n_rem <= 8) {
         const int c0 = n0 + 0, c1 = n0 + 1, c2 = n0 + 2, c3 = n0 + 3, c4 = n0 + 4;
         const int c5 = (n_rem > 5) ? (n0 + 5) : c0;
         const int c6 = (n_rem > 6) ? (n0 + 6) : c0;
@@ -624,6 +624,66 @@ extern "C" __global__ __launch_bounds__(128, 8) void gemm_bf16_vec_b(
             if (n_rem > 5) C[(long long)(n0 + 5) * M + m] = f2b(a5);
             if (n_rem > 6) C[(long long)(n0 + 6) * M + m] = f2b(a6);
             if (n_rem > 7) C[(long long)(n0 + 7) * M + m] = f2b(a7);
+        }
+    } else {
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+        float a8 = 0.f, a9 = 0.f, a10 = 0.f, a11 = 0.f, a12 = 0.f, a13 = 0.f, a14 = 0.f, a15 = 0.f;
+        for (int k = lane; k < k_u4; k += 32) {
+            const uint4 wv = W8[k];
+            const __nv_bfloat162 w0 = *reinterpret_cast<const __nv_bfloat162*>(&wv.x);
+            const __nv_bfloat162 w1 = *reinterpret_cast<const __nv_bfloat162*>(&wv.y);
+            const __nv_bfloat162 w2 = *reinterpret_cast<const __nv_bfloat162*>(&wv.z);
+            const __nv_bfloat162 w3 = *reinterpret_cast<const __nv_bfloat162*>(&wv.w);
+            const float f0 = b2f(w0.x), f1 = b2f(w0.y), f2 = b2f(w1.x), f3 = b2f(w1.y);
+            const float f4 = b2f(w2.x), f5 = b2f(w2.y), f6 = b2f(w3.x), f7 = b2f(w3.y);
+            auto acc_col = [&](float& acc, int col) {
+                const uint4 xv = X8[(long long)col * k_u4 + k];
+                const __nv_bfloat162 x0 = *reinterpret_cast<const __nv_bfloat162*>(&xv.x);
+                const __nv_bfloat162 x1 = *reinterpret_cast<const __nv_bfloat162*>(&xv.y);
+                const __nv_bfloat162 x2 = *reinterpret_cast<const __nv_bfloat162*>(&xv.z);
+                const __nv_bfloat162 x3 = *reinterpret_cast<const __nv_bfloat162*>(&xv.w);
+                acc += f0 * b2f(x0.x) + f1 * b2f(x0.y) + f2 * b2f(x1.x) + f3 * b2f(x1.y)
+                     + f4 * b2f(x2.x) + f5 * b2f(x2.y) + f6 * b2f(x3.x) + f7 * b2f(x3.y);
+            };
+            acc_col(a0, n0 + 0); acc_col(a1, n0 + 1); acc_col(a2, n0 + 2); acc_col(a3, n0 + 3);
+            acc_col(a4, n0 + 4); acc_col(a5, n0 + 5); acc_col(a6, n0 + 6); acc_col(a7, n0 + 7);
+            acc_col(a8, n0 + 8);
+            if (n_rem > 9)  acc_col(a9,  n0 + 9);
+            if (n_rem > 10) acc_col(a10, n0 + 10);
+            if (n_rem > 11) acc_col(a11, n0 + 11);
+            if (n_rem > 12) acc_col(a12, n0 + 12);
+            if (n_rem > 13) acc_col(a13, n0 + 13);
+            if (n_rem > 14) acc_col(a14, n0 + 14);
+            if (n_rem > 15) acc_col(a15, n0 + 15);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            a0 += __shfl_down_sync(0xFFFFFFFFu, a0, off); a1 += __shfl_down_sync(0xFFFFFFFFu, a1, off);
+            a2 += __shfl_down_sync(0xFFFFFFFFu, a2, off); a3 += __shfl_down_sync(0xFFFFFFFFu, a3, off);
+            a4 += __shfl_down_sync(0xFFFFFFFFu, a4, off); a5 += __shfl_down_sync(0xFFFFFFFFu, a5, off);
+            a6 += __shfl_down_sync(0xFFFFFFFFu, a6, off); a7 += __shfl_down_sync(0xFFFFFFFFu, a7, off);
+            a8 += __shfl_down_sync(0xFFFFFFFFu, a8, off);
+            if (n_rem > 9)  a9  += __shfl_down_sync(0xFFFFFFFFu, a9,  off);
+            if (n_rem > 10) a10 += __shfl_down_sync(0xFFFFFFFFu, a10, off);
+            if (n_rem > 11) a11 += __shfl_down_sync(0xFFFFFFFFu, a11, off);
+            if (n_rem > 12) a12 += __shfl_down_sync(0xFFFFFFFFu, a12, off);
+            if (n_rem > 13) a13 += __shfl_down_sync(0xFFFFFFFFu, a13, off);
+            if (n_rem > 14) a14 += __shfl_down_sync(0xFFFFFFFFu, a14, off);
+            if (n_rem > 15) a15 += __shfl_down_sync(0xFFFFFFFFu, a15, off);
+        }
+        if (lane == 0) {
+            C[(long long)(n0 + 0) * M + m] = f2b(a0); C[(long long)(n0 + 1) * M + m] = f2b(a1);
+            C[(long long)(n0 + 2) * M + m] = f2b(a2); C[(long long)(n0 + 3) * M + m] = f2b(a3);
+            C[(long long)(n0 + 4) * M + m] = f2b(a4); C[(long long)(n0 + 5) * M + m] = f2b(a5);
+            C[(long long)(n0 + 6) * M + m] = f2b(a6); C[(long long)(n0 + 7) * M + m] = f2b(a7);
+            C[(long long)(n0 + 8) * M + m] = f2b(a8);
+            if (n_rem > 9)  C[(long long)(n0 + 9)  * M + m] = f2b(a9);
+            if (n_rem > 10) C[(long long)(n0 + 10) * M + m] = f2b(a10);
+            if (n_rem > 11) C[(long long)(n0 + 11) * M + m] = f2b(a11);
+            if (n_rem > 12) C[(long long)(n0 + 12) * M + m] = f2b(a12);
+            if (n_rem > 13) C[(long long)(n0 + 13) * M + m] = f2b(a13);
+            if (n_rem > 14) C[(long long)(n0 + 14) * M + m] = f2b(a14);
+            if (n_rem > 15) C[(long long)(n0 + 15) * M + m] = f2b(a15);
         }
     }
 }

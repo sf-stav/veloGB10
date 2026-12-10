@@ -13,6 +13,31 @@ use cudarc::driver::{sys, CudaDevice};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static ARMED_BYTES: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_PHASE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Phase-switched persisting L2 partition (GB10 persisting-L2 GEMM-cliff defense):
+///   - `is_decode == false` (prefill): sets `CU_LIMIT_PERSISTING_L2_CACHE_SIZE = 0` so GB10
+///     keeps all 24 MiB of normal L2 during wide GEMMs (avoids GB10's -50.2% persisting-L2 GEMM cliff).
+///   - `is_decode == true` (decode/verify): restores the armed `--l2-pin-mib` persisting partition.
+/// No-op when `--l2-pin-mib == 0` or when already in the requested phase.
+pub fn set_persisting_l2_phase(dev: &CudaDevice, is_decode: bool) {
+    let armed = ARMED_BYTES.load(Ordering::Relaxed);
+    if armed == 0 {
+        return;
+    }
+    let want = if is_decode { armed } else { 0 };
+    if ACTIVE_PHASE_BYTES.load(Ordering::Relaxed) == want {
+        return;
+    }
+    let _ = dev.bind_to_thread();
+    unsafe {
+        if sys::cuCtxSetLimit(sys::CUlimit::CU_LIMIT_PERSISTING_L2_CACHE_SIZE, want)
+            == sys::CUresult::CUDA_SUCCESS
+        {
+            ACTIVE_PHASE_BYTES.store(want, Ordering::Relaxed);
+        }
+    }
+}
 
 /// Resolved persisting L2 partition target in bytes (`--l2-pin-mib`, default 0 = disabled).
 pub fn target_bytes() -> usize {
@@ -62,6 +87,7 @@ pub fn init_persisting_l2(dev: &CudaDevice) -> usize {
                 .compare_exchange(0, bytes, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
             {
+                ACTIVE_PHASE_BYTES.store(bytes, Ordering::Relaxed);
                 crate::reprintln!(
                     "[l2-pin] persisting L2 partition armed: {} MiB / {} MiB hw max ({} MiB L2; --l2-pin-mib)",
                     bytes >> 20,

@@ -523,7 +523,8 @@ extern "C" __global__ void xq_moe_combine_rows(__half* __restrict__ out, const _
     for (int i = tid; i < h; i += bs) {
         float acc = sgv * xq_h2f(ysh[(long long)m * h + i]);
         for (int j = 0; j < k; j++) {
-            acc += wts[(long long)m * k + j] * xq_h2f(yd[(long long)cand[(long long)m * k + j] * h + i]);
+            int ci = cand[(long long)m * k + j];
+            if (ci >= 0) acc += wts[(long long)m * k + j] * xq_h2f(yd[(long long)ci * h + i]);
         }
         out[(long long)m * h + i] = xq_f2h(acc);
     }

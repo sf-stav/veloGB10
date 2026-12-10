@@ -146,7 +146,9 @@ impl BatchScheduler {
             }
             None => None,
         };
-        let (preds, vout, cov_tgt) = if cov_on {
+        let relax_on = !cov_on && schema_valid.is_none()
+            && self.gpu.spec_relax_packed().0 != 0 && self.gpu.spec_verify_block_enabled();
+        let (preds, vout, cov_tgt, relax_res) = if cov_on {
             let (logits, vout) = self.gpu.verify_forward_keep_logits(
                 &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
                 Some(snapshot));
@@ -174,25 +176,38 @@ impl BatchScheduler {
                 tids.extend_from_slice(&ids); tlog.extend_from_slice(&vals);
                 tp1.push(p1); tmar.push(margin);
             }
-            (preds, vout, Some((tids, tlog, tp1, tmar)))
+            (preds, vout, Some((tids, tlog, tp1, tmar)), None)
+        } else if relax_on {
+            let qprobs = vec![1.0f32; drafts.len()];
+            let seeds = vec![0u32; verify_input.len()];
+            let (vsample, vout) = self.gpu.verify_forward_sample(
+                &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
+                Some(snapshot), penalty, &drafts, &qprobs,
+                0.0f32, 1usize, 1.0f32, 0.0f32, &seeds, None);
+            let (na, bn) = vsample.block_result.expect("mtp relax_on requires block_result");
+            (Vec::new(), vout, None, Some((na, bn)))
         } else {
             let (preds, vout) = self.gpu.verify_forward(
                 &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
                 Some(snapshot), penalty);
-            (preds, vout, None)
+            (preds, vout, None, None)
         };
         let verify_ms = verify_t0.elapsed().as_secs_f32() * 1e3;
 
-        // ---- Accept longest prefix (greedy: drafts[i] accepted iff preds[i]==drafts[i]). ----
-        let mut nacc = 0usize;
-        while nacc < drafts.len() && preds[nacc] == drafts[nacc] { nacc += 1; }
-        if let Some(v) = schema_valid {
-            // A draft beyond the schema-valid prefix is never committed (its verify column had no
-            // legal continuation), and the mask is disarmed for the next (unmasked) caller.
-            nacc = nacc.min(v);
-            self.gpu.clear_verify_mask();
-        }
-        let bonus = preds[nacc];
+        // ---- Accept longest prefix (exact argmax by default, or opt-in relaxed greedy). ----
+        let (mut nacc, bonus) = if let Some((na, bn)) = relax_res {
+            (na, bn)
+        } else {
+            let mut na = 0usize;
+            while na < drafts.len() && preds[na] == drafts[na] { na += 1; }
+            if let Some(v) = schema_valid {
+                // A draft beyond the schema-valid prefix is never committed (its verify column had no
+                // legal continuation), and the mask is disarmed for the next (unmasked) caller.
+                na = na.min(v);
+                self.gpu.clear_verify_mask();
+            }
+            (na, preds[na])
+        };
 
         // ---- GDN rollback on partial reject: restore S1 (the checkpoint — no second forward). ----
         // vout column nacc is the hidden at the last accepted position, valid in both cases.
@@ -512,27 +527,31 @@ impl BatchScheduler {
             if cov_on { Some(&mut cov_t20) } else { None });
         let verify_ms = verify_t0.elapsed().as_secs_f32() * 1e3;
 
-        // ---- Speculative rejection sampling accept loop (Leviathan et al. 2023). ----
-        // For each draft position j: accept with prob min(1, p_j(x_j) / q_j(x_j)).
-        // On reject: emit resid_tok[j] and stop. If all accepted: emit bonus_tok.
+        // ---- Speculative rejection sampling accept loop (Sun Alg. 2 block verify / opt-in fast, or Leviathan token). ----
         let mut nacc = 0usize;
         let mut emitted: Vec<u32> = Vec::with_capacity(depth);
-        let mut rejected = false;
-        let eps = 1e-12f32;
-        for j in 0..drafts.len() {
-            let ratio = if qprobs[j] < eps { 1.0 } else { (vsample.p_of_draft[j] / qprobs[j]).min(1.0) };
-            let ru = rng_uniform(step_key, RNG_DOM_ACCEPT, j);
-            if ru < ratio {
-                emitted.push(drafts[j]);
-                nacc += 1;
-            } else {
-                emitted.push(vsample.resid_tok[j]);
-                rejected = true;
-                break;
+        if let Some((na, bn)) = vsample.block_result {
+            emitted.extend_from_slice(&drafts[..na]);
+            emitted.push(bn);
+            nacc = na;
+        } else {
+            let mut rejected = false;
+            let eps = 1e-12f32;
+            for j in 0..drafts.len() {
+                let ratio = if qprobs[j] < eps { 1.0 } else { (vsample.p_of_draft[j] / qprobs[j]).min(1.0) };
+                let ru = rng_uniform(step_key, RNG_DOM_ACCEPT, j);
+                if ru < ratio {
+                    emitted.push(drafts[j]);
+                    nacc += 1;
+                } else {
+                    emitted.push(vsample.resid_tok[j]);
+                    rejected = true;
+                    break;
+                }
             }
-        }
-        if !rejected {
-            emitted.push(vsample.bonus_tok);
+            if !rejected {
+                emitted.push(vsample.bonus_tok);
+            }
         }
 
         // ---- GDN rollback on partial reject. ----

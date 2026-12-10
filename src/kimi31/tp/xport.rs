@@ -117,6 +117,174 @@ impl Xport {
         })
     }
 
+    /// Minimum BF16 wire bytes before 2-RTT Direct RS+AG beats 1-RTT All-to-All (`0` when unavailable).
+    pub fn direct_rsag_min_bytes(&self) -> usize {
+        match &self.kind {
+            Kind::Rdma { rdma, .. } => rdma.direct_rsag_min_bytes(),
+            _ => 0,
+        }
+    }
+
+    /// Non-zero if ANY Velo-Fabric RDMA context (primary, single-stage, or dual-rail twins) has aborted.
+    pub fn abort_status(&self) -> u64 {
+        match &self.kind {
+            Kind::Rdma { rdma, .. } => rdma.abort_code(),
+            _ => 0,
+        }
+    }
+
+    /// Fail fast if any RDMA collective context has entered cooperative abort (prevents silent I9 no-op garbage).
+    pub fn check_healthy(&self) -> Result<()> {
+        let ab = self.abort_status();
+        ensure!(
+            ab == 0,
+            "kimi31 Velo-Fabric RDMA transport aborted (code={ab:#018x} / {ab}); aborting request rather than emitting unreduced activations"
+        );
+        Ok(())
+    }
+
+    /// Optimal BF16 Direct RS+AG chunk size (elements, multiple of `8 * world`) when a wide frame
+    /// (`world >= 3`, `n * 2 >= direct_rsag_min`) should run 2-RTT dual-rail BF16 Direct RS+AG
+    /// (`1.75x` wire at W=8 vs `7x` All-to-All = `4x` less wire!).
+    pub fn wide_bf16_direct_rsag_chunk(&self, n: usize, max_elems: usize) -> Option<usize> {
+        match &self.kind {
+            Kind::Rdma { rdma, .. } => rdma.wide_bf16_direct_rsag_chunk(n, max_elems),
+            _ => None,
+        }
+    }
+
+    /// K17: Optimal native BF16-in/BF16-out RHT32+Q8_128 Direct RS+AG chunk size (`1.97x` less wire, 0 bf16<->f32).
+    pub fn wide_bf16_direct_rsag_q8_chunk(&self, n: usize) -> Option<usize> {
+        match &self.kind {
+            Kind::Rdma { rdma, .. } => rdma.wide_bf16_direct_rsag_q8_chunk(n),
+            _ => None,
+        }
+    }
+
+    /// K17: Execute one native BF16-in/BF16-out 2-RTT RHT32+Q8_128 Direct RS+AG chunk directly on `compute_stream`.
+    pub fn all_reduce_bf16_rsag_q8(
+        &self,
+        compute_stream: sys::CUstream,
+        bf16_ptr: u64,
+        n: usize,
+    ) -> Result<bool> {
+        match &self.kind {
+            Kind::Solo => Ok(true),
+            Kind::Rdma { rdma, stream, .. } => {
+                rdma.all_reduce_bf16_rsag_q8_raw(compute_stream, stream, bf16_ptr, n)
+            }
+            Kind::Loop { .. } => Ok(false),
+        }
+    }
+
+    /// W8-2: Execute a pipelined multi-chunk batch of `Q8_128` Direct RS+AG frames (up to 4 chunks overlapped!).
+    pub fn all_reduce_bf16_rsag_q8_batch(
+        &self,
+        compute_stream: sys::CUstream,
+        chunks: &[(u64, usize)],
+        max_blocks: u32,
+    ) -> Result<bool> {
+        match &self.kind {
+            Kind::Solo => Ok(true),
+            Kind::Rdma { rdma, stream, .. } => {
+                rdma.all_reduce_bf16_rsag_q8_batch_raw(compute_stream, stream, chunks, max_blocks)
+            }
+            Kind::Loop { .. } => Ok(false),
+        }
+    }
+
+    /// Native 1-RTT BF16-in/BF16-out PDL AllReduce on raw device pointer `base_ptr` (`n` BF16 elems).
+    pub fn all_reduce_bf16_raw(&self, compute_stream: sys::CUstream, base_ptr: u64, n: usize) -> Result<bool> {
+        match &self.kind {
+            Kind::Solo => Ok(true),
+            Kind::Rdma { rdma, stream, .. } => {
+                if n == 0 {
+                    return Ok(true);
+                }
+                if n % 8 != 0 {
+                    return Ok(false);
+                }
+                rdma.all_reduce_bf16_io_raw(compute_stream, stream, base_ptr, n)
+            }
+            Kind::Loop { .. } => Ok(false),
+        }
+    }
+
+    /// K10+W5-B: Consumer-fused BF16 Stage + Collect + optional ResidualAdd + BF16 RMSNorm
+    /// + interruptible RDMA-wait L2 prefetch of `[pf_ptr, pf_ptr + pf_bytes)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn all_reduce_k31_resnorm_raw(
+        &self,
+        compute_stream: sys::CUstream,
+        normed: u64,
+        residual: u64,
+        local: u64,
+        w_norm: u64,
+        dim: usize,
+        batch: usize,
+        eps: f32,
+        round_norm_bf16: bool,
+        pf_ptr: u64,
+        pf_bytes: u32,
+    ) -> Result<bool> {
+        match &self.kind {
+            Kind::Rdma { rdma, .. } if self.world > 1 => rdma.all_reduce_k31_resnorm_raw(
+                compute_stream, normed, residual, local, w_norm, dim, batch, eps, round_norm_bf16,
+                pf_ptr, pf_bytes,
+            ),
+            _ => Ok(false),
+        }
+    }
+
+    /// K10+W5-B: Consumer-fused BF16 Stage + Collect + Block AttnRes Mix + Output RMSNorm
+    /// + interruptible RDMA-wait L2 prefetch of `[pf_ptr, pf_ptr + pf_bytes)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn all_reduce_k31_attnres_raw(
+        &self,
+        compute_stream: sys::CUstream,
+        prefix: u64,
+        local_delta: u64,
+        blocks: u64,
+        score_w: u64,
+        norm_w: u64,
+        out: u64,
+        m: usize,
+        h: usize,
+        max_blocks: usize,
+        delta_mode: i32,
+        write_idx: i32,
+        sources: i32,
+        eps: f32,
+        pf_ptr: u64,
+        pf_bytes: u32,
+    ) -> Result<bool> {
+        match &self.kind {
+            Kind::Rdma { rdma, .. } if self.world > 1 => rdma.all_reduce_k31_attnres_raw(
+                compute_stream, prefix, local_delta, blocks, score_w, norm_w, out,
+                m, h, max_blocks, delta_mode, write_idx, sources, eps,
+                pf_ptr, pf_bytes,
+            ),
+            _ => Ok(false),
+        }
+    }
+
+    /// Direct 2-RTT BF16-wire Direct RS+AG over an FP32 scratch buffer `f32_ptr` (`n` elems) directly
+    /// on `compute_stream` (100% CUDA-Graph capturable, zero cross-stream event hops!).
+    pub fn all_reduce_bf16_via_f32_rsag(
+        &self,
+        compute_stream: sys::CUstream,
+        f32_ptr: u64,
+        n: usize,
+    ) -> Result<()> {
+        match &self.kind {
+            Kind::Solo => Ok(()),
+            Kind::Rdma { rdma, stream, .. } => {
+                rdma.all_reduce_raw_b16(compute_stream, stream, f32_ptr, n, None)
+            }
+            Kind::Loop { .. } => anyhow::bail!("all_reduce_bf16_via_f32_rsag called on Loop xport"),
+        }
+    }
+
     /// Native BF16-in / BF16-out 1-RTT dual-rail PDL AllReduce directly on `compute_stream`!
     /// Automatically chunks wide prefill buffers (`M = 64`: `458,752` BF16 elems > `393,184` single-shot
     /// cap) into `<= single_cap` 8-aligned native BF16 PDL slices — eliminating 374 `bf16<->f32` launches
@@ -193,7 +361,9 @@ impl Xport {
                 // Single-slot PDL path launches directly onto `compute_stream` (zero event hops!).
                 // Only fall back to cross-stream ordering when `n` exceeds the direct PDL single-shot cap.
                 let wire_bytes = n * if bf16_wire { 2 } else { 4 };
-                if wire_bytes + 64 <= 768 * 1024 && (n % 8 == 0) {
+                let fits_direct = (wire_bytes + 64 <= 768 * 1024 && (n % 8 == 0))
+                    || (bf16_wire && rdma.wide_bf16_direct_rsag_chunk(n, n) == Some(n));
+                if fits_direct {
                     if bf16_wire {
                         rdma.all_reduce_raw_b16(compute_stream, stream, *buf.device_ptr(), n, wide_row_len)
                     } else {

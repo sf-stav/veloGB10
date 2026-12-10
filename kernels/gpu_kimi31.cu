@@ -36,6 +36,9 @@ extern "C" __global__ void kimi31_kernel_build_id(unsigned long long* out) {
 
 #include "gpu_kimi31/00_common.cuh"
 #include "gpu_kimi31/10_exl3_mcg_mul1.cuh"
+#include "gpu_kimi31/12_nvfp4_dense.cuh"
+#include "gpu_kimi31/14_bf12_gemm.cuh"
+#include "gpu_kimi31/15_tfq5_moe.cuh"
 #include "gpu_kimi31/20_attnres.cuh"
 #include "gpu_kimi31/30_kda.cuh"
 #include "gpu_kimi31/40_dsa.cuh"

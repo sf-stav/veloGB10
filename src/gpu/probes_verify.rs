@@ -410,7 +410,6 @@ impl GpuModel {
         // lossless-MTP contract); s_state alone is insufficient.
         // TP: the state buffers are allocated at FULL head shape (the head-proof red zone), so the
         // per-slot extent is each buffer's own half-length, not the global-config product.
-        let per_slot = state.s_state.iter().flatten().next().map(|b| b.len() / 2).unwrap_or(0);
         let per_slot_conv = state.conv_state.iter().flatten().next().map(|b| b.len() / 2).unwrap_or(0);
         let _ = self.cfg.num_kv_heads;
         let _ = kv_stride;
@@ -422,7 +421,17 @@ impl GpuModel {
                 LayerType::LinearAttention => {
                     let s = self.dev.dtoh_sync_copy(state.s_state[li].as_ref().unwrap()).unwrap();
                     let c = self.dev.dtoh_sync_copy(state.conv_state[li].as_ref().unwrap()).unwrap();
-                    for j in 0..per_slot { let dd=(s[per_slot+j]-s[j]).abs(); if dd>worst_s{worst_s=dd;} if dd>wl_s {wl_s=dd;} }
+                    let per_slot_s = s.len() / 2;
+                    if self.gdn_layer_mode(li) != GdnStateMode::Fp32 {
+                        for j in 0..per_slot_s {
+                            if s[per_slot_s + j].to_bits() != s[j].to_bits() {
+                                worst_s = worst_s.max(1.0);
+                                wl_s = wl_s.max(1.0);
+                            }
+                        }
+                    } else {
+                        for j in 0..per_slot_s { let dd=(s[per_slot_s+j]-s[j]).abs(); if dd>worst_s{worst_s=dd;} if dd>wl_s {wl_s=dd;} }
+                    }
                     for j in 0..per_slot_conv { let dd=(c[per_slot_conv+j]-c[j]).abs(); if dd>worst_conv{worst_conv=dd;} if dd>wl_c {wl_c=dd;} }
                 }
                 LayerType::FullAttention => {

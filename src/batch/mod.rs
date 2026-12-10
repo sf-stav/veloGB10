@@ -22,6 +22,7 @@ mod copy_span;
 mod decode;
 mod df2;
 mod dspark;
+mod gaad;
 mod helpers;
 mod lifecycle;
 mod mtp_forest;
@@ -434,6 +435,9 @@ pub struct MtpPolicy {
     /// Per-position CONDITIONAL acceptance: `hz[i]` = P(draft i accepted | drafts 1..i-1 accepted),
     /// as (accepted, offered) counts. This is the whole basis of the depth decision — see `yield_at`.
     hz: [(f64, f64); MAX_AUTO_DEPTH],
+    /// CurveK online decaying-EWMA survival curve (decay = 0.985/step, deterministic FP64 SPMD)
+    /// so native MTP.0 adapts depth `k*` rapidly across prose/code/JSON workload shifts.
+    pub(super) hz_ewma: [(f64, f64); MAX_AUTO_DEPTH],
     decode_steps: u64,
     retry_at: u64,
     /// First window after (re)activation is SHORT: at TP=2 MTP usually loses (every speculative
@@ -1029,6 +1033,21 @@ pub struct BatchScheduler {
     /// COPY27B (`--copy-span on`, default off): the armed copy arm (proposer config + width cap);
     /// None = the arm is off and no copy code runs.
     copy_arm: Option<crate::exl3_serve::CopyArm>,
+    /// SpecRouter: SPMD-identical EWMA of DWarp emitted tokens per step (used by SpecRouter to
+    /// gate copy-span proposals against neural drafter break-even).
+    df2_ema_yield: f32,
+    /// Cadence (`c=5..8`): SPMD-identical EWMA of emitted tokens per lane in high-concurrency
+    /// packed DWarp (`p >= 5`) + cooldown steps before re-probing if high-entropy traffic falls
+    /// below break-even.
+    cadence_ema_yield: f32,
+    cadence_cooldown: u32,
+    /// GaaD telemetry counters (forced-token commits & schema-spliced steps).
+    gaad_stat_steps: u64,
+    gaad_stat_forced: u64,
+    /// W2 / GaaD TP mirror: path to the synced `tokenizer.json` and cached `VocabTable` used to
+    /// rebuild shipped `WireRequest::schema_spec` identically on worker ranks.
+    tp_tokenizer_path: Option<std::path::PathBuf>,
+    tp_schema_vocab: Option<crate::json_schema::VocabTable>,
 }
 
 #[cfg(test)]

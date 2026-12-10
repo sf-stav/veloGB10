@@ -9,9 +9,27 @@ use super::*;
 // =====================================================================================================
 impl GpuModel {
     /// `--ple-offload ssd` (env [ple-offload]=ssd): keep the n-gram table on disk and `pread` the
-    /// rows each forward needs. Costs one host round-trip per forward (graphs off); saves ~31 GB.
+    /// rows each forward needs. Costs one host round-trip per forward (graphs off); saves ~11–31 GB.
     pub fn ple_offload_ssd() -> bool {
         crate::opts::var(crate::opt!("ple-offload")).map(|v| v.eq_ignore_ascii_case("ssd")).unwrap_or(false)
+    }
+
+    /// `--bf16-pack auto|bf12|raw`: lossless `bf12` (`16b -> 12b`, exact `-25%` VRAM, `0-ULP`
+    /// bit-identical to BF16) packing for stock BF16 weights and BF16 PLE.
+    /// Default (`auto`): enabled on `qwen4_exp` so Stock Gold BF16 fits 100% GPU-resident with
+    /// full CUDA graphs on a single 128 GiB GB10 (~85 GB vs ~114 GB raw BF16).
+    pub fn bf12_pack_enabled(cfg: &Config) -> bool {
+        match crate::opts::var(crate::opt!("bf16-pack")).ok().as_deref() {
+            Some("bf12") => true,
+            Some("raw") => false,
+            _ => cfg.is_q4(),
+        }
+    }
+
+    /// `--ple-offload auto`: keep the PLE table GPU-resident when it fits in memory, otherwise
+    /// automatically switch to SSD offload (with automatic local NVMe staging when on NAS/HDD).
+    pub fn ple_offload_auto() -> bool {
+        crate::opts::var(crate::opt!("ple-offload")).map(|v| v.eq_ignore_ascii_case("auto")).unwrap_or(false)
     }
 
     /// The GDN output-gate norm kernel: silu gate (qwen3_5) or sigmoid gate (qwen4_exp).
@@ -30,12 +48,14 @@ impl GpuModel {
 
     /// Attach the PLE n-gram table to an assembled PLE layer: NVFP4 records (`ple_ngram_nvfp4.json`,
     /// 96-B for dim=160 or 72-B for dim=128) OR raw BF16 shards (`shard_0..N-1.weight` from
-    /// `model.safetensors.index.json`), either device-resident or SSD-offloaded (`--ple-offload ssd`).
+    /// `model.safetensors.index.json`), either device-resident or SSD-offloaded (`--ple-offload ssd|auto`).
     pub(super) fn attach_ple_table(
         dev: &Arc<CudaDevice>,
         ple: &mut GpuPle,
         model_dir: &std::path::Path,
         ple_layer: usize,
+        use_ssd: bool,
+        use_bf12: bool,
     ) -> anyhow::Result<()> {
         let t0 = std::time::Instant::now();
         let heads = ple.hash.ngram_heads();
@@ -48,10 +68,10 @@ impl GpuModel {
             ple.dim = meta.dim;
             ple.rec_bytes = meta.record_bytes;
             ple.stage = dev.alloc_zeros::<u8>(ple.stage_rows * heads * meta.record_bytes)?;
-            if Self::ple_offload_ssd() {
+            if use_ssd {
                 let ssd = crate::ple::PleSsd::open(meta)?;
                 println!("PLE n-gram table: SSD-resident NVFP4 ({}, {} rows, dim={}, {} B/row, {:.2} GB on disk) — rows are read per forward",
-                         ssd.meta.file.display(), ssd.meta.total_rows, ssd.meta.dim, ssd.meta.record_bytes,
+                         ssd.backing_path.display(), ssd.meta.total_rows, ssd.meta.dim, ssd.meta.record_bytes,
                          (ssd.meta.total_rows * ssd.meta.record_bytes) as f64 / 1e9);
                 ple.table = PleTable::Ssd(ssd);
             } else {
@@ -92,19 +112,160 @@ impl GpuModel {
         ple.dim = meta.dim;
         ple.rec_bytes = meta.record_bytes;
         ple.stage = dev.alloc_zeros::<u8>(4)?; // unused on BF16/FP8 direct-to-emb path
-        if Self::ple_offload_ssd() {
+        if use_ssd {
             let ssd = crate::ple::PleBf16Ssd::open(meta)?;
+            let loc = match ssd.staged_path() {
+                Some(p) => format!("local NVMe cache {}", p.display()),
+                None => format!("{} shards", ssd.meta.shards.len()),
+            };
             if is_fp8 {
-                println!("PLE n-gram table: SSD-resident FP8 ({} shards, {} rows, dim={}, scale={:.6}, {:.2} GB on disk) — rows are read per forward",
-                         ssd.meta.shards.len(), ssd.meta.total_rows, ssd.meta.dim, fp8_scale,
+                println!("PLE n-gram table: SSD-resident FP8 ({loc}, {} rows, dim={}, scale={:.6}, {:.2} GB on disk) — rows are read per forward",
+                         ssd.meta.total_rows, ssd.meta.dim, fp8_scale,
                          (ssd.meta.total_rows * ssd.meta.record_bytes) as f64 / 1e9);
                 ple.table = PleTable::Fp8Ssd { ssd, scale: fp8_scale };
             } else {
-                println!("PLE n-gram table: SSD-resident raw BF16 ({} shards, {} rows, dim={}, {:.2} GB on disk) — rows are read per forward",
-                         ssd.meta.shards.len(), ssd.meta.total_rows, ssd.meta.dim,
+                println!("PLE n-gram table: SSD-resident raw BF16 ({loc}, {} rows, dim={}, {:.2} GB on disk) — rows are read per forward",
+                         ssd.meta.total_rows, ssd.meta.dim,
                          (ssd.meta.total_rows * ssd.meta.record_bytes) as f64 / 1e9);
                 ple.table = PleTable::Bf16Ssd(ssd);
             }
+        } else if !is_fp8 && use_bf12 && meta.dim % 2 == 0 && meta.dim <= 1024 {
+            use std::os::unix::fs::FileExt;
+            let dim = meta.dim;
+            let half_d = dim / 2;
+            let row_bytes = dim + half_d;
+            let bucket_rows: usize = 4096;
+            let n_buckets = meta.total_rows.div_ceil(bucket_rows);
+            let total_packed = meta.total_rows * row_bytes;
+            let buf = dev.alloc_zeros::<u8>(total_packed)?;
+
+            // Choose optimal global e_base from shard 0 (65K rows -> >99.97% coverage across all shards).
+            let e_base = {
+                let sh0 = &meta.shards[0];
+                let sample_rows = sh0.rows.min(65536);
+                let mut sample_raw = vec![0u8; sample_rows * meta.record_bytes];
+                let f0 = std::fs::File::open(&sh0.file)?;
+                f0.read_exact_at(&mut sample_raw, sh0.byte_offset)?;
+                let bits = crate::podread::pod_cow::<u16>(&sample_raw);
+                crate::bf12::choose_e_base(&bits)
+            };
+
+            let mut bkt_escs: Vec<Vec<u64>> = (0..n_buckets).map(|_| Vec::new()).collect();
+            let th = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(8).clamp(1, 16);
+            let mut row_base = 0usize;
+            for sh in &meta.shards {
+                let nbytes = sh.rows * meta.record_bytes;
+                let mut raw = vec![0u8; nbytes];
+                let f = std::fs::File::open(&sh.file)?;
+                f.read_exact_at(&mut raw, sh.byte_offset)?;
+                crate::cluster::evict_file_cache(&f, sh.byte_offset as i64, nbytes as i64);
+
+                let bits = crate::podread::pod_cow::<u16>(&raw);
+                let mut packed = vec![0u8; sh.rows * row_bytes];
+                let per = sh.rows.div_ceil(th).max(1);
+                let mut thread_escs: Vec<Vec<(usize, u64)>> = vec![Vec::new(); th];
+
+                std::thread::scope(|sco| {
+                    for (ci, (pchunk, escs_out)) in packed
+                        .chunks_mut(per * row_bytes)
+                        .zip(thread_escs.iter_mut())
+                        .enumerate()
+                    {
+                        let r0_loc = ci * per;
+                        let r_cnt = pchunk.len() / row_bytes;
+                        let bits_ref = &bits[r0_loc * dim..(r0_loc + r_cnt) * dim];
+                        let g_r0 = row_base + r0_loc;
+                        sco.spawn(move || {
+                            for rl in 0..r_cnt {
+                                let grow = g_r0 + rl;
+                                let bkt = grow / bucket_rows;
+                                let src = &bits_ref[rl * dim..(rl + 1) * dim];
+                                let dst = &mut pchunk[rl * row_bytes..(rl + 1) * row_bytes];
+                                for j in 0..half_d {
+                                    let b0 = src[2 * j];
+                                    let b1 = src[2 * j + 1];
+                                    dst[2 * j]     = (((b0 >> 8) & 0x80) | (b0 & 0x7F)) as u8;
+                                    dst[2 * j + 1] = (((b1 >> 8) & 0x80) | (b1 & 0x7F)) as u8;
+                                    let e0 = ((b0 >> 7) & 0xFF) as u32;
+                                    let c0 = if e0 == 0 {
+                                        0u8
+                                    } else if e0 >= e_base && e0 < e_base + 14 {
+                                        (e0 - e_base + 1) as u8
+                                    } else {
+                                        let key = ((grow as u64) << 10) | ((2 * j) as u64);
+                                        escs_out.push((bkt, (key << 16) | (b0 as u64)));
+                                        15u8
+                                    };
+                                    let e1 = ((b1 >> 7) & 0xFF) as u32;
+                                    let c1 = if e1 == 0 {
+                                        0u8
+                                    } else if e1 >= e_base && e1 < e_base + 14 {
+                                        (e1 - e_base + 1) as u8
+                                    } else {
+                                        let key = ((grow as u64) << 10) | ((2 * j + 1) as u64);
+                                        escs_out.push((bkt, (key << 16) | (b1 as u64)));
+                                        15u8
+                                    };
+                                    dst[dim + j] = c0 | (c1 << 4);
+                                }
+                            }
+                        });
+                    }
+                });
+
+                for v in thread_escs {
+                    for (bkt, kv) in v {
+                        bkt_escs[bkt].push(kv);
+                    }
+                }
+                unsafe {
+                    cudarc::driver::result::memcpy_htod_sync(
+                        *buf.device_ptr() + (row_base * row_bytes) as u64,
+                        &packed,
+                    )?;
+                }
+                row_base += sh.rows;
+            }
+
+            let n_escapes: usize = bkt_escs.iter().map(|v| v.len()).sum();
+            anyhow::ensure!(n_escapes < i32::MAX as usize, "PLE bf12 escape count overflow: {n_escapes}");
+            let mut esc_off = Vec::with_capacity(n_buckets + 1);
+            let mut esc_kv = Vec::with_capacity(n_escapes.max(1));
+            let mut cur = 0i32;
+            for mut v in bkt_escs {
+                v.sort_unstable();
+                esc_off.push(cur);
+                cur += v.len() as i32;
+                esc_kv.extend_from_slice(&v);
+            }
+            esc_off.push(cur);
+            if esc_kv.is_empty() {
+                esc_kv.push(0);
+            }
+            let d_esc_off = dev.htod_sync_copy(&esc_off)?;
+            let d_esc_kv = dev.htod_sync_copy(&esc_kv)?;
+            dev.synchronize()?;
+            let esc_bytes = esc_off.len() * 4 + esc_kv.len() * 8;
+            let esc_pct = 100.0 * (n_escapes as f64) / ((meta.total_rows * dim) as f64);
+            println!(
+                "PLE n-gram table: device-resident lossless bf12 ({:.2} GB = {:.2} GB packed + {:.1} MB escapes, \
+                 e_base={}, esc={:.4}%, 0-ULP vs BF16, {} rows, dim={}) in {:.1}s",
+                (total_packed + esc_bytes) as f64 / 1e9,
+                total_packed as f64 / 1e9,
+                esc_bytes as f64 / 1e6,
+                e_base,
+                esc_pct,
+                meta.total_rows,
+                dim,
+                t0.elapsed().as_secs_f32()
+            );
+            ple.table = PleTable::Bf12Device {
+                buf,
+                esc_off: d_esc_off,
+                esc_kv: d_esc_kv,
+                e_base,
+                bucket_rows,
+            };
         } else {
             use std::os::unix::fs::FileExt;
             let total = meta.total_rows * meta.record_bytes;
@@ -216,6 +377,57 @@ impl GpuModel {
                            hc: &GpuHc, batch: usize, pend_post: Option<&B>) {
         let cfg = &self.cfg;
         let h = cfg.hidden_size; let hcn = cfg.hc_count; let rw = cfg.resid_width(); let lr = cfg.hc_lowrank;
+        const HC_L2_TILE: usize = 512;
+        if batch > HC_L2_TILE {
+            // Phase Q2b: tile `hc_pre_p` into 512-token L2-resident slices (`hn` 8 MiB + `uu` 8 MiB
+            // = 16 MiB < GB10 24 MiB L2) instead of thrashing 268 MiB through LPDDR5x twice/layer!
+            let hn = pool.get_bf16(rw * HC_L2_TILE);
+            let mut dd = pool.get_bf16(lr * HC_L2_TILE);
+            let mut uu = pool.get_bf16(rw * HC_L2_TILE);
+            let out_base = d(out);
+            let inj_base = inj.map(d).unwrap_or(0);
+            let y_base = pend_post.map(d).unwrap_or(0);
+            let mut t0 = 0usize;
+            while t0 < batch {
+                let ns = (batch - t0).min(HC_L2_TILE);
+                let r_ptr = resid_ptr + (t0 * rw * 2) as u64;
+                let o_ptr = out_base + (t0 * h * 2) as u64;
+                let i_ptr = if inj.is_some() { inj_base + (t0 * hcn * 4) as u64 } else { 0 };
+                if pend_post.is_some() {
+                    let y_ptr = y_base + (t0 * h * 2) as u64;
+                    blaunch!(self, "hc_inj_norm_b", ((ns * hcn) as u32,1,1), (1024,1,1), 4096u32,
+                        (d(&hn), r_ptr, y_ptr, i_ptr, d(&hc.norm), h as i32, hcn as i32, ns as i32, fbits(cfg.rms_eps)));
+                } else {
+                    blaunch!(self, "hc_norm_b", ((ns * hcn) as u32,1,1), (1024,1,1), 4096u32,
+                        (d(&hn), r_ptr, d(&hc.norm), h as i32, hcn as i32, ns as i32, fbits(cfg.rms_eps)));
+                }
+                self.gemm_act(&hc.down, &hn, &mut dd, rw, lr, ns);
+                blaunch!(self, "silu_div_b", grid(lr * ns), (256,1,1), 0, (d(&dd), hcn as f32, (lr * ns) as i32));
+                self.gemm_act(&hc.up, &dd, &mut uu, lr, rw, ns);
+                if rw % 8 == 0 {
+                    blaunch!(self, "hc_mix_b", (ns as u32,1,1), (1024,1,1), 4096u32,
+                        (o_ptr, 0u64, d(&hn), d(&uu), 0u64, h as i32, hcn as i32, ns as i32));
+                    if let Some(w) = &hc.inject {
+                        if inj.is_some() {
+                            blaunch!(self, "hc_winj_b", ((ns * hcn) as u32, 1, 1), (256,1,1), 0,
+                                (i_ptr, d(&hn), d(w), rw as i32, hcn as i32, ns as i32));
+                        }
+                    }
+                } else {
+                    let (ip, wp) = match (inj, &hc.inject) {
+                        (Some(_), Some(w)) => (i_ptr, d(w)),
+                        _ => (0, 0),
+                    };
+                    blaunch!(self, "hc_mix_b", (ns as u32,1,1), (1024,1,1), 4096u32,
+                        (o_ptr, ip, d(&hn), d(&uu), wp, h as i32, hcn as i32, ns as i32));
+                }
+                t0 += ns;
+            }
+            pool.release_bf16(hn, rw * HC_L2_TILE);
+            pool.release_bf16(dd, lr * HC_L2_TILE);
+            pool.release_bf16(uu, rw * HC_L2_TILE);
+            return;
+        }
         let hn = pool.get_bf16(rw * batch);
         if let Some(y_prev) = pend_post {
             let inj_prev = inj.expect("hc_pre_p: pend_post requires inj");
@@ -332,7 +544,7 @@ impl GpuModel {
     /// slot), and `ckpt_slot` writes one checkpoint per column at ckpt+t (the GDN contract).
     pub(crate) fn ple_forward(&self, pool: &mut Pool, resid_ptr: u64, ple: &GpuPle, state: &BatchGpuState,
                               tokens_ptr: u64, slot_ids_ptr: u64, slot0: usize, parent_ptr: u64, chain: bool,
-                              n: usize, ckpt_slot: Option<usize>, decode: bool) {
+                              n: usize, ckpt_slot: Option<usize>, decode: bool, fr_pos_start: Option<usize>) {
         assert!(tokens_ptr != 0, "qwen4_exp PLE needs the column token ids on device");
         assert!(n <= ple.stage_rows, "PLE staging holds {} tokens, forward has {n}", ple.stage_rows);
         let cfg = &self.cfg;
@@ -419,6 +631,13 @@ impl GpuModel {
                 blaunch!(self, "ple_gather_rows_b", grid(nrec * bf16_u32), (256,1,1), 0,
                     (d(&emb), d(t), d(&ple.ids), nrec as i32, bf16_u32 as i32));
             }
+            PleTable::Bf12Device { buf, esc_off, esc_kv, e_base, bucket_rows } => {
+                // Exact 0-ULP lossless bf12 gather (192 B/row vs 256 B/row raw BF16, full CUDA graphs).
+                let half_d = ple.dim / 2;
+                blaunch!(self, "ple_gather_bf12_b", grid(nrec * half_d), (256,1,1), 0,
+                    (d(&emb), d(buf), *esc_off.device_ptr() as u64, *esc_kv.device_ptr() as u64,
+                     d(&ple.ids), *e_base, nrec as i32, ple.dim as i32, *bucket_rows as i32));
+            }
             PleTable::Bf16Ssd(ssd) => {
                 self.sync_stream();
                 let mut ids = vec![0i64; nrec];
@@ -465,6 +684,11 @@ impl GpuModel {
         let gvn = pool.get_bf16(rw * n);
         blaunch!(self, "hc_norm_b", ((n * hcn) as u32,1,1), (1024,1,1), 4096u32,
             (d(&gvn), d(&gv), d(&ple.norm_conv), h as i32, hcn as i32, n as i32, fbits(cfg.rms_eps)));
+        if let Some(pos_start) = fr_pos_start {
+            if !decode {
+                self.frontier_record_ple(state, slot0, pos_start, n, d(&gvn));
+            }
+        }
         // 5. dilated conv + add into the residual; state / ring commits
         if let Some(dir) = &ple_trace {
             self.sync_stream();

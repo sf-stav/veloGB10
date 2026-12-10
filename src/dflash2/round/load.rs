@@ -127,7 +127,7 @@ impl Df2Round {
         let mut bfnames = ["rmsnorm_b", "rmsnorm_perhead_b", "rope_b", "gather_rope_b",
             "write_kv_b", "add_residual_b", "silu_mul_b", "kernel_build_id",
             "gemm_mma_fp4_b", "gemm_mma_fp8_b", "embed_gather_fp4_tiled_b", "dequant_fp4_tiled_b",
-            "embed_gather_b", "gemm_binv_b", "gemm_bf16_mma_det_b"].to_vec();
+            "embed_gather_b", "gemm_binv_b", "gemm_bf16_mma_det_b", "gemm_bf16_vec_b"].to_vec();
         // P2: the all-reduce handshake kernels live in gpu_batch.cu (the trunk AR path's module);
         // f32tobf16 lives in gpu_kernels.cu — it joins kfnames below (a name from the wrong
         // module is a load-time CUDA_ERROR_NOT_FOUND, caught live at the first SHARD=on boot).
@@ -143,9 +143,10 @@ impl Df2Round {
         // (prime_window runs fc + per-layer k/v at M = the whole prefill window).
         let kfnames = ["gemm_dsp_b_m8_r4", "gemm_tiled_b", "gqa_attn_band_b", "gqa_attn_band_ring_b",
             "top16_b", "top16_pack_local_b", "df2_merge_top16_b",
-            "top64_b", "top64_pack_local_b", "df2_merge_top64_b",
+            "top64_b", "top64_pack_local_b", "df2_merge_top64_b", "df2_shortlist_remap_ids_b",
             "df2_sel_walk_b", "df2_sel_walk_sample_b",
             "df2_sel_walk64_b", "df2_sel_walk64_sample_b",
+            "df2_sel_walk64_cpa_b", "df2_sel_walk64_cpa_sample_b",
             "dwarp_block_in_b", "dwarp_tap_delta_norm_b", "dwarp_delta_scatter_b",
             "dwarp_pair_gate_mod_b", "dwarp_conf_head_b", "dwarp_pack_sample_host_b",
             "bf16tof32", "conv2_dynamic_b",
@@ -494,13 +495,16 @@ impl Df2Round {
             dev.htod_sync_copy_into(&dw_dev.host_s16, &mut dw_dev.s16)?;
             dev.htod_sync_copy_into(&dw_dev.host_samp_h, &mut dw_dev.samp_h)?;
             crate::reprintln!(
-                "[df2] DWarp-v1 ENGAGED (qwen4-dwarp-v1): block={} (K={}), top-{}, delta_rank={}, edit={:?}, adapt={}, tree={}, pass2={}, dual_block={}",
+                "[df2] DWarp ENGAGED ({}): block={} (K={}), top-{}, delta_rank={}, edit={:?}, adapt={}, tree={}, pass2={}, dual_block={}, cpa={}, dfly2={}",
+                if is_dwarp_v3() { "qwen4-dwarp-v3" } else { "qwen4-dwarp-v1" },
                 block(), levels(), sel_k, dr_dim,
                 crate::dflash2::dwarp_edit_mode(),
                 if crate::dflash2::dwarp_adapt_enabled() { "on" } else { "off" },
                 if crate::dflash2::dwarp_tree_adapt_enabled() { "on" } else { "off" },
                 if crate::dflash2::dwarp_tree_pass2_enabled() { "on" } else { "off" },
-                if crate::dflash2::dwarp_dual_block_enabled() { "on" } else { "off" }
+                if crate::dflash2::dwarp_dual_block_enabled() { "on" } else { "off" },
+                if crate::dflash2::dwarp_cpa_enabled() { "on" } else { "off" },
+                if crate::dflash2::dwarp_dfly2_enabled() { "on" } else { "off" },
             );
             Some(dw_dev)
         } else {
@@ -508,6 +512,71 @@ impl Df2Round {
         };
 
         let logits_rows = vocab_tp.as_ref().map_or(vocab(), |vt| vt.v_local);
+        let narrow: Option<NarrowSpecDev> = if is_narrow_spec() {
+            let dw = w.dwarp.as_ref().expect("NarrowSpec requires DWarp weights");
+            let d_draft = hidden();
+            let d_trunk = trunk_hidden();
+            anyhow::ensure!(
+                dw.embed_proj.len() == d_draft * d_trunk && dw.head_proj.len() == d_trunk * d_draft,
+                "NarrowSpec adapter shape mismatch: embed_proj={} head_proj={} expected {}x{}",
+                dw.embed_proj.len(), dw.head_proj.len(), d_draft, d_trunk
+            );
+            let embed_proj = up_b(&dw.embed_proj);
+            let head_proj = up_b(&dw.head_proj);
+            let cols_pad = block().max(8);
+            let emb_trunk_scratch = alloc_z(d_trunk * cols_pad);
+            let h_up_scratch = alloc_z(d_trunk * cols_pad);
+            // Load-time folded lm_head (`F = W_lm_head [v_rows, d_trunk] @ head_proj [d_trunk, d_draft]`):
+            // whenever a raw BF16 trunk head is borrowed, fold it ONCE via cuBLAS so every draft step
+            // reads only `d_draft / d_trunk` (e.g. 25%) of the LM-head bytes!
+            let folded_head = if let Some(BorrowedW::Bf16 { ptr: w_ptr }) = head {
+                let fh = dev.alloc_zeros::<bf16>(logits_rows * d_draft)?;
+                let blas = cudarc::cublas::CudaBlas::new(dev.clone())?;
+                unsafe {
+                    blas.set_stream(Some(&stream))?;
+                    let alpha: f32 = 1.0;
+                    let beta: f32 = 0.0;
+                    cudarc::cublas::sys::cublasGemmEx(
+                        *blas.handle(),
+                        cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_N,
+                        cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_N,
+                        d_draft as i32,
+                        logits_rows as i32,
+                        d_trunk as i32,
+                        &alpha as *const f32 as *const _,
+                        *head_proj.device_ptr() as *const _,
+                        cudarc::cublas::sys::cudaDataType_t::CUDA_R_16BF,
+                        d_draft as i32,
+                        w_ptr as *const _,
+                        cudarc::cublas::sys::cudaDataType_t::CUDA_R_16BF,
+                        d_trunk as i32,
+                        &beta as *const f32 as *const _,
+                        *fh.device_ptr() as *mut _,
+                        cudarc::cublas::sys::cudaDataType_t::CUDA_R_16BF,
+                        d_draft as i32,
+                        cudarc::cublas::sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                        cudarc::cublas::sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                    );
+                }
+                dev.synchronize()?;
+                Some(fh)
+            } else {
+                None
+            };
+            crate::reprintln!(
+                "[df2] NarrowSpec ENGAGED (d_draft={d_draft}, d_trunk={d_trunk}, folded_head={}, v_rows={logits_rows})",
+                folded_head.is_some()
+            );
+            Some(NarrowSpecDev {
+                embed_proj,
+                head_proj,
+                emb_trunk_scratch,
+                h_up_scratch,
+                folded_head,
+            })
+        } else {
+            None
+        };
         let tp_top16_stage = vocab_tp.as_ref().map(|vt| {
             dev5.alloc_zeros::<u64>(vt.world * levels() * sel_k).expect("alloc tp_top16_stage")
         });
@@ -585,6 +654,9 @@ impl Df2Round {
             vocab_tp,
             tp_top16_stage,
             dwarp,
+            narrow,
+            dfly2_qsa_sel_ptr: 0,
+            dfly2_qsa_pos_ptr: 0,
         };
         // DFLASH2-GEN (mask sub-item): measure the trunk's quantized mask row against the
         // artifact's shipped BF16 copy ONCE at boot; logs, never fails the load.

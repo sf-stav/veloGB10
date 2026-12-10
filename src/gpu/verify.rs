@@ -68,6 +68,16 @@ impl GpuModel {
                           state: &mut BatchGpuState, slot: usize, kv_stride: usize,
                           pos_start: usize, ckpt_slot: Option<usize>,
                           penalty: Option<VerifyPenalty>, topo: Option<&TreeTopo>) -> (Vec<u32>, B) {
+        let nl = topo.and_then(|t| t.slot.as_ref()).map(|slots| {
+            let mut seen = [false; MAX_VERIFY];
+            let mut cnt = 0usize;
+            for &s in slots {
+                let u = s as usize;
+                if u < MAX_VERIFY && !seen[u] { seen[u] = true; cnt += 1; }
+            }
+            cnt.max(1)
+        }).unwrap_or(1);
+        self.set_verify_moe_budget(nl);
         // E13: the CHAIN verify (topo == None) runs as a captured CUDA graph — the whole GPU side
         // (params expansion, embed, layers, logits, penalty, argmax) is ONE launch. The graph is
         // keyed by (width, ckpt_slot, has_penalty, state graph_epoch): all host-varying inputs
@@ -134,6 +144,7 @@ impl GpuModel {
                                 state: &mut BatchGpuState, slot: usize, kv_stride: usize,
                                 pos_start: usize, ckpt_slot: Option<usize>,
                                 penalty: Option<VerifyPenalty>, a_len: usize) -> (Vec<u32>, B) {
+        self.set_verify_moe_budget(1);
         let n = tokens.len();
         assert!(a_len >= 1 && a_len + 1 < n && n <= MAX_VERIFY, "invalid tree2 shape n={n} a_len={a_len}");
         let mut parent = vec![-1i32; n];
@@ -271,6 +282,14 @@ impl GpuModel {
                            state: &mut BatchGpuState, slot: usize, kv_stride: usize,
                            pos_start: usize, ckpt_slot: Option<usize>, topo: Option<&TreeTopo>, f32_logits: bool,
                            capture: bool, allow_local: bool, tree2_a_len: usize) -> (VerifyLogitsInt, B) {
+        struct InVerifyGuard<'a> { flag: &'a std::sync::atomic::AtomicBool, prev: bool }
+        impl Drop for InVerifyGuard<'_> {
+            fn drop(&mut self) { self.flag.store(self.prev, std::sync::atomic::Ordering::Relaxed); }
+        }
+        let _in_verify_guard = InVerifyGuard {
+            flag: &self.in_verify,
+            prev: self.in_verify.swap(true, std::sync::atomic::Ordering::Relaxed),
+        };
         // A verify wider than MAX_VERIFY does not fail -- it QUIETLY FALLS OFF A CLIFF. `gemm_act`
         // dispatches batch > MAX_VERIFY to the PREFILL path, which (a) dequantizes every weight into
         // scratch on every single step, and (b) finishes on cuBLAS, which is NOT batch-invariant. So a
@@ -468,7 +487,7 @@ impl GpuModel {
                         pool.release_bf16(p, h * n);
                     }
                     self.ple_forward(pool, res_ptr, ple, state, *self.sc_tok.device_ptr() as u64,
-                                     slot_ids_ptr, slot, parent_ptr, true, n, ckpt_slot, false);
+                                     slot_ids_ptr, slot, parent_ptr, true, n, ckpt_slot, false, None);
                 }
                 self.hc_pre_p(pool, &normed, inj.as_ref(), res_ptr, &layer.hc.as_ref().unwrap().0, n, hc_pend.as_ref());
                 if let Some(p) = hc_pend.take() { pool.release_bf16(p, h * n); }
@@ -513,6 +532,8 @@ impl GpuModel {
                     // Forest verify: pass the layer BASE pointers; the GDN prefill kernels apply the
                     // per-column lane offset from `slot_ids` (sc_slot). Single-lane: sc_slot is uniform,
                     // so `slot_ids[t]*stride` reproduces the old pre-offset `slot*stride` byte-for-byte.
+                    let gdn_mode = self.gdn_layer_mode(li);
+                    let s_slot_b = self.gdn_s_slot_bytes(li) as u64;
                     let conv_ptr = *state.conv_state[li].as_ref().unwrap().device_ptr();
                     let s_ptr = *state.s_state[li].as_ref().unwrap().device_ptr();
                     let mid_conv_ptr: u64 = match ckpt_slot {
@@ -522,7 +543,7 @@ impl GpuModel {
                     };
                     let mid_s_ptr: u64 = match ckpt_slot {
                         Some(ss) => *state.s_state[li].as_ref().unwrap().device_ptr()
-                            + (ss as u64 * lin_nh as u64 * kd as u64 * vd as u64 * 4),
+                            + (ss as u64 * s_slot_b),
                         None => 0,
                     };
                     let mut qkv: Option<B> = None;
@@ -592,7 +613,11 @@ impl GpuModel {
                              (seg_start + seg_len - 1) as i32, seg_len as i32, slot_ids_ptr, conv_in_stride as i32, ws_carry));
                     }
                     let core = pool.get_bf16(lin_nh * vd * n);
-                    let (gdn_k, gdn_c) = gdn_prefill_c(lin_nh, vd);
+                    let (gdn_k, gdn_c) = match gdn_mode {
+                        GdnStateMode::Fp32 => gdn_prefill_c(lin_nh, vd),
+                        GdnStateMode::Ruiz => ("delta_step_prefill_ruiz", 32usize),
+                        GdnStateMode::Q8Ef => ("delta_step_prefill_q8ef", 32usize),
+                    };
                     let (nchunk, smem) = gdn_launch_c(kd, vd, gdn_c);
                     // b/a pointers: packed buffers, or the fused views pre-offset past [qkv|z] + h0.
                     // Split path: replicated-full b/a — offset to THIS rank's head band (bf16 rows).

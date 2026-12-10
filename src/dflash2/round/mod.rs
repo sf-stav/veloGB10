@@ -55,7 +55,7 @@ enum Kv { K, V }
 use crate::dflash2::band_smem;
 use crate::dflash2::{block, levels, conv_group, conv_groups, conv_kernel, head_dim, hidden, inter, n_layers,
                      num_heads, num_kv_heads, rms_eps, selector_rank, selector_top_k, tap_concat_dim, tap_layers, vocab,
-                     is_dwarp_v1, delta_rank};
+                     is_dwarp_v1, is_dwarp_v3, is_narrow_spec, trunk_hidden, delta_rank};
 
 /// The ring depth (the sliding window; all 5 layers `sliding_attention`).
 pub fn ring() -> usize { crate::dflash2::sliding_window() } // 2048 for both shipped artifacts
@@ -208,6 +208,11 @@ pub enum BorrowedW {
     /// (top16_b/walk) sees bf16-exact logits whenever the shortlist contains the bf16 top-16,
     /// so τ tracks the plain bf16 path while the head read drops 2.54 GB -> ~0.68 GB.
     TwoStage { q: Nvfp4Ptrs, bf16_ptr: u64 },
+    /// Phase Q3: Draft-only 131K NVFP4 shortlist head (`rows = 131072`: `0..split` common BPE
+    /// tokens + `split..rows` shifted by `+shift` covering all 512 Qwen4 special/thinking/tool
+    /// tokens). Cuts draft lm_head DRAM read 509 MiB -> 136 MiB (3.74x smaller); verify ALWAYS
+    /// runs the full exact target lm_head (100% lossless).
+    ShortlistNvfp4 { q: Nvfp4Ptrs, rows: usize, split: usize, shift: usize },
 }
 
 macro_rules! klaunch {
@@ -486,6 +491,22 @@ pub struct Df2Round {
     tp_top16_stage: Option<CudaSlice<u64>>,
     /// Qwen4-35B-A3B DWarp-v1 device weights & persistent graph-safe scratch (None for stock DFlash2).
     dwarp: Option<DwarpDev>,
+    /// Milestone 5 (Item #8): Optional `NarrowSpec` DWarp-v3 adapters (`d_draft < d_trunk`, e.g. 512 vs 2048)
+    /// + load-time folded `lm_head` (`W_lm_head @ head_proj` when BF16 head borrowed).
+    narrow: Option<NarrowSpecDev>,
+    /// Milestone 5 (Item #8): Optional `DFly2` QSA selected-KV sharing pointers from trunk's last FA layer.
+    dfly2_qsa_sel_ptr: u64,
+    dfly2_qsa_pos_ptr: u64,
+}
+
+pub(super) struct NarrowSpecDev {
+    pub(super) embed_proj: CudaSlice<bf16>,        // [hidden, trunk_hidden]
+    pub(super) head_proj: CudaSlice<bf16>,         // [trunk_hidden, hidden]
+    pub(super) emb_trunk_scratch: CudaSlice<bf16>, // [trunk_hidden, block().max(8)]
+    pub(super) h_up_scratch: CudaSlice<bf16>,      // [trunk_hidden, block().max(8)]
+    /// Precomputed `W_lm_head [v_rows, trunk_hidden] @ head_proj [trunk_hidden, hidden]` in BF16
+    /// when borrowing a BF16 trunk head (`4x` less draft LM-head bandwidth for `d_draft = 512`!).
+    pub(super) folded_head: Option<CudaSlice<bf16>>,
 }
 
 pub struct SavedSlotRing {

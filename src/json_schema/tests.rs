@@ -801,6 +801,32 @@
     }
 
     #[test]
+    fn structural_whitespace_cap_zero_forces_compact_json() {
+        let mut m = mask(r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"array","items":{"type":"integer"}}},"required":["a","b"]}"#);
+        m.max_ws = 0;
+        assert!(ok(&m, r#"{"a":"hello  world\n\t","b":[1,2,3]}"#), "compact JSON and whitespace inside strings stay allowed");
+        assert!(walk(&m, r#"{ "a""#).is_none(), "structural space after '{{' refused at max_ws=0");
+        assert!(walk(&m, "{\n\"a\"").is_none(), "structural newline after '{{' refused at max_ws=0");
+        assert!(walk(&m, r#"{"a": "x""#).is_none(), "structural space after ':' refused at max_ws=0");
+        assert!(walk(&m, r#"{"a":"x","b":[1, 2]}"#).is_none(), "structural space after ',' refused at max_ws=0");
+
+        let mut m1 = mask(r#"{"type":"object","properties":{"a":{"type":"integer"}}}"#);
+        m1.max_ws = 1;
+        assert!(ok(&m1, r#"{ "a": 1 }"#), "single structural space allowed at max_ws=1");
+        assert!(walk(&m1, r#"{  "a":1}"#).is_none(), "two consecutive spaces refused at max_ws=1");
+
+        // Signed parsing & clamping of `--json-schema-max-ws` (Ty::Int passes signed i64).
+        assert_eq!(parse_max_ws_run(None), MAX_WS_RUN);
+        assert_eq!(parse_max_ws_run(Some("-1")), 0);
+        assert_eq!(parse_max_ws_run(Some("-1000")), 0);
+        assert_eq!(parse_max_ws_run(Some("0")), 0);
+        assert_eq!(parse_max_ws_run(Some(" 4 ")), 4);
+        assert_eq!(parse_max_ws_run(Some("24")), MAX_WS_RUN);
+        assert_eq!(parse_max_ws_run(Some("300")), MAX_WS_RUN);
+        assert_eq!(parse_max_ws_run(Some("not-an-int")), MAX_WS_RUN);
+    }
+
+    #[test]
     fn no_key_or_item_slot_that_cannot_be_filled() {
         let m = mask(r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}}}"#);
         assert!(walk(&m, r#"{"a":1,"a"#).is_none(), "a duplicate declared key cannot start");

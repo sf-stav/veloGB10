@@ -58,6 +58,7 @@ impl GpuModel {
             W::Fp8Blk { .. } => unreachable!(
                 "embed as block-128 FP8 is not a supported artifact layout (Qwen keeps embed bf16)"),
             W::Nvfp4Raw { .. } => unreachable!("Nvfp4Raw is MoE-experts-only"),
+            W::Bf12 { .. } => unreachable!("embed stays BF16 (random row gather + DWarp borrow)"),
         }
     }
 

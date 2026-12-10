@@ -276,9 +276,20 @@ fn ref_path() -> String {
 }
 
 fn pack_tok() -> Option<crate::tokenizer::QwenTokenizer> {
-    let p = format!("{}/tokenizer.json", pack_path());
-    if !std::path::Path::new(&p).exists() { eprintln!("SKIP: {p} not on this box"); return None; }
-    Some(crate::tokenizer::QwenTokenizer::from_file(&p).unwrap())
+    let home = std::env::var("HOME").unwrap_or_default();
+    let candidates = [
+        pack_path(),
+        format!("{home}/ink2_base/models/Inkling-2-Mini"),
+        "/mnt/nas/SSD/models/Inkling-2-Mini/Inkling-2-Mini".to_string(),
+    ];
+    for dir in candidates {
+        let p = format!("{dir}/tokenizer.json");
+        if std::path::Path::new(&p).exists() && std::fs::File::open(&p).is_ok() {
+            return Some(crate::tokenizer::QwenTokenizer::from_file(&p).unwrap());
+        }
+    }
+    eprintln!("SKIP: Inkling-2 tokenizer.json not readable on this box");
+    None
 }
 
 #[test]
@@ -289,6 +300,32 @@ fn special_ids_match_the_pack_tokenizer() {
     // the checkpoint keeps the native audio ids as unused tokens
     assert_eq!(tok.encode("<|unused_200020|>", false).unwrap(), vec![sp::CONTENT_AUDIO_INPUT]);
     assert_eq!(tok.encode("<|unused_200043|>", false).unwrap(), vec![sp::AUDIO_END]);
+}
+
+#[test]
+fn literal_message_text_is_not_an_image_placeholder() {
+    let Some(tok) = pack_tok() else { return };
+    let literal = "quoted <|unused_200054|> and <|content_image|>";
+    for role in ["system", "user", "assistant", "tool"] {
+        let body = json!({"messages": [{"role": role, "content": literal}]});
+        let r = super::request::render(&body, &Default::default(), &tok).unwrap();
+        assert_eq!(r.n_images, 0, "{role}");
+        assert!(r.image_splices.is_empty(), "{role}");
+        assert!(!r.prompt_ids.contains(&sp::IMAGE), "{role}");
+        assert!(!r.prompt_ids.contains(&sp::CONTENT_IMAGE), "{role}");
+        assert!(r.prompt_text.contains(literal), "{role}");
+        assert!(tok.decode(&r.prompt_ids, false).unwrap().contains(literal), "{role}");
+    }
+
+    let body = json!({"messages": [{"role": "user", "content": [
+        {"type": "text", "text": literal},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+        {"type": "text", "text": literal}
+    ]}]});
+    let r = super::request::render(&body, &Default::default(), &tok).unwrap();
+    assert_eq!(r.n_images, 1);
+    assert_eq!(r.image_splices.len(), 1);
+    assert_eq!(r.prompt_ids[r.image_splices[0] - 1], sp::CONTENT_IMAGE);
 }
 
 #[test]

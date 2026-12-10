@@ -79,6 +79,12 @@ impl FwdModel {
         let eps = cfg.rms_eps;
         // WP27: graph class of this body + the early PLE prefix (see ple_prefix).
         sc.wp27_cls = crate::exl3_wp27::CLS_VERIFY;
+        let sp_cfg_v = crate::gpu::spec_profile_cfg(true);
+        sc.moe_emax_cap = if sp_cfg_v.moe_budget_active() && !sc.vmask_live {
+            sp_cfg_v.budget_for_lanes(seg_k.max(1))
+        } else {
+            0
+        };
         let ple_early = self.wp27_ple_early();
         let mut wp27_ple = crate::exl3_wp27::Cap::none();
         let mut wp27_ple_tail = crate::exl3_wp27::Tail::default();
@@ -439,7 +445,7 @@ impl FwdModel {
         // MTP_DIAG: final-mixer pre-RMS input (col 0) — the head out_proj plane.
         if let Some(d) = bmtd.as_ref() { dump_f(&d, &sc.resid, "finalmix", 0)?; }
         let v = cfg.vocab_size;
-        if self.vp_greedy(sc, m) {
+        if self.vp_greedy(sc, m) && !sc.vmask_live {
             // TP-H #4: vocab-parallel greedy tail (shard GEMM + argmax keys + one key exchange) —
             // sc.argmax[0..m] = the replicated argmax bit for bit; no sampler (samp_live is false,
             // so xq_sample_rows would return at once on every row).
@@ -455,18 +461,37 @@ impl FwdModel {
         // WP15: row i is penalized over the committed history + b, d_0..d_{i-1} (exactly the
         // plain decode's past at that position), before the argmax and the sampler.
         self.pen_rows(l, sc, m)?;
+        // SCHEMA-SPEC: row i keeps only the tokens the schema allows after b, d_0..d_{i-1}
+        // (the plain masked step's row at that position); no launch unless a mask is staged.
+        self.vmask_rows(l, sc, m)?;
         // WP09: one m x nb-block launch replaces the m single-block launches (bitwise ids).
         self.argmax_rows(l, sc, m, v)?;
+        let sp_cfg = crate::gpu::spec_profile_cfg(true);
         if sc.rq_live {
-            // WP24 real-q (--spec-sampling ratio): rows 0..m-2 judge d_i under min(1, p/q'),
-            // residual on reject; the bonus row m-1 samples p. xq_accept below is unchanged.
-            xqlaunch!(l, "xq_sample_rows_rq", (m as u32, 1, 1), (1024, 1, 1), 0,
-                     (&mut sc.argmax, &sc.logits, v as i32, &sc.samp, &sc.d_dev, &sc.rq_list,
-                      (m - 1) as i32))?;
+            if sp_cfg.accept_soft > 0.0 && !sc.vmask_live {
+                // Phase FN2 (opt-in --spec-profile fast): bounded-KL soft verify (KL <= accept_soft nats).
+                xqlaunch!(l, "xq_sample_rows_rq_relax", (m as u32, 1, 1), (1024, 1, 1), 0,
+                         (&mut sc.argmax, &sc.logits, v as i32, &sc.samp, &sc.d_dev, &sc.rq_list,
+                          (m - 1) as i32, sp_cfg.soft_gate_k as i32, sp_cfg.soft_gate_margin,
+                          (-sp_cfg.accept_soft).exp()))?;
+            } else {
+                // WP24 real-q (--spec-sampling ratio): rows 0..m-2 judge d_i under min(1, p/q'),
+                // residual on reject; the bonus row m-1 samples p. xq_accept below is unchanged.
+                xqlaunch!(l, "xq_sample_rows_rq", (m as u32, 1, 1), (1024, 1, 1), 0,
+                         (&mut sc.argmax, &sc.logits, v as i32, &sc.samp, &sc.d_dev, &sc.rq_list,
+                          (m - 1) as i32))?;
+            }
         } else {
         // API-parity G2: sampled lanes sample every verify row (accept while sample == draft).
         xqlaunch!(l, "xq_sample_rows", (m as u32, 1, 1), (1024, 1, 1), 0,
                  (&mut sc.argmax, &sc.logits, v as i32, &sc.samp))?;
+        }
+        if sp_cfg.accept_top_k > 1 && sp_cfg.accept_margin > 0.0 && !sc.vmask_live {
+            // Phase FN2 (opt-in --spec-profile fast): greedy relaxed acceptance (top-K & logit margin; skips sampled/bonus rows).
+            let seg_p = if seg_k > 0 { *sc.seg.device_ptr() as u64 } else { 0u64 };
+            xqlaunch!(l, "xq_greedy_relax_rows", (m as u32, 1, 1), (1024, 1, 1), 0,
+                     (&mut sc.argmax, &sc.logits, v as i32, &sc.samp, &sc.d_dev,
+                      seg_p, seg_k as i32, (m - 1) as i32, sp_cfg.accept_top_k as i32, sp_cfg.accept_margin))?;
         }
         }
         // MTP_DIAG: per-column logits + argmax — the direct investigate-your-defect read.
@@ -655,6 +680,7 @@ impl FwdModel {
     /// seg table. Ring-mode only (the ring commit IS the served GDN commit here;
     /// gdn_commit_mode == 1 is asserted by the probe).
     pub(super) fn verify_commit_seg(&self, l: &Launcher, sc: &mut Scratch, k_seg: usize) -> Result<()> {
+        if self.w4s_commit_all_seg(l, sc, k_seg)? { return Ok(()); }
         let cfg = &self.tc; // TP-B: the trunk's per-rank geometry
         let kd = cfg.lin_k_dim;
         let vd = cfg.lin_v_dim;

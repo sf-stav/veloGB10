@@ -655,10 +655,10 @@ extern "C" __global__ void __launch_bounds__(256) xf_dhs_screen(const uint8_t* _
         bmax[blockIdx.x] = m;
     }
 }
-// grid 1, block 512: the XF_DHS_T best blocks of nblk <= 512 (rank by count of strictly better, ties lower index)
-extern "C" __global__ void __launch_bounds__(512) xf_dhs_select(const float* __restrict__ bmax, int* __restrict__ cand, int nblk) {
+// grid 1, block 1024: the XF_DHS_T best blocks of nblk <= 1024 (rank by count of strictly better, ties lower index)
+extern "C" __global__ void __launch_bounds__(1024) xf_dhs_select(const float* __restrict__ bmax, int* __restrict__ cand, int nblk) {
     XF_PDL_ENTRY();
-    __shared__ float v[512];
+    __shared__ float v[1024];
     const int i = threadIdx.x;
     v[i] = i < nblk ? bmax[i] : -INFINITY;
     __syncthreads();
@@ -801,10 +801,10 @@ extern "C" __global__ void __launch_bounds__(256) xf_dhs_screen_m(const uint8_t*
     else if (M == 3) xf_dhs_screen_m_body<3>(Q, SS, X, bmax, logits, K, N2);
     else if (M == 4) xf_dhs_screen_m_body<4>(Q, SS, X, bmax, logits, K, N2);
 }
-// grid (M, 1, 1), block 512: per-row XF_DHS_T best blocks
-extern "C" __global__ void __launch_bounds__(512) xf_dhs_select_m(const float* __restrict__ bmax, int* __restrict__ cand, int nblk) {
+// grid (M, 1, 1), block 1024: per-row XF_DHS_T best blocks (supports nblk <= 1024, i.e. up to 131K draft rows)
+extern "C" __global__ void __launch_bounds__(1024) xf_dhs_select_m(const float* __restrict__ bmax, int* __restrict__ cand, int nblk) {
     XF_PDL_ENTRY();
-    __shared__ float v[512];
+    __shared__ float v[1024];
     const int t = blockIdx.x;
     const int i = threadIdx.x;
     const float* bm = bmax + (size_t)t * nblk;

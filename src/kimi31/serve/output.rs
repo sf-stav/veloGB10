@@ -109,6 +109,22 @@ impl KimiSchemaGuard {
         self.tracker.allowed_bitset()
     }
 
+    #[inline]
+    pub fn is_token_allowed(&self, tok: u32) -> bool {
+        if self.wait_response_open {
+            return true;
+        }
+        self.tracker.is_token_allowed(tok)
+    }
+
+    /// GaaD forced-token query (`|V_valid| == 1`), returning `None` while waiting for XTML response open.
+    pub fn forced_token(&self) -> Option<u32> {
+        if self.wait_response_open {
+            return None;
+        }
+        self.tracker.forced_token()
+    }
+
     /// Advance the guard by one emitted token `(tok_id, decoded_piece)`.
     pub fn step(&mut self, tok_id: u32, piece: &str) -> SchemaStep {
         if self.wait_response_open {
@@ -185,5 +201,15 @@ mod tests {
         let bits = g.allowed_bitset().expect("armed bitset");
         let brace = b'{' as usize;
         assert_ne!(bits[brace >> 5] & (1u32 << (brace & 31)), 0, "'{{' must be allowed");
+        assert!(g.is_token_allowed(b'{' as u32));
+        assert!(!g.is_token_allowed(b'x' as u32));
+        // Walk `{"ok":` where after `"o` the next char `k` is uniquely forced (`|V_valid| == 1`)!
+        assert_eq!(g.step(b'{' as u32, "{"), SchemaStep::Continue);
+        assert_eq!(g.step(b'"' as u32, "\""), SchemaStep::Continue);
+        assert_eq!(g.forced_token(), Some(b'o' as u32));
+        assert_eq!(g.step(b'o' as u32, "o"), SchemaStep::Continue);
+        assert_eq!(g.forced_token(), Some(b'k' as u32));
+        assert_eq!(g.step(b'k' as u32, "k"), SchemaStep::Continue);
+        assert_eq!(g.forced_token(), Some(b'"' as u32));
     }
 }

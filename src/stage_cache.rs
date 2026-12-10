@@ -238,19 +238,30 @@ impl StageWriter {
         Ok(())
     }
 
-    /// Copy a `CudaSlice<T>` from device to host into a reusable scratch buffer and stream it to disk.
-    pub fn write_slice<T>(&mut self, dev: &Arc<CudaDevice>, slice: &CudaSlice<T>) -> Result<()> {
-        let nbytes = slice.len() * std::mem::size_of::<T>();
+    /// Copy `nbytes` starting at raw device pointer `dev_ptr` to host and stream it to disk.
+    pub fn write_raw_device(&mut self, dev: &Arc<CudaDevice>, dev_ptr: u64, nbytes: usize) -> Result<()> {
         let expect = *self
             .blob_lens
             .get(self.idx)
             .ok_or_else(|| anyhow::anyhow!("stage_cache writer: slice {} exceeds planned {}", self.idx, self.blob_lens.len()))?;
         ensure!(nbytes == expect, "stage_cache writer: slice {} bytes {} != planned {}", self.idx, nbytes, expect);
         if nbytes > 0 {
+            let grew = nbytes > self.scratch.capacity();
             self.scratch.resize(nbytes, 0);
+            #[cfg(target_os = "linux")]
+            if grew && nbytes >= (2 << 20) {
+                let base = self.scratch.as_ptr() as usize;
+                let align = 4096usize;
+                let a = (base + align - 1) & !(align - 1);
+                let end = (base + self.scratch.capacity()) & !(align - 1);
+                if end > a {
+                    unsafe {
+                        let _ = libc::madvise(a as *mut libc::c_void, end - a, libc::MADV_HUGEPAGE);
+                    }
+                }
+            }
             dev.bind_to_thread()?;
-            let ptr = *slice.device_ptr();
-            let r = unsafe { sys::cuMemcpyDtoH_v2(self.scratch.as_mut_ptr() as *mut std::ffi::c_void, ptr, nbytes) };
+            let r = unsafe { sys::cuMemcpyDtoH_v2(self.scratch.as_mut_ptr() as *mut std::ffi::c_void, dev_ptr, nbytes) };
             ensure!(r == sys::CUresult::CUDA_SUCCESS, "stage_cache dtoh ({nbytes} B): {r:?}");
             self.writer
                 .as_mut()
@@ -260,6 +271,12 @@ impl StageWriter {
         self.idx += 1;
         self.written_bytes += nbytes as u64;
         Ok(())
+    }
+
+    /// Copy a `CudaSlice<T>` from device to host into a reusable scratch buffer and stream it to disk.
+    pub fn write_slice<T>(&mut self, dev: &Arc<CudaDevice>, slice: &CudaSlice<T>) -> Result<()> {
+        let nbytes = slice.len() * std::mem::size_of::<T>();
+        self.write_raw_device(dev, *slice.device_ptr(), nbytes)
     }
 
     /// Write trailing sentinel, flush, evict page cache, and atomically publish `final_path`.
@@ -307,10 +324,18 @@ unsafe impl Send for AlignedBuf {}
 
 impl AlignedBuf {
     fn new(len: usize) -> Result<Self> {
-        let layout = std::alloc::Layout::from_size_align(len, DIRECT_ALIGN)
+        let align = if len >= (2 << 20) { 2 << 20 } else { DIRECT_ALIGN };
+        let layout = std::alloc::Layout::from_size_align(len, align)
             .map_err(|e| anyhow::anyhow!("stage_cache aligned layout: {e}"))?;
-        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        let ptr = unsafe { std::alloc::alloc(layout) };
         ensure!(!ptr.is_null(), "stage_cache OOM allocating {len} B aligned buffer");
+        #[cfg(target_os = "linux")]
+        if len >= (2 << 20) {
+            unsafe {
+                let _ = libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_HUGEPAGE);
+            }
+        }
+        unsafe { std::ptr::write_bytes(ptr, 0, len); }
         Ok(Self { ptr, layout })
     }
     fn as_ptr(&self) -> *const u8 { self.ptr }
@@ -560,21 +585,22 @@ impl StageReader {
         Ok(out)
     }
 
-    /// Stream the next blob directly into a fresh GPU `CudaSlice<T>` via `cuMemcpyHtoD_v2`.
-    pub fn next_slice<T: DeviceRepr + ValidAsZeroBits>(&mut self, dev: &Arc<CudaDevice>) -> Result<CudaSlice<T>> {
+    /// Peek byte length of the next queued blob without advancing.
+    pub fn peek_next_len(&self) -> Option<usize> {
+        self.lens.as_slice().first().copied()
+    }
+
+    /// Stream the next blob directly into caller-allocated GPU device memory `dst_base` (`expect_bytes`).
+    pub fn next_raw_into(&mut self, dev: &Arc<CudaDevice>, dst_base: u64, expect_bytes: usize) -> Result<()> {
         let nbytes = self
             .lens
             .next()
             .ok_or_else(|| anyhow::anyhow!("stage_cache reader: blob stream exhausted"))?;
-        let elem = std::mem::size_of::<T>();
-        ensure!(nbytes % elem == 0, "stage_cache blob {nbytes} not multiple of {elem}");
-        let n = nbytes / elem;
-        let slice = unsafe { dev.alloc::<T>(n)? };
+        ensure!(nbytes == expect_bytes, "stage_cache blob {nbytes} != expected {expect_bytes}");
         if nbytes == 0 {
-            return Ok(slice);
+            return Ok(());
         }
         dev.bind_to_thread()?;
-        let dst_base = *slice.device_ptr();
         let mut off = 0usize;
         while off < nbytes {
             self.refill()?;
@@ -585,6 +611,19 @@ impl StageReader {
             off += take;
             self.cur_pos += take;
         }
+        Ok(())
+    }
+
+    /// Stream the next blob directly into a fresh GPU `CudaSlice<T>` via `cuMemcpyHtoD_v2`.
+    pub fn next_slice<T: DeviceRepr + ValidAsZeroBits>(&mut self, dev: &Arc<CudaDevice>) -> Result<CudaSlice<T>> {
+        let nbytes = self
+            .peek_next_len()
+            .ok_or_else(|| anyhow::anyhow!("stage_cache reader: blob stream exhausted"))?;
+        let elem = std::mem::size_of::<T>();
+        ensure!(nbytes % elem == 0, "stage_cache blob {nbytes} not multiple of {elem}");
+        let n = nbytes / elem;
+        let slice = unsafe { dev.alloc::<T>(n)? };
+        self.next_raw_into(dev, *slice.device_ptr(), nbytes)?;
         Ok(slice)
     }
 

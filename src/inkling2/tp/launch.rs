@@ -92,7 +92,8 @@ pub fn boot_head(args: &[String], model_dir: &Path, world: usize) -> Result<Head
     let head_cache_mode = crate::shard_plan::HeadCacheMode::from_args(args);
     let load_dir = crate::shard_plan::stage_head_rank0(&dir_abs, world, "", head_cache_mode)
         .unwrap_or_else(|| dir_abs.clone());
-    // Reclaim any clean safetensors page cache before CUDA context init (GB10 UMA checks `MemFree`).
+    // Reclaim any clean safetensors page cache & O_DIRECT TFQ5 ship buffers before CUDA context init.
+    crate::kimi31::tfq5::clear_tfq5_ship_cache();
     crate::cluster::evict_dir_page_cache(&dir_abs);
     if load_dir != dir_abs {
         crate::cluster::evict_dir_page_cache(&load_dir);
@@ -105,10 +106,11 @@ pub fn boot_head(args: &[String], model_dir: &Path, world: usize) -> Result<Head
     let pack_probe = crate::inkling2::pack::Inkling2Pack::open(&load_dir)?;
     let cfg = pack_probe.cfg.clone();
     let is_exl3 = pack_probe.is_exl3();
+    let is_tfq5 = pack_probe.is_tfq5();
     drop(pack_probe);
     let x = Xport::attach_with_hidden(&dev, ctx, cfg.hidden)?;
     watch.disarm(&streams);
-    let rank = Rank::for_cfg(0, world, &cfg, is_exl3)?;
+    let rank = Rank::for_pack(0, world, &cfg, is_exl3, is_tfq5)?;
     let describe = format!("{}; {}", rank.describe(), x.describe);
     let g = GpuModel::load_rank(&load_dir, &dev, Some(rank))?;
     Ok(HeadBoot { model: g, world, describe, pending_tp: PendingHeadTp { x, streams } })
@@ -170,11 +172,11 @@ pub fn run_node(tpc: &crate::tp::TpConfig, dir: &Path, head_ip: std::net::IpAddr
     let dir_s = dir.to_string_lossy().to_string();
     let su = match crate::inkling2::serve::setup(&argv, &dir_s) { Ok(s) => s, Err(e) => return Err(fail(&mut stream, e)) };
     let pack_meta = match crate::inkling2::pack::Inkling2Pack::open(dir) {
-        Ok(p) => (p.cfg.clone(), p.is_exl3()),
+        Ok(p) => (p.cfg.clone(), p.is_exl3(), p.is_tfq5()),
         Err(e) => return Err(fail(&mut stream, e.context("node pack open failed"))),
     };
-    let (cfg, is_exl3) = pack_meta;
-    let is_small_nvfp4 = !is_exl3 && cfg.hidden >= 4096;
+    let (cfg, is_exl3, is_tfq5) = pack_meta;
+    let is_small_nvfp4 = !is_exl3 && !is_tfq5 && cfg.hidden >= 4096;
     if let Err(e) = crate::inkling2::actq::set_mode_from_args_for_pack(&argv, is_small_nvfp4) {
         return Err(fail(&mut stream, e));
     }
@@ -227,7 +229,7 @@ pub fn run_node(tpc: &crate::tp::TpConfig, dir: &Path, head_ip: std::net::IpAddr
     };
     let init = (|| -> Result<(GpuModel, crate::inkling2::model::Work, Vec<Lane>, Option<NodeDrafter>)> {
         let x = Xport::attach_with_hidden(&dev, ctx, cfg.hidden)?;
-        let rank = Rank::for_cfg(x.rank, x.world, &cfg, is_exl3)?;
+        let rank = Rank::for_pack(x.rank, x.world, &cfg, is_exl3, is_tfq5)?;
         crate::dprintln!("[inkling2-node] {} ; pack {}", rank.describe(), dir.display());
         let mut g = GpuModel::load_rank(dir, &dev, Some(rank))?;
         let spec_o = crate::inkling2::serve::spec_opts(&argv, &su.mtp, dir);

@@ -251,12 +251,15 @@ pub struct Tfq5SwigluLayerHost {
     pub e_local: usize,
     pub hidden: usize,
     pub moe_ni: usize,
-    pub gt_rx2: u32,
-    pub up_rx2: u32,
-    pub dn_rx2: u32,
-    pub gt_words_per_e: usize,
-    pub up_words_per_e: usize,
-    pub dn_words_per_e: usize,
+    /// Per-expert `rate_x2` (length `e_local`, values in `3..=10`), supporting both uniform
+    /// `Asym-TFQ5` and heterogeneous `RTAQ` / `VeloQ1` per-expert bit-rate allocation.
+    pub gt_rx2: Vec<u8>,
+    pub up_rx2: Vec<u8>,
+    pub dn_rx2: Vec<u8>,
+    /// Per-expert starting `u32` word offsets into `gt_w` / `up_w` / `dn_w` (length `e_local`).
+    pub gt_word_offs: Vec<u64>,
+    pub up_word_offs: Vec<u64>,
+    pub dn_word_offs: Vec<u64>,
     pub gt_w: Vec<u32>,
     pub up_w: Vec<u32>,
     pub dn_w: Vec<u32>,
@@ -279,6 +282,26 @@ impl Drop for EvictOnDrop {
 }
 
 impl Tfq5SwigluLayerHost {
+    /// Mean bits-per-weight across all local experts `(gt_rx2 + up_rx2 + dn_rx2) / 6.0`.
+    pub fn avg_bpw(&self) -> f32 {
+        if self.e_local == 0 {
+            return 0.0;
+        }
+        let sum: u64 = (0..self.e_local)
+            .map(|e| self.gt_rx2[e] as u64 + self.up_rx2[e] as u64 + self.dn_rx2[e] as u64)
+            .sum();
+        sum as f32 / (6.0 * self.e_local as f32)
+    }
+
+    /// True if every local expert shares one `(gt_rx2, up_rx2, dn_rx2)` triple.
+    pub fn is_uniform_rates(&self) -> bool {
+        if self.e_local <= 1 {
+            return true;
+        }
+        let (g0, u0, d0) = (self.gt_rx2[0], self.up_rx2[0], self.dn_rx2[0]);
+        (1..self.e_local).all(|e| self.gt_rx2[e] == g0 && self.up_rx2[e] == u0 && self.dn_rx2[e] == d0)
+    }
+
     /// Load EP slice `[e0..e1)` from `moe_L{l:02}.tffp5` (or `moe_mtp.tffp5`) with full `XXH64`
     /// verification on every tensor and automatic page-cache eviction on UMA hosts.
     pub fn load_ep_slice(
@@ -342,8 +365,9 @@ impl Tfq5SwigluLayerHost {
 
         if e_local == 0 {
             return Ok(Self {
-                e_local: 0, hidden, moe_ni: ni_local, gt_rx2: 5, up_rx2: 6, dn_rx2: 7,
-                gt_words_per_e: 0, up_words_per_e: 0, dn_words_per_e: 0,
+                e_local: 0, hidden, moe_ni: ni_local,
+                gt_rx2: Vec::new(), up_rx2: Vec::new(), dn_rx2: Vec::new(),
+                gt_word_offs: Vec::new(), up_word_offs: Vec::new(), dn_word_offs: Vec::new(),
                 gt_w: Vec::new(), up_w: Vec::new(), dn_w: Vec::new(),
                 gt_sc: Vec::new(), up_sc: Vec::new(), dn_sc: Vec::new(),
                 gt_su: Vec::new(), gt_sv: Vec::new(), up_su: Vec::new(),
@@ -368,13 +392,6 @@ impl Tfq5SwigluLayerHost {
         let susv_halfs = ((off_weights - off_su_sv) / 2) as usize;
         let all_susv = read_u16_vec(file, off_su_sv, susv_halfs, "tfp5_susv")?;
 
-        let m_gt0 = &metas[3 * file_e0];
-        let m_up0 = &metas[3 * file_e0 + 1];
-        let m_dn0 = &metas[3 * file_e0 + 2];
-        let gt_rx2 = m_gt0.rate_x2;
-        let up_rx2 = m_up0.rate_x2;
-        let dn_rx2 = m_dn0.rate_x2;
-
         let nbr_full = file_ni_full / 128;
         let nbc_h = hidden / 128;
         let br0 = file_ni0 / 128;
@@ -382,16 +399,38 @@ impl Tfq5SwigluLayerHost {
         let n_sc_full = nbr_full * nbc_h;
         let n_sc_local = nbr_local * nbc_h;
 
-        let gt_blk_words = 64 * 4 * (gt_rx2 as usize);
-        let up_blk_words = 64 * 4 * (up_rx2 as usize);
-        let dn_blk_words = 64 * 4 * (dn_rx2 as usize);
-        let gt_words_full = n_sc_full * gt_blk_words;
-        let up_words_full = n_sc_full * up_blk_words;
-        let dn_words_full = n_sc_full * dn_blk_words;
-        let gt_words_per_e = n_sc_local * gt_blk_words;
-        let up_words_per_e = n_sc_local * up_blk_words;
-        let dn_words_per_e = n_sc_local * dn_blk_words;
+        let req_flags = TFP5_FLAG_HAS_SU | TFP5_FLAG_HAS_SV;
+        let mut tot_gt_w = 0usize;
+        let mut tot_up_w = 0usize;
+        let mut tot_dn_w = 0usize;
+        for e in file_e0..file_e1 {
+            let mg = &metas[3 * e];
+            let mu = &metas[3 * e + 1];
+            let md = &metas[3 * e + 2];
+            for (kind, m, exp_r, exp_c) in [
+                ("gate", mg, file_ni_full, hidden),
+                ("up", mu, file_ni_full, hidden),
+                ("down", md, hidden, file_ni_full),
+            ] {
+                ensure!(
+                    (3..=10).contains(&m.rate_x2),
+                    "{}: unsupported {kind} rate_x2={} on expert {e} ({})",
+                    path.display(), m.rate_x2, m.name
+                );
+                let blk_w = 64 * 4 * (m.rate_x2 as usize);
+                let exp_words = n_sc_full * blk_w;
+                ensure!(
+                    m.r == exp_r && m.c == exp_c && m.word_count == exp_words && (m.flags & req_flags) == req_flags,
+                    "{}: bad {kind} meta on expert {e} ({}): shape=({},{}) words={} exp_words={} flags={:#x}",
+                    path.display(), m.name, m.r, m.c, m.word_count, exp_words, m.flags
+                );
+            }
+            tot_gt_w += n_sc_local * 64 * 4 * (mg.rate_x2 as usize);
+            tot_up_w += n_sc_local * 64 * 4 * (mu.rate_x2 as usize);
+            tot_dn_w += n_sc_local * 64 * 4 * (md.rate_x2 as usize);
+        }
 
+        let m_gt0 = &metas[3 * file_e0];
         let first_word = m_gt0.word_off;
         let m_last = &metas[3 * (file_e1 - 1) + 2];
         let end_word = m_last.word_off + (m_last.word_count as u64);
@@ -399,9 +438,15 @@ impl Tfq5SwigluLayerHost {
         let mut raw_w = vec![0u8; slice_words * 4];
         pread_exact_chunked(file, off_weights + first_word * 4, &mut raw_w, "tfp5_weights")?;
 
-        let mut gt_w = Vec::with_capacity(e_local * gt_words_per_e);
-        let mut up_w = Vec::with_capacity(e_local * up_words_per_e);
-        let mut dn_w = Vec::with_capacity(e_local * dn_words_per_e);
+        let mut gt_rx2 = Vec::with_capacity(e_local);
+        let mut up_rx2 = Vec::with_capacity(e_local);
+        let mut dn_rx2 = Vec::with_capacity(e_local);
+        let mut gt_word_offs = Vec::with_capacity(e_local);
+        let mut up_word_offs = Vec::with_capacity(e_local);
+        let mut dn_word_offs = Vec::with_capacity(e_local);
+        let mut gt_w = Vec::with_capacity(tot_gt_w);
+        let mut up_w = Vec::with_capacity(tot_up_w);
+        let mut dn_w = Vec::with_capacity(tot_dn_w);
         let mut gt_sc = Vec::with_capacity(e_local * n_sc_local);
         let mut up_sc = Vec::with_capacity(e_local * n_sc_local);
         let mut dn_sc = Vec::with_capacity(e_local * n_sc_local);
@@ -412,23 +457,10 @@ impl Tfq5SwigluLayerHost {
         let mut dn_su = Vec::with_capacity(e_local * ni_local);
         let mut dn_sv = Vec::with_capacity(e_local * hidden);
 
-        let req_flags = TFP5_FLAG_HAS_SU | TFP5_FLAG_HAS_SV;
         for e in file_e0..file_e1 {
             let mg = &metas[3 * e];
             let mu = &metas[3 * e + 1];
             let md = &metas[3 * e + 2];
-            ensure!(
-                mg.r == file_ni_full && mg.c == hidden && mg.rate_x2 == gt_rx2 && mg.word_count == gt_words_full && (mg.flags & req_flags) == req_flags,
-                "{}: bad gate meta on expert {e} ({})", path.display(), mg.name
-            );
-            ensure!(
-                mu.r == file_ni_full && mu.c == hidden && mu.rate_x2 == up_rx2 && mu.word_count == up_words_full && (mu.flags & req_flags) == req_flags,
-                "{}: bad up meta on expert {e} ({})", path.display(), mu.name
-            );
-            ensure!(
-                md.r == hidden && md.c == file_ni_full && md.rate_x2 == dn_rx2 && md.word_count == dn_words_full && (md.flags & req_flags) == req_flags,
-                "{}: bad down meta on expert {e} ({})", path.display(), md.name
-            );
 
             // Verify XXH64 on every source tensor before extracting any Inner-TP sub-blocks.
             for m in [mg, mu, md] {
@@ -441,6 +473,17 @@ impl Tfq5SwigluLayerHost {
                     path.display(), m.name, m.weight_xxh64
                 );
             }
+
+            let gt_blk_words = 64 * 4 * (mg.rate_x2 as usize);
+            let up_blk_words = 64 * 4 * (mu.rate_x2 as usize);
+            let dn_blk_words = 64 * 4 * (md.rate_x2 as usize);
+
+            gt_word_offs.push(gt_w.len() as u64);
+            gt_rx2.push(mg.rate_x2 as u8);
+            up_word_offs.push(up_w.len() as u64);
+            up_rx2.push(mu.rate_x2 as u8);
+            dn_word_offs.push(dn_w.len() as u64);
+            dn_rx2.push(md.rate_x2 as u8);
 
             // Gate & Up: [nbr_full][nbc_h] blocks -> contiguous row band [br0 .. br0 + nbr_local).
             for (m, blk_w, dst_w, dst_sc) in [
@@ -475,8 +518,9 @@ impl Tfq5SwigluLayerHost {
         }
 
         Ok(Self {
-            e_local, hidden, moe_ni: ni_local, gt_rx2, up_rx2, dn_rx2,
-            gt_words_per_e, up_words_per_e, dn_words_per_e,
+            e_local, hidden, moe_ni: ni_local,
+            gt_rx2, up_rx2, dn_rx2,
+            gt_word_offs, up_word_offs, dn_word_offs,
             gt_w, up_w, dn_w, gt_sc, up_sc, dn_sc,
             gt_su, gt_sv, up_su, up_sv, dn_su, dn_sv,
         })
@@ -491,8 +535,7 @@ impl Tfq5SwigluLayerHost {
         let total_scale_halfs = num_tensors * n_sc;
         let susv_per_e = 3 * (self.hidden + self.moe_ni);
         let total_susv_halfs = self.e_local * susv_per_e;
-        let words_per_e = self.gt_words_per_e + self.up_words_per_e + self.dn_words_per_e;
-        let total_words = self.e_local * words_per_e;
+        let total_words = self.gt_w.len() + self.up_w.len() + self.dn_w.len();
 
         let off_meta: u64 = 64;
         let off_scales: u64 = off_meta + (num_tensors as u64) * 128;
@@ -511,18 +554,24 @@ impl Tfq5SwigluLayerHost {
         hdr[56..64].copy_from_slice(&(total_words as u64).to_le_bytes());
         w.write_all(&hdr)?;
 
+        fn expert_words<'a>(buf: &'a [u32], offs: &[u64], rx2: &[u8], n_sc: usize, le: usize) -> &'a [u32] {
+            let o = offs[le] as usize;
+            let len = n_sc * 64 * 4 * (rx2[le] as usize);
+            &buf[o..o + len]
+        }
+
         let mut sc_cur = 0usize;
         let mut susv_cur = 0usize;
         let mut w_cur = 0u64;
         let flags = TFP5_FLAG_HAS_SU | TFP5_FLAG_HAS_SV;
         for le in 0..self.e_local {
             let specs: [(&str, usize, usize, u32, &[u32]); 3] = [
-                ("gate", self.moe_ni, self.hidden, self.gt_rx2,
-                 &self.gt_w[le * self.gt_words_per_e..(le + 1) * self.gt_words_per_e]),
-                ("up", self.moe_ni, self.hidden, self.up_rx2,
-                 &self.up_w[le * self.up_words_per_e..(le + 1) * self.up_words_per_e]),
-                ("down", self.hidden, self.moe_ni, self.dn_rx2,
-                 &self.dn_w[le * self.dn_words_per_e..(le + 1) * self.dn_words_per_e]),
+                ("gate", self.moe_ni, self.hidden, self.gt_rx2[le] as u32,
+                 expert_words(&self.gt_w, &self.gt_word_offs, &self.gt_rx2, n_sc, le)),
+                ("up", self.moe_ni, self.hidden, self.up_rx2[le] as u32,
+                 expert_words(&self.up_w, &self.up_word_offs, &self.up_rx2, n_sc, le)),
+                ("down", self.hidden, self.moe_ni, self.dn_rx2[le] as u32,
+                 expert_words(&self.dn_w, &self.dn_word_offs, &self.dn_rx2, n_sc, le)),
             ];
             for (sfx, r, c, rx2, words) in specs {
                 let mut m = [0u8; 128];
@@ -569,38 +618,56 @@ impl Tfq5SwigluLayerHost {
         }
         // Weights: per expert (gt_w, up_w, dn_w).
         for le in 0..self.e_local {
-            w.write_all(bytemuck::cast_slice(&self.gt_w[le * self.gt_words_per_e..(le + 1) * self.gt_words_per_e]))?;
-            w.write_all(bytemuck::cast_slice(&self.up_w[le * self.up_words_per_e..(le + 1) * self.up_words_per_e]))?;
-            w.write_all(bytemuck::cast_slice(&self.dn_w[le * self.dn_words_per_e..(le + 1) * self.dn_words_per_e]))?;
+            w.write_all(bytemuck::cast_slice(expert_words(&self.gt_w, &self.gt_word_offs, &self.gt_rx2, n_sc, le)))?;
+            w.write_all(bytemuck::cast_slice(expert_words(&self.up_w, &self.up_word_offs, &self.up_rx2, n_sc, le)))?;
+            w.write_all(bytemuck::cast_slice(expert_words(&self.dn_w, &self.dn_word_offs, &self.dn_rx2, n_sc, le)))?;
         }
         Ok(())
     }
 
-    /// Exact byte size `write_tfp5` produces for `(e_local, hidden, ni_local)` from `path`, computed
-    /// from the 64-byte header + first 3 metadata records without reading weight payloads.
-    pub fn sliced_tfp5_size(path: &Path, e_local: usize, hidden: usize, ni_local: usize) -> Result<u64> {
+    /// Exact byte size `write_tfp5` produces for EP slice `[e0..e1)` and `(hidden, ni_local)` from
+    /// `path`, computed from the 64-byte header + the `[3*e0..3*e1)` metadata records without reading
+    /// weight payloads (supports variable per-expert `rate_x2`).
+    pub fn sliced_tfp5_size(path: &Path, e0: usize, e1: usize, hidden: usize, ni_local: usize) -> Result<u64> {
+        ensure!(e0 <= e1, "{}: invalid sliced_tfp5_size range [{e0}..{e1})", path.display());
+        let e_local = e1 - e0;
         let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let mut hbuf = [0u8; 64];
         f.read_exact_at(&mut hbuf, 0)?;
         let r32 = |o: usize| u32::from_le_bytes(hbuf[o..o + 4].try_into().unwrap());
         let r64 = |o: usize| u64::from_le_bytes(hbuf[o..o + 8].try_into().unwrap());
         ensure!(r32(0) == TFP5_MAGIC && r32(4) == TFP5_VERSION, "{}: bad TFP5 header", path.display());
+        if e_local == 0 {
+            return Ok(64);
+        }
+        let file_tensors = r32(8) as usize;
         let off_meta = r64(16);
-        let mut mbuf = [0u8; 3 * 128];
-        f.read_exact_at(&mut mbuf, off_meta)?;
-        let gt_rx2 = Tfp5Meta::from_bytes(&mbuf[0..128]).rate_x2 as usize;
-        let up_rx2 = Tfp5Meta::from_bytes(&mbuf[128..256]).rate_x2 as usize;
-        let dn_rx2 = Tfp5Meta::from_bytes(&mbuf[256..384]).rate_x2 as usize;
         let num_tensors = e_local * 3;
+        ensure!(
+            e1 * 3 <= file_tensors,
+            "{}: sliced_tfp5_size [{e0}..{e1}) exceeds file num_tensors={file_tensors}",
+            path.display()
+        );
+        let mut mbuf = vec![0u8; num_tensors * 128];
+        pread_exact_chunked(&f, off_meta + (3 * e0 * 128) as u64, &mut mbuf, "tfp5_slice_meta")?;
         let n_sc = (ni_local / 128) * (hidden / 128);
         let total_scale_halfs = num_tensors * n_sc;
         let total_susv_halfs = e_local * 3 * (hidden + ni_local);
-        let total_words = e_local * n_sc * 64 * 4 * (gt_rx2 + up_rx2 + dn_rx2);
+        let mut total_words = 0u64;
+        for i in 0..num_tensors {
+            let meta = Tfp5Meta::from_bytes(&mbuf[i * 128..(i + 1) * 128]);
+            ensure!(
+                (3..=10).contains(&meta.rate_x2),
+                "{}: unsupported rate_x2={} on tensor {}",
+                path.display(), meta.rate_x2, meta.name
+            );
+            total_words += (n_sc as u64) * 256 * (meta.rate_x2 as u64);
+        }
         Ok(64
             + (num_tensors as u64) * 128
             + (total_scale_halfs as u64) * 2
             + (total_susv_halfs as u64) * 2
-            + (total_words as u64) * 4)
+            + total_words * 4)
     }
 
     /// Exact CPU FP32 SwiGLU expert evaluation matching `(F.silu(g) * u).to(bf16) @ dn.T`.
@@ -608,19 +675,25 @@ impl Tfq5SwigluLayerHost {
         let d = self.hidden;
         let ni = self.moe_ni;
         let n_sc = (ni / 128) * (d / 128);
+        let gt_rx2 = self.gt_rx2[local_e] as u32;
+        let up_rx2 = self.up_rx2[local_e] as u32;
+        let dn_rx2 = self.dn_rx2[local_e] as u32;
+        let gt_o = self.gt_word_offs[local_e] as usize;
+        let up_o = self.up_word_offs[local_e] as usize;
+        let dn_o = self.dn_word_offs[local_e] as usize;
         let g = tfq5_gemv_f32(
-            &self.gt_w[local_e * self.gt_words_per_e..(local_e + 1) * self.gt_words_per_e],
+            &self.gt_w[gt_o..gt_o + n_sc * 256 * gt_rx2 as usize],
             &self.gt_sc[local_e * n_sc..(local_e + 1) * n_sc],
             &self.gt_su[local_e * d..(local_e + 1) * d],
             &self.gt_sv[local_e * ni..(local_e + 1) * ni],
-            lut_f32, x, ni, d, self.gt_rx2,
+            lut_f32, x, ni, d, gt_rx2,
         );
         let u = tfq5_gemv_f32(
-            &self.up_w[local_e * self.up_words_per_e..(local_e + 1) * self.up_words_per_e],
+            &self.up_w[up_o..up_o + n_sc * 256 * up_rx2 as usize],
             &self.up_sc[local_e * n_sc..(local_e + 1) * n_sc],
             &self.up_su[local_e * d..(local_e + 1) * d],
             &self.up_sv[local_e * ni..(local_e + 1) * ni],
-            lut_f32, x, ni, d, self.up_rx2,
+            lut_f32, x, ni, d, up_rx2,
         );
         let mut z_rne = vec![0.0f32; ni];
         for i in 0..ni {
@@ -628,11 +701,11 @@ impl Tfq5SwigluLayerHost {
             z_rne[i] = half::bf16::from_f32(silu).to_f32();
         }
         tfq5_gemv_f32(
-            &self.dn_w[local_e * self.dn_words_per_e..(local_e + 1) * self.dn_words_per_e],
+            &self.dn_w[dn_o..dn_o + n_sc * 256 * dn_rx2 as usize],
             &self.dn_sc[local_e * n_sc..(local_e + 1) * n_sc],
             &self.dn_su[local_e * ni..(local_e + 1) * ni],
             &self.dn_sv[local_e * d..(local_e + 1) * d],
-            lut_f32, &z_rne, d, ni, self.dn_rx2,
+            lut_f32, &z_rne, d, ni, dn_rx2,
         )
     }
 }
@@ -797,63 +870,100 @@ mod tests {
 
     #[test]
     fn tfp5_write_and_load_2d_slice_roundtrip() {
-        // Synthetic 4-expert, hidden=128, moe_ni=256 layer; verify 2D slice (2xEP x 2xIT)
-        // + write_tfp5 + sliced_tfp5_size + full reload preserves weights, scales, su/sv, and XXH64!
+        // Synthetic 4-expert, hidden=128, moe_ni=256 layer with HETEROGENEOUS VeloQ1 RTAQ rates:
+        // e0=(3,4,5), e1=(4,4,6), e2=(4,5,7), e3=(6,6,8). Verify 2D slice (2xEP x 2xIT)
+        // + write_tfp5 + sliced_tfp5_size + full reload + eval_expert_f32 preserves everything!
         let e_tot = 4usize;
         let hidden = 128usize;
         let full_ni = 256usize;
-        let (gt_rx2, up_rx2, dn_rx2) = (5u32, 6u32, 7u32);
+        let gt_rx2 = vec![3u8, 4, 4, 6];
+        let up_rx2 = vec![4u8, 4, 5, 6];
+        let dn_rx2 = vec![5u8, 6, 7, 8];
         let nbr = full_ni / 128;
         let nbc = hidden / 128;
         let n_sc = nbr * nbc;
-        let gt_wpe = n_sc * 64 * 4 * gt_rx2 as usize;
-        let up_wpe = n_sc * 64 * 4 * up_rx2 as usize;
-        let dn_wpe = n_sc * 64 * 4 * dn_rx2 as usize;
+        let build_w = |rx2: &[u8], mul: u32, xor: u32| -> (Vec<u64>, Vec<u32>) {
+            let mut offs = Vec::with_capacity(rx2.len());
+            let mut w = Vec::new();
+            for &r in rx2 {
+                offs.push(w.len() as u64);
+                let cnt = n_sc * 64 * 4 * (r as usize);
+                let base = w.len();
+                w.extend((0..cnt).map(|i| ((base + i) as u32).wrapping_mul(mul) ^ xor));
+            }
+            (offs, w)
+        };
+        let (gt_word_offs, gt_w) = build_w(&gt_rx2, 0x9E37_79B9, 0xA5A5_1234);
+        let (up_word_offs, up_w) = build_w(&up_rx2, 0x85EB_CA6B, 0x5A5A_5678);
+        let (dn_word_offs, dn_w) = build_w(&dn_rx2, 0xC2B2_AE35, 0xF00D_CAFE);
         let full = Tfq5SwigluLayerHost {
             e_local: e_tot,
             hidden,
             moe_ni: full_ni,
-            gt_rx2,
-            up_rx2,
-            dn_rx2,
-            gt_words_per_e: gt_wpe,
-            up_words_per_e: up_wpe,
-            dn_words_per_e: dn_wpe,
-            gt_w: (0..e_tot * gt_wpe).map(|i| (i as u32).wrapping_mul(0x9E37_79B9) ^ 0xA5A5_1234).collect(),
-            up_w: (0..e_tot * up_wpe).map(|i| (i as u32).wrapping_mul(0x85EB_CA6B) ^ 0x5A5A_5678).collect(),
-            dn_w: (0..e_tot * dn_wpe).map(|i| (i as u32).wrapping_mul(0xC2B2_AE35) ^ 0xF00D_CAFE).collect(),
-            gt_sc: (0..e_tot * n_sc).map(|i| 0x3C00u16.wrapping_add(i as u16)).collect(),
-            up_sc: (0..e_tot * n_sc).map(|i| 0x3D00u16.wrapping_add(i as u16)).collect(),
-            dn_sc: (0..e_tot * n_sc).map(|i| 0x3E00u16.wrapping_add(i as u16)).collect(),
-            gt_su: (0..e_tot * hidden).map(|i| 0x3C00u16 ^ (i as u16 & 0xFF)).collect(),
-            gt_sv: (0..e_tot * full_ni).map(|i| 0x3C00u16 ^ ((i as u16).wrapping_mul(3) & 0xFF)).collect(),
-            up_su: (0..e_tot * hidden).map(|i| 0x3C00u16 ^ ((i as u16).wrapping_mul(5) & 0xFF)).collect(),
-            up_sv: (0..e_tot * full_ni).map(|i| 0x3C00u16 ^ ((i as u16).wrapping_mul(7) & 0xFF)).collect(),
-            dn_su: (0..e_tot * full_ni).map(|i| 0x3C00u16 ^ ((i as u16).wrapping_mul(11) & 0xFF)).collect(),
-            dn_sv: (0..e_tot * hidden).map(|i| 0x3C00u16 ^ ((i as u16).wrapping_mul(13) & 0xFF)).collect(),
+            gt_rx2: gt_rx2.clone(),
+            up_rx2: up_rx2.clone(),
+            dn_rx2: dn_rx2.clone(),
+            gt_word_offs,
+            up_word_offs,
+            dn_word_offs,
+            gt_w,
+            up_w,
+            dn_w,
+            gt_sc: (0..e_tot * n_sc).map(|i| half::f16::from_f32(0.5 + 0.05 * i as f32).to_bits()).collect(),
+            up_sc: (0..e_tot * n_sc).map(|i| half::f16::from_f32(0.6 + 0.05 * i as f32).to_bits()).collect(),
+            dn_sc: (0..e_tot * n_sc).map(|i| half::f16::from_f32(0.7 + 0.05 * i as f32).to_bits()).collect(),
+            gt_su: (0..e_tot * hidden).map(|i| half::f16::from_f32(if i % 2 == 0 { 1.0 } else { -1.0 }).to_bits()).collect(),
+            gt_sv: (0..e_tot * full_ni).map(|i| half::f16::from_f32(if i % 3 == 0 { -1.0 } else { 1.0 }).to_bits()).collect(),
+            up_su: (0..e_tot * hidden).map(|i| half::f16::from_f32(if i % 5 == 0 { -1.0 } else { 1.0 }).to_bits()).collect(),
+            up_sv: (0..e_tot * full_ni).map(|i| half::f16::from_f32(if i % 7 == 0 { -1.0 } else { 1.0 }).to_bits()).collect(),
+            dn_su: (0..e_tot * full_ni).map(|i| half::f16::from_f32(if i % 11 == 0 { -1.0 } else { 1.0 }).to_bits()).collect(),
+            dn_sv: (0..e_tot * hidden).map(|i| half::f16::from_f32(if i % 13 == 0 { -1.0 } else { 1.0 }).to_bits()).collect(),
         };
+        assert!(!full.is_uniform_rates());
+        // (12 + 14 + 16 + 20) / (6 * 4) = 62 / 24 = 2.5833...
+        assert!((full.avg_bpw() - (62.0 / 24.0)).abs() < 1e-6);
 
         let tmp = std::env::temp_dir().join(format!("tfp5_rt_{}.tffp5", std::process::id()));
         let tmp_slice = std::env::temp_dir().join(format!("tfp5_rt_slice_{}.tffp5", std::process::id()));
+        let tmp_slice0 = std::env::temp_dir().join(format!("tfp5_rt_slice0_{}.tffp5", std::process::id()));
         {
             let mut f = std::fs::File::create(&tmp).unwrap();
             full.write_tfp5(&mut f).unwrap();
         }
+        // Verify sliced_tfp5_size distinguishes lower-rate [0..2) from higher-rate [2..4)!
+        let pred_sz0 = Tfq5SwigluLayerHost::sliced_tfp5_size(&tmp, 0, 2, hidden, 128).unwrap();
+        let pred_sz1 = Tfq5SwigluLayerHost::sliced_tfp5_size(&tmp, 2, 4, hidden, 128).unwrap();
+        assert!(pred_sz1 > pred_sz0, "higher-rate [2..4) must be strictly larger than [0..2)");
+
+        // Slice experts [0..2), Inner-TP [0..128)
+        let sliced0 = Tfq5SwigluLayerHost::load_2d_slice(&tmp, 0, 2, 0, 128, e_tot, hidden, full_ni).unwrap();
+        {
+            let mut f = std::fs::File::create(&tmp_slice0).unwrap();
+            sliced0.write_tfp5(&mut f).unwrap();
+        }
+        assert_eq!(std::fs::metadata(&tmp_slice0).unwrap().len(), pred_sz0);
+
         // Slice experts [2..4), Inner-TP [128..256)
-        let pred_sz = Tfq5SwigluLayerHost::sliced_tfp5_size(&tmp, 2, hidden, 128).unwrap();
         let sliced = Tfq5SwigluLayerHost::load_2d_slice(&tmp, 2, 4, 128, 256, e_tot, hidden, full_ni).unwrap();
         assert_eq!(sliced.e_local, 2);
         assert_eq!(sliced.moe_ni, 128);
-        assert_eq!(sliced.gt_rx2, gt_rx2);
-        assert_eq!(sliced.up_rx2, up_rx2);
-        assert_eq!(sliced.dn_rx2, dn_rx2);
+        assert_eq!(sliced.gt_rx2, vec![4u8, 6]);
+        assert_eq!(sliced.up_rx2, vec![5u8, 6]);
+        assert_eq!(sliced.dn_rx2, vec![7u8, 8]);
         {
             let mut f = std::fs::File::create(&tmp_slice).unwrap();
             sliced.write_tfp5(&mut f).unwrap();
         }
-        assert_eq!(std::fs::metadata(&tmp_slice).unwrap().len(), pred_sz);
+        assert_eq!(std::fs::metadata(&tmp_slice).unwrap().len(), pred_sz1);
+
         // Reload the sliced file as a full (e=2, ni=128) file (simulating peer node load!)
         let reloaded = Tfq5SwigluLayerHost::load_2d_slice(&tmp_slice, 0, 2, 0, 128, 2, hidden, 128).unwrap();
+        assert_eq!(reloaded.gt_rx2, sliced.gt_rx2);
+        assert_eq!(reloaded.up_rx2, sliced.up_rx2);
+        assert_eq!(reloaded.dn_rx2, sliced.dn_rx2);
+        assert_eq!(reloaded.gt_word_offs, sliced.gt_word_offs);
+        assert_eq!(reloaded.up_word_offs, sliced.up_word_offs);
+        assert_eq!(reloaded.dn_word_offs, sliced.dn_word_offs);
         assert_eq!(reloaded.gt_w, sliced.gt_w);
         assert_eq!(reloaded.up_w, sliced.up_w);
         assert_eq!(reloaded.dn_w, sliced.dn_w);
@@ -866,7 +976,66 @@ mod tests {
         assert_eq!(reloaded.up_sv, sliced.up_sv);
         assert_eq!(reloaded.dn_su, sliced.dn_su);
         assert_eq!(reloaded.dn_sv, sliced.dn_sv);
+
+        // Verify CPU oracle eval_expert_f32 produces finite, exact-matching outputs across reload
+        let lut_f32: Vec<f32> = (0..2048).map(|i| ((i as f32 / 2048.0) - 0.5) * 3.0).collect();
+        let x: Vec<f32> = (0..hidden).map(|i| ((i as f32) * 0.13).sin()).collect();
+        for le in 0..2 {
+            let y_s = sliced.eval_expert_f32(le, &x, &lut_f32);
+            let y_r = reloaded.eval_expert_f32(le, &x, &lut_f32);
+            assert!(y_s.iter().all(|v| v.is_finite()));
+            assert_eq!(y_s, y_r);
+        }
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&tmp_slice);
+        let _ = std::fs::remove_file(&tmp_slice0);
+    }
+
+    #[test]
+    fn tfp5_real_veloq1_file_smoke() {
+        let Ok(dir_s) = std::env::var("GB10_TEST_MODEL_DIR") else { return; };
+        let base = std::path::Path::new(&dir_s);
+        let path_buf = if base.is_file() { base.to_path_buf() } else { base.join("moe_L00.tffp5") };
+        if !path_buf.is_file() { return; }
+        let path = path_buf.as_path();
+        let (e_tot, hidden, full_ni) = (256usize, 2048usize, 512usize);
+        // 1. Full TP=1 load (verifies every single XXH64 across 256×3 = 768 tensors)
+        let full = Tfq5SwigluLayerHost::load_2d_slice(path, 0, e_tot, 0, full_ni, e_tot, hidden, full_ni)
+            .expect("full TP=1 load of real VeloQ1 TFP5");
+        assert!(!full.is_uniform_rates(), "real VeloQ1 layer should have heterogeneous RTAQ rates");
+        eprintln!("[real-veloq1] loaded {} (e={}, avg_bpw={:.4})", path.display(), full.e_local, full.avg_bpw());
+
+        // 2. Verify sliced_tfp5_size + write_tfp5 + reload across representative TP=2/3/4/6/8 slices
+        let cases: &[(&str, usize, usize, usize, usize)] = &[
+            ("TP2-r1", 0, 256, 256, 512),
+            ("TP3-r1", 86, 171, 0, 512),
+            ("TP4-r3", 0, 256, 384, 512),
+            ("TP6-r5", 171, 256, 256, 512),
+            ("TP8-r7", 128, 256, 384, 512),
+        ];
+        for &(tag, e0, e1, ni0, ni1) in cases {
+            let ni_l = ni1 - ni0;
+            let pred = Tfq5SwigluLayerHost::sliced_tfp5_size(path, e0, e1, hidden, ni_l).unwrap();
+            let sl = Tfq5SwigluLayerHost::load_2d_slice(path, e0, e1, ni0, ni1, e_tot, hidden, full_ni).unwrap();
+            let tmp = std::env::temp_dir().join(format!("veloq1_smoke_{tag}_{}.tffp5", std::process::id()));
+            {
+                let mut f = std::fs::File::create(&tmp).unwrap();
+                sl.write_tfp5(&mut f).unwrap();
+            }
+            let actual = std::fs::metadata(&tmp).unwrap().len();
+            assert_eq!(actual, pred, "{tag}: sliced_tfp5_size={pred} != written={actual}");
+            let re = Tfq5SwigluLayerHost::load_2d_slice(&tmp, 0, e1 - e0, 0, ni_l, e1 - e0, hidden, ni_l).unwrap();
+            assert_eq!(re.gt_rx2, sl.gt_rx2);
+            assert_eq!(re.up_rx2, sl.up_rx2);
+            assert_eq!(re.dn_rx2, sl.dn_rx2);
+            assert_eq!(re.gt_word_offs, sl.gt_word_offs);
+            assert_eq!(re.up_word_offs, sl.up_word_offs);
+            assert_eq!(re.dn_word_offs, sl.dn_word_offs);
+            assert_eq!(re.gt_w, sl.gt_w);
+            assert_eq!(re.up_w, sl.up_w);
+            assert_eq!(re.dn_w, sl.dn_w);
+            let _ = std::fs::remove_file(&tmp);
+            eprintln!("[real-veloq1] {tag} e=[{e0}..{e1}) ni=[{ni0}..{ni1}): size={actual} B (exact), avg_bpw={:.4} OK", sl.avg_bpw());
+        }
     }
 }

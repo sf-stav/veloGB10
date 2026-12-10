@@ -770,7 +770,7 @@ extern "C" __global__ void rmsnorm_rope_b(__nv_bfloat16* out, const float* w,
 // k_off + b*mtot + head*hd, v at k_off + nkv*hd + b*mtot + head*hd, mtot = k_off + 2*nkv*hd.
 // FUSED-VIEW LAYOUT ONLY: the GB10_NO_QKV_VIEW / GB10_NO_FUSED_PERHEAD_ROPE escapes restore the
 // un-fused write path (write_kv_b / write_kv_b_q4 on packed buffers). 12-arg launch (packed):
-//   stride_nkv = nkv<<19 | stride        (stride = cache positions per slot, 19 bits)
+//   stride_nkv = nkv<<20 | stride        (stride = cache positions per slot, 20 bits)
 //   hd_rdim    = hd<<16  | rdim
 //   k_off      = the q|gate segment width (qg_dim) — derives mtot and the v segment offset.
 extern "C" __global__ void rmsnorm_rope_kvwrite_b(
@@ -781,8 +781,8 @@ extern "C" __global__ void rmsnorm_rope_kvwrite_b(
     int stride_nkv, int hd_rdim, int k_off, float eps) {
     asm volatile("griddepcontrol.launch_dependents;");
     asm volatile("griddepcontrol.wait;");
-    const int stride = stride_nkv & 0x7FFFF;
-    const int nkv = (unsigned)stride_nkv >> 19;
+    const int stride = stride_nkv & 0xFFFFF;
+    const int nkv = (unsigned)stride_nkv >> 20;
     const int hd = (unsigned)hd_rdim >> 16;
     const int rdim = hd_rdim & 0xFFFF;
     int blk = blockIdx.x;
@@ -834,8 +834,8 @@ extern "C" __global__ void rmsnorm_rope_kvwrite_q4_b(
     int stride_nkv, int hd_rdim, int k_off, float eps) {
     asm volatile("griddepcontrol.launch_dependents;");
     asm volatile("griddepcontrol.wait;");
-    const int stride = stride_nkv & 0x7FFFF;
-    const int nkv = (unsigned)stride_nkv >> 19;
+    const int stride = stride_nkv & 0xFFFFF;
+    const int nkv = (unsigned)stride_nkv >> 20;
     const int hd = (unsigned)hd_rdim >> 16;
     const int rdim = hd_rdim & 0xFFFF;
     int blk = blockIdx.x;

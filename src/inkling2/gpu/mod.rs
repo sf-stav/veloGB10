@@ -55,6 +55,12 @@ pub const FNS: &[&str] = &[
     // EXL3 mul1 grouped experts (Inkling-2-Small)
     "ink2_exl3_had_suh_dec", "ink2_exl3_swiglu_had_dec", "ink2_exl3_had_svh_f32_dec", "ink2_exl3_gemm_dec", "ink2_exl3_gemm_dec_w4",
     "ink2_exl3_had_suh_pf", "ink2_exl3_swiglu_had_pf", "ink2_exl3_had_svh_f32_pf", "ink2_exl3_gemm_pf", "ink2_exl3_gemm_vt",
+    // Variable-rate Asymmetric TFQ5 grouped experts (Inkling-2-Small-VeloQ1)
+    "ink2_tfq5_moe_plan_dec", "ink2_tfq5_moe_prep_w13", "ink2_tfq5_moe_w13_grouped",
+    "ink2_tfq5_moe_situ_prep_w2", "ink2_tfq5_moe_w2_grouped", "ink2_tfq5_moe_post_reduce",
+    "ink2_tfq5_moe_plan_w64_sb", "ink2_tfq5_moe_prep_w13_fp8_sb", "ink2_tfq5_moe_prep_w13_fp8_sb_f16",
+    "ink2_tfq5_moe_w13_narrow_fp8_sb", "ink2_tfq5_moe_w13_wide_fp8_sb", "ink2_tfq5_moe_situ_prep_w2_fp8_sb",
+    "ink2_tfq5_moe_w2_narrow_fp8_q1516_sb", "ink2_tfq5_moe_w2_wide_fp8_q1516_sb", "ink2_tfq5_moe_q1516_to_f32_zero",
     // S3 glue
     "ink3_gumbel_part", "ink3_gumbel_pick",
     // S4 lane-batched decode (device-side positions)

@@ -17,10 +17,14 @@
 //!   highest row a round can touch (`FwdModel::vmm_ensure`), and `Mode::Full` maps everything at boot
 //!   so the plumbing can be proven bit-exact before on-demand mapping is switched on.
 //!
-//! Off by default: `--kv-pool full|lazy`, pool size `--kv-pool-gb` (lazy; default = everything). One box only: on a TP
-//! rank the pool falls back to the stock allocation with one notice line (`mode_from_opts`).
+//! Off by default: `--kv-pool full|lazy`, pool size `--kv-pool-gb` (lazy; default = everything). Under TP the pool is
+//! served when every rank's page table is identical — true whenever the KV heads split evenly across ranks, which
+//! `kv_span` guarantees on every boot it accepts — so the head's capacity gate and the idle-lane eviction describe
+//! the whole cluster and every rank takes the same victim at the same program point (`mode_from_opts`,
+//! `xtp::kv_heads_uniform`). `full` runs on any TP topology: it never allocates under pressure, evicts or ends a lane.
+//! A shape that cannot be served falls back to the stock allocation with one notice line.
 //!
-//! Contributed by @AbsolomBane (veloGB10 #43); design notes in docs/KV_POOL.md.
+//! Contributed by @AbsolomBane (veloGB10 #43) and @ccgauvin94 (veloGB10 #66/#67); design notes in docs/KV_POOL.md.
 
 use anyhow::{bail, ensure, Context, Result};
 use cudarc::driver::sys as cu;
@@ -46,28 +50,46 @@ pub fn requested_mode() -> Option<Mode> {
     }
 }
 
-/// The mode this process runs: the asked mode, except on a TP rank (head or node), where the pool falls back to the
-/// stock allocation (AGENTS 1b-bis(8): boot anyway, one notice line, a /metrics gauge). Why: a full pool ends a lane
-/// on the rank that ran out, the ranks hold differently sized planes (head-sharded KV), and the idle-lane eviction is
-/// single-box only, so the lane sets could diverge between ranks. The TP groundwork (dry runs, the head's capacity
-/// gate, the lane-set agree) stays in, inert until the pool runs under TP.
+/// The mode this process runs: the asked mode, subject to what a TP rank can serve.
+///
+/// `full` maps every page at boot and never allocates under pressure, evicts a lane or ends one for want of
+/// memory, so it changes no cluster-visible decision: it runs on a TP rank exactly as asked (it is the mode that
+/// proves the VMM plumbing bit-exact).
+///
+/// `lazy` maps pages on demand and can evict an idle lane or end one, so it is only sound when every rank's page
+/// table is IDENTICAL: then the head's capacity gate and the idle-lane eviction describe the whole cluster
+/// exactly, and every rank takes the same victim at the same program point (`TP_SHARDS`; see
+/// `xtp::kv_heads_uniform`). Otherwise it falls back to the stock allocation (one notice line, `/metrics` gauge).
 pub fn mode_from_opts() -> Option<Mode> {
-    if TP_ROLE.load(Relaxed) { return None; }
-    requested_mode()
+    resolve_mode(requested_mode(), TP_ROLE.load(Relaxed), TP_SHARDS.load(Relaxed))
+}
+
+/// The pure rule behind `mode_from_opts` (unit-tested with no TP link and no GPU).
+pub fn resolve_mode(asked: Option<Mode>, tp: bool, uniform_shards: bool) -> Option<Mode> {
+    match asked? {
+        Mode::Full => Some(Mode::Full),
+        Mode::Lazy if !tp || uniform_shards => Some(Mode::Lazy),
+        Mode::Lazy => None,
+    }
 }
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 /// Set once a process knows it is a TP rank (the builder and the TP load both say so, before any plane exists).
 static TP_ROLE: AtomicBool = AtomicBool::new(false);
-/// What backs this process's position planes (0 = stock allocation, 1 = full pool, 2 = lazy pool): set by the EXL3 load.
+/// Set by the builder and the TP load: every rank holds the same number of KV heads, so every rank's position
+/// planes (and therefore its pool page table) are the same size. Until then a lazy pool is not served on a TP rank.
+static TP_SHARDS: AtomicBool = AtomicBool::new(false);
+/// What backs this process's position planes (0 = stock allocation, 1 = full pool, 2 = lazy pool).
 static ENGAGED: AtomicU64 = AtomicU64::new(0);
-/// Why an asked-for pool is not running: 0 = it runs or was not asked, 1 = TP rank, 2 = this model is not served by
-/// pool-backed planes (the pool is an EXL3 position-plane feature).
+/// Why an asked-for pool is not running: 0 = no fallback, 1 = TP rank (uneven shards or TP-only fallback), 2 = unsupported model.
 static FALLBACK: AtomicU64 = AtomicU64::new(0);
 
-/// This process is a TP rank: an asked-for pool falls back to the stock allocation.
+/// This process is a TP rank (the lazy pool is then subject to `TP_SHARDS`).
 pub fn note_tp_role() { TP_ROLE.store(true, Relaxed); }
-/// The EXL3 load built the pool behind its position planes.
+/// Every rank holds the same number of KV heads (`xtp::kv_heads_uniform`), so the pool's page geometry and page
+/// table are identical on every rank. Set before the fit plan (the builder) and before any plane exists (the load).
+pub fn note_tp_shards(uniform: bool) { TP_SHARDS.store(uniform, Relaxed); }
+/// The engine built the pool behind its position planes.
 pub fn note_engaged(m: Mode) { ENGAGED.store(if m == Mode::Lazy { 2 } else { 1 }, Relaxed); }
 /// 0 = stock, 1 = full, 2 = lazy: what backs the planes now (the `velogb10_kv_vmm_mode` gauge).
 pub fn engaged() -> u64 { ENGAGED.load(Relaxed) }
@@ -75,25 +97,38 @@ pub fn engaged() -> u64 { ENGAGED.load(Relaxed) }
 pub fn fallback_reason() -> u64 { FALLBACK.load(Relaxed) }
 
 /// The bind-time line of an asked-for pool that is not running (None = nothing to say). Pure, for the tests.
-pub fn fallback_line(asked: Option<Mode>, engaged: u64, tp: bool) -> Option<(u64, String)> {
+pub fn fallback_line(asked: Option<Mode>, engaged: u64, tp: bool, uniform_shards: bool) -> Option<(u64, String)> {
     let m = asked?;
     if engaged != 0 { return None; }
     let name = if m == Mode::Lazy { "lazy" } else { "full" };
-    Some(if tp {
-        (1, format!("--kv-pool {name} asked on a TP rank: served with the standard per-lane KV allocation (the shared pool \
-                     runs on one box only so far: a full pool would end a lane on one rank only); /metrics velogb10_kv_vmm_fallback"))
+    Some(if tp && m == Mode::Lazy && !uniform_shards {
+        (1, format!("--kv-pool {name} asked on a TP rank whose KV heads do not split evenly across ranks: served with the \
+                     standard per-lane KV allocation (the pool's page table must be identical on every rank, and an \
+                     uneven KV split makes the planes different sizes); /metrics velogb10_kv_vmm_fallback"))
     } else {
-        (2, format!("--kv-pool {name} asked, but this model is not served by the EXL3 position planes the pool backs: served \
+        (2, format!("--kv-pool {name} asked, but this model does not support pool-backed position planes: served \
                      with its standard KV allocation; /metrics velogb10_kv_vmm_fallback"))
     })
+}
+
+fn claim_fallback(fallback: &AtomicU64, reason: u64) -> bool {
+    fallback.compare_exchange(0, reason, Relaxed, Relaxed).is_ok()
+}
+
+/// Record a model-specific fallback notice once (e.g., Inkling-2 lazy without `--kv-pool-gb` or under TP/FP8 KV).
+pub fn note_fallback_once(reason: u64, line: &str) {
+    if claim_fallback(&FALLBACK, reason) {
+        crate::boot_report::notice(line);
+    }
 }
 
 /// Called once when the HTTP API binds (every server): the notice and the gauge for an asked-for pool that is not
 /// running here. Never refuses (AGENTS 1b-bis(8)).
 pub fn bind_notice() {
-    if let Some((why, line)) = fallback_line(requested_mode(), engaged(), TP_ROLE.load(Relaxed)) {
-        FALLBACK.store(why, Relaxed);
-        crate::boot_report::notice(&line);
+    if let Some((why, line)) = fallback_line(requested_mode(), engaged(), TP_ROLE.load(Relaxed), TP_SHARDS.load(Relaxed)) {
+        if claim_fallback(&FALLBACK, why) {
+            crate::boot_report::notice(&line);
+        }
     }
 }
 
@@ -366,14 +401,34 @@ mod tests {
         assert_eq!((o.def, o.ty, o.scope), ("off", Ty::Choice(&["off", "full", "lazy"]), Scope::Spmd));
         assert_eq!(crate::opt!("kv-pool-gb").def().def, "unset");
         assert_eq!(crate::opt!("fit-floor-gb").def().def, "20");
-        assert_eq!(fallback_line(None, 0, true), None, "not asked: nothing to say");
-        assert_eq!(fallback_line(Some(Mode::Lazy), 2, false), None, "running: nothing to say");
-        let (why, line) = fallback_line(Some(Mode::Lazy), 0, true).unwrap();
+        assert_eq!(fallback_line(None, 0, true, false), None, "not asked: nothing to say");
+        assert_eq!(fallback_line(Some(Mode::Lazy), 2, false, false), None, "running: nothing to say");
+        let (why, line) = fallback_line(Some(Mode::Lazy), 0, true, false).unwrap();
         assert_eq!(why, 1);
-        assert!(line.starts_with("--kv-pool lazy asked on a TP rank: served with the standard per-lane KV allocation"), "{line}");
-        let (why, line) = fallback_line(Some(Mode::Full), 0, false).unwrap();
+        assert!(line.starts_with("--kv-pool lazy asked on a TP rank whose KV heads do not split evenly"), "{line}");
+        let (why, line) = fallback_line(Some(Mode::Full), 0, false, false).unwrap();
         assert_eq!(why, 2);
-        assert!(line.contains("not served by the EXL3 position planes"), "{line}");
+        assert!(line.contains("does not support pool-backed position planes"), "{line}");
+        // a TP rank with uniform shards keeps an asked-for pool: the fallback has nothing to say about it
+        assert_eq!(fallback_line(Some(Mode::Lazy), 2, true, true), None, "running under TP: nothing to say");
+        assert_eq!(fallback_line(Some(Mode::Lazy), 0, true, true).map(|(why, _)| why), Some(2),
+                   "uniform shards + not engaged = the model does not back its planes with the pool");
+        let fb = AtomicU64::new(0);
+        assert!(claim_fallback(&fb, 2));
+        assert!(!claim_fallback(&fb, 1));
+        assert_eq!(fb.load(Relaxed), 2);
+    }
+
+    /// The TP rule: `full` changes no cluster-visible decision and runs anywhere; `lazy` needs identical page
+    /// geometry on every rank (identical KV-head counts), and is the plain box's mode off TP.
+    #[test]
+    fn the_tp_rule_for_serving_the_pool() {
+        assert_eq!(resolve_mode(None, true, false), None);
+        assert_eq!(resolve_mode(Some(Mode::Full), true, false), Some(Mode::Full), "full never evicts or ends a lane");
+        assert_eq!(resolve_mode(Some(Mode::Full), true, true), Some(Mode::Full));
+        assert_eq!(resolve_mode(Some(Mode::Lazy), false, false), Some(Mode::Lazy), "one box: no shards to agree with");
+        assert_eq!(resolve_mode(Some(Mode::Lazy), true, true), Some(Mode::Lazy), "uniform shards: identical page tables");
+        assert_eq!(resolve_mode(Some(Mode::Lazy), true, false), None, "uneven KV heads: the planes differ per rank");
     }
     /// The startup checks no longer refuse --kv-pool with a TP role (AGENTS 1b-bis(8)); the fallback is decided where
     /// the role is known (builder / TP load) and said when the API binds.
@@ -384,9 +439,11 @@ mod tests {
         let srv = include_str!("server/mod.rs");
         assert!(srv.contains("crate::kv_vmm::bind_notice()"), "http_listen says why an asked-for pool is not running");
         let load = include_str!("exl3_forward/load.rs");
-        assert!(load.contains("crate::kv_vmm::note_tp_role()"), "a TP load turns the pool off before any plane exists");
+        assert!(load.contains("crate::kv_vmm::note_tp_role()"), "a TP load records the role before any plane exists");
+        assert!(load.contains("crate::kv_vmm::note_tp_shards("), "a TP load records the shard geometry before any plane exists");
         let b = include_str!("exl3_serve/builder.rs");
-        assert!(b.contains("crate::kv_vmm::note_tp_role()"), "the TP builder turns the pool off before the fit plan");
+        assert!(b.contains("crate::kv_vmm::note_tp_role()"), "the TP builder records the role before the fit plan");
+        assert!(b.contains("crate::kv_vmm::note_tp_shards("), "the TP builder records the shard geometry before the fit plan");
     }
 }
 

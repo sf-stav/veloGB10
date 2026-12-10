@@ -317,6 +317,8 @@ impl PleBf16Meta {
 /// SSD-resident raw BF16 sharded PLE reader (zero conversion needed for raw HF checkpoints).
 pub struct PleBf16Ssd {
     files: Vec<std::fs::File>,
+    /// When staged to local NVMe (`ple_cache`), holds the flat concatenated table + `flock(LOCK_SH)`.
+    staged: Option<crate::ple_cache::StagedPleFile>,
     pub meta: PleBf16Meta,
     threads: usize,
     cache: parking_lot::Mutex<HashMap<i64, Vec<u8>>>,
@@ -326,18 +328,48 @@ pub struct PleBf16Ssd {
 
 impl PleBf16Ssd {
     pub fn open(meta: PleBf16Meta) -> anyhow::Result<Self> {
-        let mut files = Vec::with_capacity(meta.shards.len());
-        for s in &meta.shards {
-            files.push(std::fs::File::open(&s.file)?);
-        }
+        let ranges: Vec<crate::ple_cache::ByteRangeSrc> = meta
+            .shards
+            .iter()
+            .map(|s| crate::ple_cache::ByteRangeSrc {
+                path: s.file.clone(),
+                offset: s.byte_offset,
+                len: (s.rows * meta.record_bytes) as u64,
+            })
+            .collect();
+        let tag = if meta.is_fp8 { "qwen4-fp8" } else { "qwen4-bf16" };
+        let staged = crate::ple_cache::stage_byte_ranges(
+            tag,
+            &ranges,
+            &[
+                meta.total_rows as u64,
+                meta.dim as u64,
+                meta.record_bytes as u64,
+                meta.is_fp8 as u64,
+            ],
+        )?;
+        let files = if staged.is_some() {
+            Vec::new()
+        } else {
+            let mut v = Vec::with_capacity(meta.shards.len());
+            for s in &meta.shards {
+                v.push(std::fs::File::open(&s.file)?);
+            }
+            v
+        };
         let threads = crate::opts::var(crate::opt!("ple-ssd-threads")).ok().and_then(|v| v.parse().ok()).unwrap_or(32usize).max(1);
         let cache_cap = crate::opts::var(crate::opt!("ple-ssd-cache-rows")).ok().and_then(|v| v.parse().ok()).unwrap_or(1usize << 17);
         Ok(Self {
-            files, meta, threads,
+            files, staged, meta, threads,
             cache: parking_lot::Mutex::new(HashMap::new()),
             cache_cap,
             stats: parking_lot::Mutex::new(PleSsdStats::default()),
         })
+    }
+
+    /// Path of the local NVMe staged flat file when active, or `None` when reading directly from shards.
+    pub fn staged_path(&self) -> Option<&Path> {
+        self.staged.as_ref().map(|s| s.path.as_path())
     }
 
     pub fn gather(&self, rows: &[i64], out: &mut [u8]) -> anyhow::Result<()> {
@@ -360,22 +392,33 @@ impl PleBf16Ssd {
             let nthr = self.threads.min(misses.len());
             let per = misses.len().div_ceil(nthr);
             let files = &self.files;
+            let staged_file = self.staged.as_ref().map(|s| &s.file);
             let shards = &self.meta.shards;
             let out_ptr = out.as_mut_ptr() as usize;
             let res: Vec<std::io::Result<()>> = std::thread::scope(|sc| {
                 let hs: Vec<_> = misses.chunks(per).map(|chunk| {
                     sc.spawn(move || -> std::io::Result<()> {
                         use std::os::unix::io::AsRawFd;
-                        for &(_, r) in chunk {
-                            let sidx = (r / rps) as usize;
-                            let off = shards[sidx].byte_offset + ((r % rps) as u64) * (rb as u64);
-                            unsafe { libc::posix_fadvise(files[sidx].as_raw_fd(), off as i64, rb as i64, libc::POSIX_FADV_WILLNEED); }
-                        }
-                        for &(i, r) in chunk {
-                            let sidx = (r / rps) as usize;
-                            let off = shards[sidx].byte_offset + ((r % rps) as u64) * (rb as u64);
-                            let dst = unsafe { std::slice::from_raw_parts_mut((out_ptr + i * rb) as *mut u8, rb) };
-                            files[sidx].read_exact_at(dst, off)?;
+                        if let Some(flat) = staged_file {
+                            for &(_, r) in chunk {
+                                unsafe { libc::posix_fadvise(flat.as_raw_fd(), r * rb as i64, rb as i64, libc::POSIX_FADV_WILLNEED); }
+                            }
+                            for &(i, r) in chunk {
+                                let dst = unsafe { std::slice::from_raw_parts_mut((out_ptr + i * rb) as *mut u8, rb) };
+                                flat.read_exact_at(dst, r as u64 * rb as u64)?;
+                            }
+                        } else {
+                            for &(_, r) in chunk {
+                                let sidx = (r / rps) as usize;
+                                let off = shards[sidx].byte_offset + ((r % rps) as u64) * (rb as u64);
+                                unsafe { libc::posix_fadvise(files[sidx].as_raw_fd(), off as i64, rb as i64, libc::POSIX_FADV_WILLNEED); }
+                            }
+                            for &(i, r) in chunk {
+                                let sidx = (r / rps) as usize;
+                                let off = shards[sidx].byte_offset + ((r % rps) as u64) * (rb as u64);
+                                let dst = unsafe { std::slice::from_raw_parts_mut((out_ptr + i * rb) as *mut u8, rb) };
+                                files[sidx].read_exact_at(dst, off)?;
+                            }
                         }
                         Ok(())
                     })
@@ -400,6 +443,8 @@ impl PleBf16Ssd {
 /// OS page cache is the only caching layer (the hot n-grams of a conversation are a few MB).
 pub struct PleSsd {
     file: std::fs::File,
+    /// Actual backing file path (local NVMe staged cache path when auto-staged from NAS/HDD, else `meta.file`).
+    pub backing_path: std::path::PathBuf,
     pub meta: PleTableMeta,
     /// Reads in flight per gather: one thread per `rows_per_thread` records.
     threads: usize,
@@ -414,10 +459,20 @@ pub struct PleSsdStats { pub gathers: u64, pub rows: u64, pub cache_hits: u64, p
 
 impl PleSsd {
     pub fn open(meta: PleTableMeta) -> anyhow::Result<Self> {
-        let file = std::fs::File::open(&meta.file)?;
+        let total_bytes = (meta.total_rows * meta.record_bytes) as u64;
+        let staged = crate::ple_cache::stage_single_file(
+            "qwen4-nvfp4",
+            &meta.file,
+            total_bytes,
+            &[meta.total_rows as u64, meta.dim as u64, meta.record_bytes as u64],
+        )?;
+        let (file, backing_path) = match staged {
+            Some(s) => (s.file, s.path),
+            None => (std::fs::File::open(&meta.file)?, meta.file.clone()),
+        };
         let threads = crate::opts::var(crate::opt!("ple-ssd-threads")).ok().and_then(|v| v.parse().ok()).unwrap_or(32usize).max(1);
         let cache_cap = crate::opts::var(crate::opt!("ple-ssd-cache-rows")).ok().and_then(|v| v.parse().ok()).unwrap_or(1usize << 18);
-        Ok(Self { file, meta, threads, cache: parking_lot::Mutex::new(HashMap::new()), cache_cap,
+        Ok(Self { file, backing_path, meta, threads, cache: parking_lot::Mutex::new(HashMap::new()), cache_cap,
                   stats: parking_lot::Mutex::new(PleSsdStats::default()) })
     }
 
@@ -508,5 +563,85 @@ mod tests {
         assert_eq!(160_003_584usize / 128, 1_250_028);
         assert_eq!(crate::quant::ple_nvfp4_rec_bytes(128), 72);
         assert_eq!(crate::quant::ple_nvfp4_rec_bytes(160), 96);
+    }
+
+    #[test]
+    fn ple_ssd_and_bf16_local_cache_gather_is_bit_identical() {
+        let root = std::env::temp_dir().join(format!("gb10_ple_ssd_parity_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache_dir = root.join("ple_cache");
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. PleSsd (NVFP4 72-B rows): direct vs staged local NVMe cache.
+        let nv_file = root.join("ple_ngram_nvfp4.bin");
+        let n_rows = 256usize;
+        let rb = 72usize;
+        let payload: Vec<u8> = (0..(n_rows * rb)).map(|i| ((i * 37 + 13) & 0xff) as u8).collect();
+        std::fs::write(&nv_file, &payload).unwrap();
+        let meta = PleTableMeta {
+            file: nv_file.clone(),
+            dim: 128,
+            record_bytes: rb,
+            num_shards: 4,
+            rows_per_shard: 64,
+            total_rows: n_rows,
+            shard_global_scales: vec![1.0; 4],
+        };
+        let query = vec![0i64, 17, 63, 64, 129, 255, 17, 42];
+        crate::opts::set(crate::opt!("ple-local-cache"), "off");
+        let direct = PleSsd::open(meta.clone()).unwrap();
+        assert_eq!(direct.backing_path, nv_file);
+        let mut out_direct = vec![0u8; query.len() * rb];
+        direct.gather(&query, &mut out_direct).unwrap();
+
+        crate::opts::set(crate::opt!("ple-cache-dir"), &cache_dir.to_string_lossy());
+        crate::opts::set(crate::opt!("ple-local-cache"), "on");
+        let staged = PleSsd::open(meta.clone()).unwrap();
+        assert!(staged.backing_path.starts_with(&cache_dir));
+        let mut out_staged = vec![0u8; query.len() * rb];
+        staged.gather(&query, &mut out_staged).unwrap();
+        assert_eq!(out_direct, out_staged, "PleSsd direct vs local-NVMe staged gather mismatch");
+
+        // 2. PleBf16Ssd (sharded raw BF16): direct vs staged flat local NVMe cache.
+        let s0 = root.join("sh0.safetensors");
+        let s1 = root.join("sh1.safetensors");
+        let bf_rb = 64usize; // dim=32 bf16
+        let rps = 32usize;
+        let mut f0 = vec![0xAAu8; 48];
+        let sh0: Vec<u8> = (0..(rps * bf_rb)).map(|i| ((i * 19 + 5) & 0xff) as u8).collect();
+        f0.extend_from_slice(&sh0);
+        std::fs::write(&s0, &f0).unwrap();
+        let mut f1 = vec![0xBBu8; 24];
+        let sh1: Vec<u8> = (0..(rps * bf_rb)).map(|i| ((i * 23 + 91) & 0xff) as u8).collect();
+        f1.extend_from_slice(&sh1);
+        std::fs::write(&s1, &f1).unwrap();
+        let bmeta = PleBf16Meta {
+            dim: 32,
+            record_bytes: bf_rb,
+            rows_per_shard: rps,
+            total_rows: rps * 2,
+            shards: vec![
+                PleBf16ShardLoc { file: s0, byte_offset: 48, rows: rps },
+                PleBf16ShardLoc { file: s1, byte_offset: 24, rows: rps },
+            ],
+            is_fp8: false,
+            fp8_scale: 1.0,
+        };
+        let bq = vec![0i64, 15, 31, 32, 47, 63, 31];
+        crate::opts::set(crate::opt!("ple-local-cache"), "off");
+        let b_direct = PleBf16Ssd::open(bmeta.clone()).unwrap();
+        assert!(b_direct.staged_path().is_none());
+        let mut bo_direct = vec![0u8; bq.len() * bf_rb];
+        b_direct.gather(&bq, &mut bo_direct).unwrap();
+
+        crate::opts::set(crate::opt!("ple-local-cache"), "on");
+        let b_staged = PleBf16Ssd::open(bmeta.clone()).unwrap();
+        assert!(b_staged.staged_path().unwrap().starts_with(&cache_dir));
+        let mut bo_staged = vec![0u8; bq.len() * bf_rb];
+        b_staged.gather(&bq, &mut bo_staged).unwrap();
+        assert_eq!(bo_direct, bo_staged, "PleBf16Ssd direct vs local-NVMe staged gather mismatch");
+
+        crate::opts::set(crate::opt!("ple-local-cache"), "auto");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

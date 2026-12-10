@@ -47,5 +47,5 @@
         let line = cu.lines().find(|l| l.starts_with("#define XQ_GDN_RING_CMAX ")).expect("XQ_GDN_RING_CMAX define");
         let v: usize = line.split_whitespace().nth(2).unwrap().parse().unwrap();
         assert_eq!(v, GDN_RING_CMAX);
-        assert_eq!(cu.matches("__shared__ float kr_sh[XQ_GDN_RING_CMAX][128];").count(), 3, "the three ring-commit bodies");
+        assert_eq!(cu.matches("__shared__ float kr_sh[XQ_GDN_RING_CMAX][128];").count(), 4, "the four ring-commit bodies");
     }

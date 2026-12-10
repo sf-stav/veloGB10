@@ -7,9 +7,12 @@
 //!     (the entry is valid only while the lane has not started another prompt);
 //!   * sliding K / V rows [p - 1024, p): a 4,096-row ring that the reply overwrites -> copied out;
 //!   * the conv input rings (32 rows, rows p - 3 .. p - 1 are read): overwritten by the reply -> copied out whole.
-//! Restore copies them back and sets pos = p; the rest of the prompt prefills from p. Prefill rows are independent
-//! of how the prompt is chunked (the S3 / S4 path checks: chunk 512 == chunk 2,048 bitwise), so a resumed prompt
-//! gives the same bytes as a cold one.
+//! Restore copies them back and sets pos = p; the rest of the prompt prefills from p.
+//! Prefill chunking is numerically consistent within probe tolerances (chunk 512 vs 2,048 match in argmax and
+//! `rel_l2`, not bitwise): rows processed by different attention kernel classes (`m <= 16` CUDA-core split-KV vs
+//! `m > 16` Tensor-Core prefill) or verified via `Auto` MR-TC (`--inkling2-mr-tc auto`) can differ by floating-point
+//! rounding on tight greedy ties. Pass `--inkling2-mr-tc off` when strict CUDA-core verify parity across RAM prefix
+//! hits is required.
 
 use super::{GpuModel, Lane};
 use crate::inkling2::gpu::dp;
@@ -17,7 +20,7 @@ use anyhow::{ensure, Result};
 use cudarc::driver::{sys, CudaSlice, DeviceSlice};
 
 /// Rows of the sliding window kept per sliding slot.
-const WIN: usize = 1024;
+pub(super) const WIN: usize = 1024;
 /// Bytes of one K (or V) cache row of slot `slot` (8 heads x 128 x f16 at TP1; the rank's KV heads under TP).
 fn rowb(lane: &Lane, slot: usize) -> usize { lane.kc[slot].len() / lane.cap[slot] * 2 }
 
@@ -143,8 +146,8 @@ impl GpuModel {
             let rb = rowb(lane, slot);
             let bytes = p * rb;
             let buf = self.dev.alloc_zeros::<u16>(bytes)?; // 2 * (p * rb / 2) u16 = K[0..p] + V[0..p]
-            d2d(dp(&buf), dp(&lane.kc[slot]), bytes)?;
-            d2d(dp(&buf) + bytes as u64, dp(&lane.vc[slot]), bytes)?;
+            d2d(dp(&buf), lane.kc[slot].ptr(), bytes)?;
+            d2d(dp(&buf) + bytes as u64, lane.vc[slot].ptr(), bytes)?;
             kv.push(Some(buf));
             if let (Some(ks), Some(vs)) = (&lane.ks, &lane.vs) {
                 let sbytes = p * lane.nkv * 4;
@@ -168,8 +171,8 @@ impl GpuModel {
                 ensure!(p <= lane.cap[slot], "restore_full_kv: p {p} > cap {}", lane.cap[slot]);
                 let rb = rowb(lane, slot);
                 let bytes = p * rb;
-                d2d(dp(&lane.kc[slot]), dp(buf), bytes)?;
-                d2d(dp(&lane.vc[slot]), dp(buf) + bytes as u64, bytes)?;
+                d2d(lane.kc[slot].ptr(), dp(buf), bytes)?;
+                d2d(lane.vc[slot].ptr(), dp(buf) + bytes as u64, bytes)?;
                 if let (Some(sb), Some(ks), Some(vs)) = (&full.ks_vs[slot], &lane.ks, &lane.vs) {
                     let sbytes = p * lane.nkv * 4;
                     d2d(dp(&ks[slot]), dp(sb), sbytes)?;
@@ -201,8 +204,8 @@ impl GpuModel {
                 ensure!(cap >= WIN && cap.is_power_of_two(), "sliding cache rows {cap}");
                 let a = p.saturating_sub(WIN);
                 let rb = rowb(lane, slot);
-                copy_rows(dp(&lane.kc[slot]), cap, dp(buf), a, p, to_snap, rb)?;
-                copy_rows(dp(&lane.vc[slot]), cap, dp(buf) + (WIN * rb) as u64, a, p, to_snap, rb)?;
+                copy_rows(lane.kc[slot].ptr(), cap, dp(buf), a, p, to_snap, rb)?;
+                copy_rows(lane.vc[slot].ptr(), cap, dp(buf) + (WIN * rb) as u64, a, p, to_snap, rb)?;
                 if let (Some(sb), Some(ks), Some(vs)) = (&snap.ks_vs[slot], &lane.ks, &lane.vs) {
                     let srb = lane.nkv * 4;
                     copy_rows(dp(&ks[slot]), cap, dp(sb), a, p, to_snap, srb)?;
@@ -217,5 +220,20 @@ impl GpuModel {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn prefix_doc_matches_probe_contract_and_auto_mr_tc_default() {
+        let src = include_str!("prefix.rs");
+        let hdr = src.split("use super::").next().unwrap();
+        assert!(!hdr.contains("chunk 512 == chunk 2,048 bitwise"),
+                "prefix.rs must not claim bitwise chunk equality across <=16 vs >16 kernel classes");
+        assert!(hdr.contains("--inkling2-mr-tc off"),
+                "prefix.rs must document --inkling2-mr-tc off for strict greedy prefix-hit parity");
+        assert_eq!(crate::opt!("inkling2-mr-tc").def().def, "auto",
+                   "default --inkling2-mr-tc must remain auto to preserve long-context throughput");
     }
 }

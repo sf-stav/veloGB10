@@ -507,7 +507,7 @@ fn stage_key(name: &str) -> (usize, usize) {
 
 // ==================== PACK1 LEG 1 (S-B9-CF-PACK1) ====================
 /// Max segments in the packed verify (v1: k <= 3 per the design; LEG 1 uses 2).
-pub(crate) const PACK_SEG_MAX: usize = 3;
+pub(crate) const PACK_SEG_MAX: usize = 4;
 
 #[derive(Default, Clone)]
 /// PACK2: device shadow of every persistent state region the two arms

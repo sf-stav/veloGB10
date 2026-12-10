@@ -9,21 +9,21 @@ Copy-paste launch recipes and verified Hugging Face sources for **every model fa
 | Model Family | Recommended Sources (Verified Public on Hugging Face) | Supported Topologies | Detailed Setup Guide |
 | :--- | :--- | :--- | :--- |
 | **DeepSeek-V4.1-Flash** *(EXL3 + Engram & Stock Native FP8/MXFP4)* | [doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram](https://huggingface.co/doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram) · [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) | TP=2/3/4/6/8 (EXL3) · TP=3/4/6/8 (Native) | [DEEPSEEK_V41_FLASH_SETUP.md](DEEPSEEK_V41_FLASH_SETUP.md) |
-| **Qwen4-35B-A3B** *(`Asym-TFQ5` 5-Tier Ladder & `RadixArk` NVFP4 + `DotH-DWarp-v2` / `DFlash2` / Native `MTP`)* | [doth4580/Qwen4-35B-A3B-Asym-TFQ5-3.00bpw](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-3.00bpw) · [4.00bpw](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-4.00bpw) · [3.33bpw](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-3.33bpw) · [2.67bpw](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-2.67bpw) · [2.33bpw](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-2.33bpw) · [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) + [**doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4**](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4) · [BF16](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2) · [Dflash2-NVFP4](https://huggingface.co/doth4580/Qwen4-35B-A3B-Dflash2-NVFP4) | **TP=1 (`113–145 tok/s` `T=1.0`, `133–145` `c=2..4`, `2.06K` QSA pf, `1M` × `6–12` SealKV), TP=2/3/4/6, TP=8 (`235–304` `c=1`, `266–276` `c=4`, `444–491` `c=8`, `3.70K` QSA pf)** | [QWEN4_35B_SETUP.md](QWEN4_35B_SETUP.md) |
+| **Qwen4-35B-A3B** *(`VeloQ1-2.26bpw`, `Asym-TFQ5` 5-Tier Ladder, Stock `FP8`, Stock `BF16` & `RadixArk` NVFP4 + `DotH-DWarp-v2` / `DFlash2` / Native `MTP`)* | [**doth4580/Qwen4-35B-A3B-VeloQ1-2.26bpw**](https://huggingface.co/doth4580/Qwen4-35B-A3B-VeloQ1-2.26bpw) (`25 GB`, **Latest**) · [doth4580/Qwen4-35B-A3B-Asym-TFQ5-3.00bpw](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-3.00bpw) · [4.00bpw](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-4.00bpw) · [3.33bpw](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-3.33bpw) · [2.67bpw](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-2.67bpw) · [2.33bpw](https://huggingface.co/doth4580/Qwen4-35B-A3B-Asym-TFQ5-2.33bpw) · [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) · [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) + [**doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4**](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4) · [BF16](https://huggingface.co/doth4580/Qwen4-35B-A3B-DotH-DWarp-v2) · [Dflash2-NVFP4](https://huggingface.co/doth4580/Qwen4-35B-A3B-Dflash2-NVFP4) | **TP=1 (`107–149` VeloQ1 / `113–145` TFQ5 / `48–50` FP8 / `32–37` BF16 `T=1.0`, `256K`–`1M` SealKV), TP=2/3/4/6 (`158–206` `c=1`, `309` `c=4` VeloQ1 `TP=4`), TP=8 (`235–304` `c=1`, `266–276` `c=4`, `444–491` `c=8`)** | [QWEN4_35B_SETUP.md](QWEN4_35B_SETUP.md) |
 | **Qwen3.8-Flash-Next EXL3** *(+ DotH-MTP / HermiHg-MTP / Lygodactylus)* | [doth4580/Qwen3.8-Flash-Next-EXL3-3.05bpw-DotH-MTP](https://huggingface.co/doth4580/Qwen3.8-Flash-Next-EXL3-3.05bpw-DotH-MTP) · [4.05bpw-DotH-MTP](https://huggingface.co/doth4580/Qwen3.8-Flash-Next-EXL3-4.05bpw-DotH-MTP) | TP=1, TP=2, TP=4, TP=6, TP=8 | [QWEN_38_FLASH_NEXT_SETUP.md](QWEN_38_FLASH_NEXT_SETUP.md) |
 | **Qwen3.8-Flash-Next FP4-Local** *(+ DotH-MTP Sidecar)* | [doth4580/Qwen3.8-Flash-Next-FP4-Local-DotH-MTP](https://huggingface.co/doth4580/Qwen3.8-Flash-Next-FP4-Local-DotH-MTP) · [nvidia/Qwen3.8-Flash-Next-FP4-Local](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) | TP=1, TP=2, TP=4, TP=6, TP=8 | [QWEN_38_FLASH_NEXT_FP4_LOCAL_SETUP.md](QWEN_38_FLASH_NEXT_FP4_LOCAL_SETUP.md) |
 | **Qwen3.8-27B** *(NVFP4 / FP8 / EXL3 + DFlash 2)* | [doth4580/Qwen3.8-27B-NVFP4-FULL](https://huggingface.co/doth4580/Qwen3.8-27B-NVFP4-FULL) · [Qwen/Qwen3.8-27B-FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) + [doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED](https://huggingface.co/doth4580/Qwen3.8-27B-DFlash2-NVFP4-RTNcal-FIXED) | TP=1, TP=2, TP=4 | [QWEN_27B_SETUP.md](QWEN_27B_SETUP.md) |
 | **Qwen3.5 / Qwen3.6 & Drop-Ins** *(35B-A3B + DFlash, 122B, Ornith, KAT-Coder, VeriLoop)* | [doth4580/Qwen3.6-35B-A3B-NVFP4-FULL](https://huggingface.co/doth4580/Qwen3.6-35B-A3B-NVFP4-FULL) + [z-lab/Qwen3.6-35B-A3B-DFlash](https://huggingface.co/z-lab/Qwen3.6-35B-A3B-DFlash) · [Qwen3.5-0.8B..122B](https://huggingface.co/doth4580) | TP=1, TP=2, TP=4 | [QWEN_35_36_FAMILY_SETUP.md](QWEN_35_36_FAMILY_SETUP.md) |
 | **Inkling-2-Mini (+ DotH-DWarp-v1)** *(Preview)* | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) + [doth4580/Inkling-2-Mini-DotH-DWarp-v1](https://huggingface.co/doth4580/Inkling-2-Mini-DotH-DWarp-v1) | TP=1, TP=2, TP=3, TP=4, TP=6, TP=8 | [INKLING_2_MINI_SETUP.md](INKLING_2_MINI_SETUP.md) |
-| **Inkling-2-Small** *(Native NVFP4/MXFP8 & EXL3 `mul1`, Preview)* | [thinkingmachines/Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) · [0xSero/Inkling-2-Small-EXL3-3.48bpw](https://huggingface.co/0xSero/Inkling-2-Small-EXL3-3.48bpw) | TP=4/6/8 (Native) · TP=3/4/6/8 (EXL3) | [INKLING_2_SMALL_SETUP.md](INKLING_2_SMALL_SETUP.md) |
+| **Inkling-2-Small** *(`VeloQ1 2.00 bpw` + Bundled 5L/8-tap MTP + 23L Vision)* | [**doth4580/Inkling-2-Small-VeloQ1-2.00bpw**](https://huggingface.co/doth4580/Inkling-2-Small-VeloQ1-2.00bpw) (`154 GiB`) | **TP=2 (`48.5` `T=0` / `35.7` `T=0.85` / `63.5` `m=4`, `256K` FP8 KV), TP=3/4/6, TP=8 (`94.6` `T=0` / `88.3` `T=0.85` / `115.7` math / `266` `m=8`, `320K` FP16 KV)** | [INKLING_2_SMALL_SETUP.md](INKLING_2_SMALL_SETUP.md) |
 | **Google Gemma 4** *(31B NVFP4/EXL3 & 26B-A4B MoE + DFlash / DFlash2, Preview)* | [RedHatAI/gemma-4-31B-it-NVFP4](https://huggingface.co/RedHatAI/gemma-4-31B-it-NVFP4) + [z-lab/gemma-4-31B-it-DFlash](https://huggingface.co/z-lab/gemma-4-31B-it-DFlash) · [RedHatAI/gemma-4-26B-A4B-it-NVFP4](https://huggingface.co/RedHatAI/gemma-4-26B-A4B-it-NVFP4) + [z-lab/gemma-4-26B-A4B-it-DFlash](https://huggingface.co/z-lab/gemma-4-26B-A4B-it-DFlash) | TP=1, TP=2, TP=3, TP=4, TP=6, TP=8 | [GEMMA_4_SETUP.md](GEMMA_4_SETUP.md) |
 | **Ling-3.2-Air** *(NVFP4 & Stock FP8, Preview)* | [timbuksu/Ling-3.2-Air-NVFP4](https://huggingface.co/timbuksu/Ling-3.2-Air-NVFP4) · [inclusionAI/Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air) | TP=1..8 (NVFP4) · TP=2..8 (FP8) | [LING_32_AIR_SETUP.md](LING_32_AIR_SETUP.md) |
 | **Naive-N0.5-Flash EXL3 (+ FP8 Draft)** *(Preview)* | [doth4580/Naive-N0.5-Flash-EXL3-3.5bpw](https://huggingface.co/doth4580/Naive-N0.5-Flash-EXL3-3.5bpw) + [NaiveAI/Naive-N0.5-Flash-FP8-Draft](https://huggingface.co/NaiveAI/Naive-N0.5-Flash-FP8-Draft) | TP=2, TP=3, TP=4, TP=6, TP=8 | [NAIVE_N0.5_FLASH_SETUP.md](NAIVE_N0.5_FLASH_SETUP.md) |
 | **Tencent Hy3 (295B-A21B NVFP4)** *(Preview)* | [doth4580/Tencent-Hy3-295B-A21B-NVFP4](https://huggingface.co/doth4580/Tencent-Hy3-295B-A21B-NVFP4) | TP=2 | [HY3_SETUP.md](HY3_SETUP.md) |
 | **Amazon Ergo (1.1T / 56.9B `Asym-TFQ5` + `SealKV` & MXFP4 MoE + Ergo-DSpark)** | [doth4580/Ergo-Asym-TFQ5-3.0bpw](https://huggingface.co/doth4580/Ergo-Asym-TFQ5-3.0bpw) (`426.4 GiB`, **Recommended**) · [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) (`626 GB`) + [Amazon-FMR/Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark) | **TP=8 (`35–51 tok/s`, `634–726 pf_tok/s`, `131K` SealKV), TP=6 (`29–35 tok/s`), TP=4 (`20–27 tok/s`)** · TP=1 (4L Slice) | [ERGO_SETUP.md](ERGO_SETUP.md) |
 | **RecursiveSI Flint 1.1 (39.8B-A2.5B `Asym-TFQ5`, `NVFP4`, `Bf12` + `Flint-DFlash2`)** | [doth4580/Flint-v1.1-Asym-TFQ5-3.0bpw](https://huggingface.co/doth4580/Flint-v1.1-Asym-TFQ5-3.0bpw) (`15.95 GB` hybrid / `17.47 GB` `bf12`, **Recommended**) · [RecursiveSI/flint-v1.1-nvfp4](https://huggingface.co/RecursiveSI/flint-v1.1-nvfp4) · [RecursiveSI/flint-v1.1](https://huggingface.co/RecursiveSI/flint-v1.1) + [incoai/Flint-DFlash2](https://huggingface.co/incoai/Flint-DFlash2) | **TP=1 (`161–185 tok/s` math `T=1.0`, `256` `B=4`, `581` `COPYPF+DF2`), TP=2, TP=3, TP=4, TP=6, TP=8** | [FLINT_V11_SETUP.md](FLINT_V11_SETUP.md) |
-| **MiniCPM5-15B-A2.5B (`Asym-TFQ5-3.00bpw` & `BF16` + `SealKV 512K` + `DotH-DWarp-v1`)** | `MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw` (`8.01 GB`) · [openbmb/MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B) + [doth4580/MiniCPM5-15B-A2.5B-DotH-DWarp-v1](https://huggingface.co/doth4580/MiniCPM5-15B-A2.5B-DotH-DWarp-v1) | **TP=1 (`357 tok/s` `T=1.0`, `775` `c=32`), TP=2/3/4/6, TP=8 (`682 tok/s` math / `473` think / `1,366` `c=32`), 8-Box Elastic Pool (`2,351 tok/s` `c=32`)** | [MINICPM5_SETUP.md](MINICPM5_SETUP.md) |
-| **Kimi-K3.1-Pro (~2.8T EXL3 `MCG`/`MUL1` + `KDA` + `DSA BF12` + `DSpark`)** | [wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC](https://huggingface.co/wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC) (`k6-compact`, **Recommended**) · [bullix/kimi-k3.1-pro-exl3-1.0bpw](https://huggingface.co/bullix/kimi-k3.1-pro-exl3-1.0bpw) + [darkmaniac7/Kimi-K3.1-Pro-DSpark-EXL3-K6](https://huggingface.co/darkmaniac7/Kimi-K3.1-Pro-DSpark-EXL3-K6) · [Inferact/Kimi-K3.1-Pro-DSpark](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) | **TP=8 (`24.5–36.5 tok/s` cold `T=0.6–1.0`, `63.8` warm `suffix`, `101.5` pf, `131K` `BF12`), TP=4 (`1.0bpw`)** | [KIMI_K31_PRO_SETUP.md](KIMI_K31_PRO_SETUP.md) |
+| **MiniCPM5-15B-A2.5B (`Asym-TFQ5-3.00bpw` & `BF16` + `SealKV 512K` + `DotH-DWarp-v1`)** | [doth4580/MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw](https://huggingface.co/doth4580/MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw) (`8.01 GB`, **Recommended**) · [openbmb/MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B) + [doth4580/MiniCPM5-15B-A2.5B-DotH-DWarp-v1](https://huggingface.co/doth4580/MiniCPM5-15B-A2.5B-DotH-DWarp-v1) | **TP=1 (`357 tok/s` `T=1.0`, `775` `c=32`), TP=2/3/4/6, TP=8 (`682 tok/s` math / `473` think / `1,366` `c=32`), 8-Box Elastic Pool (`2,351 tok/s` `c=32`)** | [MINICPM5_SETUP.md](MINICPM5_SETUP.md) |
+| **Kimi-K3.1-Pro (~2.8T `VeloQ1-1.86bpw` + `KDA` + `DSA` + `MoonViT-V2` + `DSpark-CHALICE-NVFP4`)** | [**doth4580/Kimi-K3.1-Pro-VeloQ1-1.86bpw**](https://huggingface.co/doth4580/Kimi-K3.1-Pro-VeloQ1-1.86bpw) (`665.4 GiB`) + [**doth4580/Kimi-K3.1-Pro-DSpark-CHALICE-NVFP4**](https://huggingface.co/doth4580/Kimi-K3.1-Pro-DSpark-CHALICE-NVFP4) (`1.52 GiB`) | **TP=8 (`733–782 pf_tok/s`, `647` @ `64K`, `32.2–45.6` solo `T=1.0`, `58.7` `c=4`, `80.3`/`75.0 T=1.0` `c=8`, `256K` ctx / `64K` out, GPU `MoonViT-V2` `601 ms` 1080p)** | [KIMI_K31_PRO_SETUP.md](KIMI_K31_PRO_SETUP.md) |
 
 ---
 
@@ -77,18 +77,56 @@ Copy-paste launch recipes and verified Hugging Face sources for **every model fa
 ```
 *(For Stock Native `deepseek-ai/DeepSeek-V4.1-Flash-1017` at TP=3/4/6/8, point `--model-dir` at `./DeepSeek-V4.1-Flash-1017`; see [DEEPSEEK_V41_FLASH_SETUP.md](DEEPSEEK_V41_FLASH_SETUP.md).)*
 
-### Qwen4-35B-A3B (`Asym-TFQ5` 3.00–4.00 bpw & `RadixArk` NVFP4 + `DotH-DWarp-v2` — ALL 6 Worlds: TP=1 / 2 / 3 / 4 / 6 / 8)
+### Qwen4-35B-A3B (`VeloQ1-2.26bpw`, `Asym-TFQ5` 3.00–4.00 bpw, Stock `FP8`, Stock `BF16` & `RadixArk` NVFP4 + `DotH-DWarp-v2` — ALL 6 Worlds: TP=1 / 2 / 3 / 4 / 6 / 8)
 
 ```bash
-# Recommended: Download pre-baked DotH-DWarp-v2-NVFP4 directly (448 MiB, ready out of the box; BF16 at DotH-DWarp-v2)
+# Recommended: Download latest VeloQ1-2.26bpw (25 GB) + pre-baked DotH-DWarp-v2-NVFP4 (448 MiB)
+hf download doth4580/Qwen4-35B-A3B-VeloQ1-2.26bpw --local-dir ./Qwen4-35B-A3B-VeloQ1-2.26bpw
 hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4
 
-# TP=1 single-box peak (112.6 Macro / 133-145 c=2..4 T=1.0, 2.06K QSA prefill, PrefixPool + df2_carry auto-ON)
+# TP=1 latest VeloQ1-2.26bpw (107-149 tok/s T=1.0, 170.7 c=4, 256K ctx / 64K output)
+./gb10_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./Qwen4-35B-A3B-VeloQ1-2.26bpw \
+  --spec-source dwarp --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
+  --kv-cache k8v4 --dense-dtype auto --max-batch 8 --max-seq-len 262144 --max-tokens 65536 \
+  --prefix-cache on --prefix-pool-gb 32 --thermal-guard off
+
+# TP=8 latest VeloQ1-2.26bpw (1.47 GB/rank MoE, full 256K prompt + 64K output simultaneously)
+./gb10_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./Qwen4-35B-A3B-VeloQ1-2.26bpw \
+  --spec-source dwarp --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
+  --tp 8 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
+  --kv-cache k8v4 --dense-dtype auto --max-batch 8 --max-seq-len 327680 --max-tokens 65536 \
+  --prefix-cache on --prefix-pool-gb 32 --thermal-guard off
+
+# Alternative: TP=1 Asym-TFQ5-3.00bpw (112.6 Macro / 133-145 c=2..4 T=1.0, 2.06K QSA prefill, PrefixPool + df2_carry auto-ON)
 ./gb10_inference --server --port 9000 \
   --model-dir ./Qwen4-35B-A3B-Asym-TFQ5-3.00bpw \
   --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
   --kv-cache k8v4 --max-batch 8 --max-seq-len 65536 --max-tokens 16384 \
   --prefix-cache on --prefix-pool-gb 32 --thermal-guard off
+
+# TP=1 Stock FP8 (60.2 GB — 47.9 tok/s T=1.0 / 50.0 T=0.0, 84.9 agg c=4, 100% GPU-resident + CUDA graphs, kv=bf16)
+./gb10_inference --server --port 9000 \
+  --model-dir ./Qwen4-35B-A3B-FP8 \
+  --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2 \
+  --kv-cache bf16 --max-batch 4 --max-seq-len 131072 --max-tokens 32768 \
+  --prefix-cache on --thermal-guard off
+
+# TP=1 Stock BF16 (113.7 GB — 36.7 tok/s T=1.0 / 32.4 T=0.0, 58.8 agg c=4; auto-stages PLE to local NVMe if on NAS)
+./gb10_inference --server --port 9000 \
+  --model-dir ./Qwen4-35B-A3B \
+  --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2 \
+  --ple-offload ssd --kv-cache bf16 --max-batch 4 --max-seq-len 131072 --max-tokens 32768 \
+  --prefix-cache on --thermal-guard off
+
+# TP=4 Stock FP8 (101.1 tok/s T=1.0, 162.6 agg c=4) or Stock BF16 (72.6 T=1.0 / 85.7 T=0.0, 112.1 agg c=4, GPU-resident PLE + graphs!)
+./gb10_inference --server --port 9000 \
+  --model-dir ./Qwen4-35B-A3B-FP8 \
+  --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2 \
+  --tp 4 --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
+  --kv-cache bf16 --max-batch 4 --max-seq-len 131072 --max-tokens 32768 \
+  --prefix-cache on --thermal-guard off
 
 # TP=1 single-box 256K x 16 lanes (or 1M x 6-12 sessions) with optional SealKV (--kv-cache sealkv / sealkv-k2v2)
 ./gb10_inference --server --port 9000 \
@@ -152,14 +190,23 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
   --thermal-guard off
 ```
 
-### Inkling-2-Small Native NVFP4/MXFP8 (TP=8 — `16s` warm boot, up to 1M ctx)
+### Inkling-2-Small `VeloQ1 2.00 bpw` (TP=2 & TP=8 — `154 GiB`, bundled 5L/8-tap MTP, 23L Vision, up to 1M ctx)
 
 ```bash
-./gb10_inference --server --port 9000 \
-  --model-dir ./Inkling-2-Small \
-  --max-batch 8 --max-seq-len 524288 --max-tokens 65536 \
-  --mtp auto --inkling2-expert-act native --prefix-cache on --tp 8 \
+# TP=8 peak speed (40-50 GiB/box, 70-81 GiB free, 94.6 T=0 / 88.3 T=0.85 / 115.7 math / 266 c=8, 320K full FP16 KV)
+./gb10_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./Inkling-2-Small-VeloQ1-2.00bpw \
+  --max-batch 8 --max-seq-len 327680 --max-tokens 65536 \
+  --mtp auto --prefix-cache on --tp 8 \
   --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
+  --thermal-guard off
+
+# TP=2 minimum 2-box footprint (48.5 T=0 / 35.7 T=0.85 / 63.5 m=4, 256K auto FP8 KV, unlocks DP4xTP2)
+./gb10_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./Inkling-2-Small-VeloQ1-2.00bpw \
+  --max-batch 4 --max-seq-len 262144 --max-tokens 65536 \
+  --mtp auto --prefix-cache on --tp 2 \
+  --nodes 192.0.2.12:29500 \
   --thermal-guard off
 ```
 
@@ -278,21 +325,22 @@ hf download doth4580/Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 --local-dir ./Qwen4-35B-A
 ```
 *(Runs on a single GB10 at `357 tok/s` `T=1.0` / `775 tok/s` `c=32` / up to `512K` SealKV by omitting `--tp` and `--nodes` — see [MINICPM5_SETUP.md](MINICPM5_SETUP.md).)*
 
-### Kimi-K3.1-Pro (~2.8T EXL3 `k6-compact` + `BF12` KV + `DSpark-EXL3-K6` & `suffix_draft` — TP=8 / TP=4)
+### Kimi-K3.1-Pro (~2.8T `VeloQ1-1.86bpw` + `nvfp4-mla` / `BF12` KV + `DSpark-CHALICE-NVFP4` & GPU `MoonViT-V2` — TP=8)
 
 ```bash
-# TP=8 recommended (681 GiB -> 85 GiB/box, 24.5-36.5 tok/s cold T=0.6-1.0, 63.8 warm suffix, 101.5 pf, 131K ctx)
-./gb10_inference --server --port 9000 \
-  --model-dir ./Kimi-K3.1-Pro-EXL3-K2-MC \
-  --kimi-core-view k6-compact \
-  --draft-dir ./Kimi-K3.1-Pro-DSpark-EXL3-K6 \
+# TP=8 production launch (665.4 GiB -> 82.03 GiB/box, 733-782 pf_tok/s, 32.2-45.6 solo T=1.0, 75.0-80.3 c=8, 256K ctx / 64K out)
+./gb10_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./Kimi-K3.1-Pro-VeloQ1-1.86bpw \
+  --draft-dir ./Kimi-K3.1-Pro-DSpark-CHALICE-NVFP4 \
   --tp 8 --head \
   --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
-  --max-seq-len 131072 --kv-cache bf12 \
-  --prefix-cache on --suffix-drafter on --history-drafts on \
+  --max-seq-len 262144 --max-tokens 65536 --max-batch 8 \
+  --kv-cache nvfp4-mla --prefix-cache on \
+  --suffix-drafter on --history-drafts on \
+  --json-schema-enforce on --dsv41-tp4-single-kib 2048 \
   --thermal-guard off
 ```
-*(Swap `--model-dir` to `./kimi-k3.1-pro-exl3-1.0bpw` with `--tp 4` for 4-box serving; see [KIMI_K31_PRO_SETUP.md](KIMI_K31_PRO_SETUP.md).)*
+*(Swap `--kv-cache nvfp4-mla` to `--kv-cache bf12` for 0-ULP lossless MLA KV; see [KIMI_K31_PRO_SETUP.md](KIMI_K31_PRO_SETUP.md).)*
 
 ### Multi-User Elastic Pool (`DP2 × TP4` / `DP4 × TP2` — Any Model Family on 4–8 Nodes)
 

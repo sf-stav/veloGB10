@@ -84,6 +84,8 @@ pub fn resolve_kv_fp8(args: &[String], dir: &Path, tp: usize, lanes: usize, max_
     match raw.as_deref() {
         Some("fp8" | "fp8_e4m3" | "e4m3") => true,
         Some("bf16" | "fp16" | "f16") => false,
+        // An explicit lazy KV pool on one box sizes the FP16 KV itself (lanes share the pool), so `auto` keeps FP16.
+        _ if tp <= 1 && crate::kv_vmm::requested_mode() == Some(crate::kv_vmm::Mode::Lazy) => false,
         _ => {
             // Estimate per-rank FP16 KV + weight bytes for full-attention layers
             if let Ok(pack) = super::pack::Inkling2Pack::open(dir) {
@@ -94,7 +96,9 @@ pub fn resolve_kv_fp8(args: &[String], dir: &Path, tp: usize, lanes: usize, max_
                 let cap = max_seq_len.max(16).next_power_of_two();
                 let nkv_rank = (pack.cfg.kv_heads / tp.max(1)).max(1);
                 let kv_fp16_gb = (lanes * n_full * cap * nkv_rank * 128 * 4) as f64 / 1e9;
-                let est_w_gb = if pack.is_exl3() {
+                let est_w_gb = if pack.is_tfq5() {
+                    154.0 / tp.max(1) as f64 + 6.5
+                } else if pack.is_exl3() {
                     274.0 / tp.max(1) as f64
                 } else if pack.cfg.hidden >= 4096 {
                     394.0 / tp.max(1) as f64 + 4.5
@@ -119,10 +123,6 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
     let dir = Path::new(model_dir);
     let mut notices = Vec::new();
     let lanes_requested: usize = arg("--max-batch").map(|s| s.parse()).transpose().context("--max-batch")?.unwrap_or(DEFAULT_LANES);
-    let lanes = lanes_requested.clamp(1, MAX_LANES);
-    if lanes != lanes_requested {
-        notices.push(format!("--max-batch {lanes_requested}: the Inkling-2 server runs at most {MAX_LANES} requests at once; booting with {lanes} lanes, further requests wait in the queue (none is rejected)"));
-    }
     let window = trained_window(dir).unwrap_or(DEFAULT_CTX);
     let asked_ctx: usize = arg("--max-seq-len").map(|s| s.parse()).transpose().context("--max-seq-len")?.unwrap_or(DEFAULT_CTX);
     let max_seq_len = asked_ctx.min(window);
@@ -131,6 +131,11 @@ pub fn setup(args: &[String], model_dir: &str) -> Result<Setup> {
     // S-INK2-TP2 + Velo-Fabric TP3/TP6/TP8: TP1 / TP2 / TP3 / TP4 / TP6 / TP8; another count boots on the nearest one below it (AGENTS 1b-bis item 8)
     let tp = match tp_asked { 0 | 1 => 1, 2 => 2, 3 => 3, 4 | 5 => 4, 6 | 7 => 6, _ => 8 };
     if tp != tp_asked.max(1) { notices.push(format!("--tp {tp_asked}: the Inkling-2 model splits over 1, 2, 3, 4, 6 or 8 GB10s; serving TP={tp}")); }
+    let lane_limit = if tp == 1 && crate::kv_vmm::requested_mode() == Some(crate::kv_vmm::Mode::Lazy) { 8 } else { MAX_LANES };
+    let lanes = lanes_requested.clamp(1, lane_limit);
+    if lanes != lanes_requested {
+        notices.push(format!("--max-batch {lanes_requested}: the Inkling-2 server runs at most {lane_limit} requests at once; booting with {lanes} lanes, further requests wait in the queue (none is rejected)"));
+    }
     let mtp = crate::opts::lookup("mtp").and_then(crate::opts::get).or_else(|| arg("--mtp")).unwrap_or_else(|| "auto".into());
     let spec_src = crate::arg_value(args, "--spec-source").map(|s| s.trim().to_ascii_lowercase());
     let draft_dir = crate::arg_value(args, "--draft-dir")
@@ -213,11 +218,12 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     ]);
     let pack_probe = super::pack::Inkling2Pack::open(Path::new(model_dir));
     let Ok(pack_info) = pack_probe else {
-        crate::boot_report::notice("this Inkling-2 pack is not a supported NVFP4/MXFP8 or EXL3 mul1 layout: serving the chat surface with the not-built error");
+        crate::boot_report::notice("this Inkling-2 pack is not a supported NVFP4/MXFP8, EXL3 mul1, or VeloQ1 (TFQ5) layout: serving the chat surface with the not-built error");
         return serve_with(args, model_dir, Arc::new(NotBuilt));
     };
     let is_exl3 = pack_info.is_exl3();
-    let is_small_nvfp4 = !is_exl3 && pack_info.cfg.hidden >= 4096;
+    let is_tfq5 = pack_info.is_tfq5();
+    let is_small_nvfp4 = !is_exl3 && !is_tfq5 && pack_info.cfg.hidden >= 4096;
     drop(pack_info);
     crate::inkling2::model::set_kv_fp8(su.kv_fp8);
     crate::inkling2::model::set_attn_dtype(su.attn_dtype);
@@ -277,7 +283,7 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
     }
     let tc = args.iter().any(|a| a == "--inkling2-decode-attn-tc");
     let act = crate::inkling2::actq::set_mode_from_args_for_pack(args, is_small_nvfp4)?;
-    if act == crate::inkling2::actq::ExpertAct::Native && !is_exl3 {
+    if act == crate::inkling2::actq::ExpertAct::Native && !is_exl3 && !is_tfq5 {
         metrics::set(&metrics::EXPERT_ACT_NATIVE, 1);
         if is_small_nvfp4 && !args.iter().any(|a| a == "--inkling2-expert-act" || a.starts_with("--inkling2-expert-act=")) {
             crate::boot_report::notice("--inkling2-expert-act auto -> native: native NVFP4/MXFP8 W4A4/W8A8 expert Tensor Core path enabled for Inkling-2-Small");
@@ -297,8 +303,10 @@ pub fn run(args: &[String], model_dir: &str) -> Result<()> {
         crate::boot_report::notice("--inkling2-attn-single-pass: prefill chunks use the single-pass f16 attention (Q and P rounded once to f16: faster long-context prefill, outputs differ slightly from the exact default)");
     }
     let spec = spec_opts(args, &su.mtp, Path::new(model_dir));
+    crate::metrics::kv_pool_init(su.lanes, su.settings.max_seq_len); // per-lane KV telemetry (velogb10_kv_lane_positions_*)
     let fwd = if su.tp >= 2 {
         // S-INK2-TP2: this box is the head (rank 0); the nodes run `--node` (zero-config)
+        crate::kv_vmm::note_tp_role();
         let boot = crate::inkling2::tp::launch::boot_head(args, Path::new(model_dir), su.tp)?;
         crate::boot_report::notice(&format!("inkling2 TP={}: {}", boot.world, boot.describe));
         crate::inkling2::model::serve::GpuForward::start_model(boot.model, Some(boot.pending_tp), Path::new(model_dir), su.lanes, su.settings.max_seq_len, tc, su.prefix_on, sp, spec, su.settings.image_max_tokens, su.copy_span_on, su.history_drafts_on)?

@@ -62,11 +62,90 @@ impl CoreView {
     }
 }
 
+/// Lossless BF12 (`16b -> 12b`, exact 0-ULP, -25% DRAM/VRAM) packing mode for BF16 linear weights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KimiBf16PackMode {
+    /// Pack eligible BF16 dense projections (`K % 32 == 0, N >= 128, K >= 128`) as lossless 0-ULP `Bf12`.
+    Auto,
+    /// Force lossless `Bf12` whenever `K % 32 == 0`.
+    Bf12,
+    /// Keep raw BF16 row-major weights (0-ULP reference / debugging).
+    Bf16,
+}
+
+impl KimiBf16PackMode {
+    pub fn parse(s: Option<&str>) -> Result<Self> {
+        match s.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("") | Some("auto") => Ok(Self::Auto),
+            Some("bf12") | Some("lossless") => Ok(Self::Bf12),
+            Some("bf16") | Some("bfloat16") | Some("off") => Ok(Self::Bf16),
+            Some(other) => bail!("unknown --kimi-bf16-pack '{other}' (expected auto, bf12, or bf16)"),
+        }
+    }
+
+    pub fn from_opts() -> Result<Self> {
+        Self::parse(crate::opts::get(crate::opt!("kimi-bf16-pack")).as_deref())
+    }
+
+    pub fn from_args(args: &[String]) -> Result<Self> {
+        Self::parse(crate::opt_or_arg(args, "--kimi-bf16-pack").as_deref())
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "bf12-auto",
+            Self::Bf12 => "bf12",
+            Self::Bf16 => "bf16",
+        }
+    }
+}
+
+/// Packing dtype for `lm_head` (`auto` -> lossless 0-ULP `bf12`, saving 25% DRAM on every token).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KimiHeadDtype {
+    Auto,
+    Bf12,
+    Bf16,
+}
+
+impl KimiHeadDtype {
+    pub fn parse(s: Option<&str>) -> Result<Self> {
+        match s.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("") | Some("auto") => Ok(Self::Auto),
+            Some("bf12") | Some("lossless") => Ok(Self::Bf12),
+            Some("bf16") | Some("bfloat16") => Ok(Self::Bf16),
+            Some(other) => bail!("unknown --kimi-head-dtype '{other}' (expected auto, bf12, or bf16)"),
+        }
+    }
+
+    pub fn from_opts() -> Result<Self> {
+        Self::parse(crate::opts::get(crate::opt!("kimi-head-dtype")).as_deref())
+    }
+
+    pub fn from_args(args: &[String]) -> Result<Self> {
+        Self::parse(crate::opt_or_arg(args, "--kimi-head-dtype").as_deref())
+    }
+
+    pub fn use_bf12(self) -> bool {
+        !matches!(self, Self::Bf16)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "bf12-auto",
+            Self::Bf12 => "bf12",
+            Self::Bf16 => "bf16",
+        }
+    }
+}
+
 /// Detected checkpoint quantization family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kimi31PackFormat {
     /// Standard ExLlamaV3 trellis (`trellis` + `suh` + `svh` + `mcg`/`mul1`) + retained BF16 tensors.
     Exl3 { codebook: Codebook, multi_core: bool, view: CoreView },
+    /// Variable-rate Asymmetric `TFQ5` (`PWV5` + `moe_L{01..92}.tffp5`) + `CHALICE-NVFP4` / Gold `BF16` dense core.
+    AsymTfq5,
     /// Native compressed-tensors MXFP4 routed experts + BF16 dense/attention (stock / pruned75).
     Mxfp4,
 }
@@ -81,6 +160,7 @@ impl Kimi31PackFormat {
                     format!("exl3-{}", codebook.as_str())
                 }
             }
+            Kimi31PackFormat::AsymTfq5 => "asym-tfq5-chalice".into(),
             Kimi31PackFormat::Mxfp4 => "mxfp4-bf16".into(),
         }
     }
@@ -88,8 +168,12 @@ impl Kimi31PackFormat {
     pub fn codebook(self) -> Option<Codebook> {
         match self {
             Kimi31PackFormat::Exl3 { codebook, .. } => Some(codebook),
-            Kimi31PackFormat::Mxfp4 => None,
+            Kimi31PackFormat::AsymTfq5 | Kimi31PackFormat::Mxfp4 => None,
         }
+    }
+
+    pub fn is_tfq5(self) -> bool {
+        matches!(self, Kimi31PackFormat::AsymTfq5)
     }
 }
 
@@ -560,6 +644,12 @@ fn detect_pack_format(
     let qc = root.get("quantization_config").or_else(|| t.get("quantization_config"));
     let qm = qc.and_then(|q| q.get("quant_method")).and_then(Value::as_str).unwrap_or("");
     let fmt_s = qc.and_then(|q| q.get("format")).and_then(Value::as_str).unwrap_or("");
+
+    if qm == "asym_tfq5_chalice_v1"
+        || (dir.join("pw_v5_tables.bin").is_file() && dir.join("moe_L01.tffp5").is_file())
+    {
+        return Ok(Kimi31PackFormat::AsymTfq5);
+    }
 
     if qm == "exl3" || fmt_s == "exl3" || multi_core || dir.join("quantization_config.json").is_file() {
         // Reject Flare's custom `exl3-v1` (lut_e4m3) loudly with actionable guidance.

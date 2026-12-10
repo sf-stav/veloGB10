@@ -24,6 +24,9 @@ use super::{
 pub struct Geom {
     /// Draft-backbone and tap-projection width (`hidden_size`).
     pub hidden: usize,
+    /// Target trunk hidden width (`trunk_hidden_size`, defaults to `hidden` on v1/v2; differs on
+    /// `NarrowSpec` DWarp-v3 where `hidden = 512|1024` and `trunk_hidden = 2048`).
+    pub trunk_hidden: usize,
     /// Query heads (`num_attention_heads`).
     pub num_heads: usize,
     /// KV heads (`num_key_value_heads`).
@@ -64,10 +67,10 @@ pub struct Geom {
     /// the live block is `--df2-block` (see [`super::set_block`]); a mismatch is logged at
     /// install.
     pub block_size: usize,
-    /// True when `config.json` carries `"dwarp_version": "qwen4-dwarp-v1"` (the 97-tensor
-    /// DWarp-v1 superset with slot_pos_embed, Carry-Over Edit, sampler MLP, delta_down,
-    /// pair_gate, conf_head, and Top-64 shortlist).
+    /// True when `config.json` carries `"dwarp_version": "qwen4-dwarp-v1"|"qwen4-dwarp-v2"|"qwen4-dwarp-v3"`.
     pub is_dwarp_v1: bool,
+    /// True when `config.json` carries `"dwarp_version": "qwen4-dwarp-v3"` (`NarrowSpec` + `CPA` + `DFly2`).
+    pub is_dwarp_v3: bool,
     /// Late-depth convergence delta rank (`dwarp_config.delta_rank`, 256 for DWarp-v1, 0 otherwise).
     pub delta_rank: usize,
     /// Maximum trained block size (`dwarp_config.max_block_size`, 16 for DWarp-v1).
@@ -78,6 +81,7 @@ impl Default for Geom {
     fn default() -> Self {
         Self {
             hidden: HIDDEN,
+            trunk_hidden: HIDDEN,
             num_heads: NUM_HEADS,
             num_kv_heads: NUM_KV_HEADS,
             head_dim: HEAD_DIM,
@@ -98,6 +102,7 @@ impl Default for Geom {
             num_target_layers: 64,
             block_size: BLOCK,
             is_dwarp_v1: false,
+            is_dwarp_v3: false,
             delta_rank: 0,
             max_block_size: MAX_BLOCK,
         }
@@ -109,29 +114,34 @@ impl Geom {
     pub fn n_taps(&self) -> usize {
         self.tap_layers.len()
     }
-    /// Concatenated tap dim = n_taps × hidden.
+    /// True iff this draft uses `NarrowSpec` (`hidden < trunk_hidden`, with `embed_proj`/`head_proj`).
+    pub fn is_narrow_spec(&self) -> bool {
+        self.trunk_hidden != self.hidden
+    }
+    /// Concatenated tap dim = n_taps × trunk_hidden.
     pub fn tap_concat_dim(&self) -> usize {
-        self.n_taps() * self.hidden
+        self.n_taps() * self.trunk_hidden
     }
     /// Dynamic-conv groups (= hidden / conv_group).
     pub fn conv_groups(&self) -> usize {
         self.hidden / self.conv_group
     }
-    /// Exact tensor count of the checkpoint: 6 globals + 15 per draft layer (+16 for DWarp-v1).
+    /// Exact tensor count of the checkpoint: 6 globals + 15 per draft layer (+16 for DWarp, +2 for NarrowSpec).
     pub fn n_tensors(&self) -> usize {
-        if self.is_dwarp_v1 {
+        let base = if self.is_dwarp_v1 {
             6 + 16 + 15 * self.n_layers
         } else {
             6 + 15 * self.n_layers
-        }
+        };
+        base + if self.is_narrow_spec() { 2 } else { 0 }
     }
     /// The honest trunk-compatibility predicate (core of `GpuModel::df2_round_compatible`,
     /// free-standing so unit tests can exercise it without a GPU model): the trunk must match
-    /// the draft's hidden width, cover the borrowed head's row count, and match `num_target_layers`
-    /// when the artifact specifies it (`0` = `null` in config.json, accept any depth above the
-    /// highest tap layer, e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`).
+    /// the draft's `trunk_hidden` width (which equals `hidden` on v1/v2 and `trunk_hidden_size`
+    /// on NarrowSpec DWarp-v3), cover the borrowed head's row count, and match `num_target_layers`
+    /// when the artifact specifies it (`0` = `null` in config.json).
     pub fn trunk_compatible(&self, trunk_hidden: usize, trunk_vocab: usize, trunk_layers: usize) -> bool {
-        trunk_hidden == self.hidden
+        trunk_hidden == self.trunk_hidden
             && trunk_vocab >= self.vocab
             && (self.num_target_layers == 0 || trunk_layers == self.num_target_layers)
             && trunk_layers > *self.tap_layers.last().unwrap_or(&0)
@@ -171,7 +181,9 @@ impl Geom {
 pub fn geom_from_config_json(text: &str) -> anyhow::Result<Geom> {
     let v: serde_json::Value = serde_json::from_str(text)
         .map_err(|e| anyhow::anyhow!("draft config.json parse: {e}"))?;
-    let is_dwarp_v1 = v.get("dwarp_version").and_then(|x| x.as_str()) == Some("qwen4-dwarp-v1");
+    let dwarp_ver = v.get("dwarp_version").and_then(|x| x.as_str());
+    let is_dwarp_v3 = dwarp_ver == Some("qwen4-dwarp-v3");
+    let is_dwarp_v1 = matches!(dwarp_ver, Some("qwen4-dwarp-v1" | "qwen4-dwarp-v2" | "qwen4-dwarp-v3"));
     let dw = v.get("dwarp_config");
     let df_opt = v.get("dflash_config");
     let req = |k: &str| -> anyhow::Result<u64> {
@@ -215,8 +227,16 @@ pub fn geom_from_config_json(text: &str) -> anyhow::Result<Geom> {
     } else {
         MAX_BLOCK
     };
+    let hidden = req("hidden_size")? as usize;
+    let trunk_hidden = v.get("trunk_hidden_size")
+        .or_else(|| dw.and_then(|d| d.get("trunk_hidden_size")))
+        .or_else(|| df.get("trunk_hidden_size"))
+        .and_then(|x| x.as_u64())
+        .map(|u| u as usize)
+        .unwrap_or(hidden);
     let g = Geom {
-        hidden: req("hidden_size")? as usize,
+        hidden,
+        trunk_hidden,
         num_heads: req("num_attention_heads")? as usize,
         num_kv_heads: req("num_key_value_heads")? as usize,
         head_dim: v.get("head_dim").and_then(|x| x.as_u64()).map(|u| u as usize).unwrap_or(HEAD_DIM),
@@ -246,6 +266,7 @@ pub fn geom_from_config_json(text: &str) -> anyhow::Result<Geom> {
             .unwrap_or(0),
         block_size: dreq("block_size")? as usize,
         is_dwarp_v1,
+        is_dwarp_v3,
         delta_rank,
         max_block_size,
     };
@@ -253,7 +274,7 @@ pub fn geom_from_config_json(text: &str) -> anyhow::Result<Geom> {
     Ok(g)
 }
 
-/// Fast probe: returns true iff `<dir>/config.json` declares `"dwarp_version": "qwen4-dwarp-v1"` (or `"qwen4-dwarp-v2"`).
+/// Fast probe: returns true iff `<dir>/config.json` declares `"dwarp_version": "qwen4-dwarp-v1"|"v2"|"v3"`.
 pub fn is_dwarp_v1_dir(dir: &str) -> bool {
     let Ok(text) = std::fs::read_to_string(std::path::Path::new(dir).join("config.json")) else {
         return false;
@@ -263,11 +284,11 @@ pub fn is_dwarp_v1_dir(dir: &str) -> bool {
     };
     matches!(
         v.get("dwarp_version").and_then(|x| x.as_str()),
-        Some("qwen4-dwarp-v1" | "qwen4-dwarp-v2")
+        Some("qwen4-dwarp-v1" | "qwen4-dwarp-v2" | "qwen4-dwarp-v3")
     )
 }
 
-/// Fast probe (<100 us): returns true iff `<dir>` is a `DWarp-v2` artifact (BF16 or NVFP4 bake),
+/// Fast probe (<100 us): returns true iff `<dir>` is a `DWarp-v2` or `DWarp-v3` artifact (BF16 or NVFP4 bake),
 /// which trained real-rejection Carry-Over Edit (`--df2-edit auto` positive lift across TP=1/4/8).
 pub fn is_dwarp_v2_dir(dir: &str) -> bool {
     let p = std::path::Path::new(dir);
@@ -278,7 +299,7 @@ pub fn is_dwarp_v2_dir(dir: &str) -> bool {
         return false;
     };
     let ver = v.get("dwarp_version").and_then(|x| x.as_str());
-    if ver == Some("qwen4-dwarp-v2") {
+    if matches!(ver, Some("qwen4-dwarp-v2" | "qwen4-dwarp-v3")) {
         return true;
     }
     if ver != Some("qwen4-dwarp-v1") {
@@ -351,6 +372,9 @@ pub fn install_geom_from_dir(dir: &str) -> anyhow::Result<Geom> {
 // ---- Live accessors (mod.rs's consts are only the 27B defaults + Geom::default source) ----
 
 #[inline] pub fn hidden() -> usize { geom().hidden }
+#[inline] pub fn trunk_hidden() -> usize { geom().trunk_hidden }
+#[inline] pub fn is_narrow_spec() -> bool { geom().is_narrow_spec() }
+#[inline] pub fn is_dwarp_v3() -> bool { geom().is_dwarp_v3 }
 #[inline] pub fn num_heads() -> usize { geom().num_heads }
 #[inline] pub fn num_kv_heads() -> usize { geom().num_kv_heads }
 #[inline] pub fn head_dim() -> usize { geom().head_dim }
@@ -418,6 +442,10 @@ pub fn inventory_geom(g: &Geom) -> Vec<(String, Vec<usize>)> {
         v.push(("head.conf_fc1.bias".to_string(), vec![64]));
         v.push(("head.conf_fc2.weight".to_string(), vec![1, 64]));
         v.push(("head.conf_fc2.bias".to_string(), vec![1]));
+        if g.is_narrow_spec() {
+            v.push(("embed_proj.weight".to_string(), vec![g.hidden, g.trunk_hidden]));
+            v.push(("head_proj.weight".to_string(), vec![g.trunk_hidden, g.hidden]));
+        }
         for i in 0..g.n_layers {
             let lp = format!("layers.{i}");
             v.push((format!("{lp}.q_proj.weight"), vec![q, g.hidden]));
@@ -668,5 +696,181 @@ mod tests {
         assert_eq!(d.len(), 81);
         let fc27 = d.iter().find(|(n, _)| n == "fc.weight").unwrap();
         assert_eq!(fc27.1, vec![5120, 25600]);
+    }
+
+    #[test]
+    fn qwen4_35b_dwarp_v3_narrowspec_geometry_parses_and_compat() {
+        const V3_CFG: &str = r#"{
+            "hidden_size": 512, "trunk_hidden_size": 2048,
+            "num_attention_heads": 8, "num_key_value_heads": 2,
+            "head_dim": 64, "intermediate_size": 2048, "num_hidden_layers": 4,
+            "vocab_size": 248320, "rms_norm_eps": 1e-06, "max_position_embeddings": 1048576,
+            "num_target_layers": 40, "is_causal": true, "sliding_window": 2048,
+            "block_size": 16, "max_block_size": 16, "selector_top_k": 64,
+            "dwarp_version": "qwen4-dwarp-v3",
+            "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"},
+            "dwarp_config": {"block_size": 16, "max_block_size": 16, "conv_group_size": 16,
+                "conv_kernel_size": 2, "mask_token_id": 248077, "selector_rank": 256,
+                "selector_top_k": 64, "delta_rank": 256, "target_layer_ids": [19, 23, 27, 31, 35]}
+        }"#;
+        let g = geom_from_config_json(V3_CFG).expect("dwarp-v3 narrowspec config parses");
+        assert!(g.is_dwarp_v1 && g.is_dwarp_v3 && g.is_narrow_spec());
+        assert_eq!(g.hidden, 512);
+        assert_eq!(g.trunk_hidden, 2048);
+        assert_eq!(g.tap_concat_dim(), 5 * 2048);
+        assert_eq!(g.n_tensors(), 6 + 16 + 2 + 4 * 15);
+        assert!(g.trunk_compatible(2048, 248320, 40));
+        assert!(!g.trunk_compatible(512, 248320, 40));
+        let inv = inventory_geom(&g);
+        assert_eq!(inv.len(), g.n_tensors());
+        assert_eq!(inv.iter().find(|(n, _)| n == "fc.weight").unwrap().1, vec![512, 10240]);
+        assert_eq!(inv.iter().find(|(n, _)| n == "embed_proj.weight").unwrap().1, vec![512, 2048]);
+        assert_eq!(inv.iter().find(|(n, _)| n == "head_proj.weight").unwrap().1, vec![2048, 512]);
+    }
+
+    #[test]
+    fn dwarp_v3_cpa_viterbi_and_backward_lse_sample_gpu_exact() {
+        use cudarc::driver::{CudaDevice, DevicePtr, LaunchAsync, LaunchConfig};
+        use cudarc::nvrtc::Ptx;
+        use half::bf16;
+
+        let dev = CudaDevice::new(0).expect("CUDA device");
+        let ptx = Ptx::from_src(crate::ptx_embed::GPU_KERNELS);
+        dev.load_ptx(
+            ptx,
+            "gpu_kernels_cpa_t",
+            &["df2_sel_walk64_b", "df2_sel_walk64_cpa_b", "df2_sel_walk64_cpa_sample_b"],
+        ).expect("load_ptx");
+        let f = |n: &str| dev.get_func("gpu_kernels_cpa_t", n).unwrap();
+
+        let (k_top, rank, nlevels, vocab_n) = (64usize, 256usize, 7usize, 512usize);
+        let anchor: u32 = 3;
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let mut nf = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((rng >> 40) as f32) * (1.0 / 16777216.0) - 0.5) * 0.4
+        };
+        let mut pred_cb: Vec<bf16> = (0..vocab_n * rank).map(|_| bf16::from_f32(nf())).collect();
+        let mut succ_cb: Vec<bf16> = (0..vocab_n * rank).map(|_| bf16::from_f32(nf())).collect();
+        let hp: Vec<f32> = (0..nlevels * rank).map(|_| 0.5 + nf()).collect();
+        let mut cand = vec![0u32; nlevels * k_top];
+        let mut unary = vec![0.0f32; nlevels * k_top];
+        for p in 0..nlevels {
+            for k in 0..k_top {
+                cand[p * k_top + k] = ((p * 67 + k * 7 + 5) % vocab_n) as u32;
+                unary[p * k_top + k] = nf() * 2.0;
+            }
+        }
+        // Plant a deceptive local optimum at p=0 (k=0 has higher unary than k=1,
+        // but k=1 strongly couples with p=1 k=2 so global Viterbi MUST pick k=1 -> k=2!).
+        unary[0] = 3.0;
+        unary[1] = 2.0;
+        let tok_p0_k1 = cand[1] as usize;
+        let tok_p1_k2 = cand[k_top + 2] as usize;
+        for r in 0..rank {
+            pred_cb[tok_p0_k1 * rank + r] = bf16::from_f32(0.8);
+            succ_cb[tok_p1_k2 * rank + r] = bf16::from_f32(0.8);
+        }
+
+        // CPU exact Viterbi + Backward Log-Sum-Exp reference (exact BF16 a_vec rounding).
+        let pair_score = |p: usize, prev_tok: u32, succ_tok: u32| -> f32 {
+            let mut acc = 0.0f32;
+            for r in 0..rank {
+                let a = bf16::from_f32(pred_cb[prev_tok as usize * rank + r].to_f32() * hp[p * rank + r]).to_f32();
+                acc += a * succ_cb[succ_tok as usize * rank + r].to_f32();
+            }
+            acc
+        };
+        let mut dp = vec![vec![0.0f32; k_top]; nlevels];
+        let mut bp = vec![vec![0usize; k_top]; nlevels];
+        for v in 0..k_top {
+            dp[0][v] = unary[v] + pair_score(0, anchor, cand[v]);
+        }
+        for p in 1..nlevels {
+            for v in 0..k_top {
+                let (mut best, mut bu) = (-1e30f32, 0usize);
+                for u in 0..k_top {
+                    let s = dp[p - 1][u] + pair_score(p, cand[(p - 1) * k_top + u], cand[p * k_top + v]);
+                    if s > best { best = s; bu = u; }
+                }
+                dp[p][v] = unary[p * k_top + v] + best;
+                bp[p][v] = bu;
+            }
+        }
+        let mut bv = 0usize;
+        for v in 1..k_top { if dp[nlevels - 1][v] > dp[nlevels - 1][bv] { bv = v; } }
+        let mut ref_toks = vec![0u32; nlevels];
+        for p in (0..nlevels).rev() {
+            ref_toks[p] = cand[p * k_top + bv];
+            bv = bp[p][bv];
+        }
+        assert_eq!(ref_toks[0], cand[1], "planted deceptive optimum should flip p=0 to k=1");
+        assert_eq!(ref_toks[1], cand[k_top + 2], "planted coupling should pick p=1 k=2");
+
+        let d_hp = dev.htod_sync_copy(&hp).unwrap();
+        let d_cand = dev.htod_sync_copy(&cand).unwrap();
+        let d_unary = dev.htod_sync_copy(&unary).unwrap();
+        let d_pred = dev.htod_sync_copy(&pred_cb).unwrap();
+        let d_succ = dev.htod_sync_copy(&succ_cb).unwrap();
+
+        // 1. Greedy CPA Viterbi GPU check
+        let d_tok = dev.alloc_zeros::<u32>(nlevels).unwrap();
+        let d_sc = dev.alloc_zeros::<f32>(nlevels * k_top).unwrap();
+        unsafe {
+            f("df2_sel_walk64_cpa_b").launch(
+                LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                (*d_tok.device_ptr() as u64, *d_sc.device_ptr() as u64, *d_hp.device_ptr() as u64,
+                 *d_cand.device_ptr() as u64, *d_unary.device_ptr() as u64,
+                 *d_pred.device_ptr() as u64, *d_succ.device_ptr() as u64,
+                 anchor, 0u64, rank as i32, nlevels as i32),
+            ).unwrap();
+        }
+        dev.synchronize().unwrap();
+        let gpu_toks = dev.dtoh_sync_copy(&d_tok).unwrap();
+        let gpu_sc = dev.dtoh_sync_copy(&d_sc).unwrap();
+        assert_eq!(gpu_toks, ref_toks, "CPA Viterbi path mismatch vs CPU DP");
+        let max_dp_err = (0..k_top).map(|v| (gpu_sc[(nlevels - 1) * k_top + v] - dp[nlevels - 1][v]).abs()).fold(0.0f32, f32::max);
+        assert!(max_dp_err < 1e-3, "CPA Viterbi DP score error {max_dp_err}");
+
+        // 2. Sampled CPA Backward-LSE check at T=0.0 (must match Viterbi!) and T=1.0 (exact real-q Leviathan!)
+        let d_otok = dev.alloc_zeros::<u32>(nlevels + nlevels * k_top).unwrap();
+        let d_oq = dev.alloc_zeros::<f32>(nlevels + nlevels * k_top).unwrap();
+        for &(temp, top_k, top_p, min_p) in &[(0.0f32, 64u32, 1.0f32, 0.0f32), (1.0f32, 20u32, 0.95f32, 0.02f32)] {
+            let mut seeds = vec![101u32, 202, 303, 404, 505, 606, 707];
+            seeds.push(temp.to_bits());
+            seeds.push(top_k);
+            seeds.push(top_p.to_bits());
+            seeds.push(min_p.to_bits());
+            let d_seeds = dev.htod_sync_copy(&seeds).unwrap();
+            let rn = ((rank as i32) << 8) | (nlevels as i32);
+            unsafe {
+                f("df2_sel_walk64_cpa_sample_b").launch(
+                    LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                    (*d_otok.device_ptr() as u64, *d_oq.device_ptr() as u64, *d_hp.device_ptr() as u64,
+                     *d_cand.device_ptr() as u64, *d_unary.device_ptr() as u64,
+                     *d_pred.device_ptr() as u64, *d_succ.device_ptr() as u64,
+                     anchor, 0u64, *d_seeds.device_ptr() as u64, -1.0f32, rn),
+                ).unwrap();
+            }
+            dev.synchronize().unwrap();
+            let otok = dev.dtoh_sync_copy(&d_otok).unwrap();
+            let oq = dev.dtoh_sync_copy(&d_oq).unwrap();
+            if temp == 0.0 {
+                assert_eq!(&otok[..nlevels], &ref_toks[..], "CPA sample kernel at T=0 must match global Viterbi!");
+            }
+            for p in 0..nlevels {
+                let row_t = &otok[nlevels + p * k_top..nlevels + (p + 1) * k_top];
+                let row_q = &oq[nlevels + p * k_top..nlevels + (p + 1) * k_top];
+                let sum_q: f32 = row_q.iter().sum();
+                assert!((sum_q - 1.0).abs() < 1e-4, "temp={temp} p={p}: sum(q)={sum_q} != 1.0");
+                let pos_in_row = row_t.iter().position(|&t| t == otok[p]).expect("drawn tok in cand row");
+                assert!((row_q[pos_in_row] - oq[p]).abs() < 1e-6, "drawn q mismatch");
+                assert!(oq[p] > 0.0, "drawn token must have positive probability");
+                // Verify nucleus obeys top_k cap
+                let nz = row_q.iter().filter(|&&q| q > 0.0).count();
+                assert!(nz <= top_k as usize, "nucleus size {nz} > top_k {top_k}");
+            }
+        }
+        eprintln!("[dwarp-v3 cpa test] Viterbi (max_err={max_dp_err:.2e}, deceptive-opt solved!) + Backward-LSE T=0/T=1.0 exact real-q PASS!");
     }
 }

@@ -60,6 +60,7 @@ impl GpuModel {
 impl GpuModel {
     fn linear_attn_batch(&self, pool: &mut Pool, hidden: &B, la: &GpuLinearAttn,
                          conv_ptr: u64, s_ptr: u64, slot_ids_ptr: u64, batch: usize, fuse: bool,
+                         gdn_mode: GdnStateMode,
                          s_tap: Option<&cudarc::driver::CudaSlice<f32>>) -> ReduceOut {
         let cfg = &self.cfg;
         // TP-local GDN geometry (see eff_lin_v_heads). Every dim below is rank-local when the mixers are
@@ -117,7 +118,7 @@ impl GpuModel {
                     let rows = |w: &W| -> usize { match w {
                         W::Bf16(v) => v.len() / h.max(1),
                         W::Fp8 { m, .. } | W::Fp8Blk { m, .. } | W::Nvfp4 { m, .. }
-                        | W::Nvfp4Raw { m, .. } => *m, } };
+                        | W::Nvfp4Raw { m, .. } | W::Bf12 { m, .. } => *m, } };
                     let (rq, rz, rb, ra) = (rows(pq), rows(pz), rows(pb), rows(pa));
                     assert_eq!(rq, conv_dim, "split-GDN geometry: in_proj_qkv rows {rq} != local conv_dim {conv_dim} (world {})", self.tp_world);
                     assert_eq!(rz, value_dim, "split-GDN geometry: in_proj_z rows {rz} != local value_dim {value_dim} (world {})", self.tp_world);
@@ -188,7 +189,12 @@ impl GpuModel {
         }
         let kd_vd = ((kd as u32) << 16) | (vd as u32);
         let stride_pack = ((qkv_stride as u32) << 15) | (ba_stride as u32);
-        blaunch!(self, "delta_step_b", ((batch*nh_launch*nchunk) as u32,1,1), (kd as u32,1,1), smem, (d(&core), qkv_ptr, s_ptr, b_ptr, a_ptr, (nh_launch as i32) | ((nk_launch as i32) << 16), kd_vd as i32, d(&la.a_log), d(&la.dt_bias), slot_ids_ptr, visits_ptr, stride_pack as i32));
+        let delta_k = match gdn_mode {
+            GdnStateMode::Fp32 => "delta_step_b",
+            GdnStateMode::Ruiz => "delta_step_b_ruiz",
+            GdnStateMode::Q8Ef => "delta_step_b_q8ef",
+        };
+        blaunch!(self, delta_k, ((batch*nh_launch*nchunk) as u32,1,1), (kd as u32,1,1), smem, (d(&core), qkv_ptr, s_ptr, b_ptr, a_ptr, (nh_launch as i32) | ((nk_launch as i32) << 16), kd_vd as i32, d(&la.a_log), d(&la.dt_bias), slot_ids_ptr, visits_ptr, stride_pack as i32));
         if state_tap_active() {
             // GDN internals: the conv-output rows (qkv post-conv1d_b, pitched qkv_stride) and core.
             let cv_src = fused_qkv.as_ref().or(qkv.as_ref());
@@ -315,7 +321,7 @@ impl GpuModel {
                         self.hc_post(d(&residual), &p, inj.as_ref().unwrap(), batch);
                         pool.release_bf16(p, h * batch);
                     }
-                    self.ple_forward(pool, d(&residual), ple, state, tokens_ptr, slot_ids_ptr, 0, 0, false, batch, None, true);
+                    self.ple_forward(pool, d(&residual), ple, state, tokens_ptr, slot_ids_ptr, 0, 0, false, batch, None, true, None);
                 }
                 self.hc_pre_p(pool, &normed, inj.as_ref(), d(&residual), &layer.hc.as_ref().unwrap().0, batch, hc_pend.as_ref());
                 if let Some(p) = hc_pend.take() { pool.release_bf16(p, h * batch); }
@@ -359,6 +365,7 @@ impl GpuModel {
                     let conv_ptr = *state.conv_state[li].as_ref().unwrap().device_ptr();
                     let s_ptr = *state.s_state[li].as_ref().unwrap().device_ptr();
                     self.linear_attn_batch(pool, &normed, layer.la.as_ref().unwrap(), conv_ptr, s_ptr, slot_ids_ptr, batch, reduce_fuse,
+                        self.gdn_layer_mode(li),
                         state_tap_active().then(|| state.s_state[li].as_ref().unwrap()))
                 }
                 LayerType::FullAttention => {

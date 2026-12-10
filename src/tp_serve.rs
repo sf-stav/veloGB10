@@ -72,6 +72,12 @@ pub struct WireRequest {
     /// is kept out of packed rounds; only the head reads the rows back. Absent = None.
     #[serde(default)]
     pub logprobs: Option<u8>,
+    /// W2 / GaaD TP: original OpenAI `response_format` JSON + optional `defer_until` token id.
+    /// Shipped so every TP mirror compiles the exact same deterministic `SchemaMask` locally from
+    /// its synced `tokenizer.json` — zero per-step network traffic, full SPMD schema enforcement
+    /// and GaaD drafting across TP=2..8. Absent = None (unconstrained).
+    #[serde(default)]
+    pub schema_spec: Option<(serde_json::Value, Option<u32>)>,
 }
 
 /// LANERES3: the head-decided admission scoping that rides `WireRequest::reserve`.
@@ -114,6 +120,9 @@ pub enum TpEvent {
     /// COPYREC1 (EXL3 serve): `DELETE /v1/copy-record` — every rank empties its copy record at this point of the
     /// step's events (after its cancels, before its admits). The NVFP4 mirror never receives it.
     RecordClear,
+    /// Phase Q2 (`--decode-share`, TP=2..8): head's wall-clock prefill/decode interleaving budget
+    /// owes active decode lanes a step — skip `pf_advance()` on this step across all ranks in SPMD lockstep.
+    SkipPrefill,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -193,16 +202,41 @@ impl From<&BatchRequest> for WireRequest {
             reserve: None, // LANERES3: set by the head when the plan scoped the admit
             thinking_budget: r.thinking_budget,
             logprobs: r.logprobs,
+            schema_spec: r.schema.as_ref().and_then(|s| s.source_rf().cloned().map(|rf| (rf, s.defer_until()))),
         }
     }
 }
 
 impl WireRequest {
-    /// Rebuild a `BatchRequest` on the mirror. `tx` is a dummy channel whose receiver is held by
-    /// the mirror forever — the node's `tx.is_closed()` must NEVER fire on its own, so cancels
-    /// arrive exclusively as wire events.
+    /// Rebuild a `BatchRequest` on the mirror (unconstrained helper; bails loudly if `schema_spec`
+    /// was shipped without a `VocabTable` — call [`Self::into_request_with_schema`] on TP mirrors).
     pub fn into_request(self, tx: crate::server::TokTx) -> BatchRequest {
-        BatchRequest {
+        self.into_request_with_schema(tx, None)
+            .expect("WireRequest::into_request called with schema_spec present; use into_request_with_schema")
+    }
+
+    /// Rebuild a `BatchRequest` on the mirror, compiling the identical deterministic `SchemaMask`
+    /// from `schema_spec` + the mirror's `VocabTable` whenever `schema_spec` is present.
+    pub fn into_request_with_schema(
+        self,
+        tx: crate::server::TokTx,
+        vocab: Option<&crate::json_schema::VocabTable>,
+    ) -> anyhow::Result<BatchRequest> {
+        let schema = match self.schema_spec {
+            Some((rf, defer_tok)) => {
+                let vt = vocab.ok_or_else(|| anyhow::anyhow!(
+                    "TP mirror received schema_spec but has no VocabTable loaded (missing tokenizer.json?) — refusing to silently drop schema and desync"
+                ))?;
+                let mut m = crate::json_schema::compile_response_format(&rf)
+                    .map_err(|e| anyhow::anyhow!("TP mirror failed to compile shipped schema_spec: {e}"))?
+                    .ok_or_else(|| anyhow::anyhow!("TP mirror compiled shipped schema_spec to None"))?;
+                m.set_vocab_table(vt);
+                m.set_defer_until(defer_tok);
+                Some(std::sync::Arc::new(m))
+            }
+            None => None,
+        };
+        Ok(BatchRequest {
             prompt: self.prompt,
             max_new: self.max_new,
             temperature: self.temperature,
@@ -221,13 +255,11 @@ impl WireRequest {
             received_at: std::time::Instant::now(),
             image_embeds: None,              // VIS-4: the node fills it from the binary payload
             image_spans: self.image_spans,
-            // W2: the schema FSM lives on the HEAD (that is where the sampler runs); the node's
-            // mirror lane is unconstrained by construction.
-            schema: None,
+            schema,
             thinking_budget: self.thinking_budget,
             // every rank runs the full-rows tail for it (Scratch::lp_live); only the head reads the rows
             logprobs: self.logprobs,
-        }
+        })
     }
 }
 
@@ -291,5 +323,78 @@ mod tests {
         assert!(s.contains("SpillFlag"), "{s}");
         let back: ServingMsg = serde_json::from_str(&s).unwrap();
         matches!(back, ServingMsg::SpillFlag { ok: true });
+    }
+
+    /// W2 / GaaD TP: a `WireRequest` carrying `schema_spec` round-trips over JSON and rebuilds
+    /// a bitwise-identical `SchemaMask` (allowed bitsets + forced_chain) on the mirror, while
+    /// refusing loudly if the mirror lacks a `VocabTable` (never silently dropping to `None`).
+    #[test]
+    fn wire_request_schema_spec_rebuilds_identical_fsm() {
+        use crate::json_schema::{compile_response_format, VocabTable};
+        let rf = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "tp_person",
+                "schema": {
+                    "type": "object",
+                    "properties": { "name": { "type": "string" }, "age": { "type": "integer" } },
+                    "required": ["name", "age"],
+                    "additionalProperties": false
+                }
+            }
+        });
+        let pieces: Vec<(u32, Vec<u8>)> = vec![
+            (1, b"{".to_vec()),
+            (2, b"\"name\"".to_vec()),
+            (3, b":".to_vec()),
+            (4, b"\"Ada\"".to_vec()),
+            (5, b",".to_vec()),
+            (6, b"\"age\"".to_vec()),
+            (7, b"36".to_vec()),
+            (8, b"}".to_vec()),
+        ];
+        let vt = VocabTable::build(pieces);
+        let mut head_sm = compile_response_format(&rf).unwrap().unwrap();
+        head_sm.set_vocab_table(&vt);
+        let head_sm = std::sync::Arc::new(head_sm);
+
+        let (tx, _rx, _bl) = crate::server::tok_channel();
+        let head_req = BatchRequest {
+            prompt: vec![10, 20], max_new: 32, temperature: 1.0, top_p: 0.95, top_k: 20,
+            rep_penalty: 1.0, presence_penalty: 0.0, frequency_penalty: 0.0, min_p: 0.0,
+            tx, seed: Some(42), ckpt_at: None, domain: crate::batch::Domain::General,
+            min_new: 0, ignore_eos: false, received_at: std::time::Instant::now(),
+            image_embeds: None, image_spans: Vec::new(), schema: Some(head_sm.clone()),
+            thinking_budget: None, logprobs: None,
+        };
+        let wire: WireRequest = (&head_req).into();
+        let encoded = serde_json::to_string(&wire).unwrap();
+        let decoded: WireRequest = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.schema_spec.is_some());
+
+        // Without VocabTable: must fail loudly, NEVER silently drop schema.
+        let (tx_err, _rx_err, _bl_err) = crate::server::tok_channel();
+        assert!(decoded.clone().into_request_with_schema(tx_err, None).is_err());
+
+        // With VocabTable: rebuilds identical FSM.
+        let (tx_ok, _rx_ok, _bl_ok) = crate::server::tok_channel();
+        let mirror_req = decoded.into_request_with_schema(tx_ok, Some(&vt)).unwrap();
+        let mirror_sm = mirror_req.schema.expect("mirror must carry SchemaMask");
+        let hs = head_sm.start_state();
+        let ms = mirror_sm.start_state();
+        assert_eq!(head_sm.allowed(hs), mirror_sm.allowed(ms));
+        assert_eq!(head_sm.forced_chain(hs, 8), mirror_sm.forced_chain(ms, 8));
+        assert_eq!(head_sm.forced_chain(hs, 8), vec![1]);
+        // Step through '{', '"name"', ':', '"Ada"' — remaining ',', '"age"', ':', '36', '}' are all forced!
+        let hs2 = head_sm.step(head_sm.step(hs, 1).unwrap(), 2).unwrap();
+        let ms2 = mirror_sm.step(mirror_sm.step(ms, 1).unwrap(), 2).unwrap();
+        assert_eq!(head_sm.allowed(hs2), mirror_sm.allowed(ms2));
+        assert_eq!(head_sm.forced_chain(hs2, 8), mirror_sm.forced_chain(ms2, 8));
+        assert_eq!(head_sm.forced_chain(hs2, 8), vec![3]);
+        let hs3 = head_sm.step(head_sm.step(hs2, 3).unwrap(), 4).unwrap();
+        let ms3 = mirror_sm.step(mirror_sm.step(ms2, 3).unwrap(), 4).unwrap();
+        assert_eq!(head_sm.allowed(hs3), mirror_sm.allowed(ms3));
+        assert_eq!(head_sm.forced_chain(hs3, 8), mirror_sm.forced_chain(ms3, 8));
+        assert_eq!(head_sm.forced_chain(hs3, 8), vec![5, 6, 3, 7]);
     }
 }

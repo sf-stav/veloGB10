@@ -43,6 +43,19 @@
         let p = plan(LanePack::Triples, &[lv(0, None, 0, false), lv(1, None, 1, false), lv(2, None, 0, false), lv(3, None, 1, false)], 0).unwrap();
         assert_eq!(p.groups, vec![vec![0, 2], vec![1, 3]]);
         assert!(p.lone.is_empty());
+        // 4 same-regime lanes -> 1 quad [0, 1, 2, 3] (Phase FN1: n=4, k<=3 -> 16 rows in 1 verify!)
+        let p = plan(LanePack::Triples, &[ok(0), ok(1), ok(2), ok(3)], 0).unwrap();
+        assert_eq!(p.groups, vec![vec![0, 1, 2, 3]]);
+        assert!(p.lone.is_empty());
+        // 4-lane pack_meta_slice + pack_samp (4 + 4 + 4 + 4 = 16 rows <= 16)
+        let (q0, q1, q2, q3) = ([10, 11, 12], [20, 21, 22], [30, 31, 32], [40, 41, 42]);
+        let sq0 = SegIn { slot: 0, b: 1, p: 100, drafts: &q0 };
+        let sq1 = SegIn { slot: 1, b: 2, p: 200, drafts: &q1 };
+        let sq2 = SegIn { slot: 2, b: 3, p: 300, drafts: &q2 };
+        let sq3 = SegIn { slot: 3, b: 4, p: 400, drafts: &q3 };
+        let meta4 = pack_meta_slice(&[&sq0, &sq1, &sq2, &sq3], 16).unwrap();
+        assert_eq!(meta4.r, 16);
+        assert_eq!(meta4.segs, vec![[0, 0, 4, 1], [1, 4, 4, 1], [2, 8, 4, 1], [3, 12, 4, 1]]);
         // 5 lanes -> 1 triple + 1 pair, 0 odd_lane skips
         let p = plan(LanePack::Triples, &[ok(0), ok(1), ok(2), ok(3), ok(4)], 0).unwrap();
         assert_eq!(p.groups.iter().map(|g| g.len()).sum::<usize>(), 5);

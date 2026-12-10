@@ -125,6 +125,11 @@ pub(crate) const MODULE_FNS: &[&str] = &[
     "xq_splice_rows",
     // S-A3-f Item 2: device-side MoE routing (route kernel + padded consumer grids)
     "xq_moe_route",
+    "xq_moe_rmask",
+    "xq_moe_route_budget",
+    "xq_router_gemv_c_r16",
+    "xq_greedy_relax_rows",
+    "xq_sample_rows_rq_relax",
     // TP-A (EXL3 TP=2 rung 3): expert-parallel route filter + FP32 partial combine + the
     // single f16 rounding after the all-reduce
     "xq_moe_route_ep",
@@ -165,21 +170,28 @@ pub(crate) const MODULE_FNS: &[&str] = &[
     // CF-P1e: gate/up epilogue with K-chunked A staging (9..16 rows)
     "xq_moe_gu_epi_c2",
     "xq_moe_gu_epi_c4",
-    // CF-P1g step 2: K = 4 expert twins
+    // CF-P1g step 2: K = 4 expert twins (+ rmask variants)
     "xq_moe_gu_epi_b4",
     "xq_moe_gu_epi_b4_c2",
     "xq_moe_gu_epi_b4_c4",
     "xq_moe_dn_epi_b4_k10",
+    "xq_moe_gu_epi_b4_m",
+    "xq_moe_gu_epi_b4_c2_m",
+    "xq_moe_gu_epi_b4_c4_m",
+    "xq_moe_dn_epi_b4_k10_m",
     // P7 B3 (K = 5 experts): the WP20 b5 SHFL epilogues + the K-chunked b5 gate/up + a1b5.
     "xq_moe_gu_epi_b5",
     "xq_moe_gu_epi_b5_c2",
     "xq_moe_gu_epi_b5_c4",
     "xq_moe_dn_epi_b5_k10",
     "xq_gemm_grouped_a1b5",
-    // P7 B3 leg 2 (K = 2/6/7 experts): the WP20 SHFL twins + a1 entries.
+    // P7 B3 leg 2 (K = 2/6/7 experts): the WP20 SHFL twins + a1 entries (+ K=2 rmask variants).
     "xq_moe_gu_epi_b2",
     "xq_moe_gu_epi_b2_c2",
     "xq_moe_gu_epi_b2_c4",
+    "xq_moe_gu_epi_b2_m",
+    "xq_moe_gu_epi_b2_c2_m",
+    "xq_moe_gu_epi_b2_c4_m",
     "xq_moe_gu_epi_b6",
     "xq_moe_gu_epi_b6_c2",
     "xq_moe_gu_epi_b6_c4",
@@ -187,6 +199,7 @@ pub(crate) const MODULE_FNS: &[&str] = &[
     "xq_moe_gu_epi_b7_c2",
     "xq_moe_gu_epi_b7_c4",
     "xq_moe_dn_epi_b2_k10",
+    "xq_moe_dn_epi_b2_k10_m",
     "xq_moe_dn_epi_b6_k10",
     "xq_moe_dn_epi_b7_k10",
     "xq_gemm_grouped_a1b2",
@@ -208,6 +221,7 @@ pub(crate) const MODULE_FNS: &[&str] = &[
     "xq_dbg_scatter_sel",
     "xq_embed_resid",
     "xq_had_suh_multi",
+    "xq_had_suh_multi_m",
     "xq_had_svh_multi",
     "xq_gemm_grouped_xh",
     // S-A3-o O3: dedicated A-once 3-bit expert entry (3 CTAs/SM)
@@ -243,6 +257,8 @@ pub(crate) const MODULE_FNS: &[&str] = &[
     "xq_had_suh_rows_live_u4",
     "xq_moe_combine_rows_ep2_k10",
     "xq_moe_combine_rows_ep2_k16",
+    "xq_moe_combine_rows_v2_k10",
+    "xq_moe_combine_rows_v2_k16",
     "xq_had_svh_rows",
     "xq_gemm_grouped_rows",
     "xq_moe_combine_rows",
@@ -449,6 +465,7 @@ pub(crate) const MODULE_FNS: &[&str] = &[
     "xq_gemm_f16_rows_km_w4m7",
     "xq_gemm_f16_rows_km_w4m8",
     "xq_gdn_commit_all_w4",
+    "xq_gdn_commit_all_seg",
     "xq_attn_dense_acc4_w4",
     "xq_attn_dense_acc1_w4",
     "xq_attn_dense_acc4_w4_g6",
@@ -886,4 +903,186 @@ mod k35_kernel_wheel_golden;
 /// original per-window word, so the kernels decode the same bits (bitwise).
 #[cfg(test)]
 mod pf_ring_source_tests;
+
+#[cfg(test)]
+mod fn2_route_relax_gpu_tests {
+    use super::*;
+    use cudarc::driver::{CudaDevice, DevicePtr, DeviceRepr, LaunchAsync, LaunchConfig};
+
+    #[test]
+    fn xq_moe_route_budget_and_greedy_relax_gpu_exact() {
+        let dev = CudaDevice::new(0).expect("CUDA device 0");
+        load_module_pub(&dev).expect("load exl3_bench");
+
+        // --- Part 1: xq_moe_route_budget (M=8, ne=512, topk=10, budget=18, Parseval beta=-0.25) ---
+        let m = 8usize;
+        let ne = 512usize;
+        let topk = 10usize;
+        let keep_k = 4usize;
+        let budget = 18usize;
+        let beta = -0.25f32;
+        let gu_words = 12345u64;
+        let d_words = 6789u64;
+
+        let mut logits_h = vec![0.0f32; m * ne];
+        let mut st: u64 = 0x9E37_79B9_7F4A_7C15;
+        for v in &mut logits_h {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((st >> 40) as f32) * (1.0 / 16777216.0);
+            *v = (u - 0.5) * 6.0;
+        }
+        // Make each row peak at distinct experts to force contention well above budget=18
+        for r in 0..m {
+            for j in 0..topk {
+                let e = (r * 7 + j * 3) % ne;
+                logits_h[r * ne + e] += 5.0 - 0.25 * (j as f32);
+            }
+        }
+
+        let d_logits = dev.htod_sync_copy(&logits_h).unwrap();
+        let d_ids = dev.alloc_zeros::<i32>(m * topk).unwrap();
+        let d_wts = dev.alloc_zeros::<f32>(m * topk).unwrap();
+        let d_slotmap = dev.alloc_zeros::<i32>(ne).unwrap();
+        let d_idxmap = dev.alloc_zeros::<i32>(m * topk).unwrap();
+        let d_esel = dev.alloc_zeros::<i32>(1).unwrap();
+        let d_offs_gu = dev.alloc_zeros::<u64>(m * topk).unwrap();
+        let d_offs_d = dev.alloc_zeros::<u64>(m * topk).unwrap();
+        let d_rmask = dev.alloc_zeros::<u32>(m * topk).unwrap();
+        let d_budget = dev.htod_sync_copy(&[budget as i32]).unwrap();
+
+        let rf = crate::exl3_forward::xq_raw_fn("xq_moe_route_budget").expect("xq_moe_route_budget");
+        let mut a_lg = *d_logits.device_ptr() as u64;
+        let mut a_ids = *d_ids.device_ptr() as u64;
+        let mut a_wts = *d_wts.device_ptr() as u64;
+        let mut a_sm = *d_slotmap.device_ptr() as u64;
+        let mut a_ix = *d_idxmap.device_ptr() as u64;
+        let mut a_es = *d_esel.device_ptr() as u64;
+        let mut a_og = *d_offs_gu.device_ptr() as u64;
+        let mut a_od = *d_offs_d.device_ptr() as u64;
+        let mut a_rm = *d_rmask.device_ptr() as u64;
+        let mut a_ci = 0u64;
+        let mut a_bd = *d_budget.device_ptr() as u64;
+        let mut a_m = m as i32;
+        let mut a_ne = ne as i32;
+        let mut a_k = topk as i32;
+        let mut a_kp = keep_k as i32;
+        let mut a_bt = beta;
+        let mut a_up = 1i32;
+        let mut a_gw = gu_words;
+        let mut a_dw = d_words;
+        let mut params: [*mut std::ffi::c_void; 19] = [
+            a_lg.as_kernel_param(), a_ids.as_kernel_param(), a_wts.as_kernel_param(),
+            a_sm.as_kernel_param(), a_ix.as_kernel_param(), a_es.as_kernel_param(),
+            a_og.as_kernel_param(), a_od.as_kernel_param(), a_rm.as_kernel_param(),
+            a_ci.as_kernel_param(), a_bd.as_kernel_param(),
+            a_m.as_kernel_param(), a_ne.as_kernel_param(), a_k.as_kernel_param(),
+            a_kp.as_kernel_param(), a_bt.as_kernel_param(), a_up.as_kernel_param(),
+            a_gw.as_kernel_param(), a_dw.as_kernel_param(),
+        ];
+        unsafe {
+            let rc = cudarc::driver::sys::cuLaunchKernel(
+                rf, 1, 1, 1, 256, 1, 1, 0, std::ptr::null_mut(),
+                params.as_mut_ptr(), std::ptr::null_mut(),
+            );
+            assert_eq!(rc, cudarc::driver::sys::CUresult::CUDA_SUCCESS);
+        }
+        dev.synchronize().unwrap();
+
+        let esel = dev.dtoh_sync_copy(&d_esel).unwrap()[0] as usize;
+        let ids_g = dev.dtoh_sync_copy(&d_ids).unwrap();
+        let wts_g = dev.dtoh_sync_copy(&d_wts).unwrap();
+        let sm_g = dev.dtoh_sync_copy(&d_slotmap).unwrap();
+        let ix_g = dev.dtoh_sync_copy(&d_idxmap).unwrap();
+        let og_g = dev.dtoh_sync_copy(&d_offs_gu).unwrap();
+        let od_g = dev.dtoh_sync_copy(&d_offs_d).unwrap();
+        let rm_g = dev.dtoh_sync_copy(&d_rmask).unwrap();
+
+        assert!(esel > 0 && esel <= budget, "esel={esel} must be in 1..={budget}");
+        // Verify active set consistency, offsets, and rmask bit-exactness
+        let mut expected_rmask = vec![0u32; esel];
+        let mut uniq_from_ids = std::collections::BTreeSet::new();
+        for s in 0..esel {
+            let e = ix_g[s] as usize;
+            assert_eq!(sm_g[e], s as i32);
+            assert_eq!(og_g[s], (e as u64) * gu_words);
+            assert_eq!(od_g[s], (e as u64) * d_words);
+        }
+        // Host f64 Parseval weight verification for each row
+        let mut max_w_diff = 0.0f64;
+        for r in 0..m {
+            let row = &logits_h[r * ne..(r + 1) * ne];
+            let mx = row.iter().copied().fold(f64::NEG_INFINITY, |a, b| a.max(b as f64));
+            let exps: Vec<f64> = row.iter().map(|&x| ((x as f64) - mx).exp()).collect();
+            let s: f64 = exps.iter().sum();
+            let probs: Vec<f64> = exps.iter().map(|&x| x / s).collect();
+            let mut order: Vec<usize> = (0..ne).collect();
+            order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap().then(a.cmp(&b)));
+            let sum_topk: f64 = order[..topk].iter().map(|&e| probs[e]).sum();
+            let mut kept = Vec::new();
+            let mut sum_kept = 0.0f64;
+            for &e in &order[..20] {
+                if sm_g[e] >= 0 && kept.len() < topk {
+                    kept.push(e);
+                    sum_kept += probs[e];
+                }
+            }
+            let denom = (1.0 - beta as f64) * sum_topk + (beta as f64) * sum_kept;
+            for j in 0..topk {
+                let id = ids_g[r * topk + j];
+                let wt = wts_g[r * topk + j];
+                if j < kept.len() {
+                    let e = kept[j];
+                    assert_eq!(id, e as i32, "row {r} slot {j} id mismatch");
+                    let exp_w = probs[e] / denom;
+                    max_w_diff = max_w_diff.max((wt as f64 - exp_w).abs());
+                    let sl = sm_g[e] as usize;
+                    expected_rmask[sl] |= 1u32 << r;
+                    uniq_from_ids.insert(e);
+                } else {
+                    assert_eq!(id, -1, "row {r} unused slot {j} must be -1");
+                    assert_eq!(wt, 0.0f32, "row {r} unused slot {j} weight must be 0");
+                }
+            }
+        }
+        assert_eq!(&rm_g[..esel], &expected_rmask[..], "rmask mismatch");
+        assert!(uniq_from_ids.len() <= budget && max_w_diff < 1e-5,
+            "esel={esel} uniq={} max_w_diff={max_w_diff:.3e}", uniq_from_ids.len());
+
+        // --- Part 2: xq_greedy_relax_rows (2 packed segments: [0..2], [2..4], top_k=3, margin=2.0) ---
+        let v = 256usize;
+        let rows = 5usize;
+        let mut l_f16 = vec![half::f16::from_f32(-10.0).to_bits(); rows * v];
+        for r in 0..rows {
+            l_f16[r * v + 10] = half::f16::from_f32(10.0).to_bits(); // rank 0 (best)
+            l_f16[r * v + 20] = half::f16::from_f32(9.0).to_bits();  // rank 1 (diff 1.0 <= 2.0)
+            l_f16[r * v + 30] = half::f16::from_f32(8.5).to_bits();  // rank 2 (diff 1.5 <= 2.0)
+            l_f16[r * v + 40] = half::f16::from_f32(8.2).to_bits();  // rank 3 (diff 1.8 <= 2.0, rank >= 3 -> REJECT)
+            l_f16[r * v + 50] = half::f16::from_f32(7.5).to_bits();  // rank 4 (diff 2.5 > 2.0 -> REJECT)
+        }
+        // Segment 0: rows 0..3 (drafts 0,1; bonus row 2). Segment 1: rows 3..5 (draft 3; bonus row 4).
+        // Row 0: draft=30 (rank 2, diff 1.5 <= 2.0) -> ACCEPT (30)
+        // Row 1: draft=40 (rank 3, diff 1.8 <= 2.0) -> REJECT (keep 10)
+        // Row 2: bonus row of seg 0, draft=20 (rank 1) -> UNTOUCHED (keep 10!)
+        // Row 3: sampled row (flag=1), draft=20 (rank 1) -> UNTOUCHED (keep 99!)
+        // Row 4: bonus row of seg 1, draft=20 -> UNTOUCHED (keep 10!)
+        let d_lg = dev.htod_sync_copy(&l_f16).unwrap();
+        let mut d_out = dev.htod_sync_copy(&[10i32, 10, 10, 99, 10]).unwrap();
+        let d_draft = dev.htod_sync_copy(&[30i32, 40, 20, 20, 20]).unwrap();
+        let mut samp_h = vec![0u32; rows * 8];
+        samp_h[3 * 8] = 1u32; // row 3 is sampled
+        let d_samp = dev.htod_sync_copy(&samp_h).unwrap();
+        let d_seg = dev.htod_sync_copy(&[0i32, 0, 3, 1, 1, 3, 2, 1]).unwrap();
+        let f_rel = dev.get_func(MODULE, "xq_greedy_relax_rows").expect("xq_greedy_relax_rows");
+        unsafe {
+            f_rel.launch(
+                LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 },
+                (&mut d_out, &d_lg, v as i32, &d_samp, &d_draft, *d_seg.device_ptr() as u64, 2i32, 4i32, 3i32, 2.0f32),
+            ).unwrap();
+        }
+        dev.synchronize().unwrap();
+        let out_h = dev.dtoh_sync_copy(&d_out).unwrap();
+        assert_eq!(out_h, vec![30, 10, 10, 99, 10], "xq_greedy_relax_rows mismatch: {out_h:?}");
+        eprintln!("[FN2 GPU TEST PASS] esel={esel}/{budget}, max_w_diff={max_w_diff:.3e}, greedy_relax={out_h:?}");
+    }
+}
 

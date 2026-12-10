@@ -457,9 +457,13 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
             && dev.get_func("gpu_batch", "qsa_score_pooled_b").is_some();
         let mut qsa_keys_plane: Option<CudaSlice<u16>> = None;
         let mut qsa_pool_plane: Option<CudaSlice<u16>> = None;
-        // KVPOOL (fork): --kv-pool full|lazy backs the position planes with CUDA virtual memory (kv_vmm.rs).
-        // On a TP rank the asked-for pool falls back to the stock slabs (kv_vmm::mode_from_opts; said at bind).
-        if tp_rw.is_some() { crate::kv_vmm::note_tp_role(); }
+        // KVPOOL: --kv-pool full|lazy backs the position planes with CUDA virtual memory (kv_vmm.rs).
+        // Under TP a lazy pool runs when every rank's position planes are the same size (uniform KV-head
+        // shards); `full` runs on any topology; uneven splits fall back to stock slabs with one notice.
+        if let Some((_, world)) = tp_rw {
+            crate::kv_vmm::note_tp_role();
+            crate::kv_vmm::note_tp_shards(crate::exl3_forward::xtp::kv_heads_uniform(cfg.num_kv_heads, world));
+        }
         let mut kvvmm: Option<crate::kv_vmm::KvVmm> = match crate::kv_vmm::mode_from_opts() {
             Some(m) => Some(crate::kv_vmm::KvVmm::new(m, dev.ordinal(), crate::kv_vmm::pool_bytes_from_opts())?),
             None => None,
@@ -1399,7 +1403,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                         anyhow::ensure!(lm.len() == 3 && head_offsets.len() == 16 && head_vocab_sizes.len() == 16,
                                         "FP4L PLE hash tables: multipliers {} offsets {} vocab sizes {}", lm.len(),
                                         head_offsets.len(), head_vocab_sizes.len());
-                        let (shards, pfx, rows_per_shard) = fp4l_fwd::fx_ple_table(fp, PLE_KEY)?;
+                        let (shards, shard_paths, pfx, rows_per_shard) = fp4l_fwd::fx_ple_table(fp, PLE_KEY)?;
                         let gib = (rows_per_shard as u64 * 128 * fp4l_fwd::PLE_FX_ROW as u64) as f64 / (1u64 << 30) as f64;
                         let ram = std::sync::OnceLock::new();
                         if ple_mode() == "ram" {
@@ -1412,13 +1416,18 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                                              `auto` promotes it to RAM after the boot when it fits)", ple_mode());
                         }
                         let shard_data_off = pfx.w_off.clone();
-                        Some(PleDev {
+                        let pd = PleDev {
                             key_w, value_w, key_km, value_km, conv_w, norm_key_w, norm_query_w, norm_conv_w,
-                            shards, ram, shard_data_off, rows_per_shard, row_k: 0, row_bytes: fp4l_fwd::PLE_FX_ROW,
+                            shards, shard_paths, local_ssd: std::sync::OnceLock::new(),
+                            ram, shard_data_off, rows_per_shard, row_k: 0, row_bytes: fp4l_fwd::PLE_FX_ROW,
                             head_offsets, head_vocab_sizes, layer_multipliers: [lm[0], lm[1], lm[2]],
                             head_bias_bits: Vec::new(), head_bias_f32: Vec::new(), codebook: Vec::new(),
                             eos: ple_eos, fx: Some(pfx), bf: ple_bf, conv_f, norm_f,
-                        })
+                        };
+                        if ple_mode() == "ssd" {
+                            pd.ensure_local_ssd_cache()?;
+                        }
+                        Some(pd)
                     } else {
                     let aux = |nm: &str| -> Result<Vec<i64>> {
                         let t = plain.get(&format!("{PLE_KEY}.ple_embedding.ngram_embedding.{nm}"))
@@ -1438,6 +1447,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                             .with_context(|| "ple index".to_string())?)?;
                     let wmap = index["weight_map"].as_object().context("ple weight_map")?;
                     let mut shards = Vec::new();
+                    let mut shard_paths = Vec::new();
                     let mut shard_data_off = Vec::new();
                     let mut rows_per_shard = 0i64;
                     // #26 (Fix 2): placeholder only — every source path (single-tensor / index /
@@ -1470,6 +1480,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                         for vs in 0..128i64 {
                             shard_data_off.push(t.offset as u64 + (vs * rows_per_shard) as u64 * row_words as u64 * 2);
                             shards.push(f.try_clone()?);
+                            shard_paths.push(std::path::PathBuf::from(&fpath));
                         }
                         true
                     } else { false };
@@ -1529,6 +1540,7 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                                 let off0 = ent["data_offsets"][0].as_u64().context("ple shard offset")?;
                                 shard_data_off.push(8 + hlen as u64 + off0);
                                 shards.push(f);
+                                shard_paths.push(std::path::PathBuf::from(format!("{pack_dir}/{fname}")));
                             }
                             PleShardSrc::Sidecar { fname, abs_off } => {
                                 if snum == 0 {
@@ -1536,10 +1548,12 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                                     rows_per_shard = rows;
                                     row_words = words;
                                 }
-                                let mut f = std::fs::File::open(format!("{pack_dir}/{fname}"))
+                                let fpath = format!("{pack_dir}/{fname}");
+                                let f = std::fs::File::open(&fpath)
                                     .with_context(|| format!("ple open {fname}"))?;
                                 shard_data_off.push(*abs_off);
                                 shards.push(f);
+                                shard_paths.push(std::path::PathBuf::from(fpath));
                             }
                         }
                     }
@@ -1577,6 +1591,8 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                         norm_query_w,
                         norm_conv_w,
                         shards,
+                        shard_paths,
+                        local_ssd: std::sync::OnceLock::new(),
                         ram,
                         shard_data_off,
                         rows_per_shard,
@@ -1594,6 +1610,9 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
                         conv_f: None,
                         norm_f: None,
                     };
+                    if ple_mode() == "ssd" {
+                        pd.ensure_local_ssd_cache()?;
+                    }
                     if let Ok(path) = crate::opts::var(crate::opt!("exl3-ple-dump")) {
                         pd.dump_oracle(&path)?;
                         crate::dprintln!("[exl3] --exl3-ple-dump: wrote {path}; exiting");
@@ -1810,8 +1829,9 @@ cores ({}: this rank holds {gqa} query heads per key head); /metrics velogb10_ex
         // 0 disables. svh is n-indexed -> plain prefix slice.
         let lm_head_draft: Option<Quad> = if mtp.is_some() {
             let n_full = lm_head.n;
+            let def_n: usize = if n_full >= 200_000 { 98_304 } else { 65_536 };
             let env_n: usize = crate::opts::var(crate::opt!("exl3-mtp-head-n"))
-                .ok().and_then(|v| v.parse().ok()).unwrap_or(65536);
+                .ok().and_then(|v| v.parse().ok()).unwrap_or(def_n);
             let n2 = ((env_n.min(n_full as usize)) / 128 * 128) as i32;
             if n2 > 0 && n2 < n_full && fxp.is_some() {
                 // FP4L: rows [0, n2) of the verify head in its own format (--fp4l-draft-head head, the

@@ -3,7 +3,7 @@
 //! `Dyn-EP`/`StaticEp`/`InnerTp` rank slicers, exact CPU FP32 reference `tfq5_gemv_f32`,
 //! `expert_routing_profile.json` reader, and synthetic `Asym-TFQ5` pack generator.
 //!
-//! Verified directly against the MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw reference pack:
+//! Verified directly against `MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw`:
 //!   - `pw_v5_tables.bin`: `PWV5` v5 (`lut_fp16[2048]` + `lut_e4m3[2048]`)
 //!   - `moe_L{01..27}.tffp5`: `480` tensors = `160` experts × `{eNNN.gate (rx2=5), eNNN.up (rx2=6), eNNN.down (rx2=7)}`,
 //!     `flags = 0x3` (`HAS_SU | HAS_SV`), `XXH64` per tensor.

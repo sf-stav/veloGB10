@@ -23,6 +23,9 @@ pub struct SchemaMask {
     /// string's character count, where the count cannot change the allowed set, share one entry.
     /// Without it every token inside a free-text string is a new state and a full trie walk.
     pub(super) mask_cache: Mutex<HashMap<Machine, Arc<Vec<u32>>>>,
+    /// GaaD (`|V_valid| == 1`): cached sole forced token per state (`Some(tok)` iff exactly 1
+    /// vocabulary token is allowed in `state`, else `None`).
+    pub(super) forced_cache: Mutex<HashMap<u32, Option<u32>>>,
     /// Shared, immutable byte trie of the model vocabulary (see [`VocabTable`]): built once per
     /// process and handed to every request's mask, instead of rebuilding a 248K-entry trie per
     /// request.
@@ -36,6 +39,8 @@ pub struct SchemaMask {
     /// Original OpenAI `response_format` JSON payload (enables TP ranks to rebuild the identical
     /// deterministic FSM locally with zero per-step network overhead).
     pub(super) source_rf: Option<Value>,
+    /// Cap on consecutive structural whitespace bytes (`--json-schema-max-ws`, `0..=MAX_WS_RUN`).
+    pub(super) max_ws: u8,
 }
 
 /// A model vocabulary prepared for constrained decoding: token id -> raw output bytes plus the
@@ -86,6 +91,57 @@ impl SchemaMask {
         };
         lock(&self.cache).insert(state, arc.clone());
         arc
+    }
+
+    /// GaaD (`|V_valid| == 1`): returns `Some(tok)` iff `tok` is the ONLY valid continuation token
+    /// in `state`. Whenever this returns `Some(tok)`, the masked target distribution has exact
+    /// probability `1.0` on `tok` at ANY `temperature >= 0`, `top_p`, `top_k`, `min_p`, and finite
+    /// penalties — enabling 100% lossless zero-draft speculative commits.
+    pub fn forced_token(&self, state: u32) -> Option<u32> {
+        if let Some(&hit) = lock(&self.forced_cache).get(&state) {
+            return hit;
+        }
+        let bits = self.allowed(state);
+        let mut sole: Option<u32> = None;
+        for (wi, &w) in bits.iter().enumerate() {
+            if w == 0 {
+                continue;
+            }
+            if w.count_ones() > 1 || sole.is_some() {
+                sole = None;
+                break;
+            }
+            let tid = (wi * 32 + w.trailing_zeros() as usize) as u32;
+            if (tid as usize) < self.vocab_size {
+                sole = Some(tid);
+            } else {
+                sole = None;
+                break;
+            }
+        }
+        lock(&self.forced_cache).insert(state, sole);
+        sole
+    }
+
+    /// Follow consecutive `|V_valid| == 1` forced states starting at `start_state`, returning up to
+    /// `max_len` guaranteed-accepted tokens (stopping before completion or any non-singleton state).
+    pub fn forced_chain(&self, start_state: u32, max_len: usize) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut st = start_state;
+        while out.len() < max_len {
+            if self.is_complete(st) {
+                break;
+            }
+            let Some(tok) = self.forced_token(st) else {
+                break;
+            };
+            let Some(ns) = self.step(st, tok) else {
+                break;
+            };
+            out.push(tok);
+            st = ns;
+        }
+        out
     }
 
     /// Allowed set of a machine snapshot, shared through `mask_cache` by [`SchemaMask::mask_key`].
@@ -231,6 +287,7 @@ impl SchemaMask {
         self.words = vocab_words(table.size);
         lock(&self.cache).clear();
         lock(&self.mask_cache).clear();
+        lock(&self.forced_cache).clear();
     }
 
     /// Defer the constraint until the lane emits `tok` (see the `defer_until` field).
@@ -337,6 +394,33 @@ impl SchemaTracker {
             return None;
         }
         Some(self.mask.allowed(self.state))
+    }
+
+    /// O(1) membership check for `tok` in the current allowed-token bitset (always `true` while deferred).
+    #[inline]
+    pub fn is_token_allowed(&self, tok: u32) -> bool {
+        let Some(bits) = self.allowed_bitset() else {
+            return true;
+        };
+        let t = tok as usize;
+        bits.get(t >> 5)
+            .map_or(false, |&word| ((word >> (t & 31)) & 1) != 0)
+    }
+
+    /// GaaD: sole forced token if armed and `|V_valid| == 1` in the current state.
+    pub fn forced_token(&self) -> Option<u32> {
+        if !self.armed {
+            return None;
+        }
+        self.mask.forced_token(self.state)
+    }
+
+    /// GaaD: consecutive `|V_valid| == 1` forced tokens from the current state (empty while deferred).
+    pub fn forced_chain(&self, max_len: usize) -> Vec<u32> {
+        if !self.armed {
+            return Vec::new();
+        }
+        self.mask.forced_chain(self.state, max_len)
     }
 
     /// Mask an FP32 logit slice covering global token ids `v0 .. v0 + logits.len()` in-place:

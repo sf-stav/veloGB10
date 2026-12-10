@@ -246,4 +246,4 @@ Measured live on NVIDIA GB10 nodes over dual-rail 200GbE ConnectX-7 RoCEv2 (`tim
 - **Base Model:** InclusionAI ([`inclusionAI/Ling-3.2-air`](https://huggingface.co/inclusionAI/Ling-3.2-air)).
 - **ModelOpt NVFP4 + MXFP8 Quantization:** `timbuksu` ([`timbuksu/Ling-3.2-Air-NVFP4`](https://huggingface.co/timbuksu/Ling-3.2-Air-NVFP4)).
 - **Hydragen Shared-Prefix Attention:** Jordan Juravsky et al. (2024), *"Hydragen: High-Throughput LLM Inference with Shared Prefixes"*, [arXiv:2402.05099](https://arxiv.org/abs/2402.05099).
-- **See also:** [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [VELO_FABRIC.md](../../VELO_FABRIC.md).
+- **See also:** [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [VELO_FABRIC.md](VELO_FABRIC.md).

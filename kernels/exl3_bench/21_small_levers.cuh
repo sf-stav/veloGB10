@@ -410,6 +410,90 @@ xq_gdn_commit_all_w4(const unsigned long long* __restrict__ lptr, int L,
     }
     sb[0] = a0; sb[1] = a1; sb[2] = a2; sb[3] = a3;
 }
+
+// Phase FN2.3: Fused 1-launch segmented verify commit (packed-verify twin of `xq_gdn_commit_all_w4`).
+// Replaces 36x `xq_conv_commit_seg` + 36x `xq_gdn_commit_ring_seg` + `xq_ple_ring_commit_seg` (73 launches,
+// ~4.65 ms at c=4) with ONE grid (gx, L + ple, k_seg), block 128. 100% bitwise identical to the per-layer
+// segmented commits; benefits both lossless exact and fast profiles at c=2..4.
+extern "C" __global__ void __launch_bounds__(128)
+xq_gdn_commit_all_seg(const unsigned long long* __restrict__ lptr, int L_ck,
+                      const float* __restrict__ ring_all, long long ring_ls,
+                      const __half* __restrict__ raw_all, long long raw_ls,
+                      int nh_kd, int vd_conv,
+                      const int* __restrict__ seg, const int* __restrict__ acc_seg,
+                      const __half* __restrict__ ple_normed, __half* __restrict__ ple_state) {
+    XQ_PDL_ENTRY();
+    const int L = L_ck & 0xFFFF, ck = L_ck >> 16;
+    const int nh = nh_kd & 0xFFFF, kd = nh_kd >> 16;
+    const int vd = vd_conv & 0xFFFF, conv_dim = vd_conv >> 16;
+    const int layer = blockIdx.y;
+    const int j = blockIdx.z;
+    const int row0 = seg[j * 4 + 1];
+    const int slot = acc_seg[j * 2];
+    const int C = acc_seg[j * 2 + 1] + 1;
+    if (layer >= L) {
+        if (ple_state == nullptr) return;
+        const int d = blockIdx.x * blockDim.x + threadIdx.x;
+        if (d >= 10240) return;
+        __half* sbase = ple_state + ((long long)slot * 10240 + d) * 9;
+        __half st[9];
+        for (int a = 0; a < 9; a++) st[a] = sbase[a];
+        for (int t = 0; t < C; t++) {
+            const float cur = xq_h2f(ple_normed[(long long)(row0 + t) * 10240 + d]);
+            for (int a = 0; a < 8; a++) st[a] = st[a + 1];
+            st[8] = xq_f2h(cur);
+        }
+        for (int a = 0; a < 9; a++) sbase[a] = st[a];
+        return;
+    }
+    const int nchunk = vd / XQ_GDN_C;
+    const int nring = nh * nchunk;
+    if ((int)blockIdx.x < nring) {
+        float* state = reinterpret_cast<float*>(lptr[layer]);
+        const float* ring = ring_all + (long long)layer * ring_ls;
+        __shared__ float kr_sh[XQ_GDN_RING_CMAX][128];
+        __shared__ float g_sh[XQ_GDN_RING_CMAX];
+        if (C < 1 || C > XQ_GDN_RING_CMAX) __trap();
+        const int chunk = blockIdx.x % nchunk;
+        const int head = blockIdx.x / nchunk;
+        const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+        const int col = chunk * XQ_GDN_C + lane;
+        for (int i = threadIdx.x; i < C * kd; i += blockDim.x) {
+            const int t = i / kd, r = i - t * kd;
+            kr_sh[t][r] = ring[((long long)(row0 + t) * nh + head) * XQ_GDN_RS + vd + r];
+        }
+        if (threadIdx.x < C) g_sh[threadIdx.x] = ring[((long long)(row0 + threadIdx.x) * nh + head) * XQ_GDN_RS + vd + kd];
+        constexpr int RPT = 128 / 4;
+        float* S = state + ((long long)slot * nh + head) * kd * vd + col;
+        float s[RPT];
+        #pragma unroll
+        for (int i = 0; i < RPT; i++) s[i] = S[(long long)(warp + 4 * i) * vd];
+        __syncthreads();
+        for (int t = 0; t < C; t++) {
+            const float gt = g_sh[t];
+            const float d = __ldg(ring + ((long long)(row0 + t) * nh + head) * XQ_GDN_RS + col);
+            #pragma unroll
+            for (int i = 0; i < RPT; i++) s[i] *= gt;
+            #pragma unroll
+            for (int i = 0; i < RPT; i++) s[i] = __fmaf_rn(kr_sh[t][warp + 4 * i], d, s[i]);
+        }
+        #pragma unroll
+        for (int i = 0; i < RPT; i++) S[(long long)(warp + 4 * i) * vd] = s[i];
+        return;
+    }
+    float* cstate = reinterpret_cast<float*>(lptr[L + layer]);
+    const __half* raw = raw_all + (long long)layer * raw_ls;
+    const int c = ((int)blockIdx.x - nring) * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+    if (ck != 4) __trap();
+    float* sb = cstate + ((long long)slot * conv_dim + c) * 4;
+    float a0 = sb[0], a1 = sb[1], a2 = sb[2], a3 = sb[3];
+    for (int t = 0; t < C; t++) {
+        const float cur = xq_h2f(raw[(long long)(row0 + t) * conv_dim + c]);
+        a0 = a1; a1 = a2; a2 = a3; a3 = cur;
+    }
+    sb[0] = a0; sb[1] = a1; sb[2] = a2; sb[3] = a3;
+}
 // ---- (9) DENSE v3 ACCUMULATE, deep pipeline (xq_attn_dense_acc4_w4 / _acc1_w4). The p4c eager
 // trace shows xq_attn_dense_acc4 (m=8) growing 7.5 -> 34.6 us across an 1100-token request,
 // ~1.9 us per 64-position tile: its V ring is double-buffered (one tile in flight while one is

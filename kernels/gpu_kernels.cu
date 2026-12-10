@@ -1108,11 +1108,11 @@ extern "C" __global__ void __launch_bounds__(128) df2_merge_top16_b(
 // (top16_b, walk) is bit-identical to the plain bf16 path whenever the shortlist contains the
 // bf16 top-16. Both kernels are deterministic (fixed orders, no float atomics).
 
-// Coarse shortlist: per token-column j, the 256 ids with the largest bf16 keys. Histogram of the
-// order-preserving key16>>8 (256 bins), threshold bin t* = highest t with count(>t) <= 255, all
-// above-t ids collected by atomic smem order (the SET is what matters — stage 2 re-ranks), then
-// filled to exactly 256 from bin t* in ASCENDING id order (deterministic subset).
-//   logits [vocab, 7] col-major (bf16); out_idx [7, 256] u32.
+// Coarse shortlist: per token-column j, the EXACT 256 ids with the largest bf16 keys
+// (2-level radix selection using canonical ordered keys `df2_okey16_canon`, with exact
+// deterministic ascending-id tie-break on the threshold key — 100% bit-identical across
+// all TP ranks and runs, and guaranteed to overwrite all 256 slots).
+//   logits [vocab, cols] col-major (bf16); out_idx [cols, 256] u32.
 extern "C" __global__ void __launch_bounds__(256) df2_top256_b(
     unsigned* __restrict__ out_idx, const __nv_bfloat16* __restrict__ logits,
     int vocab, int cols) {
@@ -1120,47 +1120,98 @@ extern "C" __global__ void __launch_bounds__(256) df2_top256_b(
     if (col >= cols) return;
     const __nv_bfloat16* lg = logits + (long long)col * vocab;
     unsigned* dst = out_idx + (long long)col * 256;
-    __shared__ int hist[256];
-    __shared__ int sh_t;
-    __shared__ int sh_cnt;
-    const int tid = threadIdx.x;
-    hist[tid] = 0;
-    __syncthreads();
-    for (int i = tid; i < vocab; i += 256)
-        atomicAdd(&hist[df2_key16(*reinterpret_cast<const unsigned short*>(lg + i)) >> 8], 1);
-    __syncthreads();
-    if (tid == 255) {
-        int cum = 0, t = 255;
-        while (t >= 0) { cum += hist[t]; if (cum > 256) break; --t; }
-        // threshold bin: collect keys with bin > (t+1 clamped into range); the strictly-above
-        // count is <= 256 by the walk invariant (255-fill covers the degenerate top-bin case)
-        sh_t = t + 1 > 255 ? 255 : t + 1;
-    }
-    __syncthreads();
-    const int t = sh_t;
-    if (tid == 0) *reinterpret_cast<volatile int*>(&sh_cnt) = 0;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int eff_k = (vocab < 256) ? vocab : 256;
+
+    __shared__ unsigned hist[256];
+    __shared__ unsigned sub_hist[256];
+    __shared__ unsigned sh_wcnt[8];
+    __shared__ int sh_meta[5]; // [0]=tbin, [1]=tsub, [2]=cnt, [3]=need_eq, [4]=eq_got
+
+    hist[tid] = 0u;
     __syncthreads();
     for (int i = tid; i < vocab; i += 256) {
-        const unsigned key = df2_key16(*reinterpret_cast<const unsigned short*>(lg + i));
-        if ((int)(key >> 8) > t) {
-            const int p = atomicAdd(&sh_cnt, 1);
-            if (p < 256) dst[p] = (unsigned)i;
+        const unsigned ok = df2_okey16_canon(*reinterpret_cast<const unsigned short*>(lg + i));
+        atomicAdd(&hist[ok >> 8], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int cum = 0, tb = 0;
+        for (int b = 255; b >= 0; --b) {
+            cum += (int)hist[b];
+            if (cum >= eff_k) { tb = b; break; }
+        }
+        sh_meta[0] = tb;
+        sh_meta[2] = 0;
+    }
+    sub_hist[tid] = 0u;
+    __syncthreads();
+    const int tbin = sh_meta[0];
+
+    for (int i = tid; i < vocab; i += 256) {
+        const unsigned ok = df2_okey16_canon(*reinterpret_cast<const unsigned short*>(lg + i));
+        const int hi = (int)(ok >> 8);
+        if (hi > tbin) {
+            const int p = atomicAdd(&sh_meta[2], 1);
+            if (p < eff_k) dst[p] = (unsigned)i;
+        } else if (hi == tbin) {
+            atomicAdd(&sub_hist[ok & 0xFFu], 1u);
         }
     }
     __syncthreads();
-    int have = sh_cnt < 256 ? sh_cnt : 256;
+    if (tid == 0) {
+        int cum = sh_meta[2], ts = 0, neq = 0;
+        for (int s = 255; s >= 0; --s) {
+            const int c = (int)sub_hist[s];
+            if (cum + c >= eff_k) { ts = s; neq = eff_k - cum; break; }
+            cum += c;
+        }
+        sh_meta[1] = ts;
+        sh_meta[3] = neq;
+        sh_meta[4] = 0;
+    }
     __syncthreads();
-    if (have < 256) {
-        // fill the remainder from the threshold bin — one strided pass per thread, atomic
-        // cursor (SET semantics only: stage 2 re-ranks, so slot order is irrelevant)
-        for (int i = tid; i < vocab && have < 256; i += 256) {
-            const unsigned key = df2_key16(*reinterpret_cast<const unsigned short*>(lg + i));
-            if ((int)(key >> 8) == t) {
-                const int p = atomicAdd(&sh_cnt, 1);
-                if (p < 256) dst[p] = (unsigned)i;
+    const int tsub     = sh_meta[1];
+    const int need_eq  = sh_meta[3];
+    const int eq_start = eff_k - need_eq;
+    const unsigned thr_key = ((unsigned)tbin << 8) | (unsigned)tsub;
+
+    for (int base = 0; base < vocab; base += 256) {
+        const int i = base + tid;
+        unsigned ok = 0u;
+        bool is_gt = false, is_eq = false;
+        if (i < vocab) {
+            ok = df2_okey16_canon(*reinterpret_cast<const unsigned short*>(lg + i));
+            is_gt = ((int)(ok >> 8) == tbin) && ((int)(ok & 0xFFu) > tsub);
+            is_eq = (ok == thr_key);
+        }
+        if (is_gt) {
+            const int p = atomicAdd(&sh_meta[2], 1);
+            if (p < eq_start) dst[p] = (unsigned)i;
+        }
+        const int got = sh_meta[4];
+        if (got < need_eq && __syncthreads_or(is_eq)) {
+            const unsigned mask = __ballot_sync(0xFFFFFFFFu, is_eq);
+            if (lane == 0) sh_wcnt[warp] = (unsigned)__popc(mask);
+            __syncthreads();
+            if (is_eq) {
+                int off = got;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) if (w < warp) off += (int)sh_wcnt[w];
+                off += __popc(mask & ((1u << lane) - 1u));
+                if (off < need_eq) dst[eq_start + off] = (unsigned)i;
             }
+            __syncthreads();
+            if (tid == 0) {
+                int tot = got;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) tot += (int)sh_wcnt[w];
+                sh_meta[4] = tot;
+            }
+            __syncthreads();
         }
     }
+    if (tid >= eff_k) dst[tid] = 0u;
 }
 
 // Stage 2: exact bf16 re-rank. Each block recomputes logits[col][idx] as the fp32 dot of the
@@ -1716,6 +1767,14 @@ __device__ __forceinline__ void df2_radix_top64_sh(
     df2_bitonic_desc_u64<TOP64_K>(cands);
 }
 
+extern "C" __global__ void __launch_bounds__(256) df2_shortlist_remap_ids_b(
+    unsigned* __restrict__ ids, int count, unsigned split, unsigned shift) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const unsigned id = ids[i];
+    if (id >= split) ids[i] = id + shift;
+}
+
 extern "C" __global__ void __launch_bounds__(256) top64_b(
     float* __restrict__ out_vals, unsigned* __restrict__ out_ids,
     const __nv_bfloat16* __restrict__ logits, int vocab, int rows) {
@@ -1899,6 +1958,343 @@ extern "C" __global__ void __launch_bounds__(256) df2_sel_walk64_sample_b(
         if (tid == 0) {
             const int k0 = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[0] & 0xFFFFFFFFu));
             if (temp_val < 1e-6f) {
+                const unsigned tok0 = cand[p * TOP64_K + k0];
+                out_tok[p] = tok0;
+                out_q[p] = 1.0f;
+                for (int s = 0; s < TOP64_K; ++s) {
+                    const int ks = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[s] & 0xFFFFFFFFu));
+                    out_tok[nlevels + p * TOP64_K + s] = cand[p * TOP64_K + ks];
+                    out_q[nlevels + p * TOP64_K + s] = (s == 0) ? 1.0f : 0.0f;
+                }
+                sh_prev = tok0;
+            } else {
+                const float mx = sh_sc[k0] * inv_t;
+                for (int s = 0; s < top_k_use; ++s) {
+                    const int ks = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[s] & 0xFFFFFFFFu));
+                    sh_probs[s] = __expf(sh_sc[ks] * inv_t - mx);
+                }
+                int eff_k = top_k_use;
+                if (min_p > 0.0f) {
+                    eff_k = 1;
+                    while (eff_k < top_k_use && sh_probs[eff_k] >= min_p) eff_k++;
+                }
+                float sum = 0.0f;
+                for (int s = 0; s < eff_k; ++s) sum += sh_probs[s];
+                float cum = 0.0f;
+                int nc = eff_k - 1;
+                if (top_p > 0.0f && top_p < 1.0f) {
+                    for (int s = 0; s < eff_k; ++s) {
+                        cum += sh_probs[s];
+                        if (cum >= top_p * sum) { nc = s; break; }
+                    }
+                } else {
+                    cum = sum;
+                }
+                const float inv_cum = 1.0f / (cum > 1e-30f ? cum : 1.0f);
+                for (int s = 0; s < TOP64_K; ++s) {
+                    const int ks = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[s] & 0xFFFFFFFFu));
+                    out_tok[nlevels + p * TOP64_K + s] = cand[p * TOP64_K + ks];
+                    const float qv = (s <= nc) ? (sh_probs[s] * inv_cum) : 0.0f;
+                    out_q[nlevels + p * TOP64_K + s] = qv;
+                    sh_probs[s] = qv;
+                }
+                unsigned int sr = seeds[p];
+                sr = sr * 1664525u + 1013904223u;
+                const float ru = (sr >> 8) * (1.0f / 16777216.0f);
+                float acc = 0.0f;
+                int chosen_s = nc;
+                for (int s = 0; s <= nc; ++s) {
+                    acc += sh_probs[s];
+                    if (ru < acc) { chosen_s = s; break; }
+                }
+                const unsigned tok = out_tok[nlevels + p * TOP64_K + chosen_s];
+                out_tok[p] = tok;
+                out_q[p] = sh_probs[chosen_s];
+                sh_prev = tok;
+            }
+        }
+        __syncthreads();
+        prev = sh_prev;
+        __syncthreads();
+    }
+}
+
+// =========================================================================
+// Milestone 5 (Item #8): DWarp-v3 CPA (Co-Parallel All-Pairs 64x64) Selector
+//   - `df2_sel_walk64_cpa_b`: exact global Viterbi over all 64^L paths (T == 0)
+//   - `df2_sel_walk64_cpa_sample_b`: exact Backward Log-Sum-Exp CRF lookahead
+//     + exact (temp, top_k, top_p, min_p) nucleus sampling (100% lossless real-q
+//     Leviathan at T > 0!).
+// Static SMEM <= 39 KiB (< 48 KiB default cap, 0 dynamic opt-in, 0 .local spills).
+// =========================================================================
+#define CPA_MAX_L 16
+
+extern "C" __global__ void __launch_bounds__(256) df2_sel_walk64_cpa_b(
+    unsigned* __restrict__ tokens, float* __restrict__ scores_out,
+    const float* __restrict__ hp, const unsigned* __restrict__ cand,
+    const float* __restrict__ unary,
+    const __nv_bfloat16* __restrict__ pred_codebook, const __nv_bfloat16* __restrict__ succ_codebook,
+    unsigned anchor, const unsigned* anchor_dev, int rank, int nlevels)
+{
+    __shared__ unsigned sh_pred_hp[TOP64_K * 128]; // 32 KiB: [64][256] bf16 packed as u32 pairs
+    __shared__ float sh_dp_prev[TOP64_K];
+    __shared__ float sh_dp_cur[TOP64_K];
+    __shared__ float sh_a[256];
+    __shared__ unsigned char sh_bp[CPA_MAX_L][TOP64_K];
+    __shared__ unsigned char sh_path[CPA_MAX_L];
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int R = rank; // 256
+    const int L = (nlevels > CPA_MAX_L) ? CPA_MAX_L : nlevels;
+    if (L <= 0) return;
+
+    const unsigned anc = anchor_dev ? *anchor_dev : anchor;
+
+    // Level p = 0: single predecessor `anc`.
+    {
+        const float af = (tid < R) ? (__bfloat162float(pred_codebook[(long long)anc * R + tid]) * hp[tid]) : 0.0f;
+        sh_a[tid] = __bfloat162float(__float2bfloat16(af));
+        __syncthreads();
+        for (int v = warp; v < TOP64_K; v += 8) {
+            const unsigned cid = cand[v];
+            const __nv_bfloat16* srow = succ_codebook + (long long)cid * R;
+            float acc = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int d = lane + i * 32;
+                if (d < R) acc += sh_a[d] * __bfloat162float(srow[d]);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+            if (lane == 0) {
+                const float sc = unary[v] + acc;
+                sh_dp_prev[v] = sc;
+                sh_bp[0][v] = 0;
+            }
+        }
+        __syncthreads();
+        if (tid < TOP64_K) scores_out[tid] = sh_dp_prev[tid];
+        __syncthreads();
+    }
+
+    // Levels p = 1..L-1: exact all-pairs 64x64 Viterbi transition.
+    for (int p = 1; p < L; ++p) {
+        // Cache hp[p] in sh_a and cooperatively stage sh_pred_hp[u, d] for all u in 0..63.
+        sh_a[tid] = (tid < R) ? hp[p * R + tid] : 0.0f;
+        __syncthreads();
+        for (int idx = tid; idx < TOP64_K * 128; idx += 256) {
+            const int u = idx >> 7;
+            const int w = idx & 127;
+            const int d0 = w << 1;
+            const unsigned uid = cand[(p - 1) * TOP64_K + u];
+            const __nv_bfloat16* prow = pred_codebook + (long long)uid * R;
+            const __nv_bfloat16 b0 = (d0 < R) ? __float2bfloat16(__bfloat162float(prow[d0]) * sh_a[d0]) : __float2bfloat16(0.0f);
+            const __nv_bfloat16 b1 = (d0 + 1 < R) ? __float2bfloat16(__bfloat162float(prow[d0 + 1]) * sh_a[d0 + 1]) : __float2bfloat16(0.0f);
+            sh_pred_hp[idx] = ((unsigned)__bfloat16_as_ushort(b0)) | (((unsigned)__bfloat16_as_ushort(b1)) << 16);
+        }
+        __syncthreads();
+
+        for (int v = warp; v < TOP64_K; v += 8) {
+            const unsigned cid = cand[p * TOP64_K + v];
+            const __nv_bfloat16* srow = succ_codebook + (long long)cid * R;
+            float sv0[4], sv1[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int d0 = ((i << 5) + lane) << 1;
+                sv0[i] = (d0 < R) ? __bfloat162float(srow[d0]) : 0.0f;
+                sv1[i] = (d0 + 1 < R) ? __bfloat162float(srow[d0 + 1]) : 0.0f;
+            }
+            float best_val = -1e30f;
+            int best_u = 0;
+            for (int u = 0; u < TOP64_K; ++u) {
+                const unsigned* pu = sh_pred_hp + (u << 7);
+                float acc = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const unsigned p2 = pu[(i << 5) + lane];
+                    const float p0 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(p2 & 0xFFFFu)));
+                    const float p1 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(p2 >> 16)));
+                    acc += p0 * sv0[i] + p1 * sv1[i];
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+                if (lane == 0) {
+                    const float tot = sh_dp_prev[u] + acc;
+                    if (tot > best_val) { best_val = tot; best_u = u; }
+                }
+            }
+            if (lane == 0) {
+                sh_dp_cur[v] = unary[p * TOP64_K + v] + best_val;
+                sh_bp[p][v] = (unsigned char)best_u;
+            }
+        }
+        __syncthreads();
+        if (tid < TOP64_K) {
+            sh_dp_prev[tid] = sh_dp_cur[tid];
+            scores_out[p * TOP64_K + tid] = sh_dp_cur[tid];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        float best = sh_dp_prev[0];
+        int bv = 0;
+        for (int v = 1; v < TOP64_K; ++v) {
+            if (sh_dp_prev[v] > best) { best = sh_dp_prev[v]; bv = v; }
+        }
+        for (int p = L - 1; p >= 0; --p) {
+            sh_path[p] = (unsigned char)bv;
+            bv = (int)sh_bp[p][bv];
+        }
+        for (int p = 0; p < L; ++p) {
+            tokens[p] = cand[p * TOP64_K + (int)sh_path[p]];
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) df2_sel_walk64_cpa_sample_b(
+    unsigned* __restrict__ out_tok, float* __restrict__ out_q,
+    const float* __restrict__ hp, const unsigned* __restrict__ cand,
+    const float* __restrict__ unary,
+    const __nv_bfloat16* __restrict__ pred_codebook, const __nv_bfloat16* __restrict__ succ_codebook,
+    unsigned anchor, const unsigned* anchor_dev,
+    const unsigned int* seeds, float temperature, int rank_nlevels)
+{
+    const int R       = rank_nlevels >> 8;
+    const int nlevels = rank_nlevels & 0xFF;
+    const int L       = (nlevels > CPA_MAX_L) ? CPA_MAX_L : nlevels;
+    if (L <= 0) return;
+
+    __shared__ unsigned sh_succ[TOP64_K * 128]; // 32 KiB: [64][256] bf16 packed as u32 pairs
+    __shared__ float sh_logz[CPA_MAX_L][TOP64_K]; // 4 KiB: backward logZ / Viterbi value-to-go
+    __shared__ float sh_a[256];
+    __shared__ float sh_sc[TOP64_K];
+    __shared__ unsigned long long sh_ord[TOP64_K];
+    __shared__ float sh_probs[TOP64_K];
+    __shared__ unsigned sh_prev;
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    unsigned prev = anchor_dev ? *anchor_dev : anchor;
+
+    const float temp_val = (temperature < 0.0f) ? __uint_as_float(seeds[nlevels]) : temperature;
+    const bool is_greedy = (temp_val < 1e-6f);
+    const float inv_t    = is_greedy ? 1.0f : (1.0f / temp_val);
+    int top_k_use        = (int)seeds[nlevels + 1];
+    if (top_k_use <= 0 || top_k_use > TOP64_K) top_k_use = TOP64_K;
+    const float top_p    = __uint_as_float(seeds[nlevels + 2]);
+    const float min_p    = __uint_as_float(seeds[nlevels + 3]);
+
+    // 1. Exact Backward Pass (p = L - 1 down to 1):
+    //    - T > 0: exact Backward Log-Sum-Exp `logZ[p-1, u] = log sum_v exp(inv_t*(unary[p,v]+pair(u,v)) + logZ[p,v])`
+    //    - T == 0: exact Backward Viterbi `V[p-1, u] = max_v (unary[p,v] + pair(u,v) + V[p,v])`
+    if (tid < TOP64_K) sh_logz[L - 1][tid] = 0.0f;
+    __syncthreads();
+
+    for (int p = L - 1; p >= 1; --p) {
+        sh_a[tid] = (tid < R) ? hp[p * R + tid] : 0.0f;
+        if (tid < TOP64_K) sh_sc[tid] = unary[p * TOP64_K + tid];
+        for (int idx = tid; idx < TOP64_K * 128; idx += 256) {
+            const int v = idx >> 7;
+            const int w = idx & 127;
+            const int d0 = w << 1;
+            const unsigned vid = cand[p * TOP64_K + v];
+            const __nv_bfloat16* srow = succ_codebook + (long long)vid * R;
+            const __nv_bfloat16 b0 = (d0 < R) ? srow[d0] : __float2bfloat16(0.0f);
+            const __nv_bfloat16 b1 = (d0 + 1 < R) ? srow[d0 + 1] : __float2bfloat16(0.0f);
+            sh_succ[idx] = ((unsigned)__bfloat16_as_ushort(b0)) | (((unsigned)__bfloat16_as_ushort(b1)) << 16);
+        }
+        __syncthreads();
+
+        for (int u = warp; u < TOP64_K; u += 8) {
+            const unsigned uid = cand[(p - 1) * TOP64_K + u];
+            const __nv_bfloat16* prow = pred_codebook + (long long)uid * R;
+            float pv0[4], pv1[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int d0 = ((i << 5) + lane) << 1;
+                const float af0 = (d0 < R) ? (__bfloat162float(prow[d0]) * sh_a[d0]) : 0.0f;
+                const float af1 = (d0 + 1 < R) ? (__bfloat162float(prow[d0 + 1]) * sh_a[d0 + 1]) : 0.0f;
+                pv0[i] = __bfloat162float(__float2bfloat16(af0));
+                pv1[i] = __bfloat162float(__float2bfloat16(af1));
+            }
+            float mx = -1e30f;
+            float sum_e = 0.0f;
+            for (int v = 0; v < TOP64_K; ++v) {
+                const unsigned* sv = sh_succ + (v << 7);
+                float acc = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const unsigned s2 = sv[(i << 5) + lane];
+                    const float s0 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(s2 & 0xFFFFu)));
+                    const float s1 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(s2 >> 16)));
+                    acc += pv0[i] * s0 + pv1[i] * s1;
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+                if (lane == 0) {
+                    const float e_uv = (sh_sc[v] + acc) * inv_t + sh_logz[p][v];
+                    if (is_greedy) {
+                        if (e_uv > mx) mx = e_uv;
+                    } else {
+                        if (e_uv > mx) {
+                            sum_e = (sum_e > 0.0f) ? (sum_e * __expf(mx - e_uv) + 1.0f) : 1.0f;
+                            mx = e_uv;
+                        } else {
+                            sum_e += __expf(e_uv - mx);
+                        }
+                    }
+                }
+            }
+            if (lane == 0) {
+                sh_logz[p - 1][u] = is_greedy ? mx : (mx + __logf(fmaxf(sum_e, 1e-30f)));
+            }
+        }
+        __syncthreads();
+        // Shift-invariant centering by max_u keeps sh_logz bounded in [-inf, 0].
+        if (tid == 0) {
+            float gmax = sh_logz[p - 1][0];
+            for (int u = 1; u < TOP64_K; ++u) gmax = fmaxf(gmax, sh_logz[p - 1][u]);
+            sh_probs[0] = gmax;
+        }
+        __syncthreads();
+        if (tid < TOP64_K) sh_logz[p - 1][tid] -= sh_probs[0];
+        __syncthreads();
+    }
+
+    // 2. Forward Exact Nucleus Sampling Pass (exact real-q distribution emitted in out_tok/out_q!).
+    for (int p = 0; p < L; ++p) {
+        const float af = (tid < R) ? (__bfloat162float(pred_codebook[(long long)prev * R + tid]) * hp[p * R + tid]) : 0.0f;
+        sh_a[tid] = __bfloat162float(__float2bfloat16(af));
+        __syncthreads();
+
+        for (int k = warp; k < TOP64_K; k += 8) {
+            const unsigned cid = cand[p * TOP64_K + k];
+            const __nv_bfloat16* srow = succ_codebook + (long long)cid * R;
+            float acc = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int d = lane + i * 32;
+                if (d < R) acc += sh_a[d] * __bfloat162float(srow[d]);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+            if (lane == 0) {
+                const float look = is_greedy ? sh_logz[p][k] : (temp_val * sh_logz[p][k]);
+                sh_sc[k] = unary[p * TOP64_K + k] + acc + look;
+            }
+        }
+        __syncthreads();
+
+        if (tid < TOP64_K) {
+            sh_ord[tid] = ((unsigned long long)df2_f32_to_okey32(sh_sc[tid]) << 32)
+                        | (unsigned long long)(0xFFFFFFFFu - (unsigned)tid);
+        }
+        __syncthreads();
+        df2_bitonic_desc_u64<TOP64_K>(sh_ord);
+
+        if (tid == 0) {
+            const int k0 = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[0] & 0xFFFFFFFFu));
+            if (is_greedy) {
                 const unsigned tok0 = cand[p * TOP64_K + k0];
                 out_tok[p] = tok0;
                 out_q[p] = 1.0f;

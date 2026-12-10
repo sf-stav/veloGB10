@@ -239,11 +239,13 @@ fn build_mask(schema: &Value, depth: usize, via: &str) -> Result<SchemaMask, Str
         interner: Mutex::new(Interner::default()),
         cache: Mutex::new(HashMap::new()),
         mask_cache: Mutex::new(HashMap::new()),
+        forced_cache: Mutex::new(HashMap::new()),
         vocab: Arc::new(Vocab::default()),
         vocab_size: 0,
         words: 0,
         defer_until: None,
         source_rf: None,
+        max_ws: max_ws_run(),
     };
     let start = m.intern(Machine { stack: vec![Frame::DocEnd, Frame::Value { si: root }], ws: 0 });
     m.start = start;

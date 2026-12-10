@@ -17,9 +17,9 @@ __device__ __forceinline__ void gqa_splitk_tq_gq_impl(
     const int nkv = nh_packed & 0x3FF;
     const int hd  = TQ_HD;                   // == DPL_T*32 by launch contract
     const int gqa_ratio = nh / nkv;
-    const int stride  = (int)(bs_packed & 0x7FFFF);
-    const int ns_grid = (int)((bs_packed >> 19) & 0x3F);
-    const int B       = (int)((bs_packed >> 25) & 0x3F);
+    const int stride  = (int)(bs_packed & 0xFFFFF);
+    const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
+    const int B       = (int)((bs_packed >> 26) & 0x3F);
 
     const int blk = blockIdx.x;
     // R2.1: b INNERMOST => the B verify columns of one (kvh, split) are co-scheduled and share the
@@ -256,8 +256,8 @@ extern "C" __global__ void gqa_attn_splitk_tq_dbg_scores(
     const int nkv = nh_packed & 0x3FF;
     const int hd  = TQ_HD;
     const int gqa_ratio = nh / nkv;
-    const int stride  = (int)(bs_packed & 0x7FFFF);
-    const int B       = (int)((bs_packed >> 25) & 0x3F);
+    const int stride  = (int)(bs_packed & 0xFFFFF);
+    const int B       = (int)((bs_packed >> 26) & 0x3F);
     const int blk = blockIdx.x;
     if (blk >= B * nh) return;
     const int b = blk / nh;
@@ -337,11 +337,11 @@ __device__ __forceinline__ void gqa_splitk_gq_impl(
     const int nkv = nh_packed & 0x3FF;
     const float scale = 1.0f / sqrtf((float)hd);
     const int gqa_ratio = nh / nkv;
-    const int stride  = (int)(bs_packed & 0x7FFFF);
-    const int ns_grid = (int)((bs_packed >> 19) & 0x3F);
-    const int B       = (int)((bs_packed >> 25) & 0x3F);
-    // F0: the q row pitch (bits 31-49) — the fused qkv mtot for offset views, nh*hd for packed.
-    const long long q_pitch = (bs_packed >> 31) & 0x7FFFF;
+    const int stride  = (int)(bs_packed & 0xFFFFF);
+    const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
+    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    // F0: the q row pitch (bits 32-51) — the fused qkv mtot for offset views, nh*hd for packed.
+    const long long q_pitch = (bs_packed >> 32) & 0xFFFFF;
 
     const int blk = blockIdx.x;
     // R2.1: b INNERMOST => the B verify columns of one (kvh, split) are co-scheduled and share the
@@ -548,10 +548,10 @@ __device__ __forceinline__ void gve_impl(
     long long bs_packed, int nh_packed, const int* __restrict__ slot_ids) {
     const int nh  = nh_packed >> 20;
     const int nkv = nh_packed & 0x3FF;
-    const int stride  = (int)(bs_packed & 0x7FFFF);
-    const int ns_grid = (int)((bs_packed >> 19) & 0x3F);
-    const int B       = (int)((bs_packed >> 25) & 0x3F);
-    const long long q_pitch = (bs_packed >> 31) & 0x7FFFF;
+    const int stride  = (int)(bs_packed & 0xFFFFF);
+    const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
+    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    const long long q_pitch = (bs_packed >> 32) & 0xFFFFF;
     const float scale = 1.0f / sqrtf((float)HDT);
     const int QG = nh / nkv, NQ = B * QG;           // row groups: gridDim.z = ceil(NQ/48)
     const int KSTEPS = HDT / 16;                    // 8 | 16
@@ -734,10 +734,10 @@ __device__ __forceinline__ void gve_k8v8_impl(
     long long bs_packed, int nh_packed, const int* __restrict__ slot_ids) {
     const int nh  = nh_packed >> 20;
     const int nkv = nh_packed & 0x3FF;
-    const int stride  = (int)(bs_packed & 0x7FFFF);
-    const int ns_grid = (int)((bs_packed >> 19) & 0x3F);
-    const int B       = (int)((bs_packed >> 25) & 0x3F);
-    const long long q_pitch = (bs_packed >> 31) & 0x7FFFF;
+    const int stride  = (int)(bs_packed & 0xFFFFF);
+    const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
+    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    const long long q_pitch = (bs_packed >> 32) & 0xFFFFF;
     const float scale = 1.0f / sqrtf((float)HDT);
     const int QG = nh / nkv, NQ = B * QG;           // row groups: gridDim.z = ceil(NQ/48)
     const int KSTEPS = HDT / 16;                    // 8 | 16
@@ -983,10 +983,10 @@ __device__ __forceinline__ void gve_p3_impl(
     long long bs_packed, int nh_packed, const int* __restrict__ slot_ids) {
     const int nh  = nh_packed >> 20;
     const int nkv = nh_packed & 0x3FF;
-    const int stride  = (int)(bs_packed & 0x7FFFF);
-    const int ns_grid = (int)((bs_packed >> 19) & 0x3F);
-    const int B       = (int)((bs_packed >> 25) & 0x3F);
-    const long long q_pitch = (bs_packed >> 31) & 0x7FFFF;
+    const int stride  = (int)(bs_packed & 0xFFFFF);
+    const int ns_grid = (int)((bs_packed >> 20) & 0x3F);
+    const int B       = (int)((bs_packed >> 26) & 0x3F);
+    const long long q_pitch = (bs_packed >> 32) & 0xFFFFF;
     const float scale = 1.0f / sqrtf((float)HDT);
     const int QG = nh / nkv, NQ = B * QG;           // row groups: gridDim.z = ceil(NQ/48)
     const int KSTEPS = HDT / 16;                    // 8 | 16

@@ -497,7 +497,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void mc5_tfq5_down(
 }
 
 // =============================================================================
-// 4. Raw BF16 Grouped MoE Reference Kernels (for MiniCPM5-15B-A2.5B parity!)
+// 4. Raw BF16 Grouped MoE Reference Kernels (for the MiniCPM5-15B-A2.5B reference pack parity!)
 //    Weights stored in exact B32 BF16 layout per expert:
 //      `gt_w, up_w`: `[num_local_e][moe_ni/16][hidden/32][512]` u16
 //      `dn_w`:       `[num_local_e][hidden/16][moe_ni/32][512]` u16

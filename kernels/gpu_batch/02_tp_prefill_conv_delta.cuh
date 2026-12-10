@@ -875,6 +875,345 @@ extern "C" __global__ void delta_step_prefill_c8(__nv_bfloat16* core, const __nv
 }
 
 // ===========================================================================
+// Milestone 3 (Item #6): 8-bit Bilateral Ruiz & Error-Feedback GDN State
+// (`--gdn-state ruiz|q8ef`, layers > 0; layer 0 always stays FP32).
+//
+// SMEM `S_sh[kd][GDN_C+1]` stays pure FP32 throughout `gdn_token_c<GDN_C>`
+// (AGENTS.md §2.8). Quantization / dequantization happens strictly at the
+// global DRAM load/store boundary per independent `[kd, GDN_C=32]` tile:
+//   - ruiz (`WITH_EF=false`): [int8 q[kd*32] | float r_sc[kd] | float c_sc[32]]
+//       = 4,736 B/tile at kd=128 (3.46x smaller than 16,384 B FP32, 128B aligned).
+//   - q8ef (`WITH_EF=true`):  [int8 q[kd*32] | int8 ef[kd*32] | float r_sc[kd] | float c_sc[32]]
+//       = 8,832 B/tile at kd=128 (1.86x smaller than FP32, ~15-bit effective mantissa).
+// Zero extra dynamic SMEM (reuses `Srow[kd]` and `kv_mem[32]` outside `gdn_token_c`),
+// zero cross-CTA sync, and 0.0000000 binv at every speculative depth `0..15`!
+// ===========================================================================
+__device__ __forceinline__ long long gdn_q8_tile_bytes(int kd, bool with_ef) {
+    return (long long)kd * (with_ef ? 64LL : 32LL) + (long long)kd * 4LL + 32LL * 4LL;
+}
+
+template <bool WITH_EF>
+__device__ __forceinline__ void gdn_tile_load_q8(
+    float* S_sh, const unsigned char* tile, int kd, float* r_sh, float* c_sh)
+{
+    constexpr int SP = GDN_C + 1;
+    const int a = threadIdx.x;
+    const unsigned char* q_src = tile;
+    const unsigned char* ef_src = tile + (long long)kd * GDN_C;
+    const float* r_src = reinterpret_cast<const float*>(tile + (long long)kd * (WITH_EF ? 64LL : 32LL));
+    const float* c_src = r_src + kd;
+
+    if (a < kd) r_sh[a] = r_src[a];
+    if (a < GDN_C) c_sh[a] = c_src[a];
+    __syncthreads();
+
+    if (a < kd) {
+        const float ra = r_sh[a];
+        const int* q_row = reinterpret_cast<const int*>(q_src + (long long)a * GDN_C);
+        const int* ef_row = WITH_EF ? reinterpret_cast<const int*>(ef_src + (long long)a * GDN_C) : nullptr;
+        #pragma unroll
+        for (int cg = 0; cg < GDN_C / 4; cg++) {
+            const int q4 = q_row[cg];
+            const int ef4 = WITH_EF ? ef_row[cg] : 0;
+            const int c0 = cg * 4;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const float qf = (float)(signed char)((q4 >> (k * 8)) & 0xFF);
+                const float ef = WITH_EF ? ((float)(signed char)((ef4 >> (k * 8)) & 0xFF) * (1.0f / 254.0f)) : 0.0f;
+                S_sh[a * SP + c0 + k] = (qf + ef) * (ra * c_sh[c0 + k]);
+            }
+        }
+    }
+    __syncthreads();
+}
+
+template <bool WITH_EF>
+__device__ __forceinline__ void gdn_tile_store_q8(
+    unsigned char* tile, float* S_sh, int kd, float* r_sh, float* c_sh, bool reload_sh)
+{
+    constexpr int SP = GDN_C + 1;
+    const int a = threadIdx.x;
+    __syncthreads();
+
+    // 2-pass Bilateral Ruiz equilibration (row + column scaling) entirely in SMEM.
+    if (a < kd) {
+        float rm = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < GDN_C; c++) rm = fmaxf(rm, fabsf(S_sh[a * SP + c]));
+        r_sh[a] = (rm > 1e-30f) ? sqrtf(rm) : 1.0f;
+    }
+    __syncthreads();
+
+    if (a < GDN_C) {
+        float cm = 0.0f;
+        for (int aa = 0; aa < kd; aa++) cm = fmaxf(cm, fabsf(S_sh[aa * SP + a]) / r_sh[aa]);
+        c_sh[a] = (cm > 1e-30f) ? sqrtf(cm) : 1.0f;
+    }
+    __syncthreads();
+
+    if (a < kd) {
+        const float ra = r_sh[a];
+        float rm2 = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < GDN_C; c++) rm2 = fmaxf(rm2, fabsf(S_sh[a * SP + c]) / (ra * c_sh[c]));
+        if (rm2 > 1e-30f) r_sh[a] = ra * rm2;
+    }
+    __syncthreads();
+
+    if (a < GDN_C) {
+        const float ca = c_sh[a];
+        float cm2 = 0.0f;
+        for (int aa = 0; aa < kd; aa++) cm2 = fmaxf(cm2, fabsf(S_sh[aa * SP + a]) / (r_sh[aa] * ca));
+        c_sh[a] = (cm2 > 1e-30f) ? (ca * cm2 * (1.0f / 127.0f)) : 0.0f;
+    }
+    __syncthreads();
+
+    unsigned char* q_dst = tile;
+    unsigned char* ef_dst = tile + (long long)kd * GDN_C;
+    float* r_dst = reinterpret_cast<float*>(tile + (long long)kd * (WITH_EF ? 64LL : 32LL));
+    float* c_dst = r_dst + kd;
+
+    if (a < kd) r_dst[a] = r_sh[a];
+    if (a < GDN_C) c_dst[a] = c_sh[a];
+
+    if (a < kd) {
+        const float ra = r_sh[a];
+        int* q_row = reinterpret_cast<int*>(q_dst + (long long)a * GDN_C);
+        int* ef_row = WITH_EF ? reinterpret_cast<int*>(ef_dst + (long long)a * GDN_C) : nullptr;
+        #pragma unroll
+        for (int cg = 0; cg < GDN_C / 4; cg++) {
+            const int c0 = cg * 4;
+            unsigned q4 = 0u;
+            unsigned ef4 = 0u;
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const float sc = ra * c_sh[c0 + k];
+                const float x = S_sh[a * SP + c0 + k];
+                float qf = 0.0f;
+                float eff = 0.0f;
+                if (sc > 0.0f) {
+                    qf = rintf(fmaxf(-127.0f, fminf(127.0f, x / sc)));
+                    if (WITH_EF) {
+                        const float err = x - qf * sc;
+                        eff = rintf(fmaxf(-127.0f, fminf(127.0f, err * (254.0f / sc))));
+                    }
+                }
+                const int qi = (int)qf;
+                q4 |= ((unsigned)(qi & 0xFF) << (k * 8));
+                if (WITH_EF) {
+                    const int efi = (int)eff;
+                    ef4 |= ((unsigned)(efi & 0xFF) << (k * 8));
+                }
+                if (reload_sh) {
+                    S_sh[a * SP + c0 + k] = (qf + (WITH_EF ? (eff * (1.0f / 254.0f)) : 0.0f)) * sc;
+                }
+            }
+            q_row[cg] = (int)q4;
+            if (WITH_EF) ef_row[cg] = (int)ef4;
+        }
+    }
+}
+
+template <bool WITH_EF>
+__device__ __forceinline__ void delta_step_b_q8_impl(
+    __nv_bfloat16* core, const __nv_bfloat16* qkv, unsigned char* state,
+    const __nv_bfloat16* b_in, const __nv_bfloat16* a_in,
+    int nh_packed, int kd_vd, const float* a_log, const float* dt_bias,
+    const int* slot_ids, unsigned long long* visits, int qkv_ba_stride)
+{
+    const int nh = nh_packed & 0xFFFF;
+    const int n_k_heads = (nh_packed >> 16) & 0xFFFF;
+    const int kd = kd_vd & 0xFFFF;
+    const int vd = (unsigned)kd_vd >> 16;
+    const int qkv_stride = (unsigned)qkv_ba_stride >> 15;
+    const int ba_stride = qkv_ba_stride & 0x7FFF;
+    const int nchunk = vd / GDN_C;
+    int blk = blockIdx.x;
+    const int chunk = blk % nchunk;  blk /= nchunk;
+    const int head  = blk % nh;      blk /= nh;
+    const int b     = blk;
+    if (visits && threadIdx.x == 0) atomicAdd(&visits[head], 1ull);
+    const int key_head = head * n_k_heads / nh;
+    const int key_dim = n_k_heads * kd;
+    const int bb0 = chunk * GDN_C;
+
+    extern __shared__ float sh[];
+    float* S_sh   = sh;
+    float* Srow   = S_sh + kd * GDN_SP;
+    float* kv_mem = Srow + kd;
+    float* vbuf   = kv_mem + GDN_C;
+    float* delta  = vbuf + GDN_C;
+    float* qrow   = delta + GDN_C;
+    float* krow   = qrow + kd;
+
+    const __nv_bfloat16* col = qkv + (long long)b * qkv_stride;
+    const long long tbytes = gdn_q8_tile_bytes(kd, WITH_EF);
+    unsigned char* tile = state + (((long long)slot_ids[b] * nh + head) * nchunk + chunk) * tbytes;
+
+    float beta = 1.0f / (1.0f + __expf(-b2f(b_in[(long long)b * ba_stride + head])));
+    float sp = b2f(a_in[(long long)b * ba_stride + head]) + dt_bias[head];
+    sp = (sp > 20.0f) ? sp : __logf(1.0f + __expf(sp));
+    float gt = __expf(-__expf(a_log[head]) * sp);
+
+    gdn_tile_load_q8<WITH_EF>(S_sh, tile, kd, Srow, kv_mem);
+    gdn_token(S_sh, kd, bb0, col, col + key_dim, col + 2 * key_dim + head * vd,
+              core + (long long)b * (nh * vd) + (long long)head * vd,
+              key_head, beta, gt, Srow, kv_mem, vbuf, delta, qrow, krow);
+    gdn_tile_store_q8<WITH_EF>(tile, S_sh, kd, Srow, kv_mem, false);
+}
+
+extern "C" __global__ void delta_step_b_ruiz(
+    __nv_bfloat16* core, const __nv_bfloat16* qkv, unsigned char* state,
+    const __nv_bfloat16* b_in, const __nv_bfloat16* a_in,
+    int nh_packed, int kd_vd, const float* a_log, const float* dt_bias,
+    const int* slot_ids, unsigned long long* visits, int qkv_ba_stride) {
+    delta_step_b_q8_impl<false>(core, qkv, state, b_in, a_in, nh_packed, kd_vd, a_log, dt_bias, slot_ids, visits, qkv_ba_stride);
+}
+
+extern "C" __global__ void delta_step_b_q8ef(
+    __nv_bfloat16* core, const __nv_bfloat16* qkv, unsigned char* state,
+    const __nv_bfloat16* b_in, const __nv_bfloat16* a_in,
+    int nh_packed, int kd_vd, const float* a_log, const float* dt_bias,
+    const int* slot_ids, unsigned long long* visits, int qkv_ba_stride) {
+    delta_step_b_q8_impl<true>(core, qkv, state, b_in, a_in, nh_packed, kd_vd, a_log, dt_bias, slot_ids, visits, qkv_ba_stride);
+}
+
+template <bool WITH_EF>
+__device__ __forceinline__ void delta_step_prefill_q8_impl(
+    __nv_bfloat16* core, const __nv_bfloat16* qkv, unsigned char* state,
+    const __nv_bfloat16* b_in, const __nv_bfloat16* a_in,
+    int qkv_ba_stride, int kd_vd, const float* a_log, const float* dt_bias,
+    int N_nkh, unsigned char* mid_s, const int* parent)
+{
+    const int kd = kd_vd & 0xFFFF;
+    const int vd = kd_vd >> 16;
+    const int qkv_stride = (unsigned)qkv_ba_stride >> 15;
+    const int ba_stride = qkv_ba_stride & 0x7FFF;
+    const int N = N_nkh & 0xFFFFFF;
+    const int n_k_heads = (N_nkh >> 24) & 0xFF;
+    const int nchunk = vd / GDN_C;
+    const int chunk = blockIdx.x % nchunk;
+    const int head  = blockIdx.x / nchunk;
+    const int nh = (int)(gridDim.x / nchunk);
+    const int key_head = head * n_k_heads / nh;
+    const int key_dim = n_k_heads * kd;
+    const int bb0 = chunk * GDN_C;
+
+    extern __shared__ float sh[];
+    float* S_sh   = sh;
+    float* Srow   = S_sh + kd * GDN_SP;
+    float* kv_mem = Srow + kd;
+    float* vbuf   = kv_mem + GDN_C;
+    float* delta  = vbuf + GDN_C;
+    float* qrow   = delta + GDN_C;
+    float* krow   = qrow + kd;
+
+    const long long tbytes = gdn_q8_tile_bytes(kd, WITH_EF);
+    const long long tile_off = ((long long)head * nchunk + chunk) * tbytes;
+    const long long slot_stride = (long long)nh * nchunk * tbytes;
+
+    for (int t = 0; t < N; t++) {
+        const int slot_t = parent ? (int)((unsigned)parent[t] >> 16) : 0;
+        const int p_t    = parent ? (int)(short)((unsigned)parent[t] & 0xFFFF) : (t - 1);
+        if (p_t == -1) {
+            if (t != 0) __syncthreads();
+            gdn_tile_load_q8<WITH_EF>(S_sh, state + (long long)slot_t * slot_stride + tile_off, kd, Srow, kv_mem);
+        } else if (p_t != t - 1) {
+            __syncthreads();
+            gdn_tile_load_q8<WITH_EF>(S_sh, mid_s + (long long)p_t * slot_stride + tile_off, kd, Srow, kv_mem);
+        }
+        const __nv_bfloat16* col = qkv + (long long)t * qkv_stride;
+        float beta = 1.0f / (1.0f + __expf(-b2f(b_in[(long long)t * ba_stride + head])));
+        float sp = b2f(a_in[(long long)t * ba_stride + head]) + dt_bias[head];
+        sp = (sp > 20.0f) ? sp : __logf(1.0f + __expf(sp));
+        float gt = __expf(-__expf(a_log[head]) * sp);
+
+        gdn_token(S_sh, kd, bb0, col, col + key_dim, col + 2 * key_dim + head * vd,
+                  core + (long long)t * (nh * vd) + (long long)head * vd,
+                  key_head, beta, gt, Srow, kv_mem, vbuf, delta, qrow, krow);
+
+        bool last_of_lane = (t == N - 1);
+        if (!last_of_lane && parent) {
+            const int next_p = (int)(short)((unsigned)parent[t + 1] & 0xFFFF);
+            last_of_lane = (next_p == -1);
+        }
+        if (t < N - 1 && mid_s) {
+            unsigned char* mid_tile = mid_s + (long long)t * slot_stride + tile_off;
+            gdn_tile_store_q8<WITH_EF>(mid_tile, S_sh, kd, Srow, kv_mem, !last_of_lane);
+            __syncthreads();
+        }
+        if (last_of_lane) {
+            gdn_tile_store_q8<WITH_EF>(state + (long long)slot_t * slot_stride + tile_off, S_sh, kd, Srow, kv_mem, false);
+        }
+    }
+}
+
+extern "C" __global__ void delta_step_prefill_ruiz(
+    __nv_bfloat16* core, const __nv_bfloat16* qkv, unsigned char* state,
+    const __nv_bfloat16* b_in, const __nv_bfloat16* a_in,
+    int qkv_ba_stride, int kd_vd, const float* a_log, const float* dt_bias,
+    int N_nkh, unsigned char* mid_s, const int* parent) {
+    delta_step_prefill_q8_impl<false>(core, qkv, state, b_in, a_in, qkv_ba_stride, kd_vd, a_log, dt_bias, N_nkh, mid_s, parent);
+}
+
+extern "C" __global__ void delta_step_prefill_q8ef(
+    __nv_bfloat16* core, const __nv_bfloat16* qkv, unsigned char* state,
+    const __nv_bfloat16* b_in, const __nv_bfloat16* a_in,
+    int qkv_ba_stride, int kd_vd, const float* a_log, const float* dt_bias,
+    int N_nkh, unsigned char* mid_s, const int* parent) {
+    delta_step_prefill_q8_impl<true>(core, qkv, state, b_in, a_in, qkv_ba_stride, kd_vd, a_log, dt_bias, N_nkh, mid_s, parent);
+}
+
+// Bridge kernels for chunked tensor-core GDN prefill (`n >= 256`): unpack one slot's packed
+// Ruiz/Q8EF GDN state into a temporary FP32 `[nh, kd, vd]` buffer on entry, and pack back on exit.
+// Grid: (nh * (vd / 32), 1, 1), Block: (kd, 1, 1), smem = (kd * 33 + kd + 32) * 4.
+extern "C" __global__ void gdn_q8_unpack_slot_b(
+    float* dst_fp32, const unsigned char* src_q8, int nh, int kd, int vd, int mode)
+{
+    const int nchunk = vd / GDN_C;
+    const int blk = blockIdx.x;
+    if (blk >= nh * nchunk) return;
+    const int chunk = blk % nchunk;
+    const int head = blk / nchunk;
+    const int bb0 = chunk * GDN_C;
+    const bool with_ef = (mode == 2);
+    const long long tbytes = gdn_q8_tile_bytes(kd, with_ef);
+    const unsigned char* tile = src_q8 + ((long long)head * nchunk + chunk) * tbytes;
+
+    extern __shared__ float sh[];
+    float* S_sh = sh;
+    float* r_sh = S_sh + kd * GDN_SP;
+    float* c_sh = r_sh + kd;
+
+    if (with_ef) gdn_tile_load_q8<true>(S_sh, tile, kd, r_sh, c_sh);
+    else         gdn_tile_load_q8<false>(S_sh, tile, kd, r_sh, c_sh);
+    gdn_tile_store(dst_fp32 + (long long)head * kd * vd, S_sh, kd, vd, bb0);
+}
+
+extern "C" __global__ void gdn_q8_pack_slot_b(
+    unsigned char* dst_q8, const float* src_fp32, int nh, int kd, int vd, int mode)
+{
+    const int nchunk = vd / GDN_C;
+    const int blk = blockIdx.x;
+    if (blk >= nh * nchunk) return;
+    const int chunk = blk % nchunk;
+    const int head = blk / nchunk;
+    const int bb0 = chunk * GDN_C;
+    const bool with_ef = (mode == 2);
+    const long long tbytes = gdn_q8_tile_bytes(kd, with_ef);
+    unsigned char* tile = dst_q8 + ((long long)head * nchunk + chunk) * tbytes;
+
+    extern __shared__ float sh[];
+    float* S_sh = sh;
+    float* r_sh = S_sh + kd * GDN_SP;
+    float* c_sh = r_sh + kd;
+
+    gdn_tile_load(S_sh, src_fp32 + (long long)head * kd * vd, kd, vd, bb0);
+    if (with_ef) gdn_tile_store_q8<true>(tile, S_sh, kd, r_sh, c_sh, false);
+    else         gdn_tile_store_q8<false>(tile, S_sh, kd, r_sh, c_sh, false);
+}
+
+// ===========================================================================
 // P4 B3 (2026-08-17): CHUNKED GDN prefill scan — WY/UT form, prefill-ONLY.
 //
 // Replaces the per-token serial loop for N >= GDN_CHUNK_MIN when the caller sets

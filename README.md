@@ -48,9 +48,9 @@ All numbers are **directly measured** on GB10 clusters (DGX Spark, 128 GB unifie
 | **Qwen3.8-Flash-Next EXL3** | 3.05 bpw DotH-MTP | `127.7` / `113.5` tok/s | `4,209` PF (24K, TP=8) | c=8: `282.3 / 270.0` | TP=1–8 |
 | **Qwen3.8-Flash-Next FP4-Local** | FP4-Local-DotH-MTP | `95.3` / `79.2` tok/s | `4,300` PF (24K, TP=8) | c=4: `136.3 / 105.6` | TP=1–8 |
 | **Qwen3.8-27B** | NVFP4-FULL + DFlash2/MTP | `69.4–72.2` / `52.3–66.6` tok/s | `2,053` / `40.0` (8K) | c=8: `228.0 / 214.0` | TP=1–8 |
-| **Kimi-K3.1-Pro** (2.8T) | EXL3 K2-MC/K6 + DSpark | `34.5` / `24.5–36.5` tok/s (TP=8) | `726` PF (`1,953` tok chunked M=64) | — | TP=4–8 |
+| **Kimi-K3.1-Pro** (2.8T) | VeloQ1-1.86bpw + DSpark-CHALICE | `32.2–45.6` / `80.3` c=8 (`T=1.0`) tok/s (TP=8) | `647–782` PF @ 64K, GPU MoonViT-V2 vision | c=8: `75.0–80.3` | TP=8 |
 | **Amazon Ergo** (1.1T / 56.9B) | Asym-TFQ5 3.0bpw + SealKV K4V2 + Ergo-DSpark | `51.1` / `35–40.8` tok/s (TP=8) | `634–726` (23.6K–41.4K) / `36.4` | warm prefix: `10,682 eff` (564 ms TTFT) | TP=4–8 |
-| **Qwen4-35B-A3B** | Asym-TFQ5 3.00–4.00bpw + DFlash2-NVFP4 | `252.8` / `234.8–242.7` (TP=8 3.00bpw) | `3,700` (31K, TP=8) | c=8: `490.6 / 589.4` | TP=1–8 |
+| **Qwen4-35B-A3B** | **VeloQ1-2.26bpw (25 GB, latest)** / Asym-TFQ5 ladder / FP8 / BF16 / RadixArk NVFP4 + DWarp-v2 | `107–149` (TP=1 VeloQ1) / `235–304` (TP=8 `T=1.0`) tok/s | `256K–1M` SealKV | c=8: `444–491` (TP=8) | TP=1–8 |
 | **MiniCPM5-15B-A2.5B** | Asym-TFQ5-3.00bpw + DWarp-v1 | `612.3`–`682` / `368.7–621` tok/s (TP=8) | `2,093` (33K NIAH PASS) | c=32: `2,341.2` agg (DP4×TP2) | TP=1–8 + Pool |
 | **RecursiveSI Flint-v1.1** | NVFP4 / Asym-TFQ5-3.0bpw + Flint-DFlash2 | `116.1` / `165.1 med / 184.9 peak` tok/s | — | — | TP=1–8 |
 | **Qwen3.6-35B-A3B** | EXL3 3.5 bpw / NVFP4 + DFlash | `138.2` / `145.0` (EXL3) tok/s | `1,248` (2K NVFP4) | — | TP=1–8 |

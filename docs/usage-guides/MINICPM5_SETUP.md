@@ -13,7 +13,7 @@ This guide walks through bringing up **[openbmb/MiniCPM5-15B-A2.5B](https://hugg
 
 | Repo / Pack | Format | Disk Size | `KL(T=1.0)` ↓ | Top-1 ↑ | Notes |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **`MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw`** *(Recommended)* | `Asym-TFQ5` (`2.5/3.0/3.5 bpw`) MoE + exact `BF16`/`FP32` non-MoE trunk (`FP8` dense at load) | **`8.01 GB`** (`3.75×`) | **`0.05976`** *(canonical)* / `0.08048` *(FP8+SealKV)* | **`91.82%`** | `~0.83 GB` active/step; `0.993` `DWarp-v1` tap cosine; bundled hot-expert routing profile |
+| **[`doth4580/MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw`](https://huggingface.co/doth4580/MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw)** *(Recommended)* | `Asym-TFQ5` (`2.5/3.0/3.5 bpw`) MoE + exact `BF16`/`FP32` non-MoE trunk (`FP8` dense at load) | **`8.01 GB`** (`3.75×`) | **`0.05976`** *(canonical)* / `0.08048` *(FP8+SealKV)* | **`91.82%`** | `~0.83 GB` active/step; `0.993` `DWarp-v1` tap cosine; bundled hot-expert routing profile |
 | **[`openbmb/MiniCPM5-15B-A2.5B`](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B)** *(Gold BF16)* | Raw `BF16` reference | `30.01 GB` | `0` | `100.00%` | Full reference parity |
 | **[`doth4580/MiniCPM5-15B-A2.5B-DotH-DWarp-v1`](https://huggingface.co/doth4580/MiniCPM5-15B-A2.5B-DotH-DWarp-v1)** *(Recommended Drafter)* | Block-16 `DWarp-v1` (auto load-time `4/6-MSE NVFP4` layers & head) | — | **100% lossless** | — | Adaptive `B ∈ {8, 15}` (single `m16n8k16` GEMM tile), Carry-Over Edit, `conf_head` `tau=0.08`, optional Pass-2 Pivot-Tree |
 
@@ -26,9 +26,10 @@ This guide walks through bringing up **[openbmb/MiniCPM5-15B-A2.5B](https://hugg
 ```bash
 # Target checkpoint (head only):
 # Option A (Recommended — 8.01 GB Asym-TFQ5 3.00 bpw; 3.75x smaller, ~0.83 GB active/step)
-#   Place at ./MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw
+hf download doth4580/MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw --local-dir ./MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw
+
 # Option B (Official Gold BF16 — 30.01 GB)
-hf download openbmb/MiniCPM5-15B-A2.5B --local-dir ./MiniCPM5-15B-A2.5B
+# hf download openbmb/MiniCPM5-15B-A2.5B --local-dir ./MiniCPM5-15B-A2.5B
 
 # Strongly recommended companion drafter (head only; ships automatically to all peers):
 hf download doth4580/MiniCPM5-15B-A2.5B-DotH-DWarp-v1 --local-dir ./MiniCPM5-15B-A2.5B-DotH-DWarp-v1
@@ -143,5 +144,5 @@ Replace `192.0.2.x` below with your own peer IPs.
 ## 6. Credits & References
 
 - **Base Model:** OpenBMB — [`openbmb/MiniCPM5-15B-A2.5B`](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B).
-- **`DotH-DWarp-v1` Drafter & `Asym-TFQ5` Pack:** DotH — [`doth4580/MiniCPM5-15B-A2.5B-DotH-DWarp-v1`](https://huggingface.co/doth4580/MiniCPM5-15B-A2.5B-DotH-DWarp-v1).
+- **`DotH-DWarp-v1` Drafter & `Asym-TFQ5` Pack:** DotH — [`doth4580/MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw`](https://huggingface.co/doth4580/MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw) and [`doth4580/MiniCPM5-15B-A2.5B-DotH-DWarp-v1`](https://huggingface.co/doth4580/MiniCPM5-15B-A2.5B-DotH-DWarp-v1).
 - **Companion Guides:** [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [QWEN4_35B_SETUP.md](QWEN4_35B_SETUP.md), [FLINT_V11_SETUP.md](FLINT_V11_SETUP.md), [KIMI_K31_PRO_SETUP.md](KIMI_K31_PRO_SETUP.md).

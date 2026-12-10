@@ -105,7 +105,7 @@ impl GpuModel {
         dev.synchronize()?;
         let vmask_words = dev.htod_sync_copy(&vec![0u32; mask_words_for(cfg.vocab_size) * MAX_VERIFY]).unwrap();
         let vmask_flags = dev.htod_sync_copy(&vec![0i32; MAX_VERIFY]).unwrap();
-        Ok(Self { dev, blas, stream, cfg, embed, lm_head, final_norm, layers, mtp, k, bk, cos_table, sin_table, sc_pos, sc_rope, sc_slot, sc_winsrc, sc_parent, sc_path, sc_tok, sc_pstart, moe_ids, moe_wts, moe_g, moe_g_pf, sc_i1a, sc_i1b, sv_pf, sv_ki, sv_sd, sv_cand, sv_p, sv_r, mr_tok, mr_pos, verify_params, verify_resid, verify_graphs, verify_sample_graphs, gdn_slot_tables, sv_t20: std::sync::OnceLock::new(), sv_t20_scratch: std::sync::OnceLock::new(), vmask_words, vmask_flags, vmask_words_ptr: std::sync::atomic::AtomicU64::new(0), vmask_flags_ptr: std::sync::atomic::AtomicU64::new(0), deq_scratch, fp8e_map, fp8e_scratch, splitk_partials, tp_f32_scratch, tp_topk_stage, mtp_sids, draft_head: None, draft_ids: Vec::new(), lm_head_sharded: false, tp_sharded_at_load: false, gdn_chunk_raw_fn: gdn_chunk_load_raw_fn(), gdn_chunk_tc_raw_fn: gdn_chunk_tc_load_raw_fn(), kv_quant, kv_tq, kv_tq_b3, kv_k8v4, kv_k8v8, kv_sealkv, kv_sealkv_k2v2, sealkv_lut_f16, tq_tables, mxfp4: None, hc_mixer: None, tp_rank: 0, tp_world: 1, tp_ctx_dptr: 0, tp_fabric: None, head_visits: None, dflash_tap: None, df2_capture: None, df2_capture_tree: None, df2_prime: None, dspark_capture: None, dspark_capture_tree: None, dspark_prime: None, dflash_lm_head: None, df2_full_head: None, df2_q_head: std::sync::OnceLock::new(), tfq5_lut: None, tfq5_scratch: None, tfq5_pf_scratch: std::sync::Mutex::new(None), moe_pf_router: std::sync::Mutex::new(None), df2_pack_ev: std::sync::OnceLock::new(), gptq_tap: std::sync::Mutex::new(None), rotated: Default::default(), rot_small: parking_lot::Mutex::new(None), w4a4: None, igs_by_name: Default::default(), igs_tap: std::sync::Mutex::new(None) })
+        Ok(Self { dev, blas, stream, cfg, embed, lm_head, final_norm, layers, mtp, k, bk, cos_table, sin_table, sc_pos, sc_rope, sc_slot, sc_winsrc, sc_parent, sc_path, sc_tok, sc_pstart, moe_ids, moe_wts, moe_g, moe_g_pf, sc_i1a, sc_i1b, sv_pf, sv_ki, sv_sd, sv_cand, sv_p, sv_r, mr_tok, mr_pos, verify_params, verify_resid, verify_graphs, verify_sample_graphs, gdn_slot_tables, sv_t20: std::sync::OnceLock::new(), sv_t20_scratch: std::sync::OnceLock::new(), sv_blk: std::sync::OnceLock::new(), moe_budget_dev: std::sync::OnceLock::new(), in_verify: std::sync::atomic::AtomicBool::new(false), vmask_words, vmask_flags, vmask_words_ptr: std::sync::atomic::AtomicU64::new(0), vmask_flags_ptr: std::sync::atomic::AtomicU64::new(0), deq_scratch, fp8e_map, fp8e_scratch, splitk_partials, tp_f32_scratch, tp_topk_stage, mtp_sids, draft_head: None, draft_ids: Vec::new(), lm_head_sharded: false, tp_sharded_at_load: false, gdn_chunk_raw_fn: gdn_chunk_load_raw_fn(), gdn_chunk_tc_raw_fn: gdn_chunk_tc_load_raw_fn(), kv_quant, kv_tq, kv_tq_b3, kv_k8v4, kv_k8v8, kv_sealkv, kv_sealkv_k2v2, sealkv_lut_f16, tq_tables, mxfp4: None, hc_mixer: None, tp_rank: 0, tp_world: 1, tp_ctx_dptr: 0, tp_fabric: None, head_visits: None, dflash_tap: None, df2_capture: None, df2_capture_tree: None, df2_prime: None, dspark_capture: None, dspark_capture_tree: None, dspark_prime: None, dflash_lm_head: None, df2_full_head: None, df2_q_head: std::sync::OnceLock::new(), tfq5_lut: None, tfq5_lut_e4m3: None, tfq5_scratch: None, tfq5_global_bpw: None, tfq5_pf_scratch: std::sync::Mutex::new(None), dense_moe_scratch: None, dense_moe_pf_scratch: std::sync::Mutex::new(None), moe_pf_router: std::sync::Mutex::new(None), df2_pack_ev: std::sync::OnceLock::new(), seed_emitters: None, gptq_tap: std::sync::Mutex::new(None), rotated: Default::default(), rot_small: parking_lot::Mutex::new(None), w4a4: None, igs_by_name: Default::default(), igs_tap: std::sync::Mutex::new(None) })
     }
 
     /// Stream-load from safetensors directly as bf16 — no f32 intermediate.
@@ -186,16 +186,18 @@ impl GpuModel {
         let (ptx_src, module) = if tq_b3 { (crate::ptx_embed::GPU_BATCH_B3, "gpu_batch_b3") } else { (crate::ptx_embed::GPU_BATCH, "gpu_batch") };
         let bptx = Ptx::from_src(ptx_src);
         let bfnames = ["rmsnorm_b","fused_res_rmsnorm_b","fused_res_rmsnorm_q_b","add_residual_b","silu_mul_b",
-            "rmsnorm_perhead_b","rmsnorm_rope_b","rmsnorm_rope_kvwrite_b","rmsnorm_rope_kvwrite_q4_b","rmsnorm_gated_b","rope_b","conv1d_b","delta_step_b",
+            "rmsnorm_perhead_b","rmsnorm_rope_b","rmsnorm_rope_kvwrite_b","rmsnorm_rope_kvwrite_q4_b","rmsnorm_gated_b","rope_b","conv1d_b","delta_step_b","delta_step_b_ruiz","delta_step_b_q8ef",
             "write_kv_b","compact_kv_b","sigmoid_gate_b","split_qgate_b",
             "gather_rope_b","embed_gather_b","argmax_b","gemm_binv_argmax_b","argmax_part_b",
-            "conv1d_prefill","conv1d_prefill_state","delta_step_prefill","delta_step_prefill_c16","delta_step_prefill_c8","gdn_chunk_prefill_b","gdn_prep_b","attn_softmax_tile","attn_finalize","attn_tile_init","attn_prefill_fa_b","attn_prefill_fa_sc_b","write_kv_prefill","gqa_attn_prefill",
+            "conv1d_prefill","conv1d_prefill_state","delta_step_prefill","delta_step_prefill_c16","delta_step_prefill_c8","delta_step_prefill_ruiz","delta_step_prefill_q8ef","gdn_q8_unpack_slot_b","gdn_q8_pack_slot_b","gdn_chunk_prefill_b","gdn_prep_b","attn_softmax_tile","attn_finalize","attn_tile_init","attn_prefill_fa_b","attn_prefill_fa_sc_b","write_kv_prefill","gqa_attn_prefill",
             "rep_penalty_b","rep_penalty_f32_b","pen_apply_b","pen_apply_f32_b","pen_apply_local_b","pen_count_add_b","pen_slot_reset_b","pen_prompt_set_b","logit_mask_b","logit_mask_f32_b","gqa_attn_splitk","gqa_attn_reduce","sample_b","sample_f32_b","sample_merge_b","concat_b",
-            "gemm_binv_b","gemm_binv_f32_b","gemm_bf16_mma_det_b","gemm_bf16_vec_b","sample_prob_b","spec_verify_b","spec_verify_f32_b","spec_verify_realq_b","spec_verify_merge_b","spec_verify_realq_merge_b","pack_df2_cand_b","topk64_local_pack_b","argmax_local_pack_b","argmax_merge_b","df2_topk20_dump_b","nll_b","argmax_f32_b","verify_chain_params_b","verify_tree2_params_b",
+            "gemm_binv_b","gemm_binv_f32_b","gemm_bf16_mma_det_b","gemm_bf16_vec_b","sample_prob_b","spec_verify_b","spec_verify_f32_b","spec_verify_realq_b","spec_verify_dist_b","spec_verify_dist_merge_b","spec_block_verify_b","spec_verify_merge_b","spec_verify_realq_merge_b","pack_df2_cand_b","topk64_local_pack_b","argmax_local_pack_b","argmax_merge_b","df2_topk20_dump_b","nll_b","argmax_f32_b","verify_chain_params_b","verify_tree2_params_b",
             "gemm_mma_fp4_b","gemm_mma_fp8_b","hc_down_sk_fp8_b","hc_up_mix_fp8_b","gemm_mma_fp8_blk_b","fp8_repack_e_b","fp8_blk_scales_b","fp8_pack_b","fp8_quant_pack_b","gemm_fp8_prefill_e_b","gemm_mma_fp4_splitk_b","gemm_mma_splitk_reduce_b","gemm_dsv4_fp8_bsb","dequant_fp4_tiled_b","dequant_fp8_tiled_b","dequant_fp8_blk_tiled_b",
             "embed_gather_fp4_tiled_b","embed_gather_fp8_tiled_b","bw_read_b",
             "split_gdn_b","split_qkv_b",
-            "moe_router_topk_b","moe_router_topk_sigmoid_b","moe_router_topk_sigmoid_f32_b","moe_experts_b","moe_experts_fp4_b","moe_shared_combine_b",
+            "moe_router_topk_b","moe_router_topk_budget_b","moe_router_topk_sigmoid_b","moe_router_topk_sigmoid_f32_b","moe_experts_b","moe_experts_fp4_b","moe_shared_combine_b",
+            "moe_dense_build_tiles_b","moe_bf16_gu_silu_b","moe_bf16_down_b","moe_bf16_vec_gu_silu_b","moe_bf16_vec_down_b","moe_fp8blk_gu_silu_b","moe_fp8blk_down_b","moe_fp8blk_gu_silu_pf_e4m3_b","moe_fp8blk_down_pf_e4m3_b","moe_dense_reduce_pairs_b",
+            "gemm_bf12_b","gemm_bf12_f32_b","dequant_bf12_tiled_b","moe_bf12_gu_silu_b","moe_bf12_down_b","ple_gather_bf12_b",
             "moe_gate_up_fp4_warp","moe_silu_b","moe_down_fp4_warp",
             "gemm_moe_mma_fp4","gemm_moe_mma_fp4_x2","gemm_moe_mma_fp4_u4","moe_combine_experts_b","moe_silu_bf16_b","moe_silu_fold_b","add_f32_bf16_b",
             "gemm_moe_mma_fp4_fold","moe_combine_experts_fold_b","moe_shared_slot_combine_b",
@@ -246,6 +248,10 @@ impl GpuModel {
             "tfq5_moe_gu_epilogue_b",
             "tfq5_moe_down_b",
             "tfq5_moe_combine_bf16_b",
+            "tfq5_moe_build_tiles_bm64_b",
+            "tfq5_moe_gu_wide_fp8_b",
+            "tfq5_moe_gu_epilogue_fp8_b",
+            "tfq5_moe_down_wide_fp8_b",
             "ple_gate_b",
             "ple_dconv_decode_b",
             "ple_dconv_prefill_b",
@@ -257,11 +263,19 @@ impl GpuModel {
             "qsa_block_keys_b",
             "qsa_score_prefill_b",
             "qsa_topk_b",
+            "qsa_adindex_fused_topk_b",
             "gqa_attn_sel_splitk",
             "gqa_attn_sel_splitk_k8v4",
+            "gqa_attn_sel_splitk_gq",
+            "gqa_attn_sel_splitk_k8v4_gq",
             "gqa_attn_sel_prefill",
             "gqa_attn_sel_prefill2",
             "gqa_attn_sel_prefill_tc",
+            "gqa_attn_sel_prefill_tc_k8v4",
+            "gqa_attn_sel_prefill_tc_g8",
+            "gqa_attn_sel_prefill_tc_k8v4_g8",
+            "gqa_attn_sel_prefill_tc_sealkv_k4v2",
+            "gqa_attn_sel_prefill_tc_sealkv_k2v2",
             "qsa_compact_b",
             "qsa_score_combine_b",
             "gptq_bf16_to_f32_b",

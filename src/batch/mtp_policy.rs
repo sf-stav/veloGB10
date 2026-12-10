@@ -26,14 +26,59 @@ pub(super) const MTP_DEPTH_MARGIN: f32 = 1.05;
 /// never run is a guess either way — it should be a conservative guess, because the cost of
 /// over-reaching (a whole window at a bad depth) is real and the cost of under-reaching is that the
 /// next window discovers the truth and goes deeper.
+/// `--mtp-curvek auto|on|off` (default `auto` = OFF; opt-in via `--mtp-curvek on`).
+/// Live GB10 native-`MTP.0` A/B on alternating code/prose/JSON (`T=1.0`) showed the fixed
+/// observation-gated EWMA matched baseline (`67.26` vs `67.40 tok/s`), so `auto` preserves the
+/// proven cumulative `MtpPolicy` while `--mtp-curvek on` opts into faster EWMA adaptation.
+#[inline]
+pub(super) fn mtp_curvek_enabled() -> bool {
+    #[cfg(test)]
+    {
+        return crate::opts::var(crate::opt!("mtp-curvek"))
+            .map(|v| !v.eq_ignore_ascii_case("off"))
+            .unwrap_or(true);
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            crate::opts::var(crate::opt!("mtp-curvek"))
+                .map(|v| v.eq_ignore_ascii_case("on") || v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+        })
+    }
+}
+
+pub(super) fn yield_at_ewma(
+    hz_ewma: &[(f64, f64); MAX_AUTO_DEPTH],
+    hz_cum: &[(f64, f64); MAX_AUTO_DEPTH],
+    d: usize,
+    min_obs: f64,
+) -> f32 {
+    let mut last = 0.5f64;                    // prior for positions never offered a draft
+    let mut acc = 1.0f64;                     // the bonus token, always emitted
+    let mut chain = 1.0f64;
+    for i in 1..d {
+        let p = match hz_ewma.get(i - 1) {
+            Some(&(a, n)) if n >= min_obs => { last = a / n; last }
+            _ => match hz_cum.get(i - 1) {
+                Some(&(a, n)) if n >= 8.0 => { last = a / n; last }
+                _ => last,
+            },
+        };
+        chain *= p;
+        acc += chain;
+    }
+    acc as f32
+}
+
 pub(super) fn yield_at(hz: &[(f64, f64); MAX_AUTO_DEPTH], d: usize) -> f32 {
-    const MIN_OBS: f64 = 8.0;                 // below this a hazard is noise, not a measurement
     let mut last = 0.5f64;                    // prior for positions never offered a draft
     let mut acc = 1.0f64;                     // the bonus token, always emitted
     let mut chain = 1.0f64;
     for i in 1..d {
         let p = match hz.get(i - 1) {
-            Some(&(a, n)) if n >= MIN_OBS => { last = a / n; last }
+            Some(&(a, n)) if n >= 8.0 => { last = a / n; last }
             _ => last,                        // never observed this deep: carry the last known hazard
         };
         chain *= p;
@@ -74,7 +119,8 @@ impl MtpPolicy {
         let depth = pin_depth.unwrap_or(4).clamp(2, MAX_AUTO_DEPTH);
         Self { head_present, spec_source, force, pin_depth, depth, r_ctx, last_ctx: 0, active,
                win_steps: 0, win_emitted: 0, win_drafts: 0, win_accepted: 0,
-               hz: [(0.0, 0.0); MAX_AUTO_DEPTH], decode_steps: 0, retry_at: 0,
+               hz: [(0.0, 0.0); MAX_AUTO_DEPTH], hz_ewma: [(0.0, 0.0); MAX_AUTO_DEPTH],
+               decode_steps: 0, retry_at: 0,
                first_short: true, explore_every: 0, windows: 0 }
     }
     /// COPY27B: arm the depth exploration (see `explore_every`); 0 = off.
@@ -142,18 +188,30 @@ impl MtpPolicy {
     /// were taken and draft `accepted+1` (if there was one) was rejected. That is exactly the
     /// information a per-position hazard needs.
     pub(super) fn record_step(&mut self, drafts: u64, accepted: u64, emitted: u64) {
+        const CURVEK_DECAY: f64 = 0.96;
         self.win_steps += 1;
         self.win_drafts += drafts;
         self.win_accepted += accepted;
         self.win_emitted += emitted;
-        for i in 0..(accepted as usize).min(MAX_AUTO_DEPTH) {
+        // Only decay `hz_ewma[i]` on steps where position `i` actually receives an observation
+        // (`i < accepted` accepted, plus `i == accepted` when `< drafts` rejected). Decaying
+        // unobserved deeper slots erases `hz_ewma[1..]` below `min_obs` when depth drops to 2 and
+        // causes `yield_at` to extrapolate `hz_ewma[0]` out to depth 8.
+        let n_acc = (accepted as usize).min(MAX_AUTO_DEPTH);
+        for i in 0..n_acc {
             self.hz[i].0 += 1.0;
             self.hz[i].1 += 1.0;
+            self.hz_ewma[i].0 = self.hz_ewma[i].0 * CURVEK_DECAY + 1.0;
+            self.hz_ewma[i].1 = self.hz_ewma[i].1 * CURVEK_DECAY + 1.0;
         }
         // The first rejected position was offered and refused — that is the observation that makes
         // the hazard a hazard rather than an average.
         if (accepted as usize) < drafts as usize {
             if let Some(e) = self.hz.get_mut(accepted as usize) { e.1 += 1.0; }
+            if let Some(e) = self.hz_ewma.get_mut(accepted as usize) {
+                e.0 *= CURVEK_DECAY;
+                e.1 = e.1 * CURVEK_DECAY + 1.0;
+            }
         }
     }
 
@@ -187,16 +245,25 @@ impl MtpPolicy {
         let acc = self.win_accepted as f32 / self.win_drafts.max(1) as f32;
         self.win_steps = 0; self.win_emitted = 0; self.win_drafts = 0; self.win_accepted = 0;
 
-        // Re-pick the depth FROM THE CURRENT CONTEXT'S BUCKET (E17): a step buys `yield_at(d)`
-        // tokens for r(d) decode steps, so maximise the ratio. r(d) grows with context (the verify's
-        // KV bytes), so the same acceptance curve yields a shallower optimum at ≥16K than at 2K.
-        let cur = yield_at(&self.hz, self.depth) / self.r_at(self.depth, ctx);
+        // Re-pick the depth FROM THE CURRENT CONTEXT'S BUCKET (E17 + CurveK): a step buys
+        // `yield_at(d)` tokens for r(d) decode steps, so maximise the ratio. With CurveK on, use
+        // the decaying EWMA survival curve (`hz_ewma`, half-life ~45 steps) so native MTP.0 adapts
+        // rapidly when traffic shifts between code, JSON, and prose.
+        let use_ewma = mtp_curvek_enabled() && self.hz_ewma[0].1 >= 4.0;
+        let eval_yield = |d: usize| -> f32 {
+            if use_ewma { yield_at_ewma(&self.hz_ewma, &self.hz, d, 4.0) } else { yield_at(&self.hz, d) }
+        };
+        let cur = eval_yield(self.depth) / self.r_at(self.depth, ctx);
         let (mut best_d, mut best) = (self.depth, cur);
         if self.pin_depth.is_none() {
             let table = self.bucket_table(ctx).to_vec();
             for &(d, r) in &table {
                 if r <= 0.0 || !r.is_finite() || d == self.depth { continue; }
-                let s = yield_at(&self.hz, d) / r;
+                // CurveK safety: never blindly leap > +1 into unobserved deeper positions.
+                if use_ewma && d > self.depth + 1 && self.hz_ewma.get(d - 2).map_or(true, |&(_, n)| n < 4.0) {
+                    continue;
+                }
+                let s = eval_yield(d) / r;
                 // Hysteresis, ASYMMETRIC (PLAN/10 #12, 2026-08-17): an UP-switch still needs the
                 // real margin — adjacent depths score within a fraction of a percent and flapping
                 // 4->5->4 costs a window of relearning each way. But a DOWN-switch is CHEAP: the

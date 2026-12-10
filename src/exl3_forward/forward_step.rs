@@ -131,7 +131,7 @@ impl FwdModel {
         // which runs unpenalized: pen_live is false at boot). QSAREGIME: a mixed step is its own
         // graph per dense-row count (mixed_key_bits; 0 = the pre-existing keys, bit for bit).
         let gkey = gkey_of(m, qsa, qb) | mixed_key_bits(md) | ((sc.pen_live as usize) << 40) | sk(sc) // TP-C: + the scratch id
-            | self.vp_key(sc, m) // TP-H #4: the vocab-parallel greedy tail = its own graph
+            | self.vp_key_for(sc, m, false) // TP-H #4: plain decode keeps 8B/row vp_greedy even under --spec-profile fast
             | vmask_key(sc); // W2-EXL3: a schema-masked step = its own graph (bit 47)
 
         // RoPE: gather this step's rows from the load-time table. The table was built
@@ -587,13 +587,13 @@ impl FwdModel {
             }
         }
         let v = cfg.vocab_size;
-        if self.vp_greedy(sc, m) && ladder.is_none() && !diag && !sc.vmask_live {
+        if self.vp_greedy_for(sc, m, false) && ladder.is_none() && !diag && !sc.vmask_live {
             // TP-H #4: vocab-parallel greedy tail (see verify_kernels). The ladder / MTP_DUMP
             // diagnostics read the full logits row, so they keep the replicated head (never graphed).
             self.vp_greedy_tail(&l, sc, m)?;
             return Ok(());
         }
-        if self.vp_gather(sc, m) && ladder.is_none() && !diag {
+        if self.vp_gather_for(sc, m, false) && ladder.is_none() && !diag {
             // TP-H2 (--tp-vp-sampled): shard GEMM + row all-gather -> sc.logits rows 0..m = the replicated
             // head's rows bit for bit; the penalty / argmax / sampler below run unchanged on them.
             self.vp_gather_tail(&l, sc, m)?;
@@ -630,7 +630,7 @@ impl FwdModel {
     /// W2-EXL3: `xq_vmask_rows` over the m logits rows: a row whose flag is set keeps only the
     /// tokens whose bit is set in its allowed bitset (every other logit becomes -inf). No launch
     /// unless a mask is staged for this step.
-    fn vmask_rows(&self, l: &Launcher, sc: &mut Scratch, m: usize) -> Result<()> {
+    pub(super) fn vmask_rows(&self, l: &Launcher, sc: &mut Scratch, m: usize) -> Result<()> {
         if !sc.vmask_live {
             return Ok(());
         }

@@ -139,6 +139,7 @@ pub mod json_schema;
 // PR veloGB10#4 (qwen4_exp): new modules. gptq is DEFERRED — it needs the
 // gpu.rs GptqTap/GptqHess/IGS surface that only exists after the gpu.rs merge.
 pub mod ple;
+pub mod ple_cache; // Cross-family automatic local-NVMe PLE streaming cache (--ple-local-cache, --ple-cache-dir)
 pub mod tfq5;
 pub mod memwatch;
 pub mod w4a4;

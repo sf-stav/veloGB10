@@ -250,7 +250,7 @@ extern "C" __global__ void xq_moe_combine(__half* __restrict__ out, const __half
         float acc = sgv * xq_h2f(y_sh[(long long)m * h + i]);
         for (int j = 0; j < k; j++) {
             int e = ids[(long long)m * k + j];
-            int slot = slotmap[e];
+            int slot = (e >= 0) ? slotmap[e] : -1;
             if (slot >= 0) acc += wts[(long long)m * k + j] * xq_h2f(y_d[((long long)slot * M + m) * h + i]);
         }
         out[(long long)m * h + i] = xq_f2h(acc);

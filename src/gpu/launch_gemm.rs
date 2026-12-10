@@ -284,7 +284,20 @@ impl GpuModel {
                     crate::dispatch_assert::ARM_MMA, MAX_VERIFY, "gemm_act/fp8blk");
                 return;
             }
-            W::Nvfp4 { .. } | W::Fp8 { .. } | W::Fp8Blk { .. } => {
+            W::Bf12 { buf, esc_off, esc_kv, e_base, ntiles, .. } if batch <= MAX_VERIFY => {
+                // Lossless bf12 B32-native GEMM: exact 0-ULP weights, 0.0000000 batch-invariant
+                // across N=1..=MAX_VERIFY, -25.0% DRAM bandwidth vs BF16.
+                let grid_x = ntiles.div_ceil(2) as u32;
+                let grid_y = batch.div_ceil(16) as u32;
+                blaunch!(self, "gemm_bf12_b", (grid_x, grid_y, 1), (256, 1, 1), 0,
+                    (d(out), *buf.device_ptr() as u64, *esc_off.device_ptr() as u64,
+                     *esc_kv.device_ptr() as u64, *e_base, d(x),
+                     outn as i32, inn as i32, batch as i32, *ntiles as i32));
+                crate::dispatch_assert::record(crate::dispatch_assert::FMT_BF16, batch,
+                    crate::dispatch_assert::ARM_BF16_BINV, MAX_VERIFY, "gemm_act/bf12");
+                return;
+            }
+            W::Nvfp4 { .. } | W::Fp8 { .. } | W::Fp8Blk { .. } | W::Bf12 { .. } => {
                 // F8 diagnostic (--trace-wide): a quantized GEMM reached the PREFILL branch.
                 // Prints shape+caller for the first calls — catches any decode/verify-width leak.
                 static WIDE_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -303,6 +316,7 @@ impl GpuModel {
                 let dfmt = match w {
                     W::Nvfp4 { .. } => crate::dispatch_assert::FMT_NVFP4,
                     W::Fp8 { .. } => crate::dispatch_assert::FMT_FP8,
+                    W::Bf12 { .. } => crate::dispatch_assert::FMT_BF16,
                     _ => crate::dispatch_assert::FMT_FP8_BLK,
                 };
                 crate::dispatch_assert::record(dfmt, batch,
@@ -316,8 +330,8 @@ impl GpuModel {
         let w = match w { W::Bf16(b) => b, _ => unreachable!() };
 
         if batch <= BINV_BATCH {
-            if outn >= 16 && outn <= 1024 && inn % 8 == 0 {
-                blaunch!(self, "gemm_bf16_vec_b", (outn.div_ceil(4) as u32, batch.div_ceil(8) as u32, 1), (128,1,1), 0,
+            if outn >= 16 && inn % 8 == 0 {
+                blaunch!(self, "gemm_bf16_vec_b", (outn.div_ceil(4) as u32, batch.div_ceil(16) as u32, 1), (128,1,1), 0,
                     (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
             } else if inn % 16 == 0 {
                 blaunch!(self, "gemm_bf16_mma_det_b", (outn.div_ceil(16) as u32, batch.div_ceil(16) as u32, 1), (256,1,1), 0,
@@ -396,8 +410,8 @@ impl GpuModel {
             // there; quantized weights are already batch-invariant via the mma path.
             _ => { self.gemm_act(w, x, out, inn, outn, batch); return; }
         };
-        if outn >= 16 && outn <= 1024 && inn % 8 == 0 {
-            blaunch!(self, "gemm_bf16_vec_b", (outn.div_ceil(4) as u32, batch.div_ceil(8) as u32, 1), (128,1,1), 0,
+        if outn >= 16 && inn % 8 == 0 {
+            blaunch!(self, "gemm_bf16_vec_b", (outn.div_ceil(4) as u32, batch.div_ceil(16) as u32, 1), (128,1,1), 0,
                 (d(out), d(w), d(x), outn as i32, inn as i32, batch as i32));
         } else if inn % 16 == 0 {
             blaunch!(self, "gemm_bf16_mma_det_b", (outn.div_ceil(16) as u32, batch.div_ceil(16) as u32, 1), (256,1,1), 0,

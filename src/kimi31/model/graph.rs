@@ -3,11 +3,13 @@
 
 use anyhow::{anyhow, ensure, Result};
 use cudarc::driver::sys;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Maximum live `CUgraphExec` handles retained per rank (LRU-evicted above this cap).
-pub const GRAPH_CAP: usize = 64;
+/// W7b: Capped at 48 (~2.8 GiB max vs ~5.5 GiB at 128) paired with `min_warmup_hits` filtering
+/// so steady-state solo + concurrent graphs stay pinned while UMA hosts retain >=16 GiB free.
+pub const GRAPH_CAP: usize = 56;
 
 static GRAPHS_LIVE: AtomicU64 = AtomicU64::new(0);
 static GRAPHS_CAPTURED: AtomicU64 = AtomicU64::new(0);
@@ -52,7 +54,7 @@ struct GraphEntry {
 /// Bounded LRU cache of captured `M = 1` decode CUDA graphs.
 pub struct DecodeGraphCache {
     enabled: bool,
-    seen: HashSet<DecodeGraphKey>,
+    seen: HashMap<DecodeGraphKey, u32>,
     entries: HashMap<DecodeGraphKey, GraphEntry>,
     clock: u64,
     failed: Option<String>,
@@ -64,7 +66,7 @@ impl DecodeGraphCache {
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
-            seen: HashSet::new(),
+            seen: HashMap::new(),
             entries: HashMap::new(),
             clock: 0,
             failed: None,
@@ -83,6 +85,19 @@ impl DecodeGraphCache {
         stream: sys::CUstream,
         key: DecodeGraphKey,
         sync_fn: impl FnOnce() -> Result<()>,
+        body: impl FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        self.try_run_after(stream, key, 1, sync_fn, body)
+    }
+
+    /// W7b: Same as `try_run`, but requires `min_warmup_hits` eager sightings before capturing a graph
+    /// so transient concurrent ramp-down / branching shapes never thrash or evict hot steady-state graphs!
+    pub fn try_run_after(
+        &mut self,
+        stream: sys::CUstream,
+        key: DecodeGraphKey,
+        min_warmup_hits: u32,
+        sync_fn: impl FnOnce() -> Result<()>,
         mut body: impl FnMut() -> Result<()>,
     ) -> Result<bool> {
         if !self.is_enabled() {
@@ -90,8 +105,10 @@ impl DecodeGraphCache {
         }
 
         if !self.entries.contains_key(&key) {
-            // Warmup eagerly on first call for this key so all lazy CUDA/RDMA state is initialized.
-            if self.seen.insert(key) {
+            // Warmup eagerly until `key` proves hot enough to justify capturing a graph slot.
+            let hits = self.seen.entry(key).or_insert(0);
+            *hits = hits.saturating_add(1);
+            if *hits <= min_warmup_hits {
                 return Ok(false);
             }
 
@@ -163,6 +180,9 @@ impl DecodeGraphCache {
         while self.entries.len() >= GRAPH_CAP {
             if let Some((&oldest_k, _)) = self.entries.iter().min_by_key(|(_, e)| e.last_used) {
                 if let Some(old) = self.entries.remove(&oldest_k) {
+                    // W7c: Reset sighting counter on eviction so evicted transient shapes must
+                    // prove themselves hot again instead of ping-ponging evictions.
+                    self.seen.remove(&oldest_k);
                     unsafe {
                         let _ = sys::cuGraphExecDestroy(old.exec);
                     }

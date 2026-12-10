@@ -105,6 +105,7 @@ mod probes_mxfp4;
 mod probes_verify;
 mod qsa;
 mod qwen4_exp;
+mod seed_prefill;
 mod shard_ops;
 mod state;
 pub use state::SlotPrefixSnap;
@@ -112,6 +113,7 @@ mod tp_comm;
 mod tp_shard;
 mod verify;
 mod verify_sample;
+pub use verify_sample::{spec_profile_cfg, SpecProfileCfg};
 mod w4a4;
 mod xchain;
 #[cfg(test)]
@@ -145,6 +147,74 @@ pub use self::xchain::*;
 
 pub type S = cudarc::driver::CudaSlice<f32>;
 pub type B = cudarc::driver::CudaSlice<half::bf16>; // big matmul weights in bf16
+
+/// Milestone 3 (Item #6): GDN recurrent state storage mode on layers `li > 0`
+/// (`--gdn-state fp32|ruiz|q8ef`, default `fp32`; layer 0 always stays FP32).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GdnStateMode {
+    Fp32,
+    /// Bilateral Ruiz 2-pass row/column scaled INT8 (`4,736 B` per `[128, 32]` tile = `3.46x` smaller).
+    Ruiz,
+    /// Bilateral Ruiz INT8 + 8-bit error-feedback residual (`8,832 B` per `[128, 32]` tile = `1.86x` smaller, ~15-bit precision).
+    Q8Ef,
+}
+
+impl GdnStateMode {
+    #[inline]
+    pub fn from_cli() -> Self {
+        static MODE: std::sync::OnceLock<GdnStateMode> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| {
+            match crate::opts::var(crate::opt!("gdn-state")).ok().as_deref() {
+                Some(v) if v.eq_ignore_ascii_case("ruiz") => GdnStateMode::Ruiz,
+                Some(v) if v.eq_ignore_ascii_case("q8ef") => GdnStateMode::Q8Ef,
+                _ => GdnStateMode::Fp32,
+            }
+        })
+    }
+
+    #[inline]
+    pub fn kernel_mode_id(self) -> i32 {
+        match self {
+            GdnStateMode::Fp32 => 0,
+            GdnStateMode::Ruiz => 1,
+            GdnStateMode::Q8Ef => 2,
+        }
+    }
+
+    #[inline]
+    pub fn tile_bytes(self, kd: usize) -> usize {
+        match self {
+            GdnStateMode::Fp32 => kd * 32 * 4,
+            GdnStateMode::Ruiz => kd * 32 + kd * 4 + 32 * 4,
+            GdnStateMode::Q8Ef => kd * 64 + kd * 4 + 32 * 4,
+        }
+    }
+}
+
+impl GpuModel {
+    /// Per-layer GDN recurrent state format. Layer 0 ALWAYS stays FP32 (raw-embedding dynamic range);
+    /// layers `li > 0` honor `--gdn-state` whenever `(kd == 128, vd % 32 == 0)` and head-proof is off.
+    #[inline]
+    pub fn gdn_layer_mode(&self, li: usize) -> GdnStateMode {
+        if li == 0 || self.tp_head_proof() || self.cfg.lin_k_dim != 128 || self.cfg.lin_v_dim % 32 != 0 {
+            return GdnStateMode::Fp32;
+        }
+        GdnStateMode::from_cli()
+    }
+
+    /// Per-slot byte footprint of `state.s_state[li]` for LinearAttention layer `li`.
+    /// Always a multiple of 16 bytes (and 4 bytes, so `s_state` stores `bytes / 4` f32 words).
+    #[inline]
+    pub fn gdn_s_slot_bytes(&self, li: usize) -> usize {
+        let lin_nh = self.eff_lin_v_heads();
+        let kd = self.cfg.lin_k_dim;
+        let vd = self.cfg.lin_v_dim;
+        match self.gdn_layer_mode(li) {
+            GdnStateMode::Fp32 => lin_nh * kd * vd * 4,
+            m => lin_nh * (vd / 32) * m.tile_bytes(kd),
+        }
+    }
+}
 
 // -----------------------------------------------------------------------------------------------
 // AR landing 2 (EXPERT_GPU_ALLREDUCE §5/§9): fused reduce+residual+norm epilogue plumbing.
@@ -430,6 +500,15 @@ pub struct GpuModel {
     // armed — OnceLock keeps the two constructor init-lists untouched).
     sv_t20: std::sync::OnceLock<cudarc::driver::CudaSlice<u64>>,   // [MAX_VERIFY * 20] packed (p<<32)|tok
     sv_t20_scratch: std::sync::OnceLock<cudarc::driver::CudaSlice<half::bf16>>, // [MAX_VERIFY * vocab]
+    /// Phase Q3: Preallocated device buffers (~9 KiB) for Sun et al. Exact Block Verification
+    /// (`spec_verify_dist_b` + `spec_block_verify_b`), lazily allocated once before graph capture.
+    sv_blk: std::sync::OnceLock<SvBlockBufs>,
+    /// Phase Q4: 1-element device cap for opt-in `--moe-budget` (`moe_router_topk_budget_b`),
+    /// updated asynchronously per verify replay (`min(max_cap, per_req * n_lanes)`) without graph recapture.
+    moe_budget_dev: std::sync::OnceLock<cudarc::driver::CudaSlice<i32>>,
+    /// Release guard (Q-A1): true ONLY inside speculative verify forward / verify graph capture,
+    /// ensuring plain batched decode (`c = 2..16`, `--mtp off` or `c >= 5` burst) stays 100% exact full top-K.
+    in_verify: std::sync::atomic::AtomicBool,
     /// W2 (Phase 13): per-POSITION schema-mask scratch for the verify paths
     /// ([MAX_VERIFY][mask_words_for(vocab)] u32 + [MAX_VERIFY] i32 flags). The two AtomicU64s are
     /// the ACTIVE-mask pointers (0 = none) so the struct stays Sync; the buffers themselves are
@@ -555,18 +634,40 @@ pub struct GpuModel {
     /// `lm_head` stays exactly as loaded, so greedy losslessness is structural. Escape hatch for
     /// A/B: GB10_NO_DF2_QHEAD=1 keeps the bf16 `gemm_binv_b` path.
     df2_q_head: std::sync::OnceLock<Option<W>>,
-    /// Neutral `Asym-TFQ5` (`PWV5` v5 + `TFP5` v5) shared 2048-entry FP16 codebook LUT + preallocated
-    /// decode/verify grouped-MoE scratch (`M <= MAX_VERIFY`, 100% CUDA-graph capturable).
+    /// Neutral `Asym-TFQ5` (`PWV5` v5 + `TFP5` v5) shared 2048-entry FP16 + FP8-E4M3 codebook LUTs
+    /// and preallocated decode/verify grouped-MoE scratch (`M <= MAX_VERIFY`, 100% CUDA-graph safe).
     tfq5_lut: Option<cudarc::driver::CudaSlice<u16>>,
+    tfq5_lut_e4m3: Option<cudarc::driver::CudaSlice<u8>>,
     tfq5_scratch: Option<Tfq5Scratch>,
+    /// Pack-global average TFQ5 routed-expert BPW from `config.json` / `quant_manifest.json`.
+    /// Must be used instead of rank-local `tfq5.avg_bpw()` in SPMD host decisions (e.g.
+    /// `dwarp_cost_profile`) so variable-rate VeloQ1 packs under 2D EP×IT (TP=3/6/8) never
+    /// diverge across EP halves.
+    tfq5_global_bpw: Option<f32>,
     /// Wave 4B: Reusable prefill scratch for `moe_tfq5_forward` (`CHUNK_M=512`, ~52 MB allocated
     /// lazily ONCE) and wide-batch MoE router output (`moe_ids`/`moe_wts`), eliminating ~480
     /// `cuMemAlloc`/`cuMemFree` calls and 40 `sync_stream()` GPU stalls per prefill window!
     tfq5_pf_scratch: std::sync::Mutex<Option<Tfq5PfScratch>>,
+    /// Preallocated decode/verify scratch (`M <= MAX_VERIFY`, 100% CUDA-graph safe) and lazy
+    /// reusable prefill scratch (`CHUNK_M=256`) for fast SM121a HMMA stock BF16 & FP8-Blk MoE.
+    dense_moe_scratch: Option<DenseMoeScratch>,
+    dense_moe_pf_scratch: std::sync::Mutex<Option<DenseMoeScratch>>,
     moe_pf_router: std::sync::Mutex<Option<(usize, cudarc::driver::CudaSlice<i32>, cudarc::driver::CudaSlice<f32>)>>,
     /// Wave 4A: Reusable non-timing CUDA event for zero-host-stall GPU ordering between `gpu.stream`
     /// (`pack_sv_cand_from_df2`) and `df2.stream` (next lane draft in `df2_packed_step`).
     df2_pack_ev: std::sync::OnceLock<CudaEvent>,
+    /// Milestone 5 (Item #9): Optional `SEED` shallow prefill emitters loaded from
+    /// `<model-dir>/seed_emitters.safetensors` (`--seed-prefill auto|on|off`).
+    seed_emitters: Option<seed_prefill::SeedEmitterBank>,
+}
+
+pub(super) struct SvBlockBufs {
+    pub dist_packed: cudarc::driver::CudaSlice<u64>, // [MAX_VERIFY * 64]
+    pub dist_n: cudarc::driver::CudaSlice<i32>,      // [MAX_VERIFY]
+    pub lane_meta: cudarc::driver::CudaSlice<i32>,   // [MAX_VERIFY * 2]
+    pub lane_seeds: cudarc::driver::CudaSlice<u32>,  // [MAX_VERIFY]
+    pub out_nacc: cudarc::driver::CudaSlice<i32>,    // [MAX_VERIFY]
+    pub out_term: cudarc::driver::CudaSlice<i32>,    // [MAX_VERIFY]
 }
 
 /// Reusable prefill scratch for `Asym-TFQ5` grouped MoE (`CHUNK_M = 512`, `sk_n = 1`), lazily
@@ -859,11 +960,22 @@ pub enum W {
     /// (the MMA repack is for the tensor-core GEMV, which the per-expert MoE path doesn't use).
     Nvfp4Raw { qweight: cudarc::driver::CudaSlice<u8>, scales: cudarc::driver::CudaSlice<u8>,
                gs: f32, m: usize, k: usize },
+    /// Lossless `bf12` (`16b -> 12b`, exact `-25.0%` VRAM/DRAM, 0-ULP bit-identical to BF16) B32-native
+    /// tile layout (`768 B` per `16x32` tile + sorted per-tile escape table).
+    Bf12 {
+        buf: cudarc::driver::CudaSlice<u8>,
+        esc_off: cudarc::driver::CudaSlice<i32>,
+        esc_kv: cudarc::driver::CudaSlice<u64>,
+        e_base: u32,
+        m: usize,
+        k: usize,
+        ntiles: usize,
+    },
 }
 
 impl W {
     pub fn is_quantized(&self) -> bool { !matches!(self, W::Bf16(_)) }
-    /// The packed-storage device pointer (NVFP4 qweight / FP8 data; 0 for bf16) — the key the
+    /// The packed-storage device pointer (NVFP4 qweight / FP8 data / Bf12 buf; 0 for bf16) — the key the
     /// mxfp4-native allowlist lookups and the shared-slot descriptor use.
     pub fn packed_ptr(&self) -> u64 {
         match self {
@@ -871,6 +983,7 @@ impl W {
             W::Fp8 { data, .. } => *data.device_ptr() as u64,
             W::Fp8Blk { data, .. } => *data.device_ptr() as u64,
             W::Nvfp4 { qweight, .. } | W::Nvfp4Raw { qweight, .. } => *qweight.device_ptr() as u64,
+            W::Bf12 { buf, .. } => *buf.device_ptr() as u64,
         }
     }
     /// The legacy single-stream path (`gemm_bf16` / `forward_token`) predates quantization and is not
@@ -889,17 +1002,18 @@ impl W {
             W::Fp8Blk { m, k, nb_k, .. } => m * k + (m / 128) * nb_k * 4,
             W::Nvfp4 { m, k, .. } => m * k / 2 + m * k / 16 + m / 4,
             W::Nvfp4Raw { m, k, .. } => m * k / 2 + m * k / 16,
+            W::Bf12 { buf, esc_off, esc_kv, .. } => buf.len() + esc_off.len() * 4 + esc_kv.len() * 8,
         }
     }
 }
 
 /// M (output rows) of a packed weight — 0 for bf16, whose shape the slice length can't recover.
 fn w_m(w: &W) -> usize {
-    match w { W::Nvfp4 { m, .. } | W::Fp8 { m, .. } | W::Fp8Blk { m, .. } | W::Nvfp4Raw { m, .. } => *m, W::Bf16(_) => 0 }
+    match w { W::Nvfp4 { m, .. } | W::Fp8 { m, .. } | W::Fp8Blk { m, .. } | W::Nvfp4Raw { m, .. } | W::Bf12 { m, .. } => *m, W::Bf16(_) => 0 }
 }
 /// K (reduction dim) of a packed weight — the dim a ROW-parallel shard shrinks.
 fn w_k(w: &W) -> usize {
-    match w { W::Nvfp4 { k, .. } | W::Fp8 { k, .. } | W::Fp8Blk { k, .. } | W::Nvfp4Raw { k, .. } => *k, W::Bf16(_) => 0 }
+    match w { W::Nvfp4 { k, .. } | W::Fp8 { k, .. } | W::Fp8Blk { k, .. } | W::Nvfp4Raw { k, .. } | W::Bf12 { k, .. } => *k, W::Bf16(_) => 0 }
 }
 
 pub struct GpuMtpLayer {
@@ -1003,18 +1117,26 @@ pub struct GpuMoe {
     pub si_local: usize,
 }
 
-/// Device-resident Asymmetric `TFQ5` SwiGLU routed-expert pack for one MoE layer (local EP slice
-/// `0..e_local`, matching `e0..e1` global experts).
+/// Device-resident Asymmetric `TFQ5` / `VeloQ1` SwiGLU routed-expert pack for one MoE layer (local
+/// EP slice `0..e_local`, matching `e0..e1` global experts). Supports heterogeneous per-expert
+/// `rate_x2[e]` and variable per-expert word offsets.
 pub struct GpuTfq5Moe {
     pub e_local: usize,
     pub hidden: usize,
     pub moe_ni: usize,
-    pub gt_rx2: u32,
-    pub up_rx2: u32,
-    pub dn_rx2: u32,
-    pub gt_w_stride: u64,
-    pub up_w_stride: u64,
-    pub dn_w_stride: u64,
+    pub gt_rx2: cudarc::driver::CudaSlice<u8>,
+    pub up_rx2: cudarc::driver::CudaSlice<u8>,
+    pub dn_rx2: cudarc::driver::CudaSlice<u8>,
+    pub gt_word_offs: cudarc::driver::CudaSlice<u64>,
+    pub up_word_offs: cudarc::driver::CudaSlice<u64>,
+    pub dn_word_offs: cudarc::driver::CudaSlice<u64>,
+    /// Tiny host mirrors (~7 KiB/layer) for zero-sync in-place `tp_shard.rs::shard_tfq5_moe` and cost scaling.
+    pub gt_rx2_host: Vec<u8>,
+    pub up_rx2_host: Vec<u8>,
+    pub dn_rx2_host: Vec<u8>,
+    pub gt_word_offs_host: Vec<u64>,
+    pub up_word_offs_host: Vec<u64>,
+    pub dn_word_offs_host: Vec<u64>,
     pub gt_w: cudarc::driver::CudaSlice<u32>,
     pub up_w: cudarc::driver::CudaSlice<u32>,
     pub dn_w: cudarc::driver::CudaSlice<u32>,
@@ -1027,6 +1149,19 @@ pub struct GpuTfq5Moe {
     pub up_sv: cudarc::driver::CudaSlice<u16>,
     pub dn_su: cudarc::driver::CudaSlice<u16>,
     pub dn_sv: cudarc::driver::CudaSlice<u16>,
+}
+
+impl GpuTfq5Moe {
+    /// Mean routed-expert bits-per-weight across all local experts `(gt_rx2 + up_rx2 + dn_rx2) / 6.0`.
+    pub fn avg_bpw(&self) -> f32 {
+        if self.e_local == 0 {
+            return 0.0;
+        }
+        let sum: u64 = (0..self.e_local)
+            .map(|e| self.gt_rx2_host[e] as u64 + self.up_rx2_host[e] as u64 + self.dn_rx2_host[e] as u64)
+            .sum();
+        sum as f32 / (6.0 * self.e_local as f32)
+    }
 }
 
 /// Preallocated GPU scratch for `Asym-TFQ5` MoE forward (sized for `M <= MAX_VERIFY`, `sk_n <= 4`),
@@ -1045,6 +1180,43 @@ pub struct Tfq5Scratch {
     pub act_rot: cudarc::driver::CudaSlice<u16>,
     pub act_sc: cudarc::driver::CudaSlice<f32>,
     pub moe_yf: cudarc::driver::CudaSlice<f32>,
+}
+
+/// Reusable tile-grouped GPU scratch for SM121a HMMA stock BF16 & 128×128 block-FP8 MoE
+/// (`moe_bf16_*`, `moe_fp8blk_*`). Allocated once at load for `M <= MAX_VERIFY` (100% CUDA-graph
+/// capturable, ~2.5 MiB) and lazily once for wide prefill (`CHUNK_M = 256`, ~18 MiB).
+pub struct DenseMoeScratch {
+    pub max_m: usize,
+    pub max_p: usize,
+    pub max_mi: usize,
+    pub sorted_tok: cudarc::driver::CudaSlice<i32>,
+    pub pair_pos: cudarc::driver::CudaSlice<i32>,
+    pub tile_e: cudarc::driver::CudaSlice<i32>,
+    pub tile_off: cudarc::driver::CudaSlice<i32>,
+    pub tile_cnt: cudarc::driver::CudaSlice<i32>,
+    pub total_tiles: cudarc::driver::CudaSlice<i32>,
+    pub act_buf: cudarc::driver::CudaSlice<half::bf16>,
+    pub pair_out: cudarc::driver::CudaSlice<f32>,
+}
+
+impl DenseMoeScratch {
+    pub fn alloc(dev: &Arc<CudaDevice>, max_m: usize, topk: usize, hidden: usize, max_mi: usize) -> anyhow::Result<Self> {
+        let max_p = (max_m * topk.max(1)).max(1);
+        let max_mi = max_mi.max(16);
+        Ok(Self {
+            max_m,
+            max_p,
+            max_mi,
+            sorted_tok: dev.alloc_zeros::<i32>(max_p)?,
+            pair_pos: dev.alloc_zeros::<i32>(max_p)?,
+            tile_e: dev.alloc_zeros::<i32>(max_p)?,
+            tile_off: dev.alloc_zeros::<i32>(max_p)?,
+            tile_cnt: dev.alloc_zeros::<i32>(max_p)?,
+            total_tiles: dev.alloc_zeros::<i32>(1)?,
+            act_buf: dev.alloc_zeros::<half::bf16>(max_p * max_mi)?,
+            pair_out: dev.alloc_zeros::<f32>(max_p * hidden.max(16))?,
+        })
+    }
 }
 
 /// A layer's FFN is either the dense MLP (qwen3_5) or an MoE block (qwen3_5_moe). One enum so the four
@@ -1120,11 +1292,19 @@ pub struct GpuHc {
 }
 
 /// Where the PLE n-gram table lives: NVFP4 records (device-resident or SSD), raw BF16 shards
-/// (device-resident or SSD, zero-conversion HF BF16), or ModelOpt FP8-E4M3 shards (device or SSD).
+/// (device-resident or SSD, zero-conversion HF BF16), lossless `bf12` device-resident (`192 B/row`,
+/// exact 0-ULP bit-identical to BF16), or ModelOpt FP8-E4M3 shards (device or SSD).
 pub enum PleTable {
     Device(cudarc::driver::CudaSlice<u8>),
     Ssd(crate::ple::PleSsd),
     Bf16Device(cudarc::driver::CudaSlice<u8>),
+    Bf12Device {
+        buf: cudarc::driver::CudaSlice<u8>,
+        esc_off: cudarc::driver::CudaSlice<i32>,
+        esc_kv: cudarc::driver::CudaSlice<u64>,
+        e_base: u32,
+        bucket_rows: usize,
+    },
     Bf16Ssd(crate::ple::PleBf16Ssd),
     Fp8Device { data: cudarc::driver::CudaSlice<u8>, scale: f32 },
     Fp8Ssd { ssd: crate::ple::PleBf16Ssd, scale: f32 },

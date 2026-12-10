@@ -606,7 +606,7 @@ __device__ __forceinline__ void mpk_dn_body_g(const uint16_t* __restrict__ base,
         if (topk != TOPK) __trap();
     }
     for (int e = tid; e < live && e < MPK_EMAX; e += THR) { s_off[e] = offs[e]; s_ix[e] = idxmap[e]; }
-    for (int i = tid; i < nrt && i < MPK_RTMAX; i += THR) { s_slot[i] = slotmap[ids[i]]; s_w[i] = wts[i]; }
+    for (int i = tid; i < nrt && i < MPK_RTMAX; i += THR) { const int id = ids[i]; s_slot[i] = (id >= 0) ? slotmap[id] : -1; s_w[i] = wts[i]; }
     int i_beg, i_step, i_end, n_items;
     mpk_items(live * T, flags, i_beg, i_step, i_end, n_items);
     const int total = n_items * NKS;
@@ -914,7 +914,7 @@ __device__ __forceinline__ void mpk_dn_body(const uint16_t* __restrict__ base, c
     for (int e = tid; e < live && e < MPK_EMAX; e += MPK_THREADS) { s_off[e] = offs[e]; s_ix[e] = idxmap[e]; }
     // The combine tables (== wp20_moe_dn's s_slot = slotmap[ids[i]], s_w = wts[i]); the router
     // wrote them before the gate/up launch — read ONCE per CTA, not per last arrival.
-    for (int i = tid; i < nrt && i < MPK_RTMAX; i += MPK_THREADS) { s_slot[i] = slotmap[ids[i]]; s_w[i] = wts[i]; }
+    for (int i = tid; i < nrt && i < MPK_RTMAX; i += MPK_THREADS) { const int id = ids[i]; s_slot[i] = (id >= 0) ? slotmap[id] : -1; s_w[i] = wts[i]; }
     int i_beg, i_step, i_end, n_items;
     mpk_items(live * T, flags, i_beg, i_step, i_end, n_items);
     const int total = n_items * NKS;

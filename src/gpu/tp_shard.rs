@@ -115,6 +115,7 @@ impl GpuModel {
         let gdn_factor = self.gdn_shard_factor();
         let expert_factor = self.experts_shard_factor();
         let vocab_factor = self.vocab_shard_factor();
+        let h = self.cfg.hidden_size;
         let (nh, nkv, hd) = (self.cfg.num_heads, self.cfg.num_kv_heads, self.cfg.head_dim);
         let qmul = if self.cfg.attn_out_gate() { 2 } else { 1 };
         let ((q0, qcnt), (kv0, kvcnt)) = attn_span_for(&self.cfg, rank, world, self.tp_shard_mixers());
@@ -209,28 +210,56 @@ impl GpuModel {
             // Attention: supports equal head split, KV-head replication (TP=8 on 27B: 3Q/1KV), and uneven KV-groups (TP=3).
             if attn_factor > 1 {
                 if let Some(fa) = &mut layer.fa {
-                    if let AttnIn::Fused(w) = &fa.qkv {
-                        let rotated = self.take_rotation_marker(w);
-                        let sharded = self.shard_mxfp4_col_slices(w, &qkv_slices);
-                        self.restore_rotation_marker(rotated, &sharded);
-                        fa.qkv = AttnIn::Fused(sharded);
+                    let q_slice = [(q0 * hd * qmul, qcnt * hd * qmul)];
+                    let kv_slice = [(kv0 * hd, kvcnt * hd)];
+                    match &fa.qkv {
+                        AttnIn::Fused(w) => {
+                            let rotated = self.take_rotation_marker(w);
+                            let sharded = self.shard_any_col_slices(w, h, &qkv_slices);
+                            self.restore_rotation_marker(rotated, &sharded);
+                            fa.qkv = AttnIn::Fused(sharded);
+                        }
+                        AttnIn::Split { q, k, v } => {
+                            let rq = self.take_rotation_marker(q);
+                            let rk = self.take_rotation_marker(k);
+                            let rv = self.take_rotation_marker(v);
+                            let sq = self.shard_any_col_slices(q, h, &q_slice);
+                            let sk = self.shard_any_col_slices(k, h, &kv_slice);
+                            let sv = self.shard_any_col_slices(v, h, &kv_slice);
+                            self.restore_rotation_marker(rq, &sq);
+                            self.restore_rotation_marker(rk, &sk);
+                            self.restore_rotation_marker(rv, &sv);
+                            fa.qkv = AttnIn::Split { q: sq, k: sk, v: sv };
+                        }
                     }
                     let rotated = self.take_rotation_marker(&fa.o_proj);
-                    let sharded = self.shard_mxfp4_row_slice(&fa.o_proj, q0 * hd, qcnt * hd);
+                    let sharded = self.shard_any_row_slice(&fa.o_proj, nh * hd, q0 * hd, qcnt * hd);
                     self.restore_rotation_marker(rotated, &sharded);
                     fa.o_proj = sharded;
                 }
             }
-            // GDN: supports both equal and uneven K-head splits (TP=3 `[6,5,5]`, TP=6 `[3,3,3,3,2,2]`).
+            // GDN: supports both equal and uneven K-head splits (TP=3 `[6,5,5]`, TP=6 `[3,3,3,3,2,2]`),
+            // and mixed quantized + Gold-BF16 Split layers (e.g. VeloQ1 QDA fallback).
             if gdn_factor > 1 {
                 if let Some(la) = &mut layer.la {
-                    if let GdnIn::Fused(w) = &la.in_proj {
-                        let rotated = self.take_rotation_marker(w);
-                        let sharded = self.shard_mxfp4_col_slices(w, &gdn_slices);
-                        self.restore_rotation_marker(rotated, &sharded);
-                        la.in_proj = GdnIn::Fused(sharded);
-                    } else {
-                        panic!("tp GDN shard: expected a fused (quantized) in_proj; the Split path is unsharded");
+                    let z_slice = [(gv0 * vd, gvcnt * vd)];
+                    match &mut la.in_proj {
+                        GdnIn::Fused(w) => {
+                            let rotated = self.take_rotation_marker(w);
+                            let sharded = self.shard_any_col_slices(w, h, &gdn_slices);
+                            self.restore_rotation_marker(rotated, &sharded);
+                            *w = sharded;
+                        }
+                        GdnIn::Split { qkv, z, b: _, a: _ } => {
+                            let rq = self.take_rotation_marker(qkv);
+                            let rz = self.take_rotation_marker(z);
+                            let sq = self.shard_any_col_slices(qkv, h, &conv_slices);
+                            let sz = self.shard_any_col_slices(z, h, &z_slice);
+                            self.restore_rotation_marker(rq, &sq);
+                            self.restore_rotation_marker(rz, &sz);
+                            *qkv = sq;
+                            *z = sz;
+                        }
                     }
                     la.conv1d  = self.shard_f32_slices(&la.conv1d, &conv_slices, ck);
                     la.a_log   = self.shard_f32_slices(&la.a_log, &[(gv0, gvcnt)], 1);
@@ -240,7 +269,7 @@ impl GpuModel {
                         la.dt_bias = self.pad_nan_redzone(&la.dt_bias, lin_nv);
                     }
                     let rotated = self.take_rotation_marker(&la.out_proj);
-                    let sharded = self.shard_mxfp4_row_slice(&la.out_proj, gv0 * vd, gvcnt * vd);
+                    let sharded = self.shard_any_row_slice(&la.out_proj, vdim, gv0 * vd, gvcnt * vd);
                     self.restore_rotation_marker(rotated, &sharded);
                     la.out_proj = sharded;
                 }
@@ -330,7 +359,8 @@ impl GpuModel {
         // attn_shard_factor's (mixers-gated + head counts divide) — the 35B's kv_heads=2 at world=4
         // keeps its MTP attention replicated here, same as its main attention.
         if want("attn") && attn_f > 1 {
-            let (nh, nkv, hd) = (self.cfg.num_heads, self.cfg.num_kv_heads, self.cfg.head_dim);
+            let h = self.cfg.hidden_size;
+        let (nh, nkv, hd) = (self.cfg.num_heads, self.cfg.num_kv_heads, self.cfg.head_dim);
             let qmul = if self.cfg.attn_out_gate() { 2 } else { 1 };
             let ((q0, qcnt), (kv0, kvcnt)) = attn_span_for(&self.cfg, rank, world, self.tp_shard_mixers());
             let q_full = nh * hd * qmul;
@@ -408,130 +438,10 @@ impl GpuModel {
                        the draft path now carries reduce sites)");
         }
     }
-    /// In-place 2D `(EP=[e0..e1), Inner-TP=[ni0..ni1))` slice of an `Asym-TFQ5` MoE layer.
+    /// In-place 2D `(EP=[e0..e1), Inner-TP=[ni0..ni1))` slice of an `Asym-TFQ5` / `VeloQ1` MoE layer
+    /// (supports heterogeneous per-expert `rate_x2[e]` and variable per-expert word offsets).
     fn shard_tfq5_moe(&self, full: GpuTfq5Moe, e0: usize, e1: usize, ni0: usize, ni1: usize) -> GpuTfq5Moe {
-        let e_local = e1 - e0;
-        let ni_local = ni1 - ni0;
-        assert!(e1 <= full.e_local && ni1 <= full.moe_ni && ni0 % 128 == 0 && ni_local % 128 == 0 && ni_local > 0,
-                "tfq5 2d shard [{e0}..{e1})/{} [{ni0}..{ni1})/{} invalid", full.e_local, full.moe_ni);
-        let nbr_full = full.moe_ni / 128;
-        let nbc_h = full.hidden / 128;
-        let br0 = ni0 / 128;
-        let nbr_local = ni_local / 128;
-        let n_sc_full = nbr_full * nbc_h;
-        let n_sc_local = nbr_local * nbc_h;
-        let gt_blk_w = 64 * 4 * (full.gt_rx2 as usize);
-        let up_blk_w = 64 * 4 * (full.up_rx2 as usize);
-        let dn_blk_w = 64 * 4 * (full.dn_rx2 as usize);
-        let gt_w_stride = (n_sc_local * gt_blk_w) as u64;
-        let up_w_stride = (n_sc_local * up_blk_w) as u64;
-        let dn_w_stride = (n_sc_local * dn_blk_w) as u64;
-        let copy_d2d = |dst_p: u64, src_p: u64, bytes: usize| unsafe {
-            let r = cudarc::driver::sys::cuMemcpyDtoDAsync_v2(dst_p, src_p, bytes, self.stream.stream);
-            assert!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "tfq5 2d shard D2D failed: {r:?}");
-        };
-        let slice_gu_w = |src: &cudarc::driver::CudaSlice<u32>, full_stride: usize, blk_w: usize| -> cudarc::driver::CudaSlice<u32> {
-            let local_stride = n_sc_local * blk_w;
-            let dst = self.dev.alloc_zeros::<u32>(e_local * local_stride).unwrap();
-            let sp = *src.device_ptr() as u64;
-            let dp = *dst.device_ptr() as u64;
-            let row_off = br0 * nbc_h * blk_w;
-            for le in 0..e_local {
-                copy_d2d(
-                    dp + (le * local_stride * 4) as u64,
-                    sp + (((e0 + le) * full_stride + row_off) * 4) as u64,
-                    local_stride * 4,
-                );
-            }
-            dst
-        };
-        let slice_dn_w = |src: &cudarc::driver::CudaSlice<u32>, full_stride: usize, blk_w: usize| -> cudarc::driver::CudaSlice<u32> {
-            let local_stride = n_sc_local * blk_w;
-            let dst = self.dev.alloc_zeros::<u32>(e_local * local_stride).unwrap();
-            let sp = *src.device_ptr() as u64;
-            let dp = *dst.device_ptr() as u64;
-            let run_w = nbr_local * blk_w;
-            for le in 0..e_local {
-                let s_e = (e0 + le) * full_stride;
-                let d_e = le * local_stride;
-                for br_h in 0..nbc_h {
-                    copy_d2d(
-                        dp + ((d_e + br_h * run_w) * 4) as u64,
-                        sp + ((s_e + (br_h * nbr_full + br0) * blk_w) * 4) as u64,
-                        run_w * 4,
-                    );
-                }
-            }
-            dst
-        };
-        let slice_gu_sc = |src: &cudarc::driver::CudaSlice<u16>| -> cudarc::driver::CudaSlice<u16> {
-            let dst = self.dev.alloc_zeros::<u16>(e_local * n_sc_local).unwrap();
-            let sp = *src.device_ptr() as u64;
-            let dp = *dst.device_ptr() as u64;
-            for le in 0..e_local {
-                copy_d2d(
-                    dp + (le * n_sc_local * 2) as u64,
-                    sp + (((e0 + le) * n_sc_full + br0 * nbc_h) * 2) as u64,
-                    n_sc_local * 2,
-                );
-            }
-            dst
-        };
-        let slice_dn_sc = |src: &cudarc::driver::CudaSlice<u16>| -> cudarc::driver::CudaSlice<u16> {
-            let dst = self.dev.alloc_zeros::<u16>(e_local * n_sc_local).unwrap();
-            let sp = *src.device_ptr() as u64;
-            let dp = *dst.device_ptr() as u64;
-            for le in 0..e_local {
-                let s_e = (e0 + le) * n_sc_full;
-                let d_e = le * n_sc_local;
-                for br_h in 0..nbc_h {
-                    copy_d2d(
-                        dp + ((d_e + br_h * nbr_local) * 2) as u64,
-                        sp + ((s_e + br_h * nbr_full + br0) * 2) as u64,
-                        nbr_local * 2,
-                    );
-                }
-            }
-            dst
-        };
-        let slice_vec = |src: &cudarc::driver::CudaSlice<u16>, full_len: usize, off: usize, take: usize| -> cudarc::driver::CudaSlice<u16> {
-            let dst = self.dev.alloc_zeros::<u16>(e_local * take).unwrap();
-            let sp = *src.device_ptr() as u64;
-            let dp = *dst.device_ptr() as u64;
-            for le in 0..e_local {
-                copy_d2d(
-                    dp + (le * take * 2) as u64,
-                    sp + (((e0 + le) * full_len + off) * 2) as u64,
-                    take * 2,
-                );
-            }
-            dst
-        };
-        let out = GpuTfq5Moe {
-            e_local,
-            hidden: full.hidden,
-            moe_ni: ni_local,
-            gt_rx2: full.gt_rx2,
-            up_rx2: full.up_rx2,
-            dn_rx2: full.dn_rx2,
-            gt_w_stride,
-            up_w_stride,
-            dn_w_stride,
-            gt_w: slice_gu_w(&full.gt_w, full.gt_w_stride as usize, gt_blk_w),
-            up_w: slice_gu_w(&full.up_w, full.up_w_stride as usize, up_blk_w),
-            dn_w: slice_dn_w(&full.dn_w, full.dn_w_stride as usize, dn_blk_w),
-            gt_sc: slice_gu_sc(&full.gt_sc),
-            up_sc: slice_gu_sc(&full.up_sc),
-            dn_sc: slice_dn_sc(&full.dn_sc),
-            gt_su: slice_vec(&full.gt_su, full.hidden, 0, full.hidden),
-            gt_sv: slice_vec(&full.gt_sv, full.moe_ni, ni0, ni_local),
-            up_su: slice_vec(&full.up_su, full.hidden, 0, full.hidden),
-            up_sv: slice_vec(&full.up_sv, full.moe_ni, ni0, ni_local),
-            dn_su: slice_vec(&full.dn_su, full.moe_ni, ni0, ni_local),
-            dn_sv: slice_vec(&full.dn_sv, full.hidden, 0, full.hidden),
-        };
-        self.sync_stream(); // order D2D before `full` drops on NULL stream
-        out
+        shard_tfq5_moe_on_stream(&self.dev, &self.stream, full, e0, e1, ni0, ni1)
     }
 
     /// Whether the MTP block sharding is on (head's --tp-shard-mtp; --tp-shard-mtp alias;
@@ -588,6 +498,7 @@ impl GpuModel {
                 W::Fp8Blk { m, k, .. } => ("fp8blk", *m, *k, w.bytes()),
                 W::Nvfp4 { m, k, .. } => ("nvfp4", *m, *k, w.bytes()),
                 W::Nvfp4Raw { m, k, .. } => ("nvfp4raw", *m, *k, w.bytes()),
+                W::Bf12 { m, k, .. } => ("bf12", *m, *k, w.bytes()),
             };
             rows.push((site.to_string(), recipe, m, k, bytes, status));
         }
@@ -927,6 +838,44 @@ impl GpuModel {
             out.extend_from_slice(&host[base..base + take * row_stride]);
         }
         self.dev.htod_sync_copy(&out).expect("htod gdn f32")
+    }
+    fn shard_any_col_slices(&mut self, w: &W, k_full: usize, slices: &[(usize, usize)]) -> W {
+        if matches!(w, W::Bf16(_)) {
+            self.shard_bf16_col_slices(w, k_full, slices)
+        } else {
+            self.shard_mxfp4_col_slices(w, slices)
+        }
+    }
+    fn shard_any_row_slice(&mut self, w: &W, k_full: usize, k_off: usize, k_take: usize) -> W {
+        if matches!(w, W::Bf16(_)) {
+            self.shard_bf16_row_slice(w, k_full, k_off, k_take)
+        } else {
+            self.shard_mxfp4_row_slice(w, k_off, k_take)
+        }
+    }
+    fn shard_bf16_col_slices(&self, w: &W, k_full: usize, slices: &[(usize, usize)]) -> W {
+        let b = match w {
+            W::Bf16(b) => b,
+            _ => panic!("tp bf16 col-slice: expected Bf16"),
+        };
+        let host = self.dev.dtoh_sync_copy(b).expect("dtoh bf16 col-slice");
+        assert!(k_full > 0 && host.len() % k_full == 0,
+                "tp bf16 col-slice len {} not divisible by k={k_full}", host.len());
+        let m = host.len() / k_full;
+        let sliced = shard_bf16_2d(&host, m, k_full, &LoadShardOp::ColSlices(slices.to_vec()));
+        W::Bf16(self.dev.htod_sync_copy(&sliced).expect("htod bf16 col-slice"))
+    }
+    fn shard_bf16_row_slice(&self, w: &W, k_full: usize, k_off: usize, k_take: usize) -> W {
+        let b = match w {
+            W::Bf16(b) => b,
+            _ => panic!("tp bf16 row-slice: expected Bf16"),
+        };
+        let host = self.dev.dtoh_sync_copy(b).expect("dtoh bf16 row-slice");
+        assert!(k_full > 0 && host.len() % k_full == 0,
+                "tp bf16 row-slice len {} not divisible by k={k_full}", host.len());
+        let m = host.len() / k_full;
+        let sliced = shard_bf16_2d(&host, m, k_full, &LoadShardOp::RowSlice(k_off, k_take));
+        W::Bf16(self.dev.htod_sync_copy(&sliced).expect("htod bf16 row-slice"))
     }
     fn shard_col_slices(&self, w: &W, slices: &[(usize, usize)]) -> W {
         match w {
@@ -1383,4 +1332,172 @@ impl GpuModel {
             m, k: k_local,
         }
     }
+}
+
+/// Standalone 2D `(EP=[e0..e1), Inner-TP=[ni0..ni1))` D2D slicer for `GpuTfq5Moe`
+/// (supports heterogeneous per-expert `rate_x2[e]` and variable per-expert word offsets).
+pub(super) fn shard_tfq5_moe_on_stream(
+    dev: &std::sync::Arc<cudarc::driver::CudaDevice>,
+    stream: &cudarc::driver::CudaStream,
+    full: GpuTfq5Moe,
+    e0: usize,
+    e1: usize,
+    ni0: usize,
+    ni1: usize,
+) -> GpuTfq5Moe {
+    let e_local = e1 - e0;
+    let ni_local = ni1 - ni0;
+    assert!(e1 <= full.e_local && ni1 <= full.moe_ni && ni0 % 128 == 0 && ni_local % 128 == 0 && ni_local > 0,
+            "tfq5 2d shard [{e0}..{e1})/{} [{ni0}..{ni1})/{} invalid", full.e_local, full.moe_ni);
+    let nbr_full = full.moe_ni / 128;
+    let nbc_h = full.hidden / 128;
+    let br0 = ni0 / 128;
+    let nbr_local = ni_local / 128;
+    let n_sc_full = nbr_full * nbc_h;
+    let n_sc_local = nbr_local * nbc_h;
+    let copy_d2d = |dst_p: u64, src_p: u64, bytes: usize| unsafe {
+        let r = cudarc::driver::sys::cuMemcpyDtoDAsync_v2(dst_p, src_p, bytes, stream.stream);
+        assert!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "tfq5 2d shard D2D failed: {r:?}");
+    };
+    let build_meta = |rx2_full: &[u8]| -> (Vec<u8>, Vec<u64>, usize) {
+        let mut rx2_loc = Vec::with_capacity(e_local);
+        let mut offs_loc = Vec::with_capacity(e_local);
+        let mut tot = 0usize;
+        for le in 0..e_local {
+            let r = rx2_full[e0 + le];
+            rx2_loc.push(r);
+            offs_loc.push(tot as u64);
+            tot += n_sc_local * 64 * 4 * (r as usize);
+        }
+        (rx2_loc, offs_loc, tot)
+    };
+    let (gt_rx2_host, gt_word_offs_host, gt_tot_w) = build_meta(&full.gt_rx2_host);
+    let (up_rx2_host, up_word_offs_host, up_tot_w) = build_meta(&full.up_rx2_host);
+    let (dn_rx2_host, dn_word_offs_host, dn_tot_w) = build_meta(&full.dn_rx2_host);
+
+    let slice_gu_w = |src: &cudarc::driver::CudaSlice<u32>,
+                      src_offs: &[u64],
+                      rx2_loc: &[u8],
+                      dst_offs: &[u64],
+                      tot_w: usize| -> cudarc::driver::CudaSlice<u32> {
+        let dst = dev.alloc_zeros::<u32>(tot_w).unwrap();
+        let sp = *src.device_ptr() as u64;
+        let dp = *dst.device_ptr() as u64;
+        for le in 0..e_local {
+            let blk_w = 64 * 4 * (rx2_loc[le] as usize);
+            let local_words = n_sc_local * blk_w;
+            let row_off = br0 * nbc_h * blk_w;
+            let s_off = src_offs[e0 + le] as usize + row_off;
+            let d_off = dst_offs[le] as usize;
+            copy_d2d(
+                dp + (d_off * 4) as u64,
+                sp + (s_off * 4) as u64,
+                local_words * 4,
+            );
+        }
+        dst
+    };
+    let slice_dn_w = |src: &cudarc::driver::CudaSlice<u32>,
+                      src_offs: &[u64],
+                      rx2_loc: &[u8],
+                      dst_offs: &[u64],
+                      tot_w: usize| -> cudarc::driver::CudaSlice<u32> {
+        let dst = dev.alloc_zeros::<u32>(tot_w).unwrap();
+        let sp = *src.device_ptr() as u64;
+        let dp = *dst.device_ptr() as u64;
+        for le in 0..e_local {
+            let blk_w = 64 * 4 * (rx2_loc[le] as usize);
+            let run_w = nbr_local * blk_w;
+            let s_e = src_offs[e0 + le] as usize;
+            let d_e = dst_offs[le] as usize;
+            for br_h in 0..nbc_h {
+                copy_d2d(
+                    dp + ((d_e + br_h * run_w) * 4) as u64,
+                    sp + ((s_e + (br_h * nbr_full + br0) * blk_w) * 4) as u64,
+                    run_w * 4,
+                );
+            }
+        }
+        dst
+    };
+    let slice_gu_sc = |src: &cudarc::driver::CudaSlice<u16>| -> cudarc::driver::CudaSlice<u16> {
+        let dst = dev.alloc_zeros::<u16>(e_local * n_sc_local).unwrap();
+        let sp = *src.device_ptr() as u64;
+        let dp = *dst.device_ptr() as u64;
+        for le in 0..e_local {
+            copy_d2d(
+                dp + (le * n_sc_local * 2) as u64,
+                sp + (((e0 + le) * n_sc_full + br0 * nbc_h) * 2) as u64,
+                n_sc_local * 2,
+            );
+        }
+        dst
+    };
+    let slice_dn_sc = |src: &cudarc::driver::CudaSlice<u16>| -> cudarc::driver::CudaSlice<u16> {
+        let dst = dev.alloc_zeros::<u16>(e_local * n_sc_local).unwrap();
+        let sp = *src.device_ptr() as u64;
+        let dp = *dst.device_ptr() as u64;
+        for le in 0..e_local {
+            let s_e = (e0 + le) * n_sc_full;
+            let d_e = le * n_sc_local;
+            for br_h in 0..nbc_h {
+                copy_d2d(
+                    dp + ((d_e + br_h * nbr_local) * 2) as u64,
+                    sp + ((s_e + br_h * nbr_full + br0) * 2) as u64,
+                    nbr_local * 2,
+                );
+            }
+        }
+        dst
+    };
+    let slice_vec = |src: &cudarc::driver::CudaSlice<u16>, full_len: usize, off: usize, take: usize| -> cudarc::driver::CudaSlice<u16> {
+        let dst = dev.alloc_zeros::<u16>(e_local * take).unwrap();
+        let sp = *src.device_ptr() as u64;
+        let dp = *dst.device_ptr() as u64;
+        for le in 0..e_local {
+            copy_d2d(
+                dp + (le * take * 2) as u64,
+                sp + (((e0 + le) * full_len + off) * 2) as u64,
+                take * 2,
+            );
+        }
+        dst
+    };
+    let gt_w = slice_gu_w(&full.gt_w, &full.gt_word_offs_host, &gt_rx2_host, &gt_word_offs_host, gt_tot_w);
+    let up_w = slice_gu_w(&full.up_w, &full.up_word_offs_host, &up_rx2_host, &up_word_offs_host, up_tot_w);
+    let dn_w = slice_dn_w(&full.dn_w, &full.dn_word_offs_host, &dn_rx2_host, &dn_word_offs_host, dn_tot_w);
+    let out = GpuTfq5Moe {
+        e_local,
+        hidden: full.hidden,
+        moe_ni: ni_local,
+        gt_rx2: dev.htod_sync_copy(&gt_rx2_host).unwrap(),
+        up_rx2: dev.htod_sync_copy(&up_rx2_host).unwrap(),
+        dn_rx2: dev.htod_sync_copy(&dn_rx2_host).unwrap(),
+        gt_word_offs: dev.htod_sync_copy(&gt_word_offs_host).unwrap(),
+        up_word_offs: dev.htod_sync_copy(&up_word_offs_host).unwrap(),
+        dn_word_offs: dev.htod_sync_copy(&dn_word_offs_host).unwrap(),
+        gt_rx2_host,
+        up_rx2_host,
+        dn_rx2_host,
+        gt_word_offs_host,
+        up_word_offs_host,
+        dn_word_offs_host,
+        gt_w,
+        up_w,
+        dn_w,
+        gt_sc: slice_gu_sc(&full.gt_sc),
+        up_sc: slice_gu_sc(&full.up_sc),
+        dn_sc: slice_dn_sc(&full.dn_sc),
+        gt_su: slice_vec(&full.gt_su, full.hidden, 0, full.hidden),
+        gt_sv: slice_vec(&full.gt_sv, full.moe_ni, ni0, ni_local),
+        up_su: slice_vec(&full.up_su, full.hidden, 0, full.hidden),
+        up_sv: slice_vec(&full.up_sv, full.moe_ni, ni0, ni_local),
+        dn_su: slice_vec(&full.dn_su, full.moe_ni, ni0, ni_local),
+        dn_sv: slice_vec(&full.dn_sv, full.hidden, 0, full.hidden),
+    };
+    unsafe {
+        let r = cudarc::driver::sys::cuStreamSynchronize(stream.stream);
+        assert!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "tfq5 2d shard sync failed: {r:?}");
+    }
+    out
 }

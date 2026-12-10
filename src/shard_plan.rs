@@ -80,6 +80,9 @@ pub trait GenSource: Send + Sync + std::fmt::Debug {
     fn hash(&self) -> Result<String>;
     /// Stream the bytes (exactly `size()` of them).
     fn write_to(&self, w: &mut dyn Write) -> Result<()>;
+    /// Optional backing source file path so multi-rank generated shards from the same
+    /// source file can be hashed together in a single sequential NVMe pass.
+    fn source_path(&self) -> Option<&std::path::Path> { None }
 }
 
 #[derive(Clone, Debug)]
@@ -571,6 +574,13 @@ pub fn applies(dir: &Path, world: usize) -> Option<ShardFormat> {
     if fmt == ShardFormat::Dsv41 { return crate::dsv41::load::ship::applies(dir, world).then_some(fmt); }
     if fmt == ShardFormat::Inkling2 {
         let pack = crate::inkling2::pack::Inkling2Pack::open(dir).ok()?;
+        if pack.is_tfq5() {
+            // Variable-rate Asymmetric TFQ5 Inkling-2 packs (e.g. Inkling-2-Small-VeloQ1-2.00bpw) ship
+            // zero-disk-copy 128-block inner-TP `.tffp5` slices per rank (`deal = "tfq5_tp"`).
+            return (world >= 2
+                && crate::inkling2::tp::shard::inner_range_iblk(pack.cfg.inter, world, 0, 128).is_ok())
+                .then_some(fmt);
+        }
         if pack.is_exl3() {
             // EP-sharded EXL3 Inkling-2 packs (e.g. Inkling-2-Small EXL3, 384 experts) ship per-rank shards.
             return (world >= 2 && pack.cfg.n_experts % world == 0).then_some(fmt);
@@ -646,10 +656,17 @@ pub fn inkling2_stacked_expert(name: &str) -> Option<(usize, &'static str, bool)
     }
 }
 
-/// Default Inkling-2 shard-shipping deal for `dir`: `"ep_contig"` for EXL3 packs, `"inner_tp"` for stacked NVFP4/MXFP8.
+/// Default Inkling-2 shard-shipping deal for `dir`: `"tfq5_tp"` for VeloQ1/TFQ5 packs,
+/// `"ep_contig"` for EXL3 packs, `"inner_tp"` for stacked NVFP4/MXFP8.
 pub fn inkling2_deal(dir: &Path) -> Result<String> {
     let pack = crate::inkling2::pack::Inkling2Pack::open(dir)?;
-    Ok(if pack.is_exl3() { "ep_contig".into() } else { "inner_tp".into() })
+    Ok(if pack.is_tfq5() {
+        "tfq5_tp".into()
+    } else if pack.is_exl3() {
+        "ep_contig".into()
+    } else {
+        "inner_tp".into()
+    })
 }
 
 fn shard_info_bytes(fmt: ShardFormat, world: usize, rank: usize, deal: &str, dir: &Path, presliced: &[String]) -> Result<Vec<u8>> {
@@ -709,6 +726,72 @@ fn plan_inkling2(dir: &Path, world: usize, rank: usize, deal: &str) -> Result<Ra
     } else {
         deal
     };
+    if deal == "tfq5_tp" {
+        let (c0, c1) = crate::inkling2::tp::shard::inner_range_iblk(cfg.inter, world, rank, 128)?;
+        let (_wmap, files) = index_files(dir)?;
+        let mut out = Vec::new();
+        let mut new_map: BTreeMap<String, String> = BTreeMap::new();
+        for f in &files {
+            let path = dir.join(f);
+            let hdr = crate::exl3::shard_header(&path.to_string_lossy())?;
+            let mut ents: Vec<(&String, &crate::exl3::HdrEntry)> = hdr.iter().collect();
+            ents.sort_by_key(|(_, e)| e.offset);
+            let all_kept = !ents.is_empty() && ents.iter().all(|(name, _)| !is_visual(name));
+            if all_kept {
+                for (name, _) in &ents {
+                    new_map.insert((*name).clone(), f.clone());
+                }
+                out.push(PlanFile { logical: f.clone(), src: PlanSrc::Whole(path) });
+                continue;
+            }
+            let mut common = Vec::new();
+            for (name, e) in ents {
+                if is_visual(name) { continue; }
+                common.push(Piece {
+                    rows: 1, stride: 0, name: name.clone(), dtype: e.dtype.clone(), shape: e.shape.clone(),
+                    src: path.clone(), off: e.offset as u64, len: e.n_bytes as u64,
+                });
+            }
+            if !common.is_empty() {
+                let logical = format!("seg/common-{}.safetensors", stem(f));
+                for p in &common { new_map.insert(p.name.clone(), logical.clone()); }
+                out.push(PlanFile { logical, src: PlanSrc::Segment(common) });
+            }
+        }
+        let tables_path = dir.join("pw_v5_tables.bin");
+        anyhow::ensure!(tables_path.is_file(), "shard plan (inkling2 tfq5_tp): missing {}", tables_path.display());
+        out.push(PlanFile { logical: "pw_v5_tables.bin".into(), src: PlanSrc::Whole(tables_path) });
+        for l in 0..nl {
+            let src_path = crate::kimi31::tfq5::tfq5_layer_path(dir, l);
+            let gen = crate::kimi31::tfq5::Tfp5SliceGenSource::build_tp(
+                &src_path, ne, c0, c1, cfg.hidden, cfg.inter,
+            )?;
+            out.push(PlanFile {
+                logical: format!("moe_L{l:02}.tffp5"),
+                src: PlanSrc::Generated(std::sync::Arc::new(gen)),
+            });
+        }
+        if dir.join("mtp.safetensors").is_file() {
+            out.push(PlanFile { logical: "mtp.safetensors".into(), src: PlanSrc::Whole(dir.join("mtp.safetensors")) });
+        }
+        let mut shipped_meta: BTreeSet<String> = BTreeSet::new();
+        for f in crate::cluster::PACK_READ_FILES
+            .iter()
+            .copied()
+            .chain(["tiktoken/tokenizer.model", "quant_manifest.json", "rtaq_allocation.json", "expert_routing_profile.json"])
+        {
+            if f == "model.safetensors.index.json" || !shipped_meta.insert(f.to_string()) { continue; }
+            if dir.join(f).is_file() {
+                out.push(PlanFile { logical: f.to_string(), src: PlanSrc::Whole(dir.join(f)) });
+            }
+        }
+        let mut plan = RankPlan { format: ShardFormat::Inkling2, world, rank, deal: deal.into(), files: out, presliced: Vec::new() };
+        let total = plan.total_bytes()?;
+        plan.files.push(PlanFile { logical: "model.safetensors.index.json".into(), src: PlanSrc::Bytes(index_bytes(&new_map, total)?) });
+        plan.files.push(PlanFile { logical: SHARD_FILE.into(), src: PlanSrc::Bytes(shard_info_bytes(ShardFormat::Inkling2, world, rank, deal, dir, &[])?) });
+        plan.files.sort_by(|a, b| a.logical.cmp(&b.logical));
+        return Ok(plan);
+    }
     if deal == "inner_tp" {
         let (c0, c1) = crate::inkling2::tp::shard::inner_range(cfg.inter, world, rank)?;
         let inner = c1 - c0;
@@ -804,7 +887,7 @@ fn plan_inkling2(dir: &Path, world: usize, rank: usize, deal: &str) -> Result<Ra
         plan.files.sort_by(|a, b| a.logical.cmp(&b.logical));
         return Ok(plan);
     }
-    anyhow::ensure!(deal == "ep_contig", "shard plan (inkling2): unsupported deal '{deal}' (expected ep_contig or inner_tp)");
+    anyhow::ensure!(deal == "ep_contig", "shard plan (inkling2): unsupported deal '{deal}' (expected tfq5_tp, ep_contig, or inner_tp)");
     anyhow::ensure!(ne > 0 && ne % world == 0, "shard plan (inkling2): {ne} experts do not divide by world {world}");
     let (e0, e1) = crate::inkling2::tp::shard::expert_range(ne, world, rank)?;
     let (_wmap, files) = index_files(dir)?;
@@ -1029,11 +1112,25 @@ fn nvfp4_per_expert(name: &str) -> Option<(usize, &'static str, &'static str)> {
     let part_s: &'static str = match part {
         "weight" => "weight",
         "weight_scale" => "weight_scale",
+        "weight_scale_inv" => "weight_scale_inv",
         "weight_scale_2" => "weight_scale_2",
         "input_scale" => "input_scale",
         _ => return None,
     };
     Some((e, proj_s, part_s))
+}
+
+/// Match stock BF16 stacked 3D trunk MoE tensor:
+/// `model[.language_model].layers.<L>.mlp.experts.<gate_up_proj|down_proj>` (excludes `mtp.*`).
+fn bf16_stacked_expert(name: &str) -> Option<&'static str> {
+    let rest = name.strip_prefix("model.language_model.layers.")
+        .or_else(|| name.strip_prefix("model.layers."))?;
+    let (_l, rest) = rest.split_once('.')?;
+    match rest {
+        "mlp.experts.gate_up_proj" => Some("gate_up_proj"),
+        "mlp.experts.down_proj" => Some("down_proj"),
+        _ => None,
+    }
 }
 
 /// NVFP4: a stacked routed-expert raw tensor (`...mlp.experts.{gate_up,down}_proj.weight_{packed,scale}`) whose
@@ -1062,32 +1159,38 @@ fn plan_nvfp4(dir: &Path, world: usize, rank: usize) -> Result<RankPlan> {
         let mut ents: Vec<(&String, &crate::exl3::HdrEntry)> = hdr.iter().collect();
         ents.sort_by_key(|(_, e)| e.offset);
         let (mut common, mut band) = (Vec::new(), Vec::new());
+        let mut modified = false;
         // a banded tensor's SIBLINGS (its weight_global_scale, ...) travel in the same segment: the NVFP4 loader
         // assembles a quantized tensor's parts from ONE shard file
         let banded_bases: BTreeSet<String> = ents.iter().filter(|(n, _)| nvfp4_band(n, &cfg, world))
             .filter_map(|(n, _)| n.rsplit_once(".weight_").map(|(b, _)| b.to_string())).collect();
         for (name, e) in ents {
-            if name.contains(".visual.") || name.starts_with("model.visual") { continue; } // the tower runs on the head
-            // ModelOpt per-expert NVFP4 (`RadixArk/Qwen4-35B-A3B-NVFP4`): drop off-rank experts and
-            // preslice Inner-TP `[ni0..ni1)` on each kept expert's gate/up rows and down columns.
+            if name.contains(".visual.") || name.starts_with("model.visual") { modified = true; continue; } // the tower runs on the head
+            // Per-expert NVFP4 (`RadixArk/Qwen4-35B-A3B-NVFP4`) & Stock 128x128 FP8 (`Qwen/Qwen4-35B-A3B-FP8`):
+            // drop off-rank experts and preslice Inner-TP `[ni0..ni1)` on each kept expert's gate/up rows and down columns.
             if moe_2d_active {
                 if let Some((e_idx, proj, part)) = nvfp4_per_expert(name) {
                     used_moe2d = true;
+                    modified = true;
                     if e_idx < e0 || e_idx >= e1 { continue; }
                     let mut piece = Piece { rows: 1, stride: 0, name: name.clone(), dtype: e.dtype.clone(), shape: e.shape.clone(), src: path.clone(),
                                             off: e.offset as u64, len: e.n_bytes as u64 };
                     if it_w > 1 && e.shape.len() == 2 && (part == "weight" || part == "weight_scale") {
                         let (m, cols) = (e.shape[0], e.shape[1]);
                         if proj == "gate_proj" || proj == "up_proj" {
-                            anyhow::ensure!(m == cfg.moe_intermediate_size, "shard plan (nvfp4 per-expert): {name} rows {m} != {}", cfg.moe_intermediate_size);
+                            anyhow::ensure!(m == cfg.moe_intermediate_size, "shard plan (per-expert): {name} rows {m} != {}", cfg.moe_intermediate_size);
                             let row_b = (e.n_bytes / m) as u64;
                             piece.off += ni0 as u64 * row_b;
                             piece.len = ni_cnt as u64 * row_b;
                             piece.shape = vec![ni_cnt, cols];
                         } else {
-                            // down_proj: [hidden, moe_ni/2] (weight) or [hidden, moe_ni/16] (weight_scale) — strided K slice!
-                            let div = if part == "weight" { 2usize } else { 16usize };
-                            anyhow::ensure!(cols == cfg.moe_intermediate_size / div, "shard plan (nvfp4 per-expert): {name} cols {cols} != {}", cfg.moe_intermediate_size / div);
+                            // down_proj: NVFP4 weight [H, mi/2], NVFP4 scale [H, mi/16], FP8 weight [H, mi] — strided K slice!
+                            let div = if part == "weight" {
+                                if e.dtype == "F8_E4M3" { 1usize } else { 2usize }
+                            } else {
+                                16usize
+                            };
+                            anyhow::ensure!(cols == cfg.moe_intermediate_size / div, "shard plan (per-expert): {name} cols {cols} != {}", cfg.moe_intermediate_size / div);
                             let row_b = (e.n_bytes / m) as u64;
                             let elem_b = row_b / (cols as u64);
                             let c0 = ni0 / div;
@@ -1101,15 +1204,92 @@ fn plan_nvfp4(dir: &Path, world: usize, rank: usize) -> Result<RankPlan> {
                         if part == "weight" {
                             presliced.push(name.clone());
                         }
+                    } else if it_w > 1 && e.shape.len() == 2 && part == "weight_scale_inv" {
+                        // 128x128 block-scaled FP8 `weight_scale_inv`: [M/128, K/128]
+                        anyhow::ensure!(ni0 % 128 == 0 && ni_cnt % 128 == 0, "shard plan (fp8 scale_inv): ni [{ni0},{ni1}) not 128-aligned");
+                        let (m, cols) = (e.shape[0], e.shape[1]);
+                        let row_b = (e.n_bytes / m) as u64;
+                        if proj == "gate_proj" || proj == "up_proj" {
+                            anyhow::ensure!(m == cfg.moe_intermediate_size / 128, "shard plan (fp8 scale_inv): {name} rows {m} != {}", cfg.moe_intermediate_size / 128);
+                            piece.off += (ni0 / 128) as u64 * row_b;
+                            piece.len = (ni_cnt / 128) as u64 * row_b;
+                            piece.shape = vec![ni_cnt / 128, cols];
+                        } else {
+                            anyhow::ensure!(cols == cfg.moe_intermediate_size / 128, "shard plan (fp8 scale_inv): {name} cols {cols} != {}", cfg.moe_intermediate_size / 128);
+                            let elem_b = row_b / (cols as u64);
+                            let c0 = ni0 / 128;
+                            let c_cnt = ni_cnt / 128;
+                            piece.rows = m as u64;
+                            piece.stride = row_b;
+                            piece.off += c0 as u64 * elem_b;
+                            piece.len = (m as u64) * (c_cnt as u64) * elem_b;
+                            piece.shape = vec![m, c_cnt];
+                        }
                     }
                     band.push(piece);
                     continue;
+                }
+                // Stock BF16 stacked 3D MoE (`Qwen/Qwen4-35B-A3B`): 2D `(EP=[e0..e1), IT=[ni0..ni1))` preslice!
+                if let Some(proj) = bf16_stacked_expert(name) {
+                    if e.dtype == "BF16" && e.shape.len() == 3 && e.shape[0] == cfg.num_experts {
+                        used_moe2d = true;
+                        modified = true;
+                        let ne_l = e1 - e0;
+                        let mi = cfg.moe_intermediate_size;
+                        let h = cfg.hidden_size;
+                        let piece = if proj == "gate_up_proj" {
+                            anyhow::ensure!(e.shape == [cfg.num_experts, 2 * mi, h],
+                                "shard plan (bf16 3d): {name} bad shape {:?}", e.shape);
+                            if it_w == 1 {
+                                let exp_b = (2 * mi * h * 2) as u64;
+                                Piece {
+                                    rows: 1, stride: 0, name: name.clone(), dtype: e.dtype.clone(),
+                                    shape: vec![ne_l, 2 * mi, h], src: path.clone(),
+                                    off: e.offset as u64 + e0 as u64 * exp_b, len: ne_l as u64 * exp_b,
+                                }
+                            } else {
+                                // Gate[e, ni0..ni1, :] and Up[e, mi+ni0..mi+ni1, :] sit at constant stride `mi*h*2`!
+                                let stride = (mi * h * 2) as u64;
+                                let run_b = (ni_cnt * h * 2) as u64;
+                                let off = e.offset as u64 + ((e0 * 2 * mi + ni0) * h * 2) as u64;
+                                Piece {
+                                    rows: (2 * ne_l) as u64, stride, name: name.clone(), dtype: e.dtype.clone(),
+                                    shape: vec![ne_l, 2 * ni_cnt, h], src: path.clone(),
+                                    off, len: (2 * ne_l) as u64 * run_b,
+                                }
+                            }
+                        } else {
+                            anyhow::ensure!(e.shape == [cfg.num_experts, h, mi],
+                                "shard plan (bf16 3d): {name} bad shape {:?}", e.shape);
+                            if it_w == 1 {
+                                let exp_b = (h * mi * 2) as u64;
+                                Piece {
+                                    rows: 1, stride: 0, name: name.clone(), dtype: e.dtype.clone(),
+                                    shape: vec![ne_l, h, mi], src: path.clone(),
+                                    off: e.offset as u64 + e0 as u64 * exp_b, len: ne_l as u64 * exp_b,
+                                }
+                            } else {
+                                let stride = (mi * 2) as u64;
+                                let run_b = (ni_cnt * 2) as u64;
+                                let off = e.offset as u64 + ((e0 * h * mi + ni0) * 2) as u64;
+                                Piece {
+                                    rows: (ne_l * h) as u64, stride, name: name.clone(), dtype: e.dtype.clone(),
+                                    shape: vec![ne_l, h, ni_cnt], src: path.clone(),
+                                    off, len: (ne_l * h) as u64 * run_b,
+                                }
+                            }
+                        };
+                        presliced.push(name.clone());
+                        band.push(piece);
+                        continue;
+                    }
                 }
             }
             let sibling = name.rsplit_once(".weight_").map_or(false, |(b, _)| banded_bases.contains(b));
             let mut piece = Piece { rows: 1, stride: 0, name: name.clone(), dtype: e.dtype.clone(), shape: e.shape.clone(), src: path.clone(),
                                     off: e.offset as u64, len: e.n_bytes as u64 };
             if nvfp4_band(name, &cfg, world) {
+                modified = true;
                 anyhow::ensure!(e.shape.len() == 2, "shard plan (nvfp4): {name} is not 2-D ({:?})", e.shape);
                 let (m, cols) = (e.shape[0], e.shape[1]);
                 anyhow::ensure!(m % world == 0 && (m / world) % 16 == 0, "shard plan (nvfp4): {name} rows {m} do not band by {world}");
@@ -1123,16 +1303,22 @@ fn plan_nvfp4(dir: &Path, world: usize, rank: usize) -> Result<RankPlan> {
                 presliced.push(name.clone());
                 band.push(piece);
             } else if sibling {
+                modified = true;
                 band.push(piece); // whole (e.g. the [1] global scale), next to its banded parts
             } else {
                 common.push(piece);
             }
         }
-        for (kind, ps) in [("common", common), ("experts", band)] {
-            if ps.is_empty() { continue; }
-            let logical = format!("seg/{kind}-{}.safetensors", stem(f));
-            for p in &ps { new_map.insert(p.name.clone(), logical.clone()); }
-            out.push(PlanFile { logical, src: PlanSrc::Segment(ps) });
+        if !modified && band.is_empty() && !common.is_empty() {
+            for p in &common { new_map.insert(p.name.clone(), f.clone()); }
+            out.push(PlanFile { logical: f.clone(), src: PlanSrc::Whole(path) });
+        } else {
+            for (kind, ps) in [("common", common), ("experts", band)] {
+                if ps.is_empty() { continue; }
+                let logical = format!("seg/{kind}-{}.safetensors", stem(f));
+                for p in &ps { new_map.insert(p.name.clone(), logical.clone()); }
+                out.push(PlanFile { logical, src: PlanSrc::Segment(ps) });
+            }
         }
     }
     // every other top-level file (config, tokenizer, chat template, PLE table + json, ...) ships whole,
@@ -1149,7 +1335,7 @@ fn plan_nvfp4(dir: &Path, world: usize, rank: usize) -> Result<RankPlan> {
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_secs()).unwrap_or(0);
                 let out_size = crate::tfq5::Tfq5SwigluLayerHost::sliced_tfp5_size(
-                    &e.path(), e1 - e0, cfg.hidden_size, ni_cnt,
+                    &e.path(), e0, e1, cfg.hidden_size, ni_cnt,
                 )?;
                 out.push(PlanFile {
                     logical: n,
@@ -1250,6 +1436,16 @@ pub fn probe(dir: &Path, worlds: &[usize], deals: &[String], tmp: &Path) -> Resu
                 };
                 anyhow::ensure!(holders == want, "inkling2 shard plan w{world} ({deal}): owner mismatch for {n}: {holders:?} != {want:?}");
             }
+            if deal == "tfq5_tp" {
+                for (r, p) in plans.iter().enumerate() {
+                    let has = |name: &str| p.files.iter().any(|f| f.logical == name);
+                    anyhow::ensure!(has("pw_v5_tables.bin"), "inkling2 tfq5_tp w{world} r{r}: missing pw_v5_tables.bin");
+                    for l in 0..cfg.layers {
+                        let lf = format!("moe_L{l:02}.tffp5");
+                        anyhow::ensure!(has(&lf), "inkling2 tfq5_tp w{world} r{r}: missing {lf}");
+                    }
+                }
+            }
             let sizes: Vec<String> = plans.iter().map(|p| format!("{:.2}", p.total_bytes().unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0))).collect();
             println!("PLAN inkling2 w{world} deal={deal}: PASS — {} tensors, GiB/rank [{}]", src_names.len(), sizes.join(", "));
         }
@@ -1258,8 +1454,14 @@ pub fn probe(dir: &Path, worlds: &[usize], deals: &[String], tmp: &Path) -> Resu
     let cfg = crate::qwen::Config::from_config_json(&dir.join("config.json").to_string_lossy())?;
     let (wmap, files) = index_files(dir)?;
     let mut src_names: BTreeSet<String> = BTreeSet::new();
+    let mut src_shapes: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for f in &files {
-        src_names.extend(crate::exl3::shard_header(&dir.join(f).to_string_lossy())?.into_keys().filter(|n| !is_visual(n)));
+        for (k, v) in crate::exl3::shard_header(&dir.join(f).to_string_lossy())? {
+            if !is_visual(&k) {
+                src_shapes.insert(k.clone(), v.shape);
+                src_names.insert(k);
+            }
+        }
     }
     let _ = wmap;
     let deals: Vec<String> = if fmt == ShardFormat::Nvfp4 { vec!["contig".into()] } else { deals.to_vec() };
@@ -1283,7 +1485,19 @@ pub fn probe(dir: &Path, worlds: &[usize], deals: &[String], tmp: &Path) -> Resu
                         Some((l, e)) => vec![crate::exl3_forward::xtp::ep_layer_owners_kind(deal, cfg.num_experts, world, l)?[e]],
                         None => (0..world).collect(),
                     },
-                    ShardFormat::Nvfp4 | ShardFormat::Dsv41 | ShardFormat::Gemma4 | ShardFormat::Inkling2 | ShardFormat::Ling32 | ShardFormat::Ergo | ShardFormat::MiniCpm5 | ShardFormat::Flint | ShardFormat::Kimi31 => (0..world).collect(), // bands: every rank holds its own slice
+                    ShardFormat::Nvfp4 => {
+                        if let Some((e_idx, _, _)) = nvfp4_per_expert(n) {
+                            (0..world).filter(|&r| {
+                                let (_, _, (e0, e1), _) = crate::gpu::moe_2d_span_for(
+                                    cfg.num_experts, cfg.moe_intermediate_size, 128, r, world, true,
+                                );
+                                e_idx >= e0 && e_idx < e1
+                            }).collect()
+                        } else {
+                            (0..world).collect()
+                        }
+                    }
+                    ShardFormat::Dsv41 | ShardFormat::Gemma4 | ShardFormat::Inkling2 | ShardFormat::Ling32 | ShardFormat::Ergo | ShardFormat::MiniCpm5 | ShardFormat::Flint | ShardFormat::Kimi31 => (0..world).collect(), // bands: every rank holds its own slice
                     ShardFormat::Naive => match crate::naive::shipplan::expert_of(n) {
                         // expert TP: every rank holds a slice of every expert
                         Some((_, e)) if deal != crate::naive::shipplan::DEAL_TP => vec![e % world],
@@ -1353,12 +1567,26 @@ pub fn probe(dir: &Path, worlds: &[usize], deals: &[String], tmp: &Path) -> Resu
                         if ok { open_ok += 1; } else { println!("  rank {}: {need_missing} needed modules missing, {foreign} foreign expert modules", p.rank); }
                     }
                     ShardFormat::Nvfp4 => {
+                        let (_, it_w, (e0, e1), (ni0, ni1)) = crate::gpu::moe_2d_span_for(
+                            cfg.num_experts, cfg.moe_intermediate_size, 128, p.rank, world, true,
+                        );
+                        let (ne_l, ni_cnt) = (e1 - e0, ni1 - ni0);
+                        let ps_set: BTreeSet<&str> = p.presliced.iter().map(String::as_str).collect();
                         let mut bad = 0usize;
                         for f in p.files.iter().filter(|f| matches!(f.src, PlanSrc::Segment(_))) {
                             for (n, e) in crate::exl3::shard_header(&d.join(&f.logical).to_string_lossy())? {
-                                if p.presliced.contains(&n) {
-                                    let full = crate::exl3::shard_header(&dir.join(&wmap_file(dir, &n)?).to_string_lossy())?[&n].shape.clone();
-                                    if e.shape != vec![full[0] / world, full[1]] { bad += 1; }
+                                if ps_set.contains(n.as_str()) {
+                                    let full = &src_shapes[&n];
+                                    let want_shape = if let Some(proj) = bf16_stacked_expert(&n) {
+                                        if proj == "gate_up_proj" { vec![ne_l, 2 * ni_cnt, full[2]] }
+                                        else { vec![ne_l, full[1], ni_cnt] }
+                                    } else if let Some((_, proj, _)) = nvfp4_per_expert(&n) {
+                                        if proj == "gate_proj" || proj == "up_proj" { vec![ni_cnt, full[1]] }
+                                        else { vec![full[0], full[1] / it_w] }
+                                    } else {
+                                        vec![full[0] / world, full[1]]
+                                    };
+                                    if e.shape != want_shape { bad += 1; }
                                 }
                             }
                         }
@@ -1367,15 +1595,28 @@ pub fn probe(dir: &Path, worlds: &[usize], deals: &[String], tmp: &Path) -> Resu
                         for f in &p.files {
                             if let PlanSrc::Segment(ps) = &f.src { for pc in ps { file_of.insert(pc.name.clone(), f.logical.as_str()); } }
                         }
+                        // Check sibling grouping in O(N) via base->file map instead of O(N^2)
+                        let mut base_file: BTreeMap<&str, &str> = BTreeMap::new();
+                        for (m, &fl) in &file_of {
+                            if let Some((b, _)) = m.rsplit_once(".weight_") {
+                                if let Some(&prev) = base_file.get(b) {
+                                    if prev != fl { bad += 1; }
+                                } else {
+                                    base_file.insert(b, fl);
+                                }
+                            }
+                        }
                         for n in &p.presliced {
-                            let base = n.rsplit_once(".weight_").map(|(b, _)| b).unwrap_or(n);
-                            let home = file_of.get(n).copied();
-                            for (m, fl) in &file_of {
-                                if m.rsplit_once(".weight_").map_or(false, |(b, _)| b == base) && Some(*fl) != home { bad += 1; }
+                            let base = n.rsplit_once(".weight_").map(|(b, _)| b)
+                                .or_else(|| n.strip_suffix(".weight")).unwrap_or(n);
+                            if let (Some(&home), Some(&sib)) = (file_of.get(n), base_file.get(base)) {
+                                if home != sib { bad += 1; }
                             }
                         }
                         let info = check_shard_dir(&d, fmt, world, p.rank)?.context("no gb10_shard.json")?;
-                        if bad == 0 && info.presliced.len() == p.presliced.len() && !p.presliced.is_empty() { open_ok += 1; }
+                        let has_gen = p.files.iter().any(|f| matches!(f.src, PlanSrc::Generated(_)));
+                        let expect_ps = !p.presliced.is_empty() || has_gen || it_w == 1;
+                        if bad == 0 && info.presliced.len() == p.presliced.len() && expect_ps { open_ok += 1; }
                         else { println!("  rank {}: {bad} pre-sliced shapes wrong ({} pre-sliced)", p.rank, p.presliced.len()); }
                     }
                 }

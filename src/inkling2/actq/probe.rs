@@ -85,7 +85,7 @@ fn probe_fixture(dev: &Arc<CudaDevice>, path: &Path, gcap: f32, ucap: f32) -> Re
                         + gs[..r * k / 32].iter().zip(&re).filter(|(x, y)| x != y).count();
                     (d, "mxfp8 codes + exponents")
                 }
-                ExpFmt::Exl3 { .. } => unreachable!(),
+                ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => unreachable!(),
             };
             println!("INK2_ACTQ_FIX width {k} {what} (input {}): {nd} byte mismatches vs the external reference -> {}",
                      if f32in { "fp32 of bf16 values" } else { "bf16" }, verdict(nd == 0));
@@ -144,7 +144,7 @@ fn expert_raw(pack: &Inkling2Pack, l: usize, e: usize, proj: &str) -> Result<(Ve
             let sc = pack.st.raw_range(&format!("{b}_scale"), (e * n * k / 32) as u64, ((e + 1) * n * k / 32) as u64)?;
             Ok(((0..n * k).map(|i| cpu::mx8_deq(&codes[(i / k) * k..], &sc[(i / k) * k / 32..], i % k)).collect(), 1.0, 1.0))
         }
-        ExpFmt::Exl3 { .. } => bail!("actq probe is for NVFP4/MXFP8 packs, not EXL3"),
+        ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => bail!("actq probe is for NVFP4/MXFP8 packs, not EXL3/TFQ5"),
     }
 }
 fn dot64(a: &[f32], b: &[f32]) -> f64 { a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum() }
@@ -159,7 +159,7 @@ fn ref_native(pack: &Inkling2Pack, l: usize, x: &[f32], sel: &[(usize, f32)]) ->
     let (xd, xamax): (Vec<f32>, f32) = match fmt {
         ExpFmt::Nvfp4 => { let (cc, s, a) = cpu::nv4_row(&xb); ((0..h).map(|j| cpu::nv4_deq(&cc, &s, j)).collect(), a) }
         ExpFmt::Mxfp8 => { let (cc, s) = cpu::mx8_row(&xb); ((0..h).map(|j| cpu::mx8_deq(&cc, &s, j)).collect(), 1.0) }
-        ExpFmt::Exl3 { .. } => bail!("actq probe is for NVFP4/MXFP8 packs, not EXL3"),
+        ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => bail!("actq probe is for NVFP4/MXFP8 packs, not EXL3/TFQ5"),
     };
     let mut out = vec![0f32; h];
     let mut sorted = sel.to_vec();
@@ -174,19 +174,19 @@ fn ref_native(pack: &Inkling2Pack, l: usize, x: &[f32], sel: &[(usize, f32)]) ->
             let (g, u) = match fmt {
                 ExpFmt::Nvfp4 => (cpu::bf16_rn(cpu::bf16_rn(rg) * sc), cpu::bf16_rn(cpu::bf16_rn(ru) * sc)),
                 ExpFmt::Mxfp8 => (cpu::bf16_rn(rg), cpu::bf16_rn(ru)),
-                ExpFmt::Exl3 { .. } => unreachable!(),
+                ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => unreachable!(),
             };
             cpu::bf16_rn(softcap(g, c.gate_softcap) * sigmoid(g) * softcap(u, c.up_softcap) * gamma)
         }).collect();
         let (ad, aamax): (Vec<f32>, f32) = match fmt {
             ExpFmt::Nvfp4 => { let (cc, s, a) = cpu::nv4_row(&act); ((0..inter).map(|j| cpu::nv4_deq(&cc, &s, j)).collect(), a) }
             ExpFmt::Mxfp8 => { let (cc, s) = cpu::mx8_row(&act); ((0..inter).map(|j| cpu::mx8_deq(&cc, &s, j)).collect(), 1.0) }
-            ExpFmt::Exl3 { .. } => unreachable!(),
+            ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => unreachable!(),
         };
         let rs = row_scale(aamax, a2, d2);
         for j in 0..h {
             let raw = dot64(&ad, &w2[j * inter..(j + 1) * inter]) as f32;
-            let y = match fmt { ExpFmt::Nvfp4 => cpu::bf16_rn(cpu::bf16_rn(raw) * rs), ExpFmt::Mxfp8 => cpu::bf16_rn(raw), ExpFmt::Exl3 { .. } => unreachable!() };
+            let y = match fmt { ExpFmt::Nvfp4 => cpu::bf16_rn(cpu::bf16_rn(raw) * rs), ExpFmt::Mxfp8 => cpu::bf16_rn(raw), ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => unreachable!() };
             out[j] += y;
         }
     }
@@ -249,7 +249,7 @@ fn probe_layer(dev: &Arc<CudaDevice>, pack: &Inkling2Pack, l: usize, ids: &[usiz
                 nd += cc.iter().zip(&gc[t * h..(t + 1) * h]).filter(|(p, q)| p != q).count()
                     + s.iter().zip(&gs[t * h / 32..(t + 1) * h / 32]).filter(|(p, q)| p != q).count();
             }
-            ExpFmt::Exl3 { .. } => unreachable!(),
+            ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => unreachable!(),
         }
     }
     let extra = if fmt == ExpFmt::Nvfp4 { format!(" (blocks on the max-4 scale: {:.1}%)", 100.0 * n4 as f64 / (NT * h / 16) as f64) } else { String::new() };

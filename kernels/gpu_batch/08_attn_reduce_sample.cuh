@@ -937,6 +937,387 @@ extern "C" __global__ void __launch_bounds__(256) spec_verify_realq_b(
     }
 }
 
+// ---- Phase Q3 / Q4: Sun et al. Exact Block Verification (arXiv 2403.10444 Alg. 2) ----
+// Step 1: `spec_verify_dist_b` writes each verify column's normalized target nucleus distribution
+//         `dist_packed[j * SAMPLE_K_MAX + s] = ((u64)f32_bits(val) << 32) | (u64)tok_id` and
+//         `dist_n[j]` (100% CUDA-graph safe, 0 .local spills, single logits scan!).
+//         For `temp < 1e-6f` (greedy): stores raw logits for top `k_req` (1 in exact mode, up to
+//         `accept_top_k` in opt-in `--spec-profile fast` mode); `dist_packed[0]` is exact argmax.
+//         For `temp >= 1e-6f` (sampled): stores exact normalized nucleus probabilities `P_j(x)`.
+__device__ __forceinline__ void spec_verify_dist_from_sorted_cands(
+    unsigned long long* __restrict__ dist_packed,
+    int* __restrict__ dist_n,
+    int j,
+    const unsigned long long* cands,
+    float* probs_sh,
+    float temp, int topk, float topp, float minp, int gk)
+{
+    unsigned long long* out_row = dist_packed + (long long)j * SAMPLE_K_MAX;
+    if (temp < 1e-6f) {
+        int cnt = 0;
+        for (int s = 0; s < gk; ++s) {
+            const unsigned long long pk = cands[s];
+            if (pk == 0ULL) break;
+            const float raw = okey_to_f32((unsigned)(pk >> 32));
+            if (raw <= -1e30f) break;
+            const unsigned tid_s = 0xFFFFFFFFu - (unsigned)(pk & 0xFFFFFFFFu);
+            out_row[cnt++] = ((unsigned long long)__float_as_uint(raw) << 32) | (unsigned long long)tid_s;
+        }
+        if (cnt == 0) {
+            out_row[0] = ((unsigned long long)__float_as_uint(0.0f) << 32) | 0ULL;
+            cnt = 1;
+        }
+        dist_n[j] = cnt;
+        return;
+    }
+    const float inv_temp = 1.0f / temp;
+    int valid_k = 0;
+    float mx = -1e30f;
+    for (int s = 0; s < topk; ++s) {
+        const unsigned long long pk = cands[s];
+        if (pk == 0ULL) break;
+        const float raw = okey_to_f32((unsigned)(pk >> 32));
+        if (raw <= -1e30f) break;
+        const float sv = raw * inv_temp;
+        if (valid_k == 0) mx = sv;
+        probs_sh[valid_k++] = sv;
+    }
+    if (valid_k < 1) {
+        out_row[0] = ((unsigned long long)__float_as_uint(1.0f) << 32) | 0ULL;
+        dist_n[j] = 1;
+        return;
+    }
+    for (int s = 0; s < valid_k; ++s) probs_sh[s] = __expf(probs_sh[s] - mx);
+    int eff_k = valid_k;
+    if (minp > 0.0f) {
+        eff_k = 1;
+        while (eff_k < valid_k && probs_sh[eff_k] >= minp) eff_k++;
+    }
+    float sum = 0.0f;
+    for (int s = 0; s < eff_k; ++s) sum += probs_sh[s];
+    float cum = 0.0f; int nc = eff_k - 1;
+    for (int s = 0; s < eff_k; ++s) { cum += probs_sh[s]; if (cum >= topp * sum) { nc = s; break; } }
+    const float inv_cum = (cum > 0.0f) ? (1.0f / cum) : 0.0f;
+    for (int s = 0; s <= nc; ++s) {
+        const unsigned tid_s = 0xFFFFFFFFu - (unsigned)(cands[s] & 0xFFFFFFFFu);
+        const float ps = probs_sh[s] * inv_cum;
+        out_row[s] = ((unsigned long long)__float_as_uint(ps) << 32) | (unsigned long long)tid_s;
+    }
+    dist_n[j] = nc + 1;
+}
+
+extern "C" __global__ void __launch_bounds__(256) spec_verify_dist_b(
+    unsigned long long* __restrict__ dist_packed,
+    int* __restrict__ dist_n,
+    const __nv_bfloat16* __restrict__ logits,
+    const float* __restrict__ min_ps,
+    const float* __restrict__ temps,
+    const int* __restrict__ top_ks,
+    const float* __restrict__ top_ps,
+    int v, int depth_k_packed)
+{
+    const int depth = depth_k_packed & 0xFFFF;
+    const int greedy_k_opt = (depth_k_packed >> 16) & 0xFF;
+    const int j = blockIdx.x;
+    if (j >= depth) return;
+    const __nv_bfloat16* col = logits + (long long)j * v;
+    const float temp = temps[j];
+    int topk = top_ks[j];
+    if (topk < 1) topk = 1;
+    if (topk > SAMPLE_K_MAX) topk = SAMPLE_K_MAX;
+    const float topp = top_ps[j];
+    const float minp = min_ps ? min_ps[j] : 0.0f;
+
+    __shared__ unsigned hist[256];
+    __shared__ unsigned sub_hist[256];
+    __shared__ unsigned long long cands[SAMPLE_K_MAX];
+    __shared__ unsigned sh_wcnt[8];
+    __shared__ int sh_meta[5];
+    __shared__ float probs_sh[SAMPLE_K_MAX];
+
+    const int gk = (greedy_k_opt > 1 && greedy_k_opt <= SAMPLE_K_MAX) ? greedy_k_opt : 1;
+    const int k_req = (temp < 1e-6f) ? gk : topk;
+    radix_topk_bf16_sh(col, v, 0, k_req, cands, hist, sub_hist, sh_wcnt, sh_meta);
+    if (threadIdx.x == 0) {
+        spec_verify_dist_from_sorted_cands(dist_packed, dist_n, j, cands, probs_sh, temp, topk, topp, minp, gk);
+    }
+}
+
+__device__ __forceinline__ float spec_u01_hash(unsigned seed, unsigned salt) {
+    unsigned x = seed ^ (salt * 0x9e3779b9u);
+    x ^= x >> 16;
+    x *= 0x85ebca6bu;
+    x ^= x >> 13;
+    x *= 0xc2b2ae35u;
+    x ^= x >> 16;
+    return (float)(x >> 8) * (1.0f / 16777216.0f);
+}
+
+__device__ __forceinline__ float spec_cand_q_of(
+    const unsigned long long* cand, int col, int cand_k, int tok)
+{
+    if (!cand) return 0.0f;
+    const unsigned long long* row = cand + (long long)col * cand_k;
+    for (int k = 0; k < cand_k; ++k) {
+        const unsigned long long pair = row[k];
+        if ((int)(pair & 0xffffffffull) == tok) {
+            return __uint_as_float((unsigned)(pair >> 32));
+        }
+    }
+    return 0.0f;
+}
+
+// Step 2: `spec_block_verify_b` — 1 warp (32 threads) per lane!
+//         Default (`relax_packed == 0`): 100% EXACT Sun et al. (2024) Algorithm 2 for sampled
+//         lanes (`temp >= 1e-6f`) and 100% EXACT argmax match for greedy lanes (`temp < 1e-6f`).
+//         Opt-in `--spec-profile fast` (`relax_packed != 0`): supports bounded-KL
+//         relaxed accept (`accept_top_k / accept_margin` on greedy, `accept_soft / soft_gate`
+//         on sampled).
+//         Grid: (n_lanes, 1, 1), Block: (32, 1, 1), 0 SMEM, 0 .local spills!
+extern "C" __global__ void __launch_bounds__(32) spec_block_verify_b(
+    int* __restrict__ out_nacc,
+    int* __restrict__ out_term,
+    const unsigned long long* __restrict__ dist_packed,
+    const int* __restrict__ dist_n,
+    const unsigned long long* __restrict__ cand,
+    const int* __restrict__ draft_tokens,
+    const float* __restrict__ temps,
+    const int* __restrict__ lane_meta,   // [n_lanes * 2]: (start, len)
+    const unsigned int* __restrict__ lane_seeds,
+    int cand_k_lanes_packed,             // (cand_k << 16) | n_lanes
+    long long relax_packed)              // 0 = 100% exact lossless!
+{
+    const int l = blockIdx.x;
+    const int n_lanes = cand_k_lanes_packed & 0xFFFF;
+    const int cand_k  = (cand_k_lanes_packed >> 16) & 0xFFFF;
+    if (l >= n_lanes) return;
+
+    const int lane = threadIdx.x & 31;
+    const int start = lane_meta[2 * l];
+    const int n_cols = lane_meta[2 * l + 1];
+    const int extent = n_cols - 1;
+    const float temp = temps[start];
+    const unsigned seed_base = lane_seeds[l];
+
+    const int accept_top_k = (int)(relax_packed & 0xFFll);
+    const float accept_margin = (relax_packed != 0ll)
+        ? __half2float(__ushort_as_half((unsigned short)((relax_packed >> 8) & 0xFFFFll))) : 0.0f;
+    const float accept_soft = (relax_packed != 0ll)
+        ? __half2float(__ushort_as_half((unsigned short)((relax_packed >> 24) & 0xFFFFll))) : 0.0f;
+    const int soft_gate_k = (int)((relax_packed >> 40) & 0xFFll);
+    const float soft_gate_margin = (relax_packed != 0ll)
+        ? __half2float(__ushort_as_half((unsigned short)((relax_packed >> 48) & 0xFFFFll))) : 0.0f;
+
+    // ---- Greedy path (`temp < 1e-6f`) ----
+    if (temp < 1e-6f) {
+        if (lane == 0) {
+            int nacc = 0;
+            int term = 0;
+            bool rejected = false;
+            for (int i = 0; i < extent; ++i) {
+                const int col = start + i;
+                const int d = draft_tokens[col];
+                const unsigned long long* drow = dist_packed + (long long)col * SAMPLE_K_MAX;
+                const int dn = dist_n[col];
+                const int top0_tok = (int)(drow[0] & 0xFFFFFFFFull);
+                bool ok = (d == top0_tok);
+                if (!ok && accept_top_k > 1 && dn > 1) {
+                    const float top0_lg = __uint_as_float((unsigned)(drow[0] >> 32));
+                    const int lim = (accept_top_k < dn) ? accept_top_k : dn;
+                    for (int s = 1; s < lim; ++s) {
+                        if ((int)(drow[s] & 0xFFFFFFFFull) == d) {
+                            const float d_lg = __uint_as_float((unsigned)(drow[s] >> 32));
+                            if (top0_lg - d_lg <= accept_margin) ok = true;
+                            break;
+                        }
+                    }
+                }
+                if (ok) {
+                    nacc++;
+                } else {
+                    term = top0_tok;
+                    rejected = true;
+                    break;
+                }
+            }
+            if (!rejected) {
+                const unsigned long long* lrow = dist_packed + (long long)(start + extent) * SAMPLE_K_MAX;
+                term = (int)(lrow[0] & 0xFFFFFFFFull);
+            }
+            out_nacc[l] = nacc;
+            out_term[l] = term;
+        }
+        return;
+    }
+
+    // ---- Helper: load two entries (s0=lane, s1=lane+32) of column `col`'s nucleus ----
+    auto load_col = [&](int col, int& t0, float& p0, int& t1, float& p1) -> int {
+        const int n = dist_n[col];
+        const unsigned long long* row = dist_packed + (long long)col * SAMPLE_K_MAX;
+        if (lane < n) {
+            const unsigned long long pk = row[lane];
+            t0 = (int)(pk & 0xFFFFFFFFull);
+            p0 = __uint_as_float((unsigned)(pk >> 32));
+        } else {
+            t0 = -1; p0 = 0.0f;
+        }
+        if (lane + 32 < n) {
+            const unsigned long long pk = row[lane + 32];
+            t1 = (int)(pk & 0xFFFFFFFFull);
+            p1 = __uint_as_float((unsigned)(pk >> 32));
+        } else {
+            t1 = -1; p1 = 0.0f;
+        }
+        return n;
+    };
+
+    auto lookup_pd = [&](int col, int d) -> float {
+        int t0, t1; float p0, p1;
+        load_col(col, t0, p0, t1, p1);
+        const unsigned h0 = __ballot_sync(0xFFFFFFFFu, t0 == d);
+        if (h0) return __shfl_sync(0xFFFFFFFFu, p0, __ffs(h0) - 1);
+        const unsigned h1 = __ballot_sync(0xFFFFFFFFu, t1 == d);
+        if (h1) return __shfl_sync(0xFFFFFFFFu, p1, __ffs(h1) - 1);
+        return 0.0f;
+    };
+
+    // ---- Sampled path (`temp >= 1e-6f`) ----
+    int tau = 0;
+    float p_tau = 1.0f;
+    const bool use_soft = (accept_soft > 0.0f);
+
+    if (!use_soft) {
+        // 100% EXACT Sun et al. (arXiv 2403.10444, Algorithm 2) Optimal Block Verification!
+        float p = 1.0f;
+        for (int i = 1; i <= extent; ++i) {
+            const int col = start + i - 1;
+            const int d = draft_tokens[col];
+            const float pd = lookup_pd(col, d);
+            const float qd = cand ? spec_cand_q_of(cand, col, cand_k, d) : 1.0f;
+            p = (qd > 0.0f) ? fminf(p * pd / qd, 1.0f) : 0.0f;
+
+            float threshold = p;
+            if (i < extent) {
+                const int ncol = start + i;
+                int nt0, nt1; float np0, np1;
+                load_col(ncol, nt0, np0, nt1, np1);
+                float ex = 0.0f;
+                if (np0 > 0.0f) {
+                    const float q0 = cand ? spec_cand_q_of(cand, ncol, cand_k, nt0)
+                                          : ((nt0 == draft_tokens[ncol]) ? 1.0f : 0.0f);
+                    ex += fmaxf(p * np0 - q0, 0.0f);
+                }
+                if (np1 > 0.0f) {
+                    const float q1 = cand ? spec_cand_q_of(cand, ncol, cand_k, nt1)
+                                          : ((nt1 == draft_tokens[ncol]) ? 1.0f : 0.0f);
+                    ex += fmaxf(p * np1 - q1, 0.0f);
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) ex += __shfl_xor_sync(0xFFFFFFFFu, ex, off);
+                const float denom = ex + (1.0f - p);
+                threshold = (denom > 0.0f) ? (ex / denom) : 1.0f;
+            }
+            const float eta = spec_u01_hash(seed_base, (unsigned)i);
+            if (threshold > 0.0f && eta < threshold) {
+                tau = i;
+                p_tau = p;
+            }
+        }
+    } else {
+        // Opt-in `--spec-profile fast` bounded-KL gated soft sampled accept:
+        // Drafts inside `(rank < soft_gate_k && ldiff <= accept_margin)` receive `exp(accept_soft)`
+        // boost (`u * q(y) < exp(s) * p(y)` => KL to target <= s nats); drafts outside the gate
+        // always take the exact Leviathan test (`s = 0`).
+        const float soft_mult = __expf(accept_soft);
+        for (int i = 0; i < extent; ++i) {
+            const int col = start + i;
+            const int d = draft_tokens[col];
+            const float pd = lookup_pd(col, d);
+            const float qd = cand ? spec_cand_q_of(cand, col, cand_k, d) : 1.0f;
+            float ratio = (qd > 0.0f) ? fminf(pd / qd, 1.0f) : 0.0f;
+            if (ratio < 1.0f && pd > 0.0f && qd > 0.0f) {
+                bool gate_ok = true;
+                if (soft_gate_k > 0) {
+                    int t0, t1; float p0, p1;
+                    load_col(col, t0, p0, t1, p1);
+                    const float p_top0 = __shfl_sync(0xFFFFFFFFu, p0, 0);
+                    const unsigned h0 = __ballot_sync(0xFFFFFFFFu, t0 == d);
+                    const unsigned h1 = __ballot_sync(0xFFFFFFFFu, t1 == d);
+                    const int rank = h0 ? (__ffs(h0) - 1) : (h1 ? (32 + __ffs(h1) - 1) : 999);
+                    const float ldiff = (pd > 1e-12f && p_top0 > 1e-12f) ? (logf(p_top0 / pd) * temp) : 1e9f;
+                    gate_ok = (rank < soft_gate_k) && (ldiff <= soft_gate_margin);
+                }
+                if (gate_ok) {
+                    ratio = fminf((pd * soft_mult) / qd, 1.0f);
+                }
+            }
+            const float eta = spec_u01_hash(seed_base, (unsigned)(i + 1));
+            if (eta < ratio) {
+                tau = i + 1;
+            } else {
+                break;
+            }
+        }
+        p_tau = 1.0f;
+    }
+
+    // ---- Sample terminal token at column `start + tau` ----
+    const int tcol = start + tau;
+    int t0, t1; float p0, p1;
+    const int nt = load_col(tcol, t0, p0, t1, p1);
+    float w0 = p0, w1 = p1;
+    if (tau < extent) {
+        if (p0 > 0.0f) {
+            const float q0 = cand ? spec_cand_q_of(cand, tcol, cand_k, t0)
+                                  : ((t0 == draft_tokens[tcol]) ? 1.0f : 0.0f);
+            w0 = fmaxf(p_tau * p0 - q0, 0.0f);
+        }
+        if (p1 > 0.0f) {
+            const float q1 = cand ? spec_cand_q_of(cand, tcol, cand_k, t1)
+                                  : ((t1 == draft_tokens[tcol]) ? 1.0f : 0.0f);
+            w1 = fmaxf(p_tau * p1 - q1, 0.0f);
+        }
+    }
+    // Warp prefix sum over [0..31] (`w0`) then [32..63] (`w1`).
+    auto sample_from_w = [&](float a0, float a1, float u) -> int {
+        float c0 = a0;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const float prev = __shfl_up_sync(0xFFFFFFFFu, c0, off);
+            if (lane >= off) c0 += prev;
+        }
+        const float sum0 = __shfl_sync(0xFFFFFFFFu, c0, 31);
+        float c1 = a1;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const float prev = __shfl_up_sync(0xFFFFFFFFu, c1, off);
+            if (lane >= off) c1 += prev;
+        }
+        const float sum1 = __shfl_sync(0xFFFFFFFFu, c1, 31);
+        const float mass = sum0 + sum1;
+        if (!(mass > 1e-30f)) return -1;
+        const float goal = u * mass;
+        const unsigned b0 = __ballot_sync(0xFFFFFFFFu, lane < nt && a0 > 0.0f && goal < c0);
+        if (b0) return __shfl_sync(0xFFFFFFFFu, t0, __ffs(b0) - 1);
+        const unsigned b1 = __ballot_sync(0xFFFFFFFFu, (lane + 32) < nt && a1 > 0.0f && goal < (sum0 + c1));
+        if (b1) return __shfl_sync(0xFFFFFFFFu, t1, __ffs(b1) - 1);
+        const unsigned pos1 = __ballot_sync(0xFFFFFFFFu, (lane + 32) < nt && a1 > 0.0f);
+        if (pos1) return __shfl_sync(0xFFFFFFFFu, t1, 31 - __clz(pos1));
+        const unsigned pos0 = __ballot_sync(0xFFFFFFFFu, lane < nt && a0 > 0.0f);
+        if (pos0) return __shfl_sync(0xFFFFFFFFu, t0, 31 - __clz(pos0));
+        return __shfl_sync(0xFFFFFFFFu, t0, 0);
+    };
+
+    const float u_term = spec_u01_hash(seed_base, 0xA5A55A5Au + (unsigned)tau);
+    int chosen = sample_from_w(w0, w1, u_term);
+    if (chosen < 0) chosen = sample_from_w(p0, p1, u_term);
+    if (chosen < 0) chosen = __shfl_sync(0xFFFFFFFFu, t0, 0);
+    if (lane == 0) {
+        out_nacc[l] = tau;
+        out_term[l] = chosen;
+    }
+}
+
 // ---- Wave 2: Distributed Vocab-Parallel Pack + Merge Kernels (Zero Spills, 100% Bit-Exact) ----
 
 // Greedy rank-local argmax pack: writes `out_packed[lane]` as descending packed u64.
@@ -988,12 +1369,15 @@ extern "C" __global__ void __launch_bounds__(32) argmax_merge_b(
 }
 
 // Sampled rank-local top-K pack: writes `out_packed[lane * 64 + k]` (512 B/lane, 16-B aligned).
+// `batch_gk = (greedy_k << 16) | batch` (`greedy_k <= 1` -> exact argmax top-1 for greedy rows).
 // Grid: (batch, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ void __launch_bounds__(256) topk64_local_pack_b(
     unsigned long long* __restrict__ out_packed,
     const __nv_bfloat16* __restrict__ logits,
     const float* __restrict__ temps, const int* __restrict__ top_ks,
-    unsigned long long voff_vloc, int batch) {
+    unsigned long long voff_vloc, int batch_gk) {
+    const int batch = batch_gk & 0xFFFF;
+    const int gk_opt = (batch_gk >> 16) & 0xFF;
     const int lane = blockIdx.x;
     if (lane >= batch) return;
     const int v_off = (int)(voff_vloc >> 32);
@@ -1003,7 +1387,8 @@ extern "C" __global__ void __launch_bounds__(256) topk64_local_pack_b(
     int topk = top_ks[lane];
     if (topk < 1) topk = 1;
     if (topk > SAMPLE_K_MAX) topk = SAMPLE_K_MAX;
-    const int k_req = (temp < 1e-6f) ? 1 : topk;
+    const int gk = (gk_opt > 1 && gk_opt <= SAMPLE_K_MAX) ? gk_opt : 1;
+    const int k_req = (temp < 1e-6f) ? gk : topk;
 
     __shared__ unsigned hist[256];
     __shared__ unsigned sub_hist[256];
@@ -1100,6 +1485,41 @@ extern "C" __global__ void __launch_bounds__(256) spec_verify_realq_merge_b(
         if (topk > SAMPLE_K_MAX) topk = SAMPLE_K_MAX;
         spec_verify_from_sorted_cands(p_of_draft, resid_tok, j, depth, pool, probs_sh, resid_sh,
             draft_tokens, cand, temps[j], topk, top_ps[j], min_ps ? min_ps[j] : 0.0f, seeds[j], cand_k, is_tree2);
+    }
+}
+
+// Merge `world <= 8` ranks' `[depth][64]` packed candidates -> bit-exact `spec_verify_dist_b`
+// (enables Sun Exact Block Verification and opt-in `--spec-profile fast` relaxed accept on TP=2..8!).
+// Grid: (depth, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256) spec_verify_dist_merge_b(
+    unsigned long long* __restrict__ dist_packed,
+    int* __restrict__ dist_n,
+    const unsigned long long* __restrict__ gathered,
+    const float* __restrict__ min_ps,
+    const float* __restrict__ temps,
+    const int* __restrict__ top_ks,
+    const float* __restrict__ top_ps,
+    int world, int depth_k_packed) {
+    const int depth = depth_k_packed & 0xFFFF;
+    const int greedy_k_opt = (depth_k_packed >> 16) & 0xFF;
+    const int j = blockIdx.x;
+    if (j >= depth) return;
+    const int tid = threadIdx.x;
+    __shared__ unsigned long long pool[512];
+    __shared__ float probs_sh[SAMPLE_K_MAX];
+    for (int i = tid; i < 512; i += 256) {
+        const int r = i >> 6, k = i & 63;
+        pool[i] = (r < world) ? gathered[((long long)r * depth + j) * SAMPLE_K_MAX + k] : 0ULL;
+    }
+    __syncthreads();
+    bitonic_sort_desc_u64<512>(pool);
+    if (tid == 0) {
+        int topk = top_ks[j];
+        if (topk < 1) topk = 1;
+        if (topk > SAMPLE_K_MAX) topk = SAMPLE_K_MAX;
+        const int gk = (greedy_k_opt > 1 && greedy_k_opt <= SAMPLE_K_MAX) ? greedy_k_opt : 1;
+        spec_verify_dist_from_sorted_cands(dist_packed, dist_n, j, pool, probs_sh,
+            temps[j], topk, top_ps[j], min_ps ? min_ps[j] : 0.0f, gk);
     }
 }
 

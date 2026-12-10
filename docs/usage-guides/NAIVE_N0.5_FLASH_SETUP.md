@@ -195,4 +195,4 @@ Measured live on NVIDIA GB10 nodes over dual-rail 200GbE ConnectX-7 RoCEv2 (`dot
 
 - **Base Model & FP8 Drafter:** NaiveAI ([`NaiveAI/Naive-N0.5-Flash-FP8-Draft`](https://huggingface.co/NaiveAI/Naive-N0.5-Flash-FP8-Draft)).
 - **EXL3 Quantized Packs:** [`doth4580/Naive-N0.5-Flash-EXL3-3.5bpw`](https://huggingface.co/doth4580/Naive-N0.5-Flash-EXL3-3.5bpw) and [`doth4580/Naive-N0.5-Flash-EXL3-4bpw`](https://huggingface.co/doth4580/Naive-N0.5-Flash-EXL3-4bpw).
-- **See also:** [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [VELO_FABRIC.md](../../VELO_FABRIC.md).
+- **See also:** [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [VELO_FABRIC.md](VELO_FABRIC.md).

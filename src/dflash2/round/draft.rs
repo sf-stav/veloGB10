@@ -92,6 +92,17 @@ impl Df2Round {
                 klaunch!(self, "df2_merge_top16_b", (levels() as u32, 1, 1), (128, 1, 1), 0,
                     (d(&self.out_vals), d(&self.out_ids), stage_ptr, vt.world as i32, levels() as i32));
             }
+        } else if let Some(BorrowedW::ShortlistNvfp4 { rows, split, shift, .. }) = self.head {
+            if sel_k == 64 {
+                klaunch!(self, "top64_b", (levels() as u32, 1, 1), (256, 1, 1), 0,
+                    (d(&self.out_vals), d(&self.out_ids), d(&self.logits), rows as i32, levels() as i32));
+            } else {
+                klaunch!(self, "top16_b", (levels() as u32, 1, 1), (256, 1, 1), 0,
+                    (d(&self.out_vals), d(&self.out_ids), d(&self.logits), rows as i32, levels() as i32));
+            }
+            let cnt = levels() * sel_k;
+            klaunch!(self, "df2_shortlist_remap_ids_b", (cnt.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0,
+                (d(&self.out_ids), cnt as i32, split as u32, shift as u32));
         } else if sel_k == 64 {
             klaunch!(self, "top64_b", (levels() as u32, 1, 1), (256, 1, 1), 0,
                 (d(&self.out_vals), d(&self.out_ids), d(&self.logits), vocab() as i32, levels() as i32));
@@ -114,7 +125,11 @@ impl Df2Round {
         } else {
             &self.out_vals
         };
-        let walk_k = if sel_k == 64 { "df2_sel_walk64_b" } else { "df2_sel_walk_b" };
+        let walk_k = if sel_k == 64 {
+            if crate::dflash2::dwarp_cpa_enabled() { "df2_sel_walk64_cpa_b" } else { "df2_sel_walk64_b" }
+        } else {
+            "df2_sel_walk_b"
+        };
         klaunch!(self, walk_k, (1u32, 1, 1), (256, 1, 1), 0,
             (d(&self.walk_tokens), d(&self.walk_scores), d(&self.hp_f32), d(&self.out_ids),
              d(unary_src), d(&self.pred_cb), d(&self.succ_cb), anchor, self.anchor_dev,
@@ -328,7 +343,11 @@ impl Df2Round {
                     let _ = self.dsync();
                 }
                 let k_temp = if graph_mode { -1.0f32 } else { temperature };
-                let walk_s = if sel_k == 64 { "df2_sel_walk64_sample_b" } else { "df2_sel_walk_sample_b" };
+                let walk_s = if sel_k == 64 {
+                    if crate::dflash2::dwarp_cpa_enabled() { "df2_sel_walk64_cpa_sample_b" } else { "df2_sel_walk64_sample_b" }
+                } else {
+                    "df2_sel_walk_sample_b"
+                };
                 klaunch!(self, walk_s, (1u32, 1, 1), (256, 1, 1), 0,
                     (d(&self.walk_out_tok), d(&self.walk_out_q),
                      d(&self.hp_f32), d(&self.out_ids), d(&self.out_vals),
@@ -338,7 +357,11 @@ impl Df2Round {
                      ((selector_rank() as i32) << 8) | eff_l as i32));
             }
             None => {
-                let walk_k = if sel_k == 64 { "df2_sel_walk64_b" } else { "df2_sel_walk_b" };
+                let walk_k = if sel_k == 64 {
+                    if crate::dflash2::dwarp_cpa_enabled() { "df2_sel_walk64_cpa_b" } else { "df2_sel_walk64_b" }
+                } else {
+                    "df2_sel_walk_b"
+                };
                 klaunch!(self, walk_k, (1u32, 1, 1), (256, 1, 1), 0,
                     (d(&self.walk_tokens), d(&self.walk_scores), d(&self.hp_f32), d(&self.out_ids),
                      d(&self.out_vals), d(&self.pred_cb), d(&self.succ_cb),
@@ -384,7 +407,11 @@ impl Df2Round {
         self.compute_hp_f32_at(ntot, graph_mode, EFF_B, COL_START, EFF_L);
         let sel_k = selector_top_k();
         if is_sample {
-            let walk_s = if sel_k == 64 { "df2_sel_walk64_sample_b" } else { "df2_sel_walk_sample_b" };
+            let walk_s = if sel_k == 64 {
+                if crate::dflash2::dwarp_cpa_enabled() { "df2_sel_walk64_cpa_sample_b" } else { "df2_sel_walk64_sample_b" }
+            } else {
+                "df2_sel_walk_sample_b"
+            };
             klaunch!(self, walk_s, (1u32, 1, 1), (256, 1, 1), 0,
                 (d(&self.walk_b_tok), d(&self.walk_b_q),
                  d(&self.hp_f32), d(&self.out_ids), d(&self.out_vals),
@@ -393,7 +420,11 @@ impl Df2Round {
                  d(&self.walk_seeds), -1.0f32,
                  ((selector_rank() as i32) << 8) | EFF_L as i32));
         } else {
-            let walk_k = if sel_k == 64 { "df2_sel_walk64_b" } else { "df2_sel_walk_b" };
+            let walk_k = if sel_k == 64 {
+                if crate::dflash2::dwarp_cpa_enabled() { "df2_sel_walk64_cpa_b" } else { "df2_sel_walk64_b" }
+            } else {
+                "df2_sel_walk_b"
+            };
             klaunch!(self, walk_k, (1u32, 1, 1), (256, 1, 1), 0,
                 (d(&self.walk_b_tok), d(&self.walk_scores),
                  d(&self.hp_f32), d(&self.out_ids), d(&self.out_vals),
@@ -828,7 +859,11 @@ impl Df2Round {
         assert!(1 + b_cont <= levels(), "walk_branch_b_greedy b_cont={b_cont} exceeds levels");
         let hp_off = (selector_rank() * 4) as u64;
         let cand_off = (sel_k * 4) as u64;
-        let walk_k = if sel_k == 64 { "df2_sel_walk64_b" } else { "df2_sel_walk_b" };
+        let walk_k = if sel_k == 64 {
+            if crate::dflash2::dwarp_cpa_enabled() { "df2_sel_walk64_cpa_b" } else { "df2_sel_walk64_b" }
+        } else {
+            "df2_sel_walk_b"
+        };
         klaunch!(self, walk_k, (1u32, 1, 1), (256, 1, 1), 0,
             (d(&self.walk_tokens), d(&self.walk_scores),
              d(&self.hp_f32) + hp_off, d(&self.out_ids) + cand_off,

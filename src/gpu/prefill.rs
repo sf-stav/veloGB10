@@ -19,6 +19,7 @@ impl GpuModel {
                          state: &mut BatchGpuState, slot: usize, kv_stride: usize,
                          pos_start: usize, lo: usize, hi: usize, incoming: Option<B>) -> (u32, B) {
         crate::thermal::pace(); // NIGHT1: the thermal governor (once per prefill range)
+        crate::l2_pin::set_persisting_l2_phase(&self.dev, false); // Phase Q2: 0 MiB persisting L2 during prefill GEMMs
         // F8 diagnostic (--trace-prefill): every call's shape + caller. The decode-phase
         // prefill-class kernels (conv1d_prefill/gdn_chunk/attn_prefill_fa/dequant) needed a
         // caller attribution — this is the front door of that whole family.
@@ -100,7 +101,10 @@ impl GpuModel {
             pf_phase = now;
         }
         let mut hc_pend: Option<B> = None;
-        for (li, layer) in self.layers.iter().enumerate().skip(lo).take(hi - lo) {
+        self.frontier_replay_ensure_slot(state, slot);
+        let seed_plan = self.seed_prefill_should_engage(n, lo, hi);
+        let loop_hi = if let Some((cut, _)) = seed_plan { cut + 1 } else { hi };
+        for (li, layer) in self.layers.iter().enumerate().skip(lo).take(loop_hi - lo) {
             if q4 {
                 if let Some(ple) = &layer.ple {
                     if let Some(p) = hc_pend.take() {
@@ -108,7 +112,7 @@ impl GpuModel {
                         pool.release_bf16(p, h * n);
                     }
                     self.ple_forward(pool, d(&residual), ple, state, *q4_toks.as_ref().unwrap().device_ptr() as u64,
-                                     0, slot, 0, true, n, None, false);
+                                     0, slot, 0, true, n, None, false, Some(pos_start));
                 }
                 self.hc_pre_p(pool, &normed, inj.as_ref(), d(&residual), &layer.hc.as_ref().unwrap().0, n, hc_pend.as_ref());
                 if let Some(p) = hc_pend.take() { pool.release_bf16(p, h * n); }
@@ -129,8 +133,10 @@ impl GpuModel {
             let mixer = match layer.layer_type {
                 LayerType::LinearAttention => {
                     let la = layer.la.as_ref().unwrap();
+                    let gdn_mode = self.gdn_layer_mode(li);
+                    let s_slot_b = self.gdn_s_slot_bytes(li);
                     let conv_off = (slot * conv_dim * ck * 4) as u64;
-                    let s_off = (slot * lin_nh * kd * vd * 4) as u64;
+                    let s_off = (slot * s_slot_b) as u64;
                     let conv_ptr = *state.conv_state[li].as_ref().unwrap().device_ptr() + conv_off;
                     let s_ptr = *state.s_state[li].as_ref().unwrap().device_ptr() + s_off;
                     // MTP depth-2 ping-pong: if a checkpoint slot is given, the GDN kernels snapshot
@@ -143,21 +149,22 @@ impl GpuModel {
                     };
                     let mid_s_ptr: u64 = match ckpt_slot {
                         Some(ss) => *state.s_state[li].as_ref().unwrap().device_ptr()
-                            + (ss as u64 * lin_nh as u64 * kd as u64 * vd as u64 * 4),
+                            + (ss as u64 * s_slot_b as u64),
                         None => 0,
                     };
                     let np = self.pf8_pad(n);
                     let mut qkv = pool.get_bf16(conv_dim * np);
                     let mut z = pool.get_bf16(value_dim * np);
-                    let mut b = pool.get_bf16(lin_nh * np);
-                    let mut a = pool.get_bf16(lin_nh * np);
                     // b/a row geometry for gdn_prep_b: the FUSED arm splits to LOCAL-width rows;
                     // the SPLIT arm GEMMs the replicated-full b/a at the FULL head count and
                     // hands the kernel the rank's band via pointer offset + full row stride.
-                    let mut ba_stride_pf = lin_nh;
-                    let mut ba_off_pf: u64 = 0;
-                    match &la.in_proj {
+                    // Allocate b/a INSIDE each arm — never pre-allocate and overwrite, because
+                    // dropping a pool CudaSlice calls cuMemFree on a buffer that may be captured
+                    // in a boot-time decode/verify CUDA graph!
+                    let (b, a, ba_stride_pf, ba_off_pf) = match &la.in_proj {
                         GdnIn::Fused(w) => {
+                            let b = pool.get_bf16(lin_nh * np);
+                            let a = pool.get_bf16(lin_nh * np);
                             let mtot = self.eff_gdn_fused_m();
                             let mut fused = pool.get_bf16_fp("prefill_batch_range:fused_qkv", mtot * self.pf8_pad(n), mtot * self.pf8_pad(n));
                             self.gemm_act(w, &normed, &mut fused, h, mtot, n);
@@ -166,6 +173,7 @@ impl GpuModel {
                                  conv_dim as i32, value_dim as i32, lin_nh as i32, n as i32,
                                  self.cfg.lin_num_v_heads as i32, self.gdn_head0() as i32));
                             pool.release_bf16(fused, mtot * n);
+                            (b, a, lin_nh, 0u64)
                         }
                         GdnIn::Split { qkv: pq, z: pz, b: pb, a: pa } => {
                             // Under TP the quantized qkv/z parts arrive SHARDED (rank-local head
@@ -180,11 +188,13 @@ impl GpuModel {
                             let mut ab = pool.get_bf16_fp("prefill_batch_range:mixer_ab", nh_src * self.pf8_pad(n), nh_src * self.pf8_pad(n));
                             self.gemm_act(pb, &normed, &mut bb, h, nh_src, n);
                             self.gemm_act(pa, &normed, &mut ab, h, nh_src, n);
-                            b = bb; a = ab;
-                            ba_stride_pf = nh_src;
-                            ba_off_pf = (self.gdn_head0() * 2) as u64;
+                            (bb, ab, nh_src, (self.gdn_head0() * 2) as u64)
                         }
-                    }
+                    };
+                    // Milestone 4 (Item #7): record pre-conv GDN inputs into the slot's 512-token
+                    // FrontierReplay circular ring before conv1d_prefill swaps `qkv`.
+                    self.frontier_record_gdn(state, slot, li, pos_start, n,
+                                             d(&qkv), d(&b) + ba_off_pf, d(&a) + ba_off_pf, ba_stride_pf);
                     // conv1d is a causal depthwise STENCIL, not a recurrence: out[t] reads in[t-3..t].
                     // It is now fully parallel over (channel, position), which forced it out of place --
                     // a thread reads inputs its neighbours are writing. So: convolve into a fresh buffer,
@@ -202,6 +212,19 @@ impl GpuModel {
                     let (nchunk, smem) = gdn_launch(kd, vd);
                     // F0: packed qkv/z/b/a strides — (qkv_stride<<15)|ba_stride = (conv_dim<<15)|lin_nh.
                     let stride_pack = ((conv_dim as u32) << 15) | (ba_stride_pf as u32);
+                    let use_chunked = (Self::gdn_split_prefill_on() && n >= 256 && kd == 128 && vd == 128 && gdn_split_fns().is_some())
+                        || (Self::gdn_chunk2_prefill_on() && n >= 256 && kd == 128 && vd == 128)
+                        || (Self::gdn_chunk_prefill_on() && n >= 256);
+                    let s_q8_fp32_tmp: Option<S> = if use_chunked && gdn_mode != GdnStateMode::Fp32 {
+                        let tmp = pool.get(lin_nh * kd * vd);
+                        let unpack_smem = ((kd * 33 + kd + 32) * 4) as u32;
+                        blaunch!(self, "gdn_q8_unpack_slot_b", ((lin_nh * (vd / 32)) as u32, 1, 1), (kd as u32, 1, 1), unpack_smem,
+                            (d(&tmp), s_ptr, lin_nh as i32, kd as i32, vd as i32, gdn_mode.kernel_mode_id()));
+                        Some(tmp)
+                    } else {
+                        None
+                    };
+                    let s_work_ptr = s_q8_fp32_tmp.as_ref().map(|t| *t.device_ptr()).unwrap_or(s_ptr);
                     // S-A3-w: --gdn-xcheck snapshot of S_in (before any chunked arm mutates it).
                     let gx_on = crate::opts::var(crate::opt!("gdn-xcheck")).is_ok() && n >= 256 && mid_s_ptr == 0;
                     let gx_snap = |pool: &mut Pool| -> Option<S> {
@@ -209,7 +232,7 @@ impl GpuModel {
                         let w = lin_nh * kd * vd;
                         let buf = pool.get(w);
                         unsafe { cudarc::driver::result::memcpy_dtod_async(
-                            *buf.device_ptr(), s_ptr, w * 4, self.stream.stream).expect("xcheck S snapshot dtod"); }
+                            *buf.device_ptr(), s_work_ptr, w * 4, self.stream.stream).expect("xcheck S snapshot dtod"); }
                         Some(buf)
                     };
                     let gx_nkh = (n as i32 & 0xFFFFFF) | ((self.eff_lin_k_heads() as i32 & 0xFF) << 24);
@@ -255,7 +278,7 @@ impl GpuModel {
                                 | ((self.eff_lin_k_heads() as i32 & 0xFF) << 24);
                             let gx_s = gx_snap(pool);
                             // --- H ---
-                            let mut a_st = s_ptr;
+                            let mut a_st = s_work_ptr;
                             let mut a_ks = d(&Ks); let mut a_vs = d(&Vs); let mut a_ps = d(&Ps);
                             let mut a_scr = *states.device_ptr() as u64;
                             let mut a_kdvd_h = (kd as i32) | ((vd as i32) << 16);
@@ -308,7 +331,7 @@ impl GpuModel {
                             }
                             pool.release_bf16(states, nc * lin_nh * kd * vd);
                             if let Some(sc) = gx_s {
-                                self.gdn_xcheck_seq(pool, li, "split", &core, sc, s_ptr, d(&qkv), d(&b) + ba_off_pf, d(&a) + ba_off_pf,
+                                self.gdn_xcheck_seq(pool, li, "split", &core, sc, s_work_ptr, d(&qkv), d(&b) + ba_off_pf, d(&a) + ba_off_pf,
                                     stride_pack, kd, vd, d(&la.a_log), d(&la.dt_bias), gx_nkh, n, lin_nh, nchunk, smem);
                             }
                             pool.release(Qs, n * lin_nh * kds);
@@ -341,7 +364,7 @@ impl GpuModel {
                         let t_gtc = std::time::Instant::now();
                         let gx_s = gx_snap(pool);
                         let f = self.gdn_chunk_tc_raw_fn.expect("gdn_chunk_tc raw fn (load-time failure?)");
-                        let mut a_core = d(&core); let mut a_st = s_ptr;
+                        let mut a_core = d(&core); let mut a_st = s_work_ptr;
                         let mut a_qs = d(&Qs); let mut a_ks = d(&Ks);
                         let mut a_vs = d(&Vs); let mut a_ps = d(&Ps);
                         let mut a_kdvd = (kd as i32) | ((vd as i32) << 16);
@@ -368,7 +391,7 @@ impl GpuModel {
                             panic!("gdn_chunk_tc_b launch failed ({r:?})");
                         }
                         if let Some(sc) = gx_s {
-                            self.gdn_xcheck_seq(pool, li, "tc", &core, sc, s_ptr, d(&qkv), d(&b) + ba_off_pf, d(&a) + ba_off_pf,
+                            self.gdn_xcheck_seq(pool, li, "tc", &core, sc, s_work_ptr, d(&qkv), d(&b) + ba_off_pf, d(&a) + ba_off_pf,
                                 stride_pack, kd, vd, d(&la.a_log), d(&la.dt_bias), gx_nkh, n, lin_nh, nchunk, smem);
                         }
                         pool.release(Qs, n * lin_nh * kds);
@@ -422,12 +445,12 @@ impl GpuModel {
                         let s_copy = if xcheck {
                             let buf = pool.get(s_words);
                             unsafe { cudarc::driver::result::memcpy_dtod_async(
-                                *buf.device_ptr(), s_ptr, s_words * 4, self.stream.stream)
+                                *buf.device_ptr(), s_work_ptr, s_words * 4, self.stream.stream)
                                 .expect("xcheck S snapshot dtod"); }
                             Some(buf)
                         } else { None };
-                        let mut a_core = d(&core); let mut a_qkv = d(&qkv); let mut a_sp = s_ptr;
-                        let mut a_b = d(&b); let mut a_a = d(&a);
+                        let mut a_core = d(&core); let mut a_qkv = d(&qkv); let mut a_sp = s_work_ptr;
+                        let mut a_b = d(&b) + ba_off_pf; let mut a_a = d(&a) + ba_off_pf;
                         let mut a_stride = stride_pack as i32;
                         let mut a_kdvd = (kd as i32) | ((vd as i32) << 16);
                         let mut a_alog = d(&la.a_log); let mut a_dtb = d(&la.dt_bias);
@@ -468,13 +491,13 @@ impl GpuModel {
                             // is ~1e-4 (metal validation: 7.6e-5); 1e-2+ means a staging bug.
                             let core2 = pool.get_bf16(lin_nh * vd * n);
                             blaunch!(self, "delta_step_prefill", ((lin_nh*nchunk) as u32,1,1), (kd as u32,1,1), smem,
-                                (d(&core2), d(&qkv), *s_copy.device_ptr(), d(&b), d(&a), stride_pack as i32,
+                                (d(&core2), d(&qkv), *s_copy.device_ptr(), d(&b) + ba_off_pf, d(&a) + ba_off_pf, stride_pack as i32,
                                  (kd as i32) | ((vd as i32) << 16), d(&la.a_log), d(&la.dt_bias),
                                  (n as i32 & 0xFFFFFF) | ((self.eff_lin_k_heads() as i32 & 0xFF) << 24),
                                  0u64, 0u64));
                             let s_real = pool.get(s_words);
                             unsafe { cudarc::driver::result::memcpy_dtod_async(
-                                *s_real.device_ptr(), s_ptr, s_words * 4, self.stream.stream)
+                                *s_real.device_ptr(), s_work_ptr, s_words * 4, self.stream.stream)
                                 .expect("xcheck S readback dtod"); }
                             self.sync_stream();
                             let o1 = self.dev.dtoh_sync_copy(&core).expect("xcheck core dtoh");
@@ -502,7 +525,11 @@ impl GpuModel {
                     let gdn_time = crate::opts::var(crate::opt!("gdn-time")).is_ok();
                     if gdn_time { self.sync_stream(); }   // F: drain the queue BEFORE the stopwatch
                     let t_k = std::time::Instant::now();
-                    let (gdn_k, gdn_c) = gdn_prefill_c(lin_nh, vd);
+                    let (gdn_k, gdn_c) = match gdn_mode {
+                        GdnStateMode::Fp32 => gdn_prefill_c(lin_nh, vd),
+                        GdnStateMode::Ruiz => ("delta_step_prefill_ruiz", 32usize),
+                        GdnStateMode::Q8Ef => ("delta_step_prefill_q8ef", 32usize),
+                    };
                     let (nchunk_c, smem_c) = gdn_launch_c(kd, vd, gdn_c);
                     blaunch!(self, gdn_k, ((lin_nh*nchunk_c) as u32,1,1), (kd as u32,1,1), smem_c,
                         (d(&core), d(&qkv), s_ptr, d(&b) + ba_off_pf, d(&a) + ba_off_pf, stride_pack as i32, (kd as i32) | ((vd as i32) << 16),
@@ -512,6 +539,12 @@ impl GpuModel {
                         self.sync_stream();
                         eprintln!("[gdn-time] layer {} seq kernel: {:.2} ms", li, t_k.elapsed().as_secs_f32()*1e3);
                     }
+                    }
+                    if let Some(tmp) = s_q8_fp32_tmp {
+                        let pack_smem = ((kd * 33 + kd + 32) * 4) as u32;
+                        blaunch!(self, "gdn_q8_pack_slot_b", ((lin_nh * (vd / 32)) as u32, 1, 1), (kd as u32, 1, 1), pack_smem,
+                            (s_ptr, d(&tmp), lin_nh as i32, kd as i32, vd as i32, gdn_mode.kernel_mode_id()));
+                        pool.release(tmp, lin_nh * kd * vd);
                     }
                     let gnormed = pool.get_bf16(value_dim * n);
                     let z_off_z_stride = ((lin_nh as u32 * vd as u32) << 15) | 0;   // packed z: (z_stride<<15)|z_off
@@ -526,7 +559,7 @@ impl GpuModel {
                         self.gemm_act(&la.out_proj, &gnormed, &mut out, value_dim, h, n);
                     }
                     pool.release_bf16(qkv, conv_dim*n); pool.release_bf16(z, value_dim*n);
-                    pool.release_bf16(b, lin_nh*n); pool.release_bf16(a, lin_nh*n);
+                    pool.release_bf16(b, ba_stride_pf*np); pool.release_bf16(a, ba_stride_pf*np);
                     pool.release_bf16(core, lin_nh*vd*n); pool.release_bf16(gnormed, value_dim*n);
                     out
                 }
@@ -633,11 +666,68 @@ impl GpuModel {
                         // -> the slot's indexer cache, then per-query block selection. The selected
                         // attention below reads the bf16 dequant (mirror or scratch), never the
                         // packed rows — the same values the tiled path would read.
-                        let qsa_sel_p: Option<(S, S)> = self.qsa_in(state, fa, li, kv_stride, 0, 0, 0).and_then(|qs| {
+                        let qsa_sel_p: Option<(S, S, bool)> = self.qsa_in(state, fa, li, kv_stride, 0, 0, 0).and_then(|qs| {
                             let keys_ptr = qs.keys_ptr + (slot * kv_stride * cfg.indexer_head_dim * 2) as u64;
                             self.qsa_select_prefill(pool, qs.idx, &normed, keys_ptr, kv_stride, pos_start, n, &cos, &sin)
                         });
-                        if npos <= budget && (pos_start > 0 || state.kv_mirror[li][slot].is_some()) {
+                        // Direct on-the-fly quantized QSA prefill (`k8v4` & `SealKV`): reads ONLY
+                        // the `<= 2,051` selected positions straight from compressed KV, eliminating
+                        // BOTH the `kv_mirror` allocation AND the `> 32K` O(L^2) `1 GiB` `kdq`/`vdq`
+                        // re-dequant cliff (scales O(1) KV traffic up to 1M tokens!).
+                        if let Some((sel, pos_sel, ad_grp)) = &qsa_sel_p {
+                            if self.kv_k8v4 && self.can_qsa_direct_tc(nh, nkv, hd) {
+                                self.qsa_attn_prefill_k8v4_ptrs(&mut attn, &q, kc_ptr, vc_ptr, kv_stride, nh, nkv, hd, scale, n, pos_start, d(sel), d(pos_sel), *ad_grp);
+                            } else if self.kv_sealkv && self.can_qsa_direct_tc(nh, nkv, hd) {
+                                self.qsa_attn_prefill_sealkv_ptrs(&mut attn, &q, kc_ptr, slot, nh, nkv, hd, scale, n, d(sel), d(pos_sel), sealkv_cur_end);
+                            } else if npos <= budget && (pos_start > 0 || state.kv_mirror[li][slot].is_some()) {
+                                let m = state.kv_mirror[li][slot].get_or_insert_with(|| KvMirror {
+                                    k: self.dev.alloc_zeros::<half::bf16>(nkv * budget * hd).unwrap(),
+                                    v: self.dev.alloc_zeros::<half::bf16>(nkv * budget * hd).unwrap(),
+                                    up_to: 0,
+                                });
+                                let wm = if self.kv_sealkv && sealkv_cur_end > sealkv_old_end {
+                                    m.up_to.min(sealkv_old_end)
+                                } else {
+                                    m.up_to
+                                };
+                                let (mk, mv) = (d(&m.k), d(&m.v));
+                                if npos > wm {
+                                    let len = npos - wm;
+                                    if self.kv_sealkv {
+                                        let nsub = hd / 128;
+                                        let dq_k = if self.kv_sealkv_k2v2 { "dequant_kv_sealkv_k2v2_b" } else { "dequant_kv_sealkv_k4v2_b" };
+                                        blaunch!(self, dq_k, ((len.div_ceil(4) * nkv * nsub) as u32, 1, 1), (128, 1, 1), 0,
+                                            (mk + (wm * hd * 2) as u64, mv + (wm * hd * 2) as u64, kc_ptr,
+                                             slot as i32, nkv as i32, hd as i32, len as i32, wm as i32, budget as i32, sealkv_cur_end as i32));
+                                    } else {
+                                        blaunch!(self, "dequant_kv_k8v4", grid(len*nkv*(hd/16)), (256,1,1), 0,
+                                            (mk + (wm * hd * 2) as u64, kc_ptr, nkv as i32, kv_stride as i32,
+                                             hd as i32, len as i32, wm as i32, budget as i32));
+                                        blaunch!(self, "dequant_kv_q4", grid(len*nkv*(hd/16)), (256,1,1), 0,
+                                            (mv + (wm * hd * 2) as u64, vc_ptr, nkv as i32, kv_stride as i32,
+                                             hd as i32, len as i32, wm as i32, budget as i32));
+                                    }
+                                    m.up_to = npos;
+                                }
+                                self.qsa_attn_prefill_ptrs(&mut attn, &q, mk, mv, budget, nh, nkv, hd, scale, n, d(sel), d(pos_sel));
+                            } else {
+                                let mut kdq = pool.get_bf16(nkv * npos * hd);
+                                let mut vdq = pool.get_bf16(nkv * npos * hd);
+                                if self.kv_sealkv {
+                                    let nsub = hd / 128;
+                                    let dq_k = if self.kv_sealkv_k2v2 { "dequant_kv_sealkv_k2v2_b" } else { "dequant_kv_sealkv_k4v2_b" };
+                                    blaunch!(self, dq_k, ((npos.div_ceil(4) * nkv * nsub) as u32, 1, 1), (128, 1, 1), 0,
+                                        (d(&kdq), d(&vdq), kc_ptr, slot as i32, nkv as i32, hd as i32, npos as i32, 0i32, npos as i32, sealkv_cur_end as i32));
+                                } else {
+                                    blaunch!(self, "dequant_kv_k8v4", grid(npos*nkv*(hd/16)), (256,1,1), 0,
+                                        (d(&kdq), kc_ptr, nkv as i32, kv_stride as i32, hd as i32, npos as i32, 0i32, npos as i32));
+                                    blaunch!(self, "dequant_kv_q4", grid(npos*nkv*(hd/16)), (256,1,1), 0,
+                                        (d(&vdq), vc_ptr, nkv as i32, kv_stride as i32, hd as i32, npos as i32, 0i32, npos as i32));
+                                }
+                                self.qsa_attn_prefill_ptrs(&mut attn, &q, d(&kdq), d(&vdq), npos, nh, nkv, hd, scale, n, d(sel), d(pos_sel));
+                                pool.release_bf16(kdq, nkv*npos*hd); pool.release_bf16(vdq, nkv*npos*hd);
+                            }
+                        } else if npos <= budget && (pos_start > 0 || state.kv_mirror[li][slot].is_some()) {
                             // Mirror arm. The watermark is the whole rule: rows [0, up_to) are
                             // valid, so the range to dequant is [up_to, npos) — a fresh mirror
                             // catches up [0, npos) once (== the old full dequant), a contiguous
@@ -698,7 +788,7 @@ impl GpuModel {
                                 }
                                 m.up_to = npos;
                             }
-                            if let Some((sel, pos_sel)) = &qsa_sel_p {
+                            if let Some((sel, pos_sel, _)) = &qsa_sel_p {
                                 self.qsa_attn_prefill_ptrs(&mut attn, &q, mk, mv, budget, nh, nkv, hd, scale, n, d(sel), d(pos_sel));
                             } else if n >= PF_MIN && !prefill_scalar() {
                                 self.attn_prefill_tiled(pool, &q, mk, mv, budget, nh, nkv, n, pos_start, &mut attn);
@@ -744,7 +834,7 @@ impl GpuModel {
                                 (d(&vdq), vc_ptr, nkv as i32, kv_stride as i32, hd as i32, npos as i32, 0i32, npos as i32));
                         }
                         let (kqs, vqs) = (d(&kdq), d(&vdq));
-                        if let Some((sel, pos_sel)) = &qsa_sel_p {
+                        if let Some((sel, pos_sel, _)) = &qsa_sel_p {
                             self.qsa_attn_prefill_ptrs(&mut attn, &q, kqs, vqs, npos, nh, nkv, hd, scale, n, d(sel), d(pos_sel));
                         } else if n >= PF_MIN && !prefill_scalar() {
                             self.attn_prefill_tiled(pool, &q, kqs, vqs, npos, nh, nkv, n, pos_start, &mut attn);
@@ -757,16 +847,21 @@ impl GpuModel {
                         }
                         pool.release_bf16(kdq, nkv*npos*hd); pool.release_bf16(vdq, nkv*npos*hd);
                         }
+                        if let Some((a, b, _)) = qsa_sel_p { self.qsa_release(pool, a, b, n); }
                     } else {
                     blaunch!(self, "write_kv_prefill", grid(n*nkv*hd), (256,1,1), 0, (kc_ptr, vc_ptr, d(&k), d(&v), kv_stride as i32, nkv as i32, hd as i32, n as i32, pos_start as i32));
                     // qwen4_exp QSA: raw keys → the slot's cache, then per-query block selection.
-                    let qsa_sel: Option<(S, S)> = self.qsa_in(state, fa, li, kv_stride, 0, 0, 0).and_then(|qs| {
+                    let qsa_sel: Option<(S, S, bool)> = self.qsa_in(state, fa, li, kv_stride, 0, 0, 0).and_then(|qs| {
                         let keys_ptr = qs.keys_ptr + (slot * kv_stride * cfg.indexer_head_dim * 2) as u64;
                         self.qsa_select_prefill(pool, qs.idx, &normed, keys_ptr, kv_stride, pos_start, n, &cos, &sin)
                     });
-                    if let Some((sel, pos_sel)) = &qsa_sel {
+                    if let Some((sel, pos_sel, ad_grp)) = &qsa_sel {
                         let ta = std::time::Instant::now();
-                        self.qsa_attn_prefill_ptrs(&mut attn, &q, kc_ptr, vc_ptr, kv_stride, nh, nkv, hd, scale, n, d(sel), d(pos_sel));
+                        if self.can_qsa_g8_tc(nh, nkv, hd, n, *ad_grp) {
+                            self.qsa_attn_prefill_g8_ptrs(&mut attn, &q, kc_ptr, vc_ptr, kv_stride, nh, nkv, hd, scale, n, pos_start, d(sel), d(pos_sel));
+                        } else {
+                            self.qsa_attn_prefill_ptrs(&mut attn, &q, kc_ptr, vc_ptr, kv_stride, nh, nkv, hd, scale, n, d(sel), d(pos_sel));
+                        }
                         if crate::opts::var(crate::opt!("qsa-time")).is_ok() { self.sync_stream(); eprintln!("[qsa-time] prefill n={n}: selected attention {:.2} ms", ta.elapsed().as_secs_f32()*1e3); }
                     } else if n >= PF_MIN && !prefill_scalar() {
                         self.attn_prefill_tiled(pool, &q, kc_ptr, vc_ptr, kv_stride, nh, nkv, n, pos_start, &mut attn);
@@ -775,7 +870,7 @@ impl GpuModel {
                         let ntile = n.div_ceil(qt);
                         blaunch!(self, "gqa_attn_prefill", ((ntile*nh) as u32,1,1), (hd as u32,1,1), 0, (d(&attn), d(&q), kc_ptr, vc_ptr, kv_stride as i32, nh as i32, nkv as i32, hd as i32, fbits(scale), n as i32, pos_start as i32));
                     }
-                    if let Some((a, b)) = qsa_sel { self.qsa_release(pool, a, b, n); }
+                    if let Some((a, b, _)) = qsa_sel { self.qsa_release(pool, a, b, n); }
                     }
                     if let Some(g) = &gate {
                         blaunch!(self, "sigmoid_gate_b", grid(nh*hd*n), (256,1,1), 0, (d(&attn), d(g), (nh*hd*n) as i32));
@@ -967,6 +1062,53 @@ impl GpuModel {
             }
             pool.release_bf16(mixer, h*n);
         }
+        // Milestone 5 (Item #9): SEED shallow prefill emitters — when engaged (`lo == 0`,
+        // `seed_emitters.safetensors` loaded), emit deep layers `(cut+1)..hi` for bulk tokens
+        // `0..n_bulk` directly from `h_cut`, then run exact full-precision `(cut+1)..hi` on the
+        // final `frontier` tokens (`n_bulk..n`).
+        if let Some((cut, frontier)) = seed_plan {
+            if let Some(p) = hc_pend.take() {
+                self.hc_post(d(&residual), &p, inj.as_ref().unwrap(), n);
+                pool.release_bf16(p, h * n);
+            }
+            let n_bulk = n - frontier;
+            let h_cut = pool.get_bf16(h * self.pf8_pad(n_bulk));
+            if q4 {
+                self.hc_pre(pool, &h_cut, None, d(&residual), &self.layers[cut + 1].hc.as_ref().unwrap().0, n_bulk);
+            } else {
+                blaunch!(self, "rmsnorm_b", (n_bulk as u32, 1, 1), (1024, 1, 1), 4096u32,
+                    (d(&h_cut), d(&residual), d(&self.layers[cut + 1].input_ln), h as i32, n_bulk as i32, fbits(cfg.rms_eps)));
+            }
+            self.seed_emit_deep_bulk(pool, &h_cut, state, slot, kv_stride, pos_start, n_bulk, &cos, &sin);
+            pool.release_bf16(h_cut, h * self.pf8_pad(n_bulk));
+            if let Some(i) = inj { pool.release(i, hcn * n); }
+            pool.release(cos, n * rdim);
+            pool.release(sin, n * rdim);
+            pool.release_bf16(normed, h * self.pf8_pad(n));
+            let res_front = self.dev.alloc_zeros::<half::bf16>(rw * frontier).expect("seed res_front");
+            unsafe {
+                cudarc::driver::result::memcpy_dtod_async(
+                    *res_front.device_ptr(),
+                    *residual.device_ptr() + (n_bulk * rw * 2) as u64,
+                    frontier * rw * 2,
+                    self.stream.stream,
+                ).expect("seed copy frontier in");
+            }
+            let (tok, res_front_out) = self.prefill_batch_range(
+                pool, &prompt[n_bulk..], state, slot, kv_stride, pos_start + n_bulk, cut + 1, hi, Some(res_front),
+            );
+            unsafe {
+                cudarc::driver::result::memcpy_dtod_async(
+                    *residual.device_ptr() + (n_bulk * rw * 2) as u64,
+                    *res_front_out.device_ptr(),
+                    frontier * rw * 2,
+                    self.stream.stream,
+                ).expect("seed copy frontier out");
+            }
+            self.sync_stream();
+            self.frontier_commit_window(state, slot, pos_start, n);
+            return (tok, residual);
+        }
         if hi < self.layers.len() {
             if let Some(p) = hc_pend.take() {
                 self.hc_post(d(&residual), &p, inj.as_ref().unwrap(), n);
@@ -980,6 +1122,9 @@ impl GpuModel {
             // upper-range box or resumes in-process (on-box split validation).
             pool.release_bf16(normed, h*n);
             return (0u32, residual);
+        }
+        if lo == 0 {
+            self.frontier_commit_window(state, slot, pos_start, n);
         }
         if self.kv_sealkv {
             let target = sealkv_target_end(pos_start + n);

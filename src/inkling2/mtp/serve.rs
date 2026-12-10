@@ -91,7 +91,7 @@ enum SpecBackend {
 
 /// Most verify rows per lane (`GpuModel::verify_lanes`: <= `g.max_verify_rows()` total, <= 16 per lane; every row
 /// bit-identical to its 1-row decode).
-const LANE_ROWS: usize = 16;
+pub(in crate::inkling2) const LANE_ROWS: usize = 16;
 
 /// Whether an iteration speculates, per number of active lanes: the realised throughput (tokens emitted by all lanes
 /// per ms of the iteration) of speculative vs plain iterations, each a ratio of decayed sums (tokens / ms, so a noisy
@@ -215,17 +215,21 @@ impl SpecState {
     /// the same verify entry. Emits the tokens and finishes requests.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step(&mut self, g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], act: &mut [Option<Active>], rows: &[usize], v: usize, eos: &[u32],
-                       copy_rec: Option<&mut crate::copy_record::CopyRecord>)
+                       copy_rec: Option<&mut crate::copy_record::CopyRecord>, allow_spec: bool)
                 -> anyhow::Result<()> {
-        let spec = self.o.force || self.ctl.decide(rows.len());
+        // KV pool: the worker maps LANE_ROWS rows ahead of every lane before a speculative round;
+        // when it cannot, degrade cleanly to a single-row verify (no write past mapped rows).
+        let spec = allow_spec && (self.o.force || self.ctl.decide(rows.len()));
         let t0 = std::time::Instant::now();
         let tokens = match &mut self.be {
-            SpecBackend::Bundled(sp) => round(g, ws, lanes, sp, &mut self.pol, &mut self.hw, act, rows, &self.o, spec, v, eos, copy_rec)?,
+            SpecBackend::Bundled(sp) => round(g, ws, lanes, sp, &mut self.pol, &mut self.hw, act, rows, &self.o, spec, v, eos,
+                                              if allow_spec { copy_rec } else { None }, allow_spec)?,
             SpecBackend::DFlash2 { dev, w, lanes: df_lanes } => {
                 round_df2(g, ws, lanes, dev, w, df_lanes, &mut self.pol, act, rows, &self.o, spec, v, eos)?
             }
             SpecBackend::Dwarp { dev, batch, w, lanes: dw_lanes } => {
-                round_dwarp(g, ws, lanes, dev, batch, w, dw_lanes, &mut self.pol, &mut self.hw, act, rows, &self.o, spec, v, eos, copy_rec)?
+                round_dwarp(g, ws, lanes, dev, batch, w, dw_lanes, &mut self.pol, &mut self.hw, act, rows, &self.o, spec, v, eos,
+                            if allow_spec { copy_rec } else { None }, allow_spec)?
             }
         };
         self.ctl.learn(rows.len(), spec, tokens, t0.elapsed().as_secs_f64() * 1e3);
@@ -275,6 +279,9 @@ fn round_df2(
     ws.greedy_head = false;
     if any_pen {
         apply_verify_penalties(g, ws, rows, act, &toks_l)?;
+    }
+    if any_schema {
+        apply_verify_schema_masks(g, ws, rows, act, &plan, nrows, v)?;
     }
     mt::inc(&mt::FWD_DECODE_STEPS);
     mt::add(&mt::FWD_DECODE_ROWS, nrows as u64);
@@ -415,7 +422,7 @@ pub(crate) fn accept_sparse_trunc(
 
 #[allow(clippy::too_many_arguments)]
 fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &mut [Policy], hw: &mut HwCost, act: &mut [Option<Active>], rows: &[usize],
-         o: &SpecOpts, spec: bool, v: usize, eos: &[u32], mut copy_rec: Option<&mut crate::copy_record::CopyRecord>) -> anyhow::Result<usize> {
+         o: &SpecOpts, spec: bool, v: usize, eos: &[u32], mut copy_rec: Option<&mut crate::copy_record::CopyRecord>, multi_row: bool) -> anyhow::Result<usize> {
     let t0 = std::time::Instant::now();
     let max_rows = g.max_verify_rows();
     let per_lane_cap = (max_rows / rows.len()).min(LANE_ROWS).saturating_sub(1);
@@ -433,7 +440,7 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
             lanes[i].max_ctx.saturating_sub(lanes[i].pos + 1).min(a.req.max_new.saturating_sub(a.gen + 1)),
             a.think_budget.as_ref(),
         ) };
-        let cs_cap = per_lane_cap.min(room);
+        let cs_cap = if multi_row { per_lane_cap.min(room) } else { 0 };
         if cs_cap >= 1 {
             if let Some(prop) = a.copy_span.as_mut().and_then(|cs| cs.propose_with(cs_cap, copy_rec.as_deref_mut())) {
                 if !prop.tokens.is_empty() {
@@ -484,7 +491,7 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
         }
     }
     // Wave 3A (C5): Free Grace-CPU suffix extension on greedy lanes when verify still fits inside ONE 16-row MMA tile!
-    if suffix_drafter_on() {
+    if multi_row && suffix_drafter_on() {
         let mut tot_rows: usize = plan.iter().map(|p| p.0 + 1).sum();
         let tile_cap = 16usize.min(max_rows);
         if tot_rows < tile_cap {
@@ -543,6 +550,9 @@ fn round(g: &GpuModel, ws: &mut Work, lanes: &mut [Lane], sp: &mut Spec, pol: &m
     ws.greedy_head = false;
     if any_pen {
         apply_verify_penalties(g, ws, rows, act, &toks_l)?;
+    }
+    if any_schema {
+        apply_verify_schema_masks(g, ws, rows, act, &plan, nrows, v)?;
     }
     let ids_len = nrows;
     mt::inc(&mt::FWD_DECODE_STEPS);
@@ -823,6 +833,7 @@ fn round_dwarp(
     dw_w: &mut [super::dwarp::DwarpWork], dw_lanes: &mut [super::dwarp::DwarpLane],
     pol: &mut [Policy], hw: &mut HwCost, act: &mut [Option<Active>], rows: &[usize],
     o: &SpecOpts, spec: bool, v: usize, eos: &[u32], mut copy_rec: Option<&mut crate::copy_record::CopyRecord>,
+    multi_row: bool,
 ) -> anyhow::Result<usize> {
     let t0 = std::time::Instant::now();
     let max_rows = g.max_verify_rows();
@@ -844,7 +855,7 @@ fn round_dwarp(
             lanes[i].max_ctx.saturating_sub(lanes[i].pos + 1).min(a.req.max_new.saturating_sub(a.gen + 1)),
             a.think_budget.as_ref(),
         ) };
-        let cs_cap = per_lane_cap.min(room);
+        let cs_cap = if multi_row { per_lane_cap.min(room) } else { 0 };
         if cs_cap >= 1 {
             if let Some(prop) = a.copy_span.as_mut().and_then(|cs| cs.propose_with(cs_cap, copy_rec.as_deref_mut())) {
                 if !prop.tokens.is_empty() {
@@ -927,7 +938,7 @@ fn round_dwarp(
     }
 
     // C5: Free Grace-CPU suffix extension on greedy lanes when verify still fits inside ONE 16-row MMA tile
-    if suffix_drafter_on() {
+    if multi_row && suffix_drafter_on() {
         let mut tot_rows: usize = plan.iter().map(|p| p.0 + 1).sum();
         let tile_cap = 16usize.min(max_rows);
         if tot_rows < tile_cap {
@@ -981,6 +992,9 @@ fn round_dwarp(
     ws.greedy_head = false;
     if any_pen {
         apply_verify_penalties(g, ws, rows, act, &toks_l)?;
+    }
+    if any_schema {
+        apply_verify_schema_masks(g, ws, rows, act, &plan, nrows, v)?;
     }
     let ids_len = nrows;
     mt::inc(&mt::FWD_DECODE_STEPS);
@@ -1312,4 +1326,38 @@ fn round_dwarp(
         }
     }
     Ok(tokens)
+}
+
+/// Apply per-row JSON-schema allowed-token masks onto `ws.logits` for any constrained lane
+/// participating in a speculative verify batch (schema lanes force `plan[k].0 == 0`, so row `r0`
+/// is that lane's sole verify row).
+fn apply_verify_schema_masks(
+    g: &GpuModel,
+    ws: &Work,
+    rows: &[usize],
+    act: &[Option<Active>],
+    plan: &[(usize, Vec<u32>, Vec<f32>)],
+    nrows: usize,
+    v: usize,
+) -> anyhow::Result<()> {
+    let mut row_masks: Vec<Option<std::sync::Arc<Vec<u32>>>> = vec![None; nrows];
+    let mut r0 = 0usize;
+    let mut any = false;
+    for (k, &i) in rows.iter().enumerate() {
+        if let Some(s) = act[i].as_ref().and_then(|a| a.schema.as_ref()) {
+            if s.is_armed() {
+                if let Some(bs) = s.allowed_bitset() {
+                    row_masks[r0] = Some(bs);
+                    any = true;
+                }
+            }
+        }
+        r0 += plan[k].0 + 1;
+    }
+    if any {
+        if let Some((words, flags, nw)) = crate::json_schema::pack_row_bitsets(&row_masks, v) {
+            g.apply_schema_mask(ws, nrows, &words, nw, &flags)?;
+        }
+    }
+    Ok(())
 }

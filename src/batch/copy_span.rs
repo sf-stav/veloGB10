@@ -97,9 +97,36 @@ impl BatchScheduler {
             .min(kv_stride.saturating_sub(lane.pos + 1))
             .min(df2_room.saturating_sub(1));
         let cs = lane.copy.as_mut().unwrap();
-        let p = cs.propose(w);
+        let mut p = cs.propose(w);
         crate::exl3_serve::copy_span_count_delta(&before, cs.counters());
         crate::exl3_serve::copy_span_add_host_us(t0.elapsed().as_micros() as u64);
+        // SpecRouter (`--spec-router auto|on|off`, default `auto` = OFF; opt-in via `--spec-router on`).
+        // Live GB10 A/B showed `copy_span`'s built-in min-match filter already avoids false hits on
+        // general code/prose, while suppressing short fresh copy hits slightly regressed `T=0` copy
+        // refactoring (`-2.5%`). Keep available via `--spec-router on` for custom workloads.
+        static SPEC_ROUTER_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let spec_router_on = *SPEC_ROUTER_ON.get_or_init(|| {
+            crate::opts::var(crate::opt!("spec-router"))
+                .map(|v| v.eq_ignore_ascii_case("on") || v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+        });
+        if spec_router_on {
+            if let Some(ref prop) = p {
+                if matches!(prop.source, crate::copy_span::Source::Search { .. }) && mode != CopyMode::Bare {
+                    let neural_yield = match mode {
+                        CopyMode::Df2 => self.df2_ema_yield,
+                        CopyMode::Mtp => crate::batch::mtp_policy::yield_at(&self.mtp.hz_ewma, self.mtp.depth()),
+                        CopyMode::Bare => 1.0,
+                    };
+                    let neural_overhead = if mode == CopyMode::Df2 { 1.15f32 } else { 1.25f32 };
+                    // Expected copy yield on a fresh search hit (conservative 0.72 accept factor)
+                    let est_copy_yield = 1.0 + 0.72 * prop.tokens.len() as f32;
+                    if est_copy_yield < neural_yield / neural_overhead {
+                        p = None;
+                    }
+                }
+            }
+        }
         p
     }
 
@@ -182,7 +209,8 @@ impl BatchScheduler {
         verify_input.push(committed_tok);
         verify_input.extend_from_slice(&drafts);
         let penalty = self.make_penalty_drafts(i, &drafts, rep_pen, presence_pen, freq_pen, has_penalty);
-        let (nacc, emitted, vout) = if greedy {
+        let relax_on = self.gpu.spec_relax_packed().0 != 0 && self.gpu.spec_verify_block_enabled();
+        let (nacc, emitted, vout) = if greedy && !relax_on {
             let (preds, vout) = self.gpu.verify_forward(
                 &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
                 Some(snapshot), penalty);
@@ -192,25 +220,40 @@ impl BatchScheduler {
             e.push(preds[nacc]);
             (nacc, e, vout)
         } else {
-            let seeds: Vec<u32> = (0..n).map(|j| rng_u32(step_key, RNG_DOM_VERIFY, j)).collect();
+            let seeds: Vec<u32> = if greedy {
+                vec![0u32; n]
+            } else {
+                (0..n).map(|j| rng_u32(step_key, RNG_DOM_VERIFY, j)).collect()
+            };
             let qprobs = vec![1.0f32; n - 1];   // a copied token is a point-mass proposal
             let (vs, vout) = self.gpu.verify_forward_sample(
                 &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
-                Some(snapshot), penalty, &drafts, &qprobs, temperature, top_k, top_p, min_p, &seeds, None);
+                Some(snapshot), penalty, &drafts, &qprobs,
+                if greedy { 0.0f32 } else { temperature },
+                if greedy { 1usize } else { top_k },
+                if greedy { 1.0f32 } else { top_p },
+                if greedy { 0.0f32 } else { min_p },
+                &seeds, None);
             let mut nacc = 0usize;
             let mut e: Vec<u32> = Vec::with_capacity(n);
-            let mut rejected = false;
-            for j in 0..drafts.len() {
-                if rng_uniform(step_key, RNG_DOM_ACCEPT, j) < vs.p_of_draft[j] {
-                    e.push(drafts[j]);
-                    nacc += 1;
-                } else {
-                    e.push(vs.resid_tok[j]);
-                    rejected = true;
-                    break;
+            if let Some((na, bn)) = vs.block_result {
+                e.extend_from_slice(&drafts[..na]);
+                e.push(bn);
+                nacc = na;
+            } else {
+                let mut rejected = false;
+                for j in 0..drafts.len() {
+                    if rng_uniform(step_key, RNG_DOM_ACCEPT, j) < vs.p_of_draft[j] {
+                        e.push(drafts[j]);
+                        nacc += 1;
+                    } else {
+                        e.push(vs.resid_tok[j]);
+                        rejected = true;
+                        break;
+                    }
                 }
+                if !rejected { e.push(vs.bonus_tok); }
             }
-            if !rejected { e.push(vs.bonus_tok); }
             (nacc, e, vout)
         };
 

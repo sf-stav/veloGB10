@@ -86,6 +86,25 @@ fn fmt_effort_level(level: f64) -> String {
     }
 }
 
+/// Mark message text that may contain literal Inkling special-token spellings (e.g. `<|unused_200054|>`).
+/// The Jinja template still supplies its own structural special tokens and structured image placeholders.
+fn delimit_message_text(messages: &mut [ChatMessage], body: &Value) -> Option<String> {
+    let mut spans: Vec<_> = messages.iter_mut().flat_map(|m| {
+        m.content.iter_mut().chain(m.reasoning_content.iter_mut())
+            .chain(m.layout.iter_mut().flatten())
+    }).filter(|text| text.contains("<|")).collect();
+    if spans.is_empty() { return None; }
+
+    let input = body.to_string();
+    let mut delimiter = String::from("\u{E001}INK2_TEXT\u{E001}");
+    while input.contains(&delimiter) { delimiter.push('\u{E001}'); }
+    for text in &mut spans {
+        text.insert_str(0, &delimiter);
+        text.push_str(&delimiter);
+    }
+    Some(delimiter)
+}
+
 /// Build the prompt of a chat request. `body` is the parsed JSON.
 pub fn render(body: &Value, d: &Defaults, tok: &QwenTokenizer) -> Result<Rendered, ApiError> {
     let msgs_json = body.get("messages").and_then(|m| m.as_array()).filter(|a| !a.is_empty())
@@ -166,6 +185,7 @@ pub fn render(body: &Value, d: &Defaults, tok: &QwenTokenizer) -> Result<Rendere
             }
         }
     }
+    let literal_text = delimit_message_text(&mut messages, body);
     let mut prompt_text = tok.apply_chat_template(&messages, prompt_tools, None, Some(&kwargs), ThinkingMode::Auto)
         .map_err(|e| ApiError::bad(format!("{e:#}")))?;
     if injected_empty_think {
@@ -189,7 +209,14 @@ pub fn render(body: &Value, d: &Defaults, tok: &QwenTokenizer) -> Result<Rendere
             start_in_text = true;
         }
     }
-    let prompt_ids = tok.encode(&prompt_text, false).map_err(|e| ApiError::bad(format!("tokenizer: {e:#}")))?;
+    let encoded = if let Some(delimiter) = literal_text {
+        let encoded = tok.encode_chat_text_spans(&prompt_text, &delimiter);
+        prompt_text = prompt_text.replace(&delimiter, "");
+        encoded
+    } else {
+        tok.encode(&prompt_text, false)
+    };
+    let prompt_ids = encoded.map_err(|e| ApiError::bad(format!("tokenizer: {e:#}")))?;
     if prompt_ids.is_empty() { return Err(ApiError::bad("the prompt is empty")); }
     if d.max_seq_len > 0 && prompt_ids.len() + 1 > d.max_seq_len {
         return Err(ApiError::bad(format!("this model's context is {} tokens; the prompt has {} (no room to generate). Shorten the messages or start the server with a larger --max-seq-len",

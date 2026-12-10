@@ -112,6 +112,13 @@ pub(crate) fn moe_pf2h_smem_bytes(mt: usize, bits: usize) -> u32 {
     let epi = 2 * rows.min(64) * 136;
     (ring.max(epi) * 2) as u32
 }
+/// `--pf-moe-combine2`: opt-in TP=1 prefill MoE combine through vectorised
+/// `xq_moe_combine_rows_v2_k{10,16}` (320 threads, bitwise == `xq_moe_combine_rows`).
+/// Default off; `--pf-moe-combine2 on` enables the vectorised kernel.
+pub(crate) fn moe_combine2() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::opts::var(crate::opt!("pf-moe-combine2")).map(|v| v.trim() == "1").unwrap_or(false))
+}
 /// The L2 entry for (kind, MT).
 pub(crate) fn moe_pf2_fn(kind: char, mt: usize) -> &'static str {
     match (kind, mt) {

@@ -1,21 +1,15 @@
-# Inkling-2-Small (Native NVFP4/MXFP8 & EXL3) — step-by-step setup
+# Inkling-2-Small (`VeloQ1 2.00 bpw`) — step-by-step setup
 
-> **Preview:** Inkling-2-Small support (Stock Native NVFP4/MXFP8, EXL3 `mul1`, 5-layer/8-tap MTP speculation, 1M context, vision, `O_DIRECT` stage cache, and Velo-Fabric multi-node execution) is in **preview** state in veloGB10.
+This guide walks through bringing up **Inkling-2-Small** using the **`VeloQ1 2.00 bpw`** hybrid pack ([`doth4580/Inkling-2-Small-VeloQ1-2.00bpw`](https://huggingface.co/doth4580/Inkling-2-Small-VeloQ1-2.00bpw), **`154 GiB`**) on **veloGB10** over **Velo-Fabric** (dual-rail 200GbE RoCEv2 Ethernet, no NCCL, no MPI) across **TP=2, TP=3, TP=4, TP=6, and TP=8**.
 
-This guide walks through bringing up **Inkling-2-Small** — both the **stock native NVFP4/MXFP8** checkpoint (`393.5 GB`) and **EXL3 `mul1`** packs (`273.8 GB`) — on **veloGB10** over **Velo-Fabric** (dual-rail 200GbE RoCEv2 Ethernet, no NCCL, no MPI).
+- **Model pack:** **[`doth4580/Inkling-2-Small-VeloQ1-2.00bpw`](https://huggingface.co/doth4580/Inkling-2-Small-VeloQ1-2.00bpw)** — `154 GiB` (`137.39 GiB` variable-rate `TFP5 v5` routed MoE experts at `1.9988 bpw` + `13.97 GB` exact Gold BF16/F32 attention, AttnRes, SConv, router, embed, LM head & 23L vision tower + verbatim `3.2 GB` 5L/8-tap `mtp.safetensors`). Fits on as few as **2× GB10 (`TP=2`)** at `256K` context (unlocking `DP4×TP2` on an 8-box cluster) and scales cleanly to **8× GB10 (`TP=8`)** with full `FP16` KV cache and `70–81 GiB` free RAM per box.
+- **Architecture:** Unlooped **48 layers**, hidden `4608`, `48` Q heads / `8` KV heads (`GQA-6`, `head_dim 128`), `384` routed experts top-8 (`moe_inter 2304`, `SiTU-GLU(4.0, 25.0)`), vocab `201,024`, bundled **5-layer / 8-tap MTP** speculative drafter (`mtp.safetensors`), 23-layer BF16 vision tower (`hidden 1024`, `4096 → 4608` merger).
+- **Full context:** trained up to **1,048,576 tokens (1M)** (`--max-seq-len 1048576`; default server launches use `262144`–`327680` with `--max-tokens 65536`). On `TP=8`, `n_kv_heads = 8 == W` gives **zero KV-head replication** across all 8 boxes.
 
-- **Supported model packs:**
-  - **[thinkingmachines/Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small)** *(recommended for 4–8 nodes)* — `393.5 GB` (`366.5 GiB`, 24 trunk shards + bundled `mtp.safetensors`). Stock native NVFP4 (L0–39) + MXFP8 (L40–47) MoE experts + BF16 vision tower + 5-layer/8-tap MTP drafter. Requires **TP=4, TP=6, or TP=8** on 128 GB DGX Spark boxes.
-  - **[0xSero/Inkling-2-Small-EXL3-3.48bpw](https://huggingface.co/0xSero/Inkling-2-Small-EXL3-3.48bpw)** *(for 3–8 nodes)* — `273.8 GB` (`255.0 GiB`, 217 shards, includes `mtp.safetensors`). Unfused per-expert EXL3 **`mul1`** (`3.48 bpw` routed experts; all other tensors preserved from source). Fits on **TP=3, TP=4, TP=6, and TP=8**.
-- **Architecture:** Unlooped **48 layers**, hidden `4608`, `48` Q heads / `8` KV heads (`GQA-6`, `head_dim 128`), `384` routed experts top-8 (`moe_inter 2304`), vocab `201,024`, bundled **5-layer / 8-tap MTP** speculative drafter (`mtp.safetensors`), 23-layer BF16 vision tower (`hidden 1024`, `4096 → 4608` merger).
-- **Full context:** trained up to **1,048,576 tokens (1M)** (`--max-seq-len 1048576`; defaults to `262144` when omitted). On TP=8, `n_kv_heads = 8 == W` gives **zero KV-head replication** across all 8 boxes.
+> **The head ships only the shards each node needs — you do not copy the 154 GiB pack to peer machines.**
+> The head slices each rank's 128-block inner-TP (`tfq5_tp`) expert shard on the fly with zero temp disk copy and streams only missing blobs over RoCEv2 bulk RDMA into each peer's `~/.cache/gb10_tp` cache (`~31–42 GB/rank` at `TP=8`, `~85 GiB/rank` at `TP=2`). Subsequent warm restarts sync in `< 1 s` and boot `TP=8` in **`~43–45 s`**.
 
-> **EXL3 codebook note (`mul1` only):** For EXL3 Inkling-2-Small packs, veloGB10 requires the **`mul1`** codebook (`experts.{e}.{gate_proj,up_proj,down_proj}.{trellis,suh,svh,mul1}`), such as `0xSero/Inkling-2-Small-EXL3-3.48bpw`. Third-party **`mcg`**-codebook EXL3 packs (such as `0xSero/Inkling-2-Small-EXL3-4bpw` or `0xSero/Inkling-Small-EXL3-2.5bpw`) are **not** compatible and are rejected cleanly at startup.
-
-> **The head ships only the shards each node needs — you do not copy the 393.5 GB pack to the node machines.**
-> The head plans each rank's contiguous expert/attention shard and streams only missing blobs over RoCEv2 bulk RDMA into each node's `~/.cache/gb10_tp` cache. Once built, the `O_DIRECT` stage cache (`--inkling2-stage-cache auto`, default ON) boots an 8-box **393.5 GB** cluster warm in **~14.4–16.0 seconds**!
-
-> **Multimodal vision is supported.** The bundled 23-layer BF16 vision tower runs natively on GPU and accepts images at every topology. Cap per-image tokens with `--image-max-tokens`.
+> **Multimodal vision is supported.** The bundled 23-layer BF16 vision tower runs natively on GPU (`~6.6–7.7 ms` per image) and accepts standard OpenAI `image_url` inputs at every topology. Cap per-image tokens with `--image-max-tokens`.
 
 ---
 
@@ -27,39 +21,29 @@ This guide walks through bringing up **Inkling-2-Small** — both the **stock na
 
 ### Model pack (head only)
 
-Download **one** of the two supported packs onto the **head** machine using the Hugging Face CLI (`pip install -U huggingface_hub`):
-
-#### Option A — Stock Native NVFP4/MXFP8 (`393.5 GB`, TP=4/6/8 — recommended)
+Download **`doth4580/Inkling-2-Small-VeloQ1-2.00bpw`** onto the **head** machine using the Hugging Face CLI (`pip install -U huggingface_hub`):
 
 ```bash
-hf download thinkingmachines/Inkling-2-Small \
-  --local-dir ./Inkling-2-Small
+hf download doth4580/Inkling-2-Small-VeloQ1-2.00bpw \
+  --local-dir ./Inkling-2-Small-VeloQ1-2.00bpw
 ```
 
-#### Option B — Community EXL3 `mul1` 3.48 bpw (`273.8 GB`, TP=3/4/6/8)
-
-```bash
-hf download 0xSero/Inkling-2-Small-EXL3-3.48bpw \
-  --local-dir ./Inkling-2-Small-EXL3-3.48bpw
-```
-
-Expected directory layout (Option A, ~393.5 GB):
+Expected directory layout (`~154 GiB`):
 
 ```text
-Inkling-2-Small/
-├── config.json
-├── generation_config.json
-├── hf_quant_config.json
-├── processor_config.json
-├── chat_template.jinja
+Inkling-2-Small-VeloQ1-2.00bpw/
+├── config.json, generation_config.json, chat_template.jinja
 ├── tokenizer.json, tokenizer_config.json, special_tokens_map.json
-├── tiktoken/
+├── tiktoken/tokenizer.model
+├── pw_v5_tables.bin                                                          (shared PWV5-2048 LUT)
+├── moe_L00.tffp5 ... moe_L47.tffp5                                           (137.39 GiB, 48 TFQ5 layers)
 ├── model.safetensors.index.json
-├── model-00001-of-00024.safetensors ... model-00024-of-00024.safetensors  (~391 GB)
-└── mtp.safetensors                                                         (bundled 5L/8-tap MTP)
+├── nonmoe-00001-of-00024.safetensors ... nonmoe-00024-of-00024.safetensors   (13.97 GB Gold BF16/F32 + 23L ViT)
+├── mtp.safetensors                                                           (3.2 GB bundled 5L/8-tap MTP)
+└── quant_manifest.json, rtaq_allocation.json, expert_routing_profile.json
 ```
 
-There is no separate drafter to download: the **5-layer / 8-tap MTP speculative drafter** (`mtp.safetensors`) is bundled in both packs and enabled automatically (`--mtp auto`).
+There is no separate drafter to download: the **5-layer / 8-tap MTP speculative drafter** (`mtp.safetensors`) is bundled in the pack and enabled automatically (`--mtp auto`).
 
 ---
 
@@ -74,8 +58,8 @@ On **each peer machine**, start one worker node process before starting the head
 Expected output:
 
 ```text
-[node-resident] 2026-11-30 12:00:00 supervisor up on port 29500 — one process per head session; kill this process to stop the node
-[node] 2026-11-30 12:00:00 <hostname> ready: discovery on UDP 29499, control on TCP 29500, cache ~/.cache/gb10_tp
+[node-resident] supervisor up on port 29500 — one process per head session; kill this process to stop the node
+[node] <hostname> ready: discovery on UDP 29499, control on TCP 29500, cache ~/.cache/gb10_tp
 ```
 
 Nodes require **no model path and no other flags**. Replace the example RFC 5737 `192.0.2.x` peer addresses below with your own node IPs.
@@ -84,54 +68,63 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 
 ## 3. Bring up the server on the head
 
-### TP=8 (7 nodes + head — Stock Native NVFP4/MXFP8, peak speed & up to 1M context)
+### TP=8 (7 nodes + head — peak speed, full FP16 KV & 320K–1M context)
 
 ```bash
-./gb10_inference --server --port 9000 \
-  --model-dir ./Inkling-2-Small \
-  --max-batch 8 --max-seq-len 524288 --max-tokens 65536 \
-  --mtp auto --inkling2-expert-act native --prefix-cache on \
+./gb10_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./Inkling-2-Small-VeloQ1-2.00bpw \
+  --max-batch 8 --max-seq-len 327680 --max-tokens 65536 \
+  --mtp auto --prefix-cache on \
   --tp 8 \
   --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500,192.0.2.17:29500,192.0.2.18:29500 \
   --thermal-guard off
 ```
 
-*(Raise `--max-seq-len` up to `1048576` for full 1M context; `--kv-cache auto` automatically switches to FP8 E4M3 KV if `weights + FP16 KV > 88 GB/rank`, or pass `--kv-cache fp8` explicitly.)*
+*(Uses `40–50 GiB` total RAM/box with `70–81 GiB` free at `327,680` full FP16 KV × `batch=8`, holding a full 256K prompt + 64K output simultaneously. Raise `--max-seq-len` up to `1048576` for full 1M context.)*
 
-### TP=6 (5 nodes + head — Stock Native or EXL3)
+### TP=2 (1 node + head — minimum 2-box footprint / `DP4×TP2`)
 
 ```bash
-./gb10_inference --server --port 9000 \
-  --model-dir ./Inkling-2-Small \
+./gb10_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./Inkling-2-Small-VeloQ1-2.00bpw \
   --max-batch 4 --max-seq-len 262144 --max-tokens 65536 \
-  --mtp auto --inkling2-expert-act native --prefix-cache on \
-  --tp 6 \
-  --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500 \
+  --mtp auto --prefix-cache on \
+  --tp 2 \
+  --nodes 192.0.2.12:29500 \
   --thermal-guard off
 ```
 
-### TP=4 (3 nodes + head — minimum topology for Stock Native 393.5 GB)
+> **TP=2 memory note:** `--kv-cache auto` automatically selects FP8 E4M3 KV (`~8.9 GB/rank`) at `256K` context × `batch=4`, keeping total RAM usage at `102–110 GiB/box` (`14.7–22.4 GiB` free) with bundled 5L/8-tap MTP and the 23L vision tower active. On an 8-box cluster you can run 4 independent `TP=2` replicas (`DP4×TP2`).
+
+### TP=4 (3 nodes + head — balanced 4-box cluster)
 
 ```bash
-./gb10_inference --server --port 9000 \
-  --model-dir ./Inkling-2-Small \
-  --max-batch 2 --max-seq-len 65536 --max-tokens 32768 \
-  --mtp auto --kv-cache fp8 --inkling2-expert-act native \
-  --inkling2-mxfp8-to-nvfp4 --prefix-cache on \
+./gb10_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./Inkling-2-Small-VeloQ1-2.00bpw \
+  --max-batch 4 --max-seq-len 262144 --max-tokens 65536 \
+  --mtp auto --prefix-cache on \
   --tp 4 \
   --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500 \
   --thermal-guard off
 ```
 
-> **TP=4 Stock Native memory note:** At TP=4, Stock Native holds ~`98 GB` of weights per 128 GB box (`~103 GB` with head buffers). Adding `--kv-cache fp8` and `--inkling2-mxfp8-to-nvfp4` (which transcodes MXFP8 layers L40–47 to NVFP4 `4/6-MSE` at load time, reclaiming ~`9.5 GiB`/box at TP=4) gives comfortable headroom. Alternatively, run the `EXL3 3.48 bpw` pack (`~69 GB`/rank at TP=4).
-
-### TP=3 (2 nodes + head — EXL3 3.48 bpw pack only)
+### TP=6 (5 nodes + head) & TP=3 (2 nodes + head)
 
 ```bash
-./gb10_inference --server --port 9000 \
-  --model-dir ./Inkling-2-Small-EXL3-3.48bpw \
-  --max-batch 4 --max-seq-len 131072 --max-tokens 65536 \
-  --mtp auto --kv-cache fp8 --prefix-cache on \
+# TP=6 (5 peers)
+./gb10_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./Inkling-2-Small-VeloQ1-2.00bpw \
+  --max-batch 4 --max-seq-len 262144 --max-tokens 65536 \
+  --mtp auto --prefix-cache on \
+  --tp 6 \
+  --nodes 192.0.2.12:29500,192.0.2.13:29500,192.0.2.14:29500,192.0.2.15:29500,192.0.2.16:29500 \
+  --thermal-guard off
+
+# TP=3 (2 peers)
+./gb10_inference --server --host 0.0.0.0 --port 9000 \
+  --model-dir ./Inkling-2-Small-VeloQ1-2.00bpw \
+  --max-batch 4 --max-seq-len 262144 --max-tokens 65536 \
+  --mtp auto --prefix-cache on \
   --tp 3 \
   --nodes 192.0.2.12:29500,192.0.2.13:29500 \
   --thermal-guard off
@@ -140,77 +133,68 @@ Nodes require **no model path and no other flags**. Replace the example RFC 5737
 ### What you should see
 
 ```text
-gb10_inference v0.8.1 (veloGB10) — ...
+gb10_inference v0.8.2 (veloGB10) — ...
 configuration:
   mode           server (OpenAI-compatible HTTP API)
-  model          ./Inkling-2-Small
+  model          ./Inkling-2-Small-VeloQ1-2.00bpw
+  weights        asym_tfq5_chalice_v1
   topology       TP=8, this box is the head; nodes: 192.0.2.12:29500, ...
   ...
-SERVING family=inkling2 model=Inkling-2-Small tp=8 ctx=524288 batch=8 kv=f16 prefix=on mtp=auto spec=mtp port=9000 url=http://0.0.0.0:9000 boot=16.0s
+SERVING family=inkling2 model=Inkling-2-Small-VeloQ1-2.00bpw tp=8 ctx=327680 batch=8 kv=fp16 prefix=on mtp=on spec=dspark (bundled FP8 drafter) port=9000 url=http://0.0.0.0:9000 boot=44.8s
 ```
 
-Verify with a quick chat request:
+Verify with a quick sampled chat request:
 
 ```bash
 curl -s http://127.0.0.1:9000/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"Inkling-2-Small","temperature":0,"max_tokens":64,"messages":[{"role":"user","content":"What is 17 * 23? Answer with the number only."}]}'
+  -d '{"model":"Inkling-2-Small-VeloQ1-2.00bpw","temperature":0.85,"top_p":0.95,"max_tokens":128,"messages":[{"role":"user","content":"What is 17 * 23? Answer with the number only."}]}'
 ```
 
 ---
 
-## 4. Performance
+## 4. Live Cluster Performance (`VeloQ1 2.00 bpw`)
 
-Measured live on 8× NVIDIA GB10 (`TP=8`, dual-rail 200GbE ConnectX-7 RoCEv2, `thinkingmachines/Inkling-2-Small` Stock Native NVFP4/MXFP8, full FP16 KV, lossless `bf12` attention + `bf12` LM head, 5L/8-tap MTP):
+Measured live on NVIDIA GB10 nodes over dual-rail 200GbE ConnectX-7 RoCEv2 (`Velo-Fabric`), lossless `bf12` attention + `bf12` LM head, bundled 5L/8-tap MTP (exact Leviathan rejection sampling for `T > 0`), distinct prompts per run (no cross-request CopyRecord inflation):
 
-### 100% Lossless Default Performance (`TP=8`, 8× GB10)
-
-| Benchmark | Measured Result (`veloGB10` TP=8) | Notes |
-| --- | ---: | --- |
-| **Warm 8-Box Boot (`65K` / `524K` ctx)** | **`14.4 s` / `15.7–16.0 s`** | `O_DIRECT` stage cache (`5.99 GB/s` NVMe) |
-| **1-User Code Greedy (`Rust 1536t` / `512t`)** | **`112.2` / `108.0 tok/s`** | 100% lossless (`0-ULP` SHA parity) |
-| **1-User Code Sampled (`T=0.85`)** | **`95.4 tok/s`** | Exact target distribution |
-| **1-User Prose (`T=0` / `T=0.85`)** | **`79.6` / `71.2 tok/s`** | `80.9 tok/s` peak |
-| **8K / 32K / 64K / 128K Prefill (`tok/s`)** | **`3,282` / `3,416` / `3,287` / `2,996`** | Ulysses SP + Pre-Quant SP MoE AG |
-| **8K / 32K / 64K / 128K Decode (`tok/s`)** | **`72.1` / `69.9` / `67.5` / `61.4`** | Full FP16 KV |
-| **`495K` Long-Context Prefill / Decode** | **`1,512.4` / `89.9 tok/s`** | Full FP16 KV, 0 sparsity, TC `6Q` verify |
-| **8-Concurrent (`c=8`) Sustained / E2E** | **`246.2` / `208.5 tok/s`** | `--max-batch 8` |
-| **16-Concurrent (`c=16`) Sustained / E2E** | **`342.4` / `273.4 tok/s`** | `--max-batch 16`, graphed `draft_multi` |
-
-### Opt-In Speed / VRAM Levers (`TP=8`, default OFF — changes outputs slightly)
-
-| Configuration (`TP=8`) | Rank-0 VRAM | Code Greedy | Copy-Edit Sampled | Tool Calling |
-| --- | ---: | ---: | ---: | :---: |
-| **Default (100% Lossless)** | `51.4 GiB` | `70.3 tok/s` | `157.1 tok/s` | `3/3 PASS` |
-| **`--inkling2-mxfp8-to-nvfp4`** (L40–47 `4/6-MSE`) | **`46.5 GiB` (`-38 GiB` cluster)** | **`90.3 tok/s` (`+28.6%`)** | **`185.7 tok/s` (`+18.2%`)** | `3/3 PASS` |
-| **`--inkling2-tail-skip 0.08`** (prune weak ranks 6–8) | `51.4 GiB` | **`98.5 tok/s` (`+40.2%`)** | **`197.9 tok/s` (`+26.0%`)** | `3/3 PASS` |
-
-*(Measured on the Inkling-2 Strata Wave-3 A/B benchmark harness with `--history-drafts off`.)*
+| Benchmark | **TP=2 (`2× GB10`, `256K` FP8 KV)** | **TP=8 (`8× GB10`, `256K` FP16 KV)** | Notes |
+| --- | ---: | ---: | --- |
+| **Warm Boot (`ctx=262144` / `327680`)** | `94.7–101.1 s` | **`42.7–44.8 s`** | `< 1 s` peer sync + `head-shard-cache` HIT |
+| **Per-Box Total RAM Used (Free)** | `102–110 GiB` (`15–22 GiB` free) | **`40–50 GiB`** (`70–81 GiB` free) | Includes `256K` KV, 5L/8-tap MTP, 23L ViT |
+| **Plain Decode (`--mtp off`, `T=0` / `T=0.85`)** | `28.5` / `27.9 tok/s` | **`52.2` / `51.1 tok/s`** | Pure FP16 TC TFQ5 MoE + `bf12` attn/head |
+| **1-User Code Greedy (`T=0`, MTP)** | **`48.5 tok/s`** *(peak `51.6`)* | **`94.6 tok/s`** *(peak `99.5`)* | `+70%` (TP=2) / `+81%` (TP=8) over plain |
+| **1-User Code Sampled (`T=0.85, top_p=0.95`, MTP)** | **`35.7 tok/s`** *(peak `36.8`)* | **`88.3 tok/s`** *(peak `95.8`)* | Exact Leviathan sampling (`0` CPU fallback) |
+| **1-User Code Stock-Temp (`T=1.0, top_p=0.95`, MTP)** | `32.4 tok/s` *(peak `33.6`)* | **`75.8 tok/s`** *(peak `77.4`)* | `tau = 2.48–2.49` |
+| **1-User Math / Reasoning (`T=0.85, top_p=0.95`, MTP)** | **`47.7 tok/s`** | **`115.7 tok/s`** | `tau = 3.84` (TP=2) / `4.28` (TP=8) |
+| **1-User Prose (`T=0` / `T=0.85`, MTP)** | `34.3` / `30.4 tok/s` | **`72.3` / `69.9 tok/s`** | Clean `<\|content_thinking\|>` & `<\|end_message\|>` |
+| **`m=4` Concurrent Sustained (`T=0.85` / `T=0`)** | `63.5` / `80.9 tok/s` | **`150.9` / `190.9 tok/s`** | E2E: `55.8/67.4` (TP=2), `133.5/156.1` (TP=8) |
+| **`m=8` Concurrent Sustained (`T=0.85` / `T=0`)** | — | **`206.1` / `266.0 tok/s`** | E2E: `181.3` / `208.9 tok/s` (`--max-batch 8`) |
+| **8K / 32K Cold Prefill (`tok/s`)** | `1,178` / `903 tok/s` *(94.6K: `656`)* | **`2,413` / `2,440 tok/s`** | Super-batched FP8 TC + Q15.16 MoE |
+| **Multi-Turn Prefix-Cache Hit (`TTFT`)** | **`13.1×`** (`4.2K`: `3.51s → 0.27s`) | **`19.7×`** (`8.2K`: `3.42s → 0.17s`) | `100%` prefix-end snapshot reuse |
 
 ---
 
 ## 5. Topology Sharding & Operational Notes
 
-### Sharding geometry
+### `128`-Block `tfq5_tp` Sharding Geometry (`inter = 2304 = 18 × 128`)
 
-| Topology | Q / KV Heads per Rank (`GQA-6`) | Native Pack Weights / Rank | EXL3 3.48 bpw Weights / Rank | Attention SP Mode |
-| --- | --- | ---: | ---: | --- |
-| **TP=3** *(EXL3 only)* | `[18, 18, 12]` / `[3, 3, 2]` | *(exceeds 128 GB)* | `~91 GiB` | DeepSpeed-Ulysses 1-RTT A2A |
-| **TP=4** | `[12 × 4]` / `[2 × 4]` | `~98 GiB` *(use `--kv-cache fp8`)* | `~69 GiB` | DeepSpeed-Ulysses 1-RTT A2A |
-| **TP=6** | `[12, 12, 6, 6, 6, 6]` / `[2, 2, 1, 1, 1, 1]` | `~66 GiB` | `~46 GiB` | DeepSpeed-Ulysses 1-RTT A2A |
-| **TP=8** | `[6 × 8]` / `[1 × 8]` *(0× KV replication)* | **`~49 GiB`** | **`~35 GiB`** | DeepSpeed-Ulysses 1-RTT A2A |
+| Topology | Q / KV Heads per Rank (`GQA-6`) | `tfq5_tp` Inner Channels / Rank | Rank Shard Size | Attention SP Mode |
+| --- | --- | --- | ---: | --- |
+| **TP=2** | `[24, 24]` / `[4, 4]` | `[1152, 1152]` *(exact `1.000×`)* | **`84.6 GiB`** | BF16/FP16 SP AG |
+| **TP=3** | `[18, 18, 12]` / `[3, 3, 2]` | `[768 × 3]` *(exact `1.000×`)* | **`~56 GiB`** | DeepSpeed-Ulysses 1-RTT A2A |
+| **TP=4** | `[12 × 4]` / `[2 × 4]` | `[512, 512, 640, 640]` *(LightHead)* | **`46.5–54.1 GiB`** | DeepSpeed-Ulysses 1-RTT A2A |
+| **TP=6** | `[12, 12, 6, 6, 6, 6]` / `[2, 2, 1, 1, 1, 1]` | `[384 × 6]` *(exact `1.000×`)* | **`~33 GiB`** | DeepSpeed-Ulysses 1-RTT A2A |
+| **TP=8** | `[6 × 8]` / `[1 × 8]` *(0× KV replication)* | `[256 × 6, 384 × 2]` *(LightHead)* | **`~31–42 GB`** | DeepSpeed-Ulysses 1-RTT A2A |
 
 ### Key flags & notes
 
-- **Expert activation precision (`--inkling2-expert-act native|a16`):** Recommended **`native`** on Stock Native packs to execute Blackwell FP4/FP8 Tensor Core MoE GEMMs (`a16` matches the 16-bit PyTorch reference). Ignored on EXL3 packs.
-- **`O_DIRECT` stage cache (`--inkling2-stage-cache auto|on|off`):** Default **`auto`** caches per-rank repacked weights locally after first boot, cutting warm 8-box boot from `~125 s` down to **`14.4–16.0 s`**.
-- **KV cache (`--kv-cache auto|f16|fp8`):** Default **`auto`** keeps exact FP16 KV when `weights + KV <= 88 GB/rank` and automatically promotes to FP8 E4M3 KV (`~52%` VRAM) when tighter.
+- **Zero-copy `tfq5_tp` shard shipping:** Automatically engaged whenever `pw_v5_tables.bin` and `moe_L{00..47}.tffp5` are present. Uses 128-block inner-channel TP (`0` dynamic EP straggler variance), caches presliced Rank-0 segments in `~/.cache/gb10_tp/head-rank0`, and streams peer slices directly over RoCEv2 into `~/.cache/gb10_tp`.
+- **KV cache (`--kv-cache auto|f16|fp8`):** Default **`auto`** keeps exact FP16 KV when `weights + KV <= 88 GB/rank` (e.g., `TP=8` at `320K` × `batch=8`) and automatically promotes to FP8 E4M3 KV (`~52%` VRAM) when tighter (e.g., `TP=2` at `256K` × `batch=4`).
 - **Lossless default optimizations (ON automatically):** `--lm-head-dtype bf12`, `--inkling2-attn-dtype bf12`, `--inkling2-mr-tc auto` (Blackwell TC `6Q` verify), `--mtp-graph on`, `--ragged-spec-budget on`, `--suffix-drafter on`, `--history-drafts on`, `--scheduler kelly-stall`, and WP08 `--loop-detect on`.
-- **Opt-in speed/VRAM levers (default OFF):**
-  - `--inkling2-mxfp8-to-nvfp4`: transcodes MXFP8 layers L40–47 to Four-Over-Six NVFP4 at load time (`-4.75 GiB/box`, `-38 GiB` across TP=8, faster decode/prefill).
+- **Opt-in speed levers (default OFF):**
   - `--inkling2-tail-skip <0.0..0.25>`: skips MoE top-8 tail experts (ranks 6–8) whose normalized weight `<= thresh` (e.g. `0.08`, keeping top-5 always).
-  - `--inkling2-ulysses-wire bf16`: compresses Ulysses A2A Q/K/V wire by 47% for faster prefill on TP=3/4/6/8.
-- **Reasoning effort & prefix cache:** Supports per-request `reasoning_effort` (`0`/`"none"`, `"low"`, `"medium"`, `"high"`) and OpenAI `usage.prompt_tokens_details.cached_tokens`.
+  - `--inkling2-ulysses-wire bf16`: compresses Ulysses A2A Q/K/V wire by 47% for faster prefill on `TP=3/4/6/8`.
+- **Reasoning effort & prefix cache:** Supports per-request `reasoning_effort` (`0`/`"none"`, `"low"`, `"medium"`, `"high"`), OpenAI tool calling (`tools`), multimodal vision (`image_url`), and `usage.prompt_tokens_details.cached_tokens`.
 - **Live telemetry (`/metrics`):**
   ```bash
   curl -s http://127.0.0.1:9000/metrics | grep -E "velo_fabric|inkling2_"
@@ -221,6 +205,6 @@ Measured live on 8× NVIDIA GB10 (`TP=8`, dual-rail 200GbE ConnectX-7 RoCEv2, `t
 
 ## 6. Credits & References
 
-- **Model:** Thinking Machines Lab ([`thinkingmachines/Inkling-2-Small`](https://huggingface.co/thinkingmachines/Inkling-2-Small)).
-- **EXL3 `mul1` Quantization:** `0xSero` ([`0xSero/Inkling-2-Small-EXL3-3.48bpw`](https://huggingface.co/0xSero/Inkling-2-Small-EXL3-3.48bpw)).
-- **Companion Guide:** [INKLING_2_MINI_SETUP.md](INKLING_2_MINI_SETUP.md) (26.4B looped MoE + `DotH-DWarp-v1`), [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [VELO_FABRIC.md](../../VELO_FABRIC.md).
+- **Base Model:** Thinking Machines Lab ([`thinkingmachines/Inkling-2-Small`](https://huggingface.co/thinkingmachines/Inkling-2-Small)).
+- **VeloQ1 2.00 bpw Pack:** [`doth4580/Inkling-2-Small-VeloQ1-2.00bpw`](https://huggingface.co/doth4580/Inkling-2-Small-VeloQ1-2.00bpw) (`velo_quant` RTAQ + CMPQ + JointQ Asym-TFQ5 + Gold BF16 spine/vision + bundled 5L/8-tap MTP).
+- **Companion Guides:** [INKLING_2_MINI_SETUP.md](INKLING_2_MINI_SETUP.md) (26.4B looped MoE + `DotH-DWarp-v1`), [BEST_WAYS_TO_RUN.md](BEST_WAYS_TO_RUN.md), [VELO_FABRIC.md](VELO_FABRIC.md).

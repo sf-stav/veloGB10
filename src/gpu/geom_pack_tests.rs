@@ -5,8 +5,8 @@
     use super::*;
 
     fn unpack_nh(w: i32) -> (i32, i32, i32) { (w >> 20, (w >> 10) & 0x3FF, w & 0x3FF) }
-    fn unpack_bs(w: u64) -> (u64, u64, u64, u64) { (w & 0x7FFFF, (w >> 19) & 0x3F, (w >> 25) & 0x3F, (w >> 31) & 0x7FFFF) }
-    fn unpack_stride_nkv(w: u32) -> (u32, u32) { (w & 0x7FFFF, w >> 19) }
+    fn unpack_bs(w: u64) -> (u64, u64, u64, u64) { (w & 0xFFFFF, (w >> 20) & 0x3F, (w >> 26) & 0x3F, (w >> 32) & 0xFFFFF) }
+    fn unpack_stride_nkv(w: u32) -> (u32, u32) { (w & 0xFFFFF, w >> 20) }
     fn unpack_geom(w: u64) -> (u64, u64, u64) { (w & 0xFFFFF, (w >> 20) & 0xFFFFF, (w >> 40) & 0xFFFFF) }
 
     /// Every field survives the round trip at its widest value, and at the shipped shapes.
@@ -14,10 +14,10 @@
     fn fields_round_trip_at_their_widest_values() {
         assert_eq!(unpack_nh(pack_nh(2047, 1023, 1023)), (2047, 1023, 1023));
         assert_eq!(unpack_nh(pack_nh(32, 256, 4)), (32, 256, 4));
-        assert_eq!(unpack_bs(pack_bs(524_287, 63, 63, 524_287)), (524_287, 63, 63, 524_287));
-        assert_eq!(unpack_bs(pack_bs(262_144, 32, 8, 10_240)), (262_144, 32, 8, 10_240));
-        assert_eq!(unpack_stride_nkv(pack_stride_nkv(8191, 524_287)), (524_287, 8191));
-        assert_eq!(unpack_stride_nkv(pack_stride_nkv(4, 262_144)), (262_144, 4));
+        assert_eq!(unpack_bs(pack_bs(1_048_575, 63, 63, 1_048_575)), (1_048_575, 63, 63, 1_048_575));
+        assert_eq!(unpack_bs(pack_bs(1_048_574, 32, 8, 10_240)), (1_048_574, 32, 8, 10_240));
+        assert_eq!(unpack_stride_nkv(pack_stride_nkv(4095, 1_048_575)), (1_048_575, 4095));
+        assert_eq!(unpack_stride_nkv(pack_stride_nkv(4, 1_048_574)), (1_048_574, 4));
         assert_eq!(unpack_geom(pack_qsa_geom(1_048_575, 1_048_575, 1_048_575)), (1_048_575, 1_048_575, 1_048_575));
         assert_eq!(unpack_geom(pack_qsa_geom(262_145, 640, 65_536)), (262_145, 640, 65_536));
     }
@@ -26,9 +26,9 @@
     /// the stride's top bit into ns_grid and hands the kernel stride 0 (every slot aliases slot 0).
     #[test]
     fn the_unchecked_expression_spills_into_the_neighbour() {
-        let (stride, ns_grid, batch, q_pitch) = (1usize << 19, 2usize, 1usize, 0usize);
-        let old = ((q_pitch as u64) << 31) | ((batch as u64) << 25) | ((ns_grid as u64) << 19) | (stride as u64);
-        assert_eq!(unpack_bs(old), (0, 3, 1, 0), "stride 2^19 reads back as stride 0 with ns_grid 2 -> 3");
+        let (stride, ns_grid, batch, q_pitch) = (1usize << 20, 2usize, 1usize, 0usize);
+        let old = ((q_pitch as u64) << 32) | ((batch as u64) << 26) | ((ns_grid as u64) << 20) | (stride as u64);
+        assert_eq!(unpack_bs(old), (0, 3, 1, 0), "stride 2^20 reads back as stride 0 with ns_grid 2 -> 3");
         let old_geom = ((1u64 << 20)) | (640u64 << 20) | (262_144u64 << 40);
         assert_eq!(unpack_geom(old_geom), (0, 641, 262_144), "max_pos 2^20 reads back as 0 with qk_dim 640 -> 641");
     }
@@ -39,7 +39,7 @@
 
     #[test]
     #[should_panic(expected = "bs_packed field overflow")]
-    fn bs_packed_refuses_an_oversized_stride() { pack_bs(1 << 19, 1, 1, 1); }
+    fn bs_packed_refuses_an_oversized_stride() { pack_bs(1 << 20, 1, 1, 1); }
 
     #[test]
     #[should_panic(expected = "bs_packed field overflow")]
@@ -47,7 +47,7 @@
 
     #[test]
     #[should_panic(expected = "stride_nkv field overflow")]
-    fn stride_nkv_refuses_an_oversized_window() { pack_stride_nkv(4, 1 << 19); }
+    fn stride_nkv_refuses_an_oversized_window() { pack_stride_nkv(4, 1 << 20); }
 
     /// `max_pos` is this word's first field: its 20 bits are what caps the EXL3 window
     /// (`exl3_forward::MAX_POS_PACKED`).

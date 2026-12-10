@@ -133,17 +133,17 @@ pub fn load_layer_range(dev: &Arc<CudaDevice>, pack: &Inkling2Pack, l: usize, c0
         let (ce, se, rb, sb, rden, sden) = match fmt {
             ExpFmt::Nvfp4 => (n * k / 2, n * k / 16, k / 2, k / 16, 2usize, 16usize),
             ExpFmt::Mxfp8 => (n * k, n * k / 32, k, k / 32, 1usize, 32usize),
-            ExpFmt::Exl3 { .. } => bail!("inkling2 native expert-act is not applicable to EXL3 packs (use default a16)"),
+            ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => bail!("inkling2 native expert-act is not applicable to EXL3/TFQ5 packs"),
         };
         let (orb, osb) = match fmt {
             ExpFmt::Nvfp4 => (ok / 2, ok / 16),
             ExpFmt::Mxfp8 => (ok, ok / 32),
-            ExpFmt::Exl3 { .. } => unreachable!(),
+            ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => unreachable!(),
         };
         let (oce, ose) = match out_fmt {
             ExpFmt::Nvfp4 => (on * ok / 2, on * ok / 16),
             ExpFmt::Mxfp8 => (on * ok, (on / 16) * ok.div_ceil(128) * 64),
-            ExpFmt::Exl3 { .. } => unreachable!(),
+            ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => unreachable!(),
         };
         let (in_oce, in_ose) = (on * orb, on * osb);
         if fmt == ExpFmt::Nvfp4 {
@@ -196,13 +196,13 @@ pub fn load_layer_range(dev: &Arc<CudaDevice>, pack: &Inkling2Pack, l: usize, c0
                                 match fmt {
                                     ExpFmt::Nvfp4 => layout::nv4_native_into_w13(cc_s, ss_s, on, ok, wc, sc),
                                     ExpFmt::Mxfp8 => layout::mx8_native_into_w13(cc_s, ss_s, on, ok, wc, sc),
-                                    ExpFmt::Exl3 { .. } => unreachable!(),
+                                    ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => unreachable!(),
                                 }
                             } else {
                                 match fmt {
                                     ExpFmt::Nvfp4 => layout::nv4_native_into(cc_s, ss_s, on, ok, wc, sc),
                                     ExpFmt::Mxfp8 => layout::mx8_native_into(cc_s, ss_s, on, ok, wc, sc),
-                                    ExpFmt::Exl3 { .. } => unreachable!(),
+                                    ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => unreachable!(),
                                 }
                             }
                         }
@@ -242,7 +242,7 @@ pub fn load_layer_range(dev: &Arc<CudaDevice>, pack: &Inkling2Pack, l: usize, c0
                                 match fmt {
                                     ExpFmt::Nvfp4 => layout::nv4_native_into_w13(&cc_raw, &ss_raw, on, ok, wc, sc),
                                     ExpFmt::Mxfp8 => layout::mx8_native_into_w13(&cc_raw, &ss_raw, on, ok, wc, sc),
-                                    ExpFmt::Exl3 { .. } => unreachable!(),
+                                    ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => unreachable!(),
                                 }
                             }
                         }
@@ -286,7 +286,7 @@ pub fn load_layer_range(dev: &Arc<CudaDevice>, pack: &Inkling2Pack, l: usize, c0
                                     match fmt {
                                         ExpFmt::Nvfp4 => layout::nv4_native_into(&cc, &ss, on, ok, wc, sc),
                                         ExpFmt::Mxfp8 => layout::mx8_native_into(&cc, &ss, on, ok, wc, sc),
-                                        ExpFmt::Exl3 { .. } => unreachable!(),
+                                        ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => unreachable!(),
                                     }
                                 }
                             }
@@ -309,6 +309,7 @@ pub fn load_layer_range(dev: &Arc<CudaDevice>, pack: &Inkling2Pack, l: usize, c0
         layer: l, router_w, router_b,
         ex: ExpertsDev { fmt: out_fmt, w13, s13, w2, s2, gs: dev.htod_sync_copy(&gsv)? },
         exl3: None,
+        tfq5: None,
         inner, hidden: h, n_experts: ne, e0: 0, e_local: ne,
     })
 }
@@ -450,7 +451,7 @@ pub fn quant(dev: &Arc<CudaDevice>, fmt: ExpFmt, width: usize, f32_in: bool, x: 
             let thr = ((width / 16 + 31) / 32 * 32) as u32;
             ink2_launch!(dev, name, grid, (thr, 1, 1), 0, (x, codes, scales, rows_arg, nrows_dev, nmul as i32))
         }
-        ExpFmt::Exl3 { .. } => bail!("ink2q quant: not applicable to EXL3"),
+        ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => bail!("ink2q quant: not applicable to EXL3/TFQ5"),
     }
 }
 
@@ -612,7 +613,7 @@ pub fn quant_slice(dev: &Arc<CudaDevice>, fmt: ExpFmt, h: usize, xb_slice: u64, 
     let (xc_rb, xs_rb) = match fmt {
         ExpFmt::Nvfp4 => (h / 2, h / 16),
         ExpFmt::Mxfp8 => (h, h / 32),
-        ExpFmt::Exl3 { .. } => bail!("quant_slice: not applicable to EXL3"),
+        ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => bail!("quant_slice: not applicable to EXL3/TFQ5"),
     };
     quant(dev, fmt, h, false, xb_slice, dptr(&aq.xc, r0 * xc_rb), dptr(&aq.xs, r0 * xs_rb), dptr(&aq.xa, r0), my_m, 0, 0)
 }

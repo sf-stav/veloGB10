@@ -511,7 +511,7 @@ impl GpuModel {
                 W::Nvfp4 { .. } => da::FMT_NVFP4,
                 W::Fp8 { .. } => da::FMT_FP8,
                 W::Fp8Blk { .. } => da::FMT_FP8_BLK,
-                W::Bf16(_) => da::FMT_BF16,
+                W::Bf16(_) | W::Bf12 { .. } => da::FMT_BF16,
                 _ => da::FMT_NVFP4,
             };
             let nref = MAX_VERIFY + 1;

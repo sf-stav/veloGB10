@@ -38,7 +38,7 @@ pub use geom::{
     rope_theta, rms_eps, max_positions, sliding_window, is_causal, conv_kernel, conv_group,
     conv_groups, selector_rank, selector_top_k, n_taps, tap_layers, tap_concat_dim,
     n_tensors, n_params, num_target_layers, max_ctx_safe, inventory_geom, reconcile_params_geom,
-    is_dwarp_v1, delta_rank, max_block_size, is_dwarp_v1_dir, is_dwarp_v2_dir,
+    is_dwarp_v1, is_dwarp_v3, trunk_hidden, is_narrow_spec, delta_rank, max_block_size, is_dwarp_v1_dir, is_dwarp_v2_dir,
 };
 
 // ---------------------------------------------------------------------------
@@ -337,6 +337,27 @@ pub fn dwarp_dual_block_enabled() -> bool {
 
 pub fn set_dwarp_dual_block(on: bool) {
     DWARP_DUAL_BLOCK.store(on, Ordering::Relaxed);
+}
+
+/// Milestone 5 (Item #8): `--df2-cpa auto|on|off` — exact 64x64 all-pairs Viterbi (T==0) +
+/// Backward Log-Sum-Exp CRF (T>0, 100% lossless Leviathan) selector walk.
+/// `auto` enables CPA automatically on `qwen4-dwarp-v3` artifacts; `on` enables it on any
+/// Top-64 DWarp artifact (including `DWarp-v2`).
+pub fn dwarp_cpa_enabled() -> bool {
+    match crate::opts::var(crate::opt!("df2-cpa")).ok().as_deref() {
+        Some(v) if v.eq_ignore_ascii_case("on") || v == "1" || v.eq_ignore_ascii_case("true") => true,
+        Some(v) if v.eq_ignore_ascii_case("off") || v == "0" || v.eq_ignore_ascii_case("false") => false,
+        _ => is_dwarp_v3(),
+    }
+}
+
+/// Milestone 5 (Item #8): `--df2-dfly2 auto|on|off` — QSA selected-KV sharing hook for `DWarp-v3`.
+pub fn dwarp_dfly2_enabled() -> bool {
+    match crate::opts::var(crate::opt!("df2-dfly2")).ok().as_deref() {
+        Some(v) if v.eq_ignore_ascii_case("on") || v == "1" || v.eq_ignore_ascii_case("true") => true,
+        Some(v) if v.eq_ignore_ascii_case("off") || v == "0" || v.eq_ignore_ascii_case("false") => false,
+        _ => is_dwarp_v3(),
+    }
 }
 
 /// The REAL artifact directory is USER-SUPPLIED (`--draft-dir`, mandatory on every DFlash2

@@ -237,22 +237,28 @@ impl Df2Round {
     /// Pass-1 `[anchor, MASK..]`, `mask_start = 2` for Pass-2 `[anchor, B1, MASK, MASK]`,
     /// `mask_start = n_cols` to skip mask override such as `carry_emb`).
     pub(super) fn embed_gather_into_n(&self, dst_ptr: u64, toks_ptr: u64, n_cols: usize, mask_start: usize) {
+        let gather_w = self.narrow.as_ref().map_or(hidden(), |_| trunk_hidden());
+        let gather_dst = self.narrow.as_ref().map_or(dst_ptr, |ns| d(&ns.emb_trunk_scratch));
         match self.embed.expect("embed ptrs") {
-            BorrowedW::TwoStage { .. } => {
-                // df2_borrow only ever wraps the HEAD in TwoStage; the embed is never TwoStage.
-                panic!("TwoStage borrow on the embed (contract violation)");
+            BorrowedW::TwoStage { .. } | BorrowedW::ShortlistNvfp4 { .. } => {
+                // df2_borrow only ever wraps the HEAD in TwoStage/ShortlistNvfp4; never embed.
+                panic!("TwoStage/ShortlistNvfp4 borrow on the embed (contract violation)");
             }
             BorrowedW::Fp8 { .. } => {
                 panic!("Fp8 borrow on the embed (contract violation)");
             }
             BorrowedW::Nvfp4(p) => {
-                klaunch!(self, "embed_gather_fp4_tiled_b", grid(hidden() * n_cols), (256, 1, 1), 0,
-                    (dst_ptr, p.qweight, p.scales, p.gs, toks_ptr, hidden() as i32, n_cols as i32));
+                klaunch!(self, "embed_gather_fp4_tiled_b", grid(gather_w * n_cols), (256, 1, 1), 0,
+                    (gather_dst, p.qweight, p.scales, p.gs, toks_ptr, gather_w as i32, n_cols as i32));
             }
             BorrowedW::Bf16 { ptr } => {
-                klaunch!(self, "embed_gather_b", grid(hidden() * n_cols), (256, 1, 1), 0,
-                    (dst_ptr, ptr, toks_ptr, hidden() as i32, n_cols as i32));
+                klaunch!(self, "embed_gather_b", grid(gather_w * n_cols), (256, 1, 1), 0,
+                    (gather_dst, ptr, toks_ptr, gather_w as i32, n_cols as i32));
             }
+        }
+        if let Some(ns) = &self.narrow {
+            // NarrowSpec: project borrowed trunk embeddings [trunk_hidden, n_cols] -> [hidden, n_cols].
+            self.gemm_dsp_ptr_n(dst_ptr, &ns.embed_proj, gather_dst, hidden(), trunk_hidden(), n_cols);
         }
         if mask_start < n_cols {
             if let (Some(row), Some(toks)) = (&self.mask_ovr_row, &self.mask_ovr_toks) {
@@ -347,46 +353,96 @@ impl Df2Round {
         }
     }
 
+    /// Milestone 5 (Item #8): Register the trunk's last FullAttention layer QSA selection buffers
+    /// (`sel`, `pos_sel`) for `DFly2` selected-KV sharing on `qwen4-dwarp-v3` artifacts.
+    pub fn set_dfly2_qsa_sel(&mut self, sel_ptr: u64, pos_ptr: u64) {
+        if crate::dflash2::dwarp_dfly2_enabled() {
+            self.dfly2_qsa_sel_ptr = sel_ptr;
+            self.dfly2_qsa_pos_ptr = pos_ptr;
+        }
+    }
+
+    /// Return the currently bound `DFly2` QSA selection pointers `(sel_ptr, pos_ptr)` (`0` when unbound).
+    #[inline]
+    pub fn dfly2_qsa_sel(&self) -> (u64, u64) {
+        (self.dfly2_qsa_sel_ptr, self.dfly2_qsa_pos_ptr)
+    }
+
     /// Width- and start-column-parameterized borrowed LM head (`h_final[col_start .. col_start + eff_levels]`).
     /// Used by Pass-1 `B=16` (`col_start=1, eff_levels=15`), Dual-Block `B=8` (`col_start=1, eff_levels=7`),
     /// and Pass-2 `B=4` (`col_start=2, eff_levels=2`).
+    /// On `NarrowSpec` (`DWarp-v3`), uses the load-time folded BF16 head (`W_lm_head @ head_proj`,
+    /// `K = hidden()` = 4x less bandwidth!) when available, otherwise up-projects `h_final` via `head_proj`.
     pub(super) fn head_logits_at(&self, col_start: usize, eff_levels: usize) {
         let v_rows = self.vocab_tp.as_ref().map_or(vocab(), |vt| vt.v_local);
-        let h_ptr = d(&self.blk.h_final) + (col_start * hidden() * 2) as u64;
+        let h_raw_ptr = d(&self.blk.h_final) + (col_start * hidden() * 2) as u64;
+        if let Some(ns) = &self.narrow {
+            if let Some(fh) = &ns.folded_head {
+                let d_draft = hidden();
+                if v_rows >= 16 && d_draft % 8 == 0 {
+                    klaunch!(self, "gemm_bf16_vec_b",
+                        (v_rows.div_ceil(4) as u32, eff_levels.div_ceil(16) as u32, 1), (128, 1, 1), 0,
+                        (d(&self.logits), d(fh), h_raw_ptr,
+                         v_rows as i32, d_draft as i32, eff_levels as i32));
+                } else {
+                    let smem = (eff_levels * 256 * 4) as u32;
+                    klaunch!(self, "gemm_binv_b", (v_rows as u32, 1, 1), (256, 1, 1), smem,
+                        (d(&self.logits), d(fh), h_raw_ptr,
+                         v_rows as i32, d_draft as i32, eff_levels as i32));
+                }
+                return;
+            }
+            self.gemm_dsp_n(&ns.h_up_scratch, &ns.head_proj, h_raw_ptr, trunk_hidden(), hidden(), eff_levels);
+        }
+        let (h_ptr, k_dim) = match &self.narrow {
+            Some(ns) => (d(&ns.h_up_scratch), trunk_hidden()),
+            None => (h_raw_ptr, hidden()),
+        };
         match self.head.expect("head ptrs") {
             BorrowedW::TwoStage { q, bf16_ptr } => {
                 let persistent = (crate::gpu::GB10_SMS * 6).min(v_rows / 16) as u32;
                 klaunch!(self, "gemm_mma_fp4_b", (persistent, 1, 1), (256, 1, 1), 0,
                     (d(&self.logits), q.qweight, q.scales, q.gs,
-                     h_ptr, v_rows as i32, hidden() as i32, eff_levels as i32, 0u64, 0i32));
+                     h_ptr, v_rows as i32, k_dim as i32, eff_levels as i32, 0u64, 0i32));
                 klaunch!(self, "df2_top256_b", (eff_levels as u32, 1, 1), (256, 1, 1), 0,
                     (d(&self.coarse_idx), d(&self.logits), v_rows as i32, eff_levels as i32));
                 klaunch!(self, "df2_head_rerank_b", (eff_levels as u32 * 256, 1, 1), (256, 1, 1), 0,
                     (d(&self.logits), d(&self.coarse_idx), bf16_ptr,
-                     h_ptr, v_rows as i32, hidden() as i32, eff_levels as i32));
+                     h_ptr, v_rows as i32, k_dim as i32, eff_levels as i32));
+            }
+            BorrowedW::ShortlistNvfp4 { q, rows, .. } => {
+                let persistent = (crate::gpu::GB10_SMS * 6).min(rows / 16) as u32;
+                klaunch!(self, "gemm_mma_fp4_b", (persistent, 1, 1), (256, 1, 1), 0,
+                    (d(&self.logits), q.qweight, q.scales, q.gs,
+                     h_ptr, rows as i32, k_dim as i32, eff_levels as i32, 0u64, 0i32));
             }
             BorrowedW::Nvfp4(p) => {
                 let persistent = (crate::gpu::GB10_SMS * 6).min(v_rows / 16) as u32;
                 klaunch!(self, "gemm_mma_fp4_b", (persistent, 1, 1), (256, 1, 1), 0,
                     (d(&self.logits), p.qweight, p.scales, p.gs,
-                     h_ptr, v_rows as i32, hidden() as i32, eff_levels as i32, 0u64, 0i32));
+                     h_ptr, v_rows as i32, k_dim as i32, eff_levels as i32, 0u64, 0i32));
             }
             BorrowedW::Fp8 { data, row_scale } => {
                 klaunch!(self, "gemm_mma_fp8_b", ((v_rows / 16) as u32, 1, 1), (256, 1, 1), 0,
                     (d(&self.logits), data, row_scale,
-                     h_ptr, v_rows as i32, hidden() as i32, eff_levels as i32, 0u64));
+                     h_ptr, v_rows as i32, k_dim as i32, eff_levels as i32, 0u64));
             }
             BorrowedW::Bf16 { ptr } => {
-                if hidden() % 16 == 0 {
+                if v_rows >= 16 && k_dim % 8 == 0 {
+                    klaunch!(self, "gemm_bf16_vec_b",
+                        (v_rows.div_ceil(4) as u32, eff_levels.div_ceil(16) as u32, 1), (128, 1, 1), 0,
+                        (d(&self.logits), ptr, h_ptr,
+                         v_rows as i32, k_dim as i32, eff_levels as i32));
+                } else if k_dim % 16 == 0 {
                     klaunch!(self, "gemm_bf16_mma_det_b",
                         (v_rows.div_ceil(16) as u32, eff_levels.div_ceil(16) as u32, 1), (256, 1, 1), 0,
                         (d(&self.logits), ptr, h_ptr,
-                         v_rows as i32, hidden() as i32, eff_levels as i32));
+                         v_rows as i32, k_dim as i32, eff_levels as i32));
                 } else {
                     let smem = (eff_levels * 256 * 4) as u32;
                     klaunch!(self, "gemm_binv_b", (v_rows as u32, 1, 1), (256, 1, 1), smem,
                         (d(&self.logits), ptr, h_ptr,
-                         v_rows as i32, hidden() as i32, eff_levels as i32));
+                         v_rows as i32, k_dim as i32, eff_levels as i32));
                 }
             }
         }
@@ -423,6 +479,17 @@ impl Df2Round {
                 klaunch!(self, "df2_merge_top16_b", (eff_levels as u32, 1, 1), (128, 1, 1), 0,
                     (d(&self.out_vals), d(&self.out_ids), stage_ptr, vt.world as i32, eff_levels as i32));
             }
+        } else if let Some(BorrowedW::ShortlistNvfp4 { rows, split, shift, .. }) = self.head {
+            if sel_k == 64 {
+                klaunch!(self, "top64_b", (eff_levels as u32, 1, 1), (256, 1, 1), 0,
+                    (d(&self.out_vals), d(&self.out_ids), d(&self.logits), rows as i32, eff_levels as i32));
+            } else {
+                klaunch!(self, "top16_b", (eff_levels as u32, 1, 1), (256, 1, 1), 0,
+                    (d(&self.out_vals), d(&self.out_ids), d(&self.logits), rows as i32, eff_levels as i32));
+            }
+            let cnt = eff_levels * sel_k;
+            klaunch!(self, "df2_shortlist_remap_ids_b", (cnt.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0,
+                (d(&self.out_ids), cnt as i32, split as u32, shift as u32));
         } else if sel_k == 64 {
             klaunch!(self, "top64_b", (eff_levels as u32, 1, 1), (256, 1, 1), 0,
                 (d(&self.out_vals), d(&self.out_ids), d(&self.logits), vocab() as i32, eff_levels as i32));

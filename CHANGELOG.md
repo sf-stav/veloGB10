@@ -1,5 +1,46 @@
 # Changelog
 
+## v0.8.4 — VeloQ1 variable-rate quantization, community PR ports, Kimi-K3.1 VeloQ1 + vision
+
+**VeloQ1** (variable-rate Asymmetric TFQ5, `TFP5 v5`) lands across three families:
+
+- **Kimi-K3.1-Pro** `VeloQ1-1.86bpw` (`665.4 GiB` pack + `DSpark-CHALICE-NVFP4`
+  drafter): `82.03 GiB/rank` at TP=8 with `256K` ctx + `64K` output + c=8;
+  `32.2–45.6` tok/s solo `T=1.0`, `80.3/75.0` c=8, `647–782` pf_tok/s prefill
+  @64K. GPU **MoonViT-V2** vision serving (TC FlashAttn2 + Zero-TCP RDMA splice,
+  `601 ms` @1080p), Wave 1–8 kernels (INT8 DSA indexer, XOR-swizzled
+  double-buffered ping-pong prefill, pipelined Q8_128 RS+AG, graphed DSpark
+  ingest), Phase-1C drain fence, RDMA fail-fast aborts.
+- **Qwen4-35B-A3B** `VeloQ1-2.26bpw` (25 GB, latest recommended): `107–149`
+  tok/s TP=1, `256K–1M` SealKV, mixed TP sharding + prefill split-GDN pool fix.
+- **Inkling-2-Small** `VeloQ1-2.00bpw` (`154 GiB`): fits on 2× GB10 at `256K`,
+  `48.5/94.6` tok/s TP=2/TP=8, `266` m=8 math.
+
+**Community PR/issue ports (with thanks):**
+
+- **Shared lazy KV pool** — single-box Inkling-2-Mini (#55) and EXL3 TP=2/TP=4
+  (#67/#66), opt-in `--kv-pool lazy --kv-pool-gb N`: `12.40 GB` VA backed by
+  `1 GB` physical, exact `T=0` byte parity, 4-way burst + 10K-prompt waves,
+  80/80 tight-pool GPU soak with 0 errors.
+  **Thanks to @AbsolomBane (#55) and @ccgauvin94 (#67, #66).**
+- **JSON-schema MTP** (#59, `--json-schema-mtp on|off`): schema-guided MTP for
+  both greedy (`+74%` direct, `+89%` with thinking) and `T=1.0` (`2.06×`,
+  5/5 schema-valid via exact Leviathan rejection sampling).
+  **Thanks to @andersc.**
+- **`--json-schema-max-ws <0..=24>`** (#61): cap structural whitespace in
+  schema-constrained output; `0` gives compact JSON with string-value spaces
+  preserved. **Thanks to @andersc.**
+- **Vectorised TP=1 MoE combine** (#62, `--pf-moe-combine2`): `1.13–1.18×`
+  kernel speedup (`226` vs `200 GB/s`), `0` new PTX spills, bitwise identical.
+  **Thanks to @andersc.**
+- **Inkling-2 fixes**: literal special-token isolation in text (#57), RAM
+  prefix-hit MR-TC parity documentation + diagnostic (#56).
+  **Thanks to @AbsolomBane.**
+
+Also: SPEED-TECH verified speedup library, `gpu_dsv41.ptx` spill ratchet
+tightened (34 → 32), seed_prefill sidecar routed via ShardReader, and CLI help
+snapshot refresh.
+
 ## v0.8.3 — Kimi-K3.1-Pro, Amazon Ergo, Qwen4-35B-A3B, MiniCPM5-15B, Flint-v1.1, engine-wide OpenAI parity
 
 Five new model families and a large engine-wide parity & performance push:

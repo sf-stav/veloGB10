@@ -509,8 +509,8 @@ impl DsparkRound {
 
     fn embed_gather(&self) {
         match self.embed.expect("embed ptrs") {
-            BorrowedW::TwoStage { .. } => {
-                panic!("TwoStage borrow on the embed (contract violation)");
+            BorrowedW::TwoStage { .. } | BorrowedW::ShortlistNvfp4 { .. } => {
+                panic!("TwoStage/ShortlistNvfp4 borrow on the embed (contract violation)");
             }
             BorrowedW::Fp8 { .. } => {
                 panic!("Fp8 borrow on the embed (contract violation)");
@@ -591,6 +591,9 @@ impl DsparkRound {
                 klaunch!(self, "df2_head_rerank_b", ((BLOCK * 256) as u32, 1, 1), (256, 1, 1), 0,
                     (d(&self.logits), d(&self.coarse_idx), bf16_ptr,
                      d(&self.h_final), VOCAB as i32, HIDDEN as i32, BLOCK as i32));
+            }
+            BorrowedW::ShortlistNvfp4 { .. } => {
+                panic!("ShortlistNvfp4 borrow is DF2-only (not used by DSpark)");
             }
             BorrowedW::Nvfp4(p) => {
                 let persistent = (crate::gpu::GB10_SMS * 6).min(VOCAB / 16) as u32;

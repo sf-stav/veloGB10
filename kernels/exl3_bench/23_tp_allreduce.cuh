@@ -283,7 +283,7 @@ extern "C" __global__ void xq_moe_combine_ep_k1d(tp_dev_ctx* c1, tp_dev_ctx* c2,
         float acc = add_shared ? __fmul_rn(sgv, xq_h2f(y_sh[(long long)m * h + i])) : 0.0f;
         for (int j = 0; j < k; j++) {
             int ee = ids[(long long)m * k + j];
-            int slot = slotmap[ee];
+            int slot = (ee >= 0) ? slotmap[ee] : -1;
             if (slot >= 0)
                 acc = __fmaf_rn(wts[(long long)m * k + j], xq_h2f(y_d[((long long)slot * M + m) * h + i]), acc);
         }
@@ -337,7 +337,7 @@ extern "C" __global__ void xq_moe_combine_ep_k1l(tp_dev_ctx* c, float* __restric
         float acc = add_shared ? __fmul_rn(sgv, xq_h2f(y_sh[(long long)m * h + i])) : 0.0f;
         for (int j = 0; j < k; j++) {
             int ee = ids[(long long)m * k + j];
-            int slot = slotmap[ee];
+            int slot = (ee >= 0) ? slotmap[ee] : -1;
             if (slot >= 0)
                 acc = __fmaf_rn(wts[(long long)m * k + j], xq_h2f(y_d[((long long)slot * M + m) * h + i]), acc);
         }

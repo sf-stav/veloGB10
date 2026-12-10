@@ -35,16 +35,22 @@ impl Df2Round {
 
     /// DF2 block-16 / Dual-Block B=8 / Pass-2 B=4: `gemm_dsp_b_m8_r4` tiled for `n_cols` columns
     /// (`n_cols.div_ceil(8)` m8 tiles). Caller guarantees `out` and `x` have >= `ceil(n_cols/8)*8` cols.
-    pub(super) fn gemm_dsp_n(&self, out: &CudaSlice<bf16>, w: &CudaSlice<bf16>, x_ptr: u64,
-                             outn: usize, inn: usize, n_cols: usize) {
+    /// Pointer-destination twin of `gemm_dsp_n` (used by `NarrowSpec` `embed_proj`).
+    pub(super) fn gemm_dsp_ptr_n(&self, out_ptr: u64, w: &CudaSlice<bf16>, x_ptr: u64,
+                                 outn: usize, inn: usize, n_cols: usize) {
         let g = ((outn + 3) / 4) as u32; // R=4
         let tiles = n_cols.div_ceil(8).max(1);
         for t in 0..tiles {
             let ob = (outn * 8 * t * std::mem::size_of::<bf16>()) as u64;
             let xb = (inn * 8 * t * std::mem::size_of::<bf16>()) as u64;
             klaunch!(self, "gemm_dsp_b_m8_r4", (g, 1, 1), (256, 1, 1), 0,
-                (d(out) + ob, d(w), x_ptr + xb, outn as i32, inn as i32));
+                (out_ptr + ob, d(w), x_ptr + xb, outn as i32, inn as i32));
         }
+    }
+
+    pub(super) fn gemm_dsp_n(&self, out: &CudaSlice<bf16>, w: &CudaSlice<bf16>, x_ptr: u64,
+                             outn: usize, inn: usize, n_cols: usize) {
+        self.gemm_dsp_ptr_n(d(out), w, x_ptr, outn, inn, n_cols);
     }
 
     pub(super) fn gemm_dsp(&self, out: &CudaSlice<bf16>, w: &CudaSlice<bf16>, x_ptr: u64, outn: usize, inn: usize) {

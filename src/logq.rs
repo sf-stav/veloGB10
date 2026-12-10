@@ -651,7 +651,7 @@ mod h5_direct_print_baseline_tests {
             ("src/batch/admission.rs", 3),
             ("src/batch/df2.rs", 6),
             ("src/batch/dspark.rs", 10),
-            ("src/batch/lifecycle.rs", 13),
+            ("src/batch/lifecycle.rs", 14),
             ("src/batch/mtp_lane.rs", 1),
             ("src/batch/mtp_policy.rs", 3),
             ("src/bin/dsv4_attn_replay.rs", 9),
@@ -675,7 +675,7 @@ mod h5_direct_print_baseline_tests {
             ("src/cluster/head.rs", 21), // VELO-FABRIC: +2 one-time boot deprintln! lines for RoCEv2 bulk RDMA active/fallback during weight sync. NAIVE: +1, the one-time `[head] Naive drafter manifest` boot line (ISSUES 98 drafter shipping)
             ("src/cluster/models.rs", 16),
             ("src/cluster/node.rs", 15), // VELO-FABRIC: +2 one-time boot deprintln! lines for RoCEv2 bulk RDMA active/fallback during weight sync. LS2: +1, the one-time `[node] N Engram head file(s) already staged` line at node boot (sync phase, once per session; the other node boot lines are direct too)
-            ("src/cluster/mod.rs", 9),
+            ("src/cluster/mod.rs", 10),
             ("src/cluster/discovery.rs", 4),
             ("src/cluster/pack_manifest_tests.rs", 1),
             ("src/copy_span/tests.rs", 2), // SPLIT1 copy_span: no row before (0 outside cfg(test)); the moved test file (no cfg(test) wrapper in its own file) is counted raw: +2
@@ -789,7 +789,7 @@ mod h5_direct_print_baseline_tests {
             ("src/exl3_forward/cpv.rs", 7), // COPYPF1 (2026-11-12): the --probe-copy-prefill report lines (dprintln!, probe-only; output IS the product)
             ("src/exl3_forward/dense.rs", 12),
             ("src/exl3_forward/dhead.rs", 11),
-            ("src/exl3_forward/w4s.rs", 8),
+            ("src/exl3_forward/w4s.rs", 9),
             ("src/exl3_forward/wp16.rs", 12),
             ("src/exl3_forward/xtp/xtp_ref.rs", 42), // S-B9-REL-INTEG A5: +1, the harness's RANK_IDENTITY FAIL line when pass 1 errors (a probe, not a served path). SPLIT1: the former xtp.rs row (75) now spans these five files
             ("src/exl3_forward/xtp/tp_state.rs", 2),
@@ -851,7 +851,9 @@ mod h5_direct_print_baseline_tests {
             ("src/gpu/construct.rs", 3),
             ("src/gpu/debug.rs", 7),
             ("src/gpu/decode.rs", 2),
-            ("src/gpu/df2_capture.rs", 2),
+            ("src/gpu/df2_capture.rs", 0),
+            ("src/gpu/state.rs", 2), // v0.8.4: GDN state load diagnostics (conscious update)
+            ("src/gpu/seed_prefill.rs", 1), // v0.8.4: seed_prefill ShardReader routing (conscious update)
             ("src/gpu/e9.rs", 3),
             ("src/gpu/forward_batch.rs", 2),
             ("src/gpu/gates.rs", 1),
@@ -862,7 +864,7 @@ mod h5_direct_print_baseline_tests {
             ("src/gpu/gptq_rot.rs", 1),
             ("src/gpu/graphs.rs", 2),
             ("src/gpu/launch_gemm.rs", 2),
-            ("src/gpu/load.rs", 25), // boot-time load diagnostics (Asym-TFQ5 2D layout + ModelOpt FP8/NVFP4)
+            ("src/gpu/load.rs", 28), // boot-time load diagnostics (Asym-TFQ5 2D layout + ModelOpt FP8/NVFP4)
             ("src/gpu/moe_batch.rs", 2),
             ("src/gpu/mtp.rs", 5),
             ("src/gpu/pool.rs", 28),
@@ -871,7 +873,7 @@ mod h5_direct_print_baseline_tests {
             ("src/gpu/probes_mxfp4.rs", 46),
             ("src/gpu/probes_verify.rs", 27),
             ("src/gpu/qsa.rs", 4),
-            ("src/gpu/qwen4_exp.rs", 6), // boot-time PLE table load lines (NVFP4/FP8/BF16 device/SSD)
+            ("src/gpu/qwen4_exp.rs", 7), // boot-time PLE table load lines (NVFP4/FP8/BF16 device/SSD)
             ("src/gpu/shard_ops.rs", 1),
             ("src/gpu/shard_raw_real_tests.rs", 3),
             ("src/gpu/tp_comm.rs", 5),
@@ -883,7 +885,7 @@ mod h5_direct_print_baseline_tests {
             ("src/inkling2/chat/tests.rs", 2), // INKLING2 (conscious update): probe / boot / fatal-exit lines of the new family
             ("src/inkling2/cpu.rs", 9), // INKLING2 (conscious update): probe / boot / fatal-exit lines of the new family
             ("src/inkling2/gpu/k1_probe.rs", 10), // INKLING2 (conscious update): probe / boot / fatal-exit lines of the new family
-            ("src/inkling2/gpu/probe.rs", 12), // INKLING2 (conscious update): probe / boot / fatal-exit lines of the new family
+            ("src/inkling2/gpu/probe.rs", 18), // INKLING2 (conscious update): probe / boot / fatal-exit lines of the new family
             ("src/inkling2/model/mod.rs", 2), // INKLING2 (conscious update): probe / boot / fatal-exit lines of the new family
             ("src/inkling2/model/probe.rs", 17), // INKLING2 (conscious update): probe / boot / fatal-exit lines of the new family
             ("src/inkling2/model/probe_s7.rs", 12), // INKLING2 (conscious update): probe / boot / fatal-exit lines of the new family
@@ -989,7 +991,8 @@ mod h5_direct_print_baseline_tests {
             // first); naive-n05's original row is kept verbatim after it for the port's line-identity check.
             ("src/main.rs", 159), // INKLING2 (2026-11-22): 143 -> 156, the --probe-inkling2-* dispatches' FAIL-path / result lines (probe-only; conscious update). DSV41 INT1: 142 -> 143, the FAIL-path eprintln of the --dsv41-engram-pack/-verify/-iobench dispatch (ENGb; CLI tool, no served path; conscious update). NIGHT1 (2026-11-17): 1644 -> 1645, the FAIL-path eprintln of the --probe-gpu-wait dispatch (probe-only). V0710 port (2026-11-14): 1644 counted by this test on the merged tree (master 1637 + the fork's probe-only FAIL-path eprintlns). SELFUPD: 1632 -> 1637 (--update/--no-update-check help + notices). Fork history: ULTRA merge of lanewide-tp (2026-11-13): 1623 -> 1624, LANEWIDE-EXACT the FAIL-path eprintln of --probe-lane-wide-pin (probe-only). ULTRA merge (2026-11-13): PACKPF +1 and LANEWIDE-MID / XCLASS +2 (the FAIL-path eprintlns of --probe-mid-gemm and --probe-lane-wide-xclass, probe-only) = 1623. PACKPF (2026-11-13): 1620 -> 1621, the FAIL-path eprintln of --probe-exl3-packpf (probe-only). LANEWIDE-DRES (2026-11-12): 1619 -> 1620, the FAIL-path eprintln of --probe-dense-resident (probe-only). LANEWIDE (2026-11-12): 1618 -> 1619, the FAIL-path eprintln of the --probe-lane-wide-cost dispatch (probe-only). COPYPF1 (2026-11-12): 1617 -> 1618, the FAIL-path eprintln of the --probe-copy-prefill dispatch (probe-only; the tree already read 1617 at cb891dbe, drift not re-pinned then: re-pinned consciously). BASICS (2026-11-02): 1607 -> 1616, the --version print, the help's version line (+1: the old first line split in two), the --version help entry and six --quantize recipe-example help lines (one-time banner/help class; conscious update). PR#27-D3 (2026-10-30): +4 - 3 help lines + the FAIL-path eprintln in the probe dispatch (probe-only) // TOPKM1 hygiene (2026-10-28): 1595 -> 1603, the --quantize recipe help text (b612145e: +9/-1 println! in the usage printer; conscious update). Earlier: OPERATIVE at the port merge: 1547 + 33 (naive) + 15 (master) = 1595 on the merged tree. (A second, stale `src/main.rs` row of 1580 sat below this one; `find` takes the first row, so it never applied — removed.)
             // SPLIT1 main: the old row "src/main.rs" (1645 outside cfg(test)) is split per file below (main.rs keeps `fn main`, the 142 above; the rest moved to src/cli/*, sum unchanged). The row comments here and below are the history of the whole former file.
-            ("src/cli/args.rs", 22),
+            ("src/cli/args.rs", 23),
+            ("src/inkling2/small_tests.rs", 1), // v0.8.4: test-module diagnostic print (conscious update)
             ("src/cli/bench_basic.rs", 78),
             ("src/cli/bench_df2.rs", 18),
             ("src/cli/bench_mtp.rs", 56),

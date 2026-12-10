@@ -155,8 +155,40 @@ impl Kimi31Tokenizer {
 
     /// Encode XTML segments respecting `allow_special` (structural tags vs user text).
     pub fn encode_segments(&self, segments: &[EncodeSegment]) -> Result<Vec<u32>> {
+        Ok(self.encode_segments_with_boundary(segments, 0)?.0)
+    }
+
+    /// Encode XTML segments in a single pass, also returning the exact token offset corresponding
+    /// to `boundary_seg` (used for K6 shared system/tool prefix pinning).
+    pub fn encode_segments_with_boundary(
+        &self,
+        segments: &[EncodeSegment],
+        boundary_seg: usize,
+    ) -> Result<(Vec<u32>, usize)> {
+        let (ids, b, _) = self.encode_segments_with_boundaries(segments, boundary_seg, &[])?;
+        Ok((ids, b))
+    }
+
+    /// Encode XTML segments in a single pass, mapping `boundary_seg` and sorted `extra_segs`
+    /// (K16 `FrontierReplay` turn boundaries) to exact token offsets.
+    pub fn encode_segments_with_boundaries(
+        &self,
+        segments: &[EncodeSegment],
+        boundary_seg: usize,
+        extra_segs: &[usize],
+    ) -> Result<(Vec<u32>, usize, Vec<usize>)> {
         let mut ids = Vec::new();
-        for seg in segments {
+        let mut boundary_tok = 0usize;
+        let mut extra_toks = Vec::with_capacity(extra_segs.len());
+        let mut ei = 0usize;
+        for (idx, seg) in segments.iter().enumerate() {
+            if idx == boundary_seg {
+                boundary_tok = ids.len();
+            }
+            while ei < extra_segs.len() && extra_segs[ei] == idx {
+                extra_toks.push(ids.len());
+                ei += 1;
+            }
             if seg.text.is_empty() {
                 continue;
             }
@@ -166,7 +198,14 @@ impl Kimi31Tokenizer {
                 self.encode_plain(&seg.text, &mut ids)?;
             }
         }
-        Ok(ids)
+        if boundary_seg >= segments.len() {
+            boundary_tok = ids.len();
+        }
+        while ei < extra_segs.len() {
+            extra_toks.push(ids.len());
+            ei += 1;
+        }
+        Ok((ids, boundary_tok, extra_toks))
     }
 
     pub fn encode_plain(&self, text: &str, out: &mut Vec<u32>) -> Result<()> {

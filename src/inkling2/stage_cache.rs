@@ -534,6 +534,7 @@ pub fn try_load(
             router_b,
             ex: ExpertsDev { fmt, w13, s13, w2, s2, gs },
             exl3: None,
+            tfq5: None,
             inner: lm.inner,
             hidden: lm.hidden,
             n_experts: lm.n_experts,
@@ -636,7 +637,7 @@ pub fn try_save(
         let exp_fmt = match moe.ex.fmt {
             ExpFmt::Nvfp4 => 0u8,
             ExpFmt::Mxfp8 => 1u8,
-            ExpFmt::Exl3 { .. } => return Ok(()), // EXL3 skipped
+            ExpFmt::Exl3 { .. } | ExpFmt::Tfq5 => return Ok(()), // EXL3/TFQ5 skipped
         };
         let moe_lens = [
             moe.router_w.len() * 2, moe.router_b.len() * 4,

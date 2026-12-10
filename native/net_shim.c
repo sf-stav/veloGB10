@@ -122,11 +122,12 @@ typedef struct PeerLink {
 typedef struct NetCtx {
     struct ibv_context* ctx;
     struct ibv_pd*      pd;
-    struct ibv_td*      td;          // Phase 1C: lock-free single-threaded domain for oneshot_uniform QPs
+    struct ibv_td*      td;          // Phase 1C: lock-free single-threaded domain for oneshot_uniform & world==2 QPs
     struct ibv_pd*      td_pd;       // parent domain binding pd + td (NULL when unused/unsupported)
     struct ibv_cq*      cq_send;     // hot path (R2b: separate from the startup CQ)
     struct ibv_cq*      cq_startup;  // retained WITH_IMM handshake / out-of-band channel
     struct ibv_qp*      qp;
+    struct ibv_qp_ex*   qpx;         // Phase 1C (world==2): lock-free ibv_wr_* interface for c->qp
     struct ibv_mr*      mr;
     unsigned            max_inline;  // negotiated QP max_inline_data (512 -> 256 -> 64)
 
@@ -168,6 +169,13 @@ typedef struct NetCtx {
                                        // waits for >) — a lost CQE can't be misread, and the wait is
                                        // deadline-bound by the dead-peer probe.
     volatile int      proxy_running;   // net_proxy_loop owns cq_send — net_exchange must not poll it
+    // Phase 1C (world==2): proxy-owned QP mailbox for net_exchange once proxy_running==1 so
+    // IBV_THREAD_DOMAIN remains strictly single-thread-owned (zero concurrent SQ/RQ callers!).
+    volatile int      xchg_post_req;       // 1 = main thread requests RDMA_WRITE_WITH_IMM send
+    int               xchg_req_nbytes;
+    uint64_t          xchg_req_gen;
+    volatile int      xchg_req_rc;
+    volatile int      xchg_recv_replenish; // pending RQ replenishments posted by proxy thread
     uint64_t          last_xchg_gen;   // generation of the last completed exchange (recv-slot select)
 
     // --- P5: N-way control-plane exchange (world > 2). All zero at world==2 so net_exchange/net_agree
@@ -218,6 +226,7 @@ typedef struct NetCtx {
     int       tail_drill;            // GB10_TP_TAIL_DRILL: invert commit/payload order every 4096th epoch
     uint64_t  posted_epochs, retired_epochs, released_epochs;
     uint64_t  qp_posted[TP_NWAY_MAX_WORLD];  // Phase 1C: per-QP post counter for S=4 signaling on oneshot_uniform
+    uint64_t  flush_req;                     // Phase 1C S=4 drain: target epoch needing a signaled CQE fence
     uint64_t  agree_last;            // last lockstep token shipped
     int       last_posted_peer;      // last QP's peer rank (world>2 self-clocking of the reuse gate)
     uint32_t  rng;

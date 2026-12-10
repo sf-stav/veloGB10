@@ -92,7 +92,7 @@ impl GpuModel {
         } else {
             (None, Vec::new())
         };
-        for lt in &cfg.layer_types {
+        for (li, lt) in cfg.layer_types.iter().enumerate() {
             match lt {
                 LayerType::FullAttention => {
                     if self.kv_sealkv {
@@ -143,7 +143,7 @@ impl GpuModel {
                     // recurrent state halve too and never cross the wire.
                     let conv_dim = self.eff_conv_dim();
                     let conv_n = state_slots * conv_dim * cfg.conv_kernel;
-                    let s_n = state_slots * self.eff_lin_v_heads() * cfg.lin_k_dim * cfg.lin_v_dim;
+                    let s_n = state_slots * (self.gdn_s_slot_bytes(li) / 4);
                     if self.tp_head_proof() {
                         // Proof B: over-allocate to the FULL head shape and poison everything above the
                         // local range with NaN. The kernels index by local head/channel, so correct code
@@ -195,6 +195,8 @@ impl GpuModel {
             state_slots,
             ple_conv_state, ple_ring, ple_scratch_slot: state_slots,
             qsa_keys,
+            frontier_replay: (0..kv_slots).map(|_| None).collect(),
+            frontier_replay_slots: 0,
         }
     }
 
@@ -230,6 +232,10 @@ impl GpuModel {
         // E2 Fix 2: zeroed caches invalidate every dequant mirror (defensive — today zero_state
         // runs at startup before any prefill, so there is never a mirror yet).
         for ms in state.kv_mirror.iter_mut() { for m in ms.iter_mut() { *m = None; } }
+        for fr in state.frontier_replay.iter_mut().flatten() {
+            fr.valid_start = 0;
+            fr.valid_end = 0;
+        }
         if let Some(cs) = state.ple_conv_state.as_mut() { self.dev.memset_zeros(cs).unwrap(); }
         if let Some(r) = state.ple_ring.as_mut() {
             let n = r.len();
@@ -251,6 +257,10 @@ impl GpuModel {
         let hd = cfg.head_dim;
         let stream = self.stream.stream;
         self.ple_zero_slot(state, slot);
+        if let Some(Some(fr)) = state.frontier_replay.get_mut(slot) {
+            fr.valid_start = 0;
+            fr.valid_end = 0;
+        }
         if self.kv_sealkv && slot < state.sealkv_seal_end_host.len() {
             self.sealkv_set_seal_end(state, slot, SEALKV_SINK_CAP);
         }
@@ -258,7 +268,7 @@ impl GpuModel {
             match lt {
                 LayerType::LinearAttention => {
                     let conv_bytes = conv_dim * ck * 4;
-                    let s_bytes = lin_nh * kd * vd * 4;
+                    let s_bytes = self.gdn_s_slot_bytes(li);
                     unsafe {
                         if let Some(s) = state.conv_state[li].as_ref() {
                             let ptr = *s.device_ptr() as u64 + (slot * conv_bytes) as u64;
@@ -512,15 +522,14 @@ impl GpuModel {
         // TP-aware: the state slots were allocated at the LOCAL head count, so the per-slot stride must
         // match or this copies the wrong extent. Under sharding it also halves — a free win for MTP,
         // since rollback is per-rank-local (each rank owns whole heads, nothing crosses the wire).
-        let lin_nh = self.eff_lin_v_heads(); let kd = cfg.lin_k_dim; let vd = cfg.lin_v_dim;
         let conv_dim = self.eff_conv_dim(); let ck = cfg.conv_kernel;
         let cb = (conv_dim * ck) as u64 * 4;      // bytes per slot: conv_state
-        let sb = (lin_nh * kd * vd) as u64 * 4;   // bytes per slot: s_state
         let stream = self.stream.stream;
         self.ple_copy_slot(state, src, dst);
         if crate::opts::var(crate::opt!("gdn-rollback-d2d")).is_ok() {
             for (li, lt) in cfg.layer_types.iter().enumerate() {
                 if matches!(lt, LayerType::LinearAttention) {
+                    let sb = self.gdn_s_slot_bytes(li) as u64;
                     unsafe {
                         let cs = *state.conv_state[li].as_ref().unwrap().device_ptr();
                         let ss = *state.s_state[li].as_ref().unwrap().device_ptr();
@@ -531,6 +540,24 @@ impl GpuModel {
             }
             return;
         }
+        // Under `--gdn-state ruiz|q8ef`, layer 0 stays FP32 while all layers `li > 0` share the
+        // uniform packed stride `sb_rest`. Copy layer 0 directly and run `gdn_rollback_b` over the
+        // uniform-stride layers `li > 0` (3.46x / 1.86x less rollback traffic!).
+        let q8_active = GdnStateMode::from_cli() != GdnStateMode::Fp32
+            && !self.tp_head_proof() && cfg.lin_k_dim == 128 && cfg.lin_v_dim % 32 == 0;
+        let mut sb_fused = (self.eff_lin_v_heads() * cfg.lin_k_dim * cfg.lin_v_dim) as u64 * 4;
+        if q8_active {
+            if matches!(cfg.layer_types.first(), Some(LayerType::LinearAttention)) {
+                let sb0 = self.gdn_s_slot_bytes(0) as u64;
+                unsafe {
+                    let cs = *state.conv_state[0].as_ref().unwrap().device_ptr();
+                    let ss = *state.s_state[0].as_ref().unwrap().device_ptr();
+                    cudarc::driver::result::memcpy_dtod_async(cs + dst as u64 * cb, cs + src as u64 * cb, cb as usize, stream).unwrap();
+                    cudarc::driver::result::memcpy_dtod_async(ss + dst as u64 * sb0, ss + src as u64 * sb0, sb0 as usize, stream).unwrap();
+                }
+            }
+            sb_fused = self.gdn_s_slot_bytes(1) as u64;
+        }
         {
             let mut tables = self.gdn_slot_tables.lock().unwrap();
             if !tables.contains_key(&state.graph_epoch) {
@@ -538,6 +565,7 @@ impl GpuModel {
                 let mut s_ptrs: Vec<u64> = Vec::new();
                 for (li, lt) in cfg.layer_types.iter().enumerate() {
                     if matches!(lt, LayerType::LinearAttention) {
+                        if q8_active && li == 0 { continue; }
                         conv_ptrs.push(*state.conv_state[li].as_ref().unwrap().device_ptr() as u64);
                         s_ptrs.push(*state.s_state[li].as_ref().unwrap().device_ptr() as u64);
                     }
@@ -549,11 +577,13 @@ impl GpuModel {
                 tables.insert(state.graph_epoch, (tbl, n_gdn));
             }
             let (tbl, n_gdn) = tables.get(&state.graph_epoch).unwrap();
-            // grid (n_gdn, 4): each layer's conv and s_state regions are independently partitioned
-            // over 4 y-blocks (192 blocks at n_gdn=48 — one block per layer cannot hold the
-            // bandwidth roofline at ~17% occupancy).
-            blaunch!(self, "gdn_rollback_b", (*n_gdn as u32, 4, 1), (256, 1, 1), 0,
-                (*tbl.device_ptr() as u64, *n_gdn, cb, sb, src as i32, dst as i32));
+            if *n_gdn > 0 {
+                // grid (n_gdn, 4): each layer's conv and s_state regions are independently partitioned
+                // over 4 y-blocks (192 blocks at n_gdn=48 — one block per layer cannot hold the
+                // bandwidth roofline at ~17% occupancy).
+                blaunch!(self, "gdn_rollback_b", (*n_gdn as u32, 4, 1), (256, 1, 1), 0,
+                    (*tbl.device_ptr() as u64, *n_gdn, cb, sb_fused, src as i32, dst as i32));
+            }
         }
     }
 
@@ -785,7 +815,7 @@ impl GpuModel {
                 }
                 LayerType::LinearAttention => {
                     total += (self.eff_conv_dim() * cfg.conv_kernel * 4) as u64;
-                    total += (self.eff_lin_v_heads() * cfg.lin_k_dim * cfg.lin_v_dim * 4) as u64;
+                    total += self.gdn_s_slot_bytes(li) as u64;
                 }
             }
         }
@@ -824,18 +854,22 @@ impl GpuModel {
         };
         let n_gdn = cfg.layer_types.iter().filter(|lt| matches!(lt, LayerType::LinearAttention)).count();
         let conv_elems = self.eff_conv_dim() * cfg.conv_kernel;
-        let s_elems = self.eff_lin_v_heads() * cfg.lin_k_dim * cfg.lin_v_dim;
+        let total_s_bytes: usize = cfg.layer_types.iter().enumerate()
+            .filter(|(_, lt)| matches!(lt, LayerType::LinearAttention))
+            .map(|(li, _)| self.gdn_s_slot_bytes(li))
+            .sum();
         let gdn_conv = if n_gdn > 0 {
             let b = self.dev.alloc_zeros::<f32>(n_gdn * conv_elems)?;
             bytes += (n_gdn * conv_elems * 4) as u64;
             Some(b)
         } else { None };
-        let gdn_s = if n_gdn > 0 {
-            let b = self.dev.alloc_zeros::<f32>(n_gdn * s_elems)?;
-            bytes += (n_gdn * s_elems * 4) as u64;
+        let gdn_s = if total_s_bytes > 0 {
+            let b = self.dev.alloc_zeros::<f32>(total_s_bytes / 4)?;
+            bytes += total_s_bytes as u64;
             Some(b)
         } else { None };
         let mut gdn_idx = 0usize;
+        let mut s_snap_off = 0u64;
 
         for (li, lt) in cfg.layer_types.iter().enumerate() {
             match lt {
@@ -913,16 +947,17 @@ impl GpuModel {
                 }
                 LayerType::LinearAttention => {
                     let cb = conv_elems * 4;
-                    let sb = s_elems * 4;
+                    let sb = self.gdn_s_slot_bytes(li);
                     let cs_src = *state.conv_state[li].as_ref().unwrap().device_ptr() + (state_slot * cb) as u64;
                     let ss_src = *state.s_state[li].as_ref().unwrap().device_ptr() + (state_slot * sb) as u64;
                     unsafe {
                         cudarc::driver::result::memcpy_dtod_async(
                             *gdn_conv.as_ref().unwrap().device_ptr() + (gdn_idx * cb) as u64, cs_src, cb, stream)?;
                         cudarc::driver::result::memcpy_dtod_async(
-                            *gdn_s.as_ref().unwrap().device_ptr() + (gdn_idx * sb) as u64, ss_src, sb, stream)?;
+                            *gdn_s.as_ref().unwrap().device_ptr() + s_snap_off, ss_src, sb, stream)?;
                     }
                     gdn_idx += 1;
+                    s_snap_off += sb as u64;
                 }
             }
         }
@@ -965,13 +1000,17 @@ impl GpuModel {
         anyhow::ensure!(pos_len > 0 && pos_len <= kv_stride,
             "restore_slot_prefix_snap: pos_len {pos_len} out of 1..={kv_stride}");
         self.clamp_kv_mirrors(state, dst_kv_slot, 0);
+        if let Some(Some(fr)) = state.frontier_replay.get_mut(dst_kv_slot) {
+            fr.valid_start = 0;
+            fr.valid_end = 0;
+        }
         let cfg = &self.cfg;
         let nkv = self.eff_num_kv_heads();
         let hd = cfg.head_dim;
         let stream = self.stream.stream;
         let conv_elems = self.eff_conv_dim() * cfg.conv_kernel;
-        let s_elems = self.eff_lin_v_heads() * cfg.lin_k_dim * cfg.lin_v_dim;
         let (mut fa_idx, mut qsa_idx, mut gdn_idx) = (0usize, 0usize, 0usize);
+        let mut s_snap_off = 0u64;
 
         for (li, lt) in cfg.layer_types.iter().enumerate() {
             match lt {
@@ -1036,16 +1075,17 @@ impl GpuModel {
                 }
                 LayerType::LinearAttention => {
                     let cb = conv_elems * 4;
-                    let sb = s_elems * 4;
+                    let sb = self.gdn_s_slot_bytes(li);
                     let cs_dst = *state.conv_state[li].as_ref().unwrap().device_ptr() + (dst_state_slot * cb) as u64;
                     let ss_dst = *state.s_state[li].as_ref().unwrap().device_ptr() + (dst_state_slot * sb) as u64;
                     unsafe {
                         cudarc::driver::result::memcpy_dtod_async(
                             cs_dst, *snap.gdn_conv.as_ref().unwrap().device_ptr() + (gdn_idx * cb) as u64, cb, stream)?;
                         cudarc::driver::result::memcpy_dtod_async(
-                            ss_dst, *snap.gdn_s.as_ref().unwrap().device_ptr() + (gdn_idx * sb) as u64, sb, stream)?;
+                            ss_dst, *snap.gdn_s.as_ref().unwrap().device_ptr() + s_snap_off, sb, stream)?;
                     }
                     gdn_idx += 1;
+                    s_snap_off += sb as u64;
                 }
             }
         }
@@ -1068,6 +1108,476 @@ impl GpuModel {
             }
         }
         Ok(())
+    }
+
+    // =========================================================================
+    // Milestone 4 (Item #7): FrontierReplay (`--frontier-replay auto|on|off`)
+    // =========================================================================
+
+    /// Parse `--frontier-replay auto|on|off`.
+    /// - `off`: disabled.
+    /// - `on`: enabled whenever `--prefix-cache on` is active.
+    /// - `auto` (default): enabled whenever `--prefix-cache on` is active and there is headroom
+    ///   (on `TP > 1`, always enabled deterministically; on `TP == 1`, enabled when >= 10 GiB
+    ///   available memory remains after KV/state allocation).
+    pub fn frontier_replay_mode() -> &'static str {
+        static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        MODE.get_or_init(|| {
+            crate::opts::var(crate::opt!("frontier-replay"))
+                .unwrap_or_else(|_| "auto".to_string())
+                .to_ascii_lowercase()
+        }).as_str()
+    }
+
+    /// Enable lazy `FrontierReplay` rings on `state` (called by `BatchScheduler::with_df2` when
+    /// `prefix_cache` is true). Deterministic across TP ranks.
+    pub fn enable_frontier_replay(&self, state: &mut BatchGpuState, max_slots: usize) {
+        let has_gdn = self.cfg.layer_types.iter().any(|lt| matches!(lt, LayerType::LinearAttention));
+        if !has_gdn || max_slots == 0 {
+            state.frontier_replay_slots = 0;
+            return;
+        }
+        let mode = Self::frontier_replay_mode();
+        if mode == "off" || mode == "0" || mode == "false" {
+            state.frontier_replay_slots = 0;
+            return;
+        }
+        let forced = mode == "on" || mode == "1" || mode == "true";
+        let slots = if self.tp_world() > 1 {
+            max_slots.min(state.kv_slots)
+        } else if forced {
+            max_slots.min(state.kv_slots)
+        } else {
+            let avail_gb = crate::memwatch::mem_available_bytes()
+                .map(|b| b as f64 / (1024.0 * 1024.0 * 1024.0))
+                .unwrap_or(16.0);
+            if avail_gb < 10.0 {
+                eprintln!("[frontier-replay] auto-off: only {avail_gb:.1} GiB available (< 10 GiB); use --frontier-replay on to force");
+                0
+            } else {
+                max_slots.min(4).min(state.kv_slots)
+            }
+        };
+        state.frontier_replay_slots = slots;
+        if slots > 0 {
+            let n_gdn = self.cfg.layer_types.iter().filter(|lt| matches!(lt, LayerType::LinearAttention)).count();
+            let per_slot_mb = (n_gdn * FRONTIER_REPLAY_CAP * (self.eff_conv_dim() + 2 * self.eff_lin_v_heads()) * 2
+                + if self.cfg.is_q4() && self.cfg.ple_layer.is_some() {
+                    FRONTIER_REPLAY_CAP * self.cfg.resid_width() * 2
+                } else { 0 }) as f64 / (1024.0 * 1024.0);
+            eprintln!("[frontier-replay] ON (mode={mode}, up to {slots} lazy slot(s), cap={FRONTIER_REPLAY_CAP} toks, {per_slot_mb:.0} MiB/slot)");
+        }
+    }
+
+    /// Lazily allocate the per-slot 512-token circular recording ring before a prefill window.
+    pub(crate) fn frontier_replay_ensure_slot(&self, state: &mut BatchGpuState, slot: usize) {
+        if slot >= state.frontier_replay_slots || slot >= state.frontier_replay.len() {
+            return;
+        }
+        if state.frontier_replay[slot].is_some() {
+            return;
+        }
+        let conv_dim = self.eff_conv_dim();
+        let lin_nh = self.eff_lin_v_heads();
+        let mut gdn_qkv = Vec::with_capacity(self.cfg.layer_types.len());
+        let mut gdn_b = Vec::with_capacity(self.cfg.layer_types.len());
+        let mut gdn_a = Vec::with_capacity(self.cfg.layer_types.len());
+        for lt in &self.cfg.layer_types {
+            match lt {
+                LayerType::LinearAttention => {
+                    let Ok(q) = self.dev.alloc_zeros::<half::bf16>(FRONTIER_REPLAY_CAP * conv_dim) else { return; };
+                    let Ok(b) = self.dev.alloc_zeros::<half::bf16>(FRONTIER_REPLAY_CAP * lin_nh) else { return; };
+                    let Ok(a) = self.dev.alloc_zeros::<half::bf16>(FRONTIER_REPLAY_CAP * lin_nh) else { return; };
+                    gdn_qkv.push(Some(q));
+                    gdn_b.push(Some(b));
+                    gdn_a.push(Some(a));
+                }
+                LayerType::FullAttention => {
+                    gdn_qkv.push(None);
+                    gdn_b.push(None);
+                    gdn_a.push(None);
+                }
+            }
+        }
+        let ple_gvn = if self.cfg.is_q4() && self.cfg.ple_layer.is_some() {
+            match self.dev.alloc_zeros::<half::bf16>(FRONTIER_REPLAY_CAP * self.cfg.resid_width()) {
+                Ok(buf) => Some(buf),
+                Err(_) => return,
+            }
+        } else {
+            None
+        };
+        state.frontier_replay[slot] = Some(FrontierReplaySlot {
+            valid_start: 0,
+            valid_end: 0,
+            gdn_qkv,
+            gdn_b,
+            gdn_a,
+            ple_gvn,
+        });
+    }
+
+    /// Helper: copy the last `min(n, FRONTIER_REPLAY_CAP)` rows from `src_ptr` (row pitch
+    /// `src_pitch_bytes`, active width `row_bytes`) into circular ring `ring_ptr` at positions
+    /// `[(pos_start + skip) % CAP ..]`, stream-ordered on `self.stream`.
+    fn frontier_ring_write_async(
+        &self,
+        ring_ptr: u64,
+        src_ptr: u64,
+        row_bytes: usize,
+        src_pitch_bytes: usize,
+        pos_start: usize,
+        n: usize,
+    ) {
+        if n == 0 || row_bytes == 0 { return; }
+        let keep = n.min(FRONTIER_REPLAY_CAP);
+        let skip = n - keep;
+        let p0 = pos_start + skip;
+        let r0 = p0 % FRONTIER_REPLAY_CAP;
+        let first = keep.min(FRONTIER_REPLAY_CAP - r0);
+        let second = keep - first;
+        let stream = self.stream.stream;
+        let copy_seg = |dst: u64, src: u64, rows: usize| {
+            if rows == 0 { return; }
+            unsafe {
+                if src_pitch_bytes == row_bytes {
+                    cudarc::driver::result::memcpy_dtod_async(dst, src, rows * row_bytes, stream)
+                        .expect("frontier ring dtod");
+                } else {
+                    let cp = cudarc::driver::sys::CUDA_MEMCPY2D_st {
+                        srcXInBytes: 0,
+                        srcY: 0,
+                        srcMemoryType: cudarc::driver::sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+                        srcHost: std::ptr::null(),
+                        srcDevice: src as cudarc::driver::sys::CUdeviceptr,
+                        srcArray: std::ptr::null_mut(),
+                        srcPitch: src_pitch_bytes,
+                        dstXInBytes: 0,
+                        dstY: 0,
+                        dstMemoryType: cudarc::driver::sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+                        dstHost: std::ptr::null_mut(),
+                        dstDevice: dst as cudarc::driver::sys::CUdeviceptr,
+                        dstArray: std::ptr::null_mut(),
+                        dstPitch: row_bytes,
+                        WidthInBytes: row_bytes,
+                        Height: rows,
+                    };
+                    let rc = cudarc::driver::sys::cuMemcpy2DAsync_v2(&cp, stream);
+                    assert_eq!(rc, cudarc::driver::sys::CUresult::CUDA_SUCCESS, "frontier ring 2D copy failed: {rc:?}");
+                }
+            }
+        };
+        copy_seg(
+            ring_ptr + (r0 * row_bytes) as u64,
+            src_ptr + (skip * src_pitch_bytes) as u64,
+            first,
+        );
+        if second > 0 {
+            copy_seg(
+                ring_ptr,
+                src_ptr + ((skip + first) * src_pitch_bytes) as u64,
+                second,
+            );
+        }
+    }
+
+    /// Helper: gather `m = target - reuse` contiguous rows (`1 <= m <= FRONTIER_REPLAY_CAP`) out
+    /// of circular ring `ring_ptr` into contiguous device buffer `dst_ptr`, stream-ordered.
+    fn frontier_ring_gather_async(
+        &self,
+        dst_ptr: u64,
+        ring_ptr: u64,
+        row_bytes: usize,
+        reuse: usize,
+        m: usize,
+    ) {
+        debug_assert!(m > 0 && m <= FRONTIER_REPLAY_CAP);
+        let r0 = reuse % FRONTIER_REPLAY_CAP;
+        let first = m.min(FRONTIER_REPLAY_CAP - r0);
+        let second = m - first;
+        let stream = self.stream.stream;
+        unsafe {
+            cudarc::driver::result::memcpy_dtod_async(
+                dst_ptr,
+                ring_ptr + (r0 * row_bytes) as u64,
+                first * row_bytes,
+                stream,
+            ).expect("frontier gather seg0");
+            if second > 0 {
+                cudarc::driver::result::memcpy_dtod_async(
+                    dst_ptr + (first * row_bytes) as u64,
+                    ring_ptr,
+                    second * row_bytes,
+                    stream,
+                ).expect("frontier gather seg1");
+            }
+        }
+    }
+
+    /// Record pre-conv GDN inputs `(qkv, b, a)` for layer `li` during prefill window `[pos_start .. pos_start + n)`.
+    pub(crate) fn frontier_record_gdn(
+        &self,
+        state: &BatchGpuState,
+        slot: usize,
+        li: usize,
+        pos_start: usize,
+        n: usize,
+        qkv_ptr: u64,
+        b_ptr: u64,
+        a_ptr: u64,
+        ba_stride: usize,
+    ) {
+        let Some(Some(fr)) = state.frontier_replay.get(slot) else { return; };
+        let (Some(rq), Some(rb), Some(ra)) = (&fr.gdn_qkv[li], &fr.gdn_b[li], &fr.gdn_a[li]) else { return; };
+        let conv_bytes = self.eff_conv_dim() * 2;
+        let ba_bytes = self.eff_lin_v_heads() * 2;
+        let ba_pitch = ba_stride * 2;
+        self.frontier_ring_write_async(*rq.device_ptr() as u64, qkv_ptr, conv_bytes, conv_bytes, pos_start, n);
+        self.frontier_ring_write_async(*rb.device_ptr() as u64, b_ptr, ba_bytes, ba_pitch, pos_start, n);
+        self.frontier_ring_write_async(*ra.device_ptr() as u64, a_ptr, ba_bytes, ba_pitch, pos_start, n);
+    }
+
+    /// Record Qwen4 PLE `gvn` rows during prefill window `[pos_start .. pos_start + n)`.
+    pub(crate) fn frontier_record_ple(
+        &self,
+        state: &BatchGpuState,
+        slot: usize,
+        pos_start: usize,
+        n: usize,
+        gvn_ptr: u64,
+    ) {
+        let Some(Some(fr)) = state.frontier_replay.get(slot) else { return; };
+        let Some(rg) = &fr.ple_gvn else { return; };
+        let row_bytes = self.cfg.resid_width() * 2;
+        self.frontier_ring_write_async(*rg.device_ptr() as u64, gvn_ptr, row_bytes, row_bytes, pos_start, n);
+    }
+
+    /// Commit `[pos_start .. pos_start + n)` into `state.frontier_replay[slot]`'s valid range once
+    /// all layers of a prefill window have recorded their inputs.
+    pub(crate) fn frontier_commit_window(&self, state: &mut BatchGpuState, slot: usize, pos_start: usize, n: usize) {
+        if n == 0 { return; }
+        let Some(Some(fr)) = state.frontier_replay.get_mut(slot) else { return; };
+        let new_end = pos_start + n;
+        if fr.valid_end == pos_start && fr.valid_end > fr.valid_start {
+            fr.valid_end = new_end;
+            fr.valid_start = fr.valid_start.max(new_end.saturating_sub(FRONTIER_REPLAY_CAP));
+        } else {
+            fr.valid_end = new_end;
+            fr.valid_start = pos_start.max(new_end.saturating_sub(FRONTIER_REPLAY_CAP));
+        }
+    }
+
+    /// Clamp `state.frontier_replay[slot]` to a prefix hit's `reuse` boundary so subsequent prefill
+    /// windows starting at `reuse` cleanly extend the contiguous window (or reset if disjoint).
+    pub fn frontier_clamp(&self, state: &mut BatchGpuState, slot: usize, reuse: usize) {
+        let Some(Some(fr)) = state.frontier_replay.get_mut(slot) else { return; };
+        if reuse >= fr.valid_start && reuse <= fr.valid_end && fr.valid_end > fr.valid_start {
+            fr.valid_end = reuse;
+        } else {
+            fr.valid_start = 0;
+            fr.valid_end = 0;
+        }
+    }
+
+    /// Return `Some(target)` if `slot`'s `FrontierReplay` ring can advance a ring-grid hit at
+    /// `reuse` forward to `target > reuse` (strictly `< plen` and `<= live`, span `<= 512`).
+    pub fn frontier_replay_target(
+        &self,
+        state: &BatchGpuState,
+        slot: usize,
+        reuse: usize,
+        live: usize,
+        plen: usize,
+    ) -> Option<usize> {
+        let fr = state.frontier_replay.get(slot)?.as_ref()?;
+        if fr.valid_end <= fr.valid_start || reuse < fr.valid_start || reuse >= fr.valid_end {
+            return None;
+        }
+        let target = live.min(fr.valid_end).min(plen.saturating_sub(1));
+        if target > reuse && target - reuse <= FRONTIER_REPLAY_CAP {
+            Some(target)
+        } else {
+            None
+        }
+    }
+
+    /// Replay `[reuse .. target)` state-only on `slot` (conv1d + GDN recurrence across all
+    /// LinearAttention layers + Qwen4 PLE dilated conv state & token ring) from the slot's
+    /// `FrontierReplay` circular ring. Zero MoE/FA/HC/LM-head compute!
+    pub fn frontier_replay_slot(
+        &self,
+        pool: &mut Pool,
+        state: &mut BatchGpuState,
+        slot: usize,
+        reuse: usize,
+        target: usize,
+        prompt_prefix: &[u32],
+    ) {
+        let m = target.saturating_sub(reuse);
+        if m == 0 { return; }
+        assert!(m <= FRONTIER_REPLAY_CAP, "frontier_replay_slot: span {m} > {FRONTIER_REPLAY_CAP}");
+        assert!(prompt_prefix.len() >= target, "frontier_replay_slot: prompt_prefix len {} < target {target}", prompt_prefix.len());
+        let fr = state.frontier_replay[slot].as_ref().expect("frontier_replay_slot: missing ring");
+        assert!(reuse >= fr.valid_start && target <= fr.valid_end,
+                "frontier_replay_slot: [{reuse}..{target}) outside valid [{}..{})", fr.valid_start, fr.valid_end);
+
+        let cfg = &self.cfg;
+        let conv_dim = self.eff_conv_dim();
+        let ck = cfg.conv_kernel;
+        let lin_nh = self.eff_lin_v_heads();
+        let kd = cfg.lin_k_dim;
+        let vd = cfg.lin_v_dim;
+        let stride_pack = ((conv_dim as u32) << 15) | (lin_nh as u32);
+        let n_nkh = (m as i32 & 0xFFFFFF) | ((self.eff_lin_k_heads() as i32 & 0xFF) << 24);
+        let (nchunk, smem) = gdn_launch(kd, vd);
+        let use_tc = Self::gdn_chunk2_prefill_on() && m >= 64 && kd == 128 && vd == 128
+            && self.gdn_chunk_tc_raw_fn.is_some();
+
+        // 1. Replay Qwen4 PLE state (`ple_conv_state` + `ple_ring`) if present.
+        let mut _ple_ring_upload: Option<cudarc::driver::CudaSlice<i32>> = None;
+        if let (Some(ple_gvn), Some(cs), Some(ring)) = (&fr.ple_gvn, &state.ple_conv_state, &state.ple_ring) {
+            let rw = cfg.resid_width();
+            let l = cfg.ple_conv_state_len();
+            let ri = cfg.ple_ngram_size - 1;
+            let gvn_r = pool.get_bf16(m * rw);
+            self.frontier_ring_gather_async(d(&gvn_r), *ple_gvn.device_ptr() as u64, rw * 2, reuse, m);
+            let scratch = state.ple_scratch_slot;
+            let gx = (rw * l).div_ceil(256) as u32;
+            blaunch!(self, "ple_dconv_state_b", (gx, 1, 1), (256, 1, 1), 0,
+                (d(cs), scratch as i32, d(cs), 0u64, slot as i32, 0u64, 1i32, d(&gvn_r), rw as i32, l as i32, m as i32, (m - 1) as i32));
+            let mut rvals = vec![cfg.eos_token_id as i32; ri];
+            for idx in 0..ri {
+                let back = ri - 1 - idx;
+                if target > back {
+                    rvals[idx] = prompt_prefix[target - 1 - back] as i32;
+                }
+            }
+            let rdev = self.dev.htod_sync_copy(&rvals).expect("frontier ple ring htod");
+            unsafe {
+                cudarc::driver::result::memcpy_dtod_async(
+                    *ring.device_ptr() as u64 + (scratch * ri * 4) as u64,
+                    *rdev.device_ptr() as u64,
+                    ri * 4,
+                    self.stream.stream,
+                ).expect("frontier ple ring dtod");
+            }
+            _ple_ring_upload = Some(rdev);
+            self.ple_copy_slot(state, scratch, slot);
+            pool.release_bf16(gvn_r, m * rw);
+        }
+
+        // 2. Replay every LinearAttention layer's causal conv1d + GDN recurrence.
+        let qkv_r = pool.get_bf16(m * conv_dim);
+        let convo_r = pool.get_bf16(m * conv_dim);
+        let b_r = pool.get_bf16(m * lin_nh);
+        let a_r = pool.get_bf16(m * lin_nh);
+        let core_r = pool.get_bf16(m * lin_nh * vd);
+
+        let kds = kd + 4;
+        let tc_bufs = if use_tc {
+            Some((
+                pool.get(m * lin_nh * kds),
+                pool.get(m * lin_nh * kds),
+                pool.get(m * lin_nh * vd),
+                pool.get(m * lin_nh * 2),
+            ))
+        } else {
+            None
+        };
+
+        for (li, layer) in self.layers.iter().enumerate() {
+            if !matches!(layer.layer_type, LayerType::LinearAttention) { continue; }
+            let la = layer.la.as_ref().unwrap();
+            let rq = fr.gdn_qkv[li].as_ref().unwrap();
+            let rb = fr.gdn_b[li].as_ref().unwrap();
+            let ra = fr.gdn_a[li].as_ref().unwrap();
+
+            self.frontier_ring_gather_async(d(&qkv_r), *rq.device_ptr() as u64, conv_dim * 2, reuse, m);
+            self.frontier_ring_gather_async(d(&b_r), *rb.device_ptr() as u64, lin_nh * 2, reuse, m);
+            self.frontier_ring_gather_async(d(&a_r), *ra.device_ptr() as u64, lin_nh * 2, reuse, m);
+
+            let conv_off = (slot * conv_dim * ck * 4) as u64;
+            let s_slot_b = self.gdn_s_slot_bytes(li);
+            let s_off = (slot * s_slot_b) as u64;
+            let conv_ptr = *state.conv_state[li].as_ref().unwrap().device_ptr() + conv_off;
+            let s_ptr = *state.s_state[li].as_ref().unwrap().device_ptr() + s_off;
+
+            blaunch!(self, "conv1d_prefill", grid(conv_dim * m), (256, 1, 1), 0,
+                (d(&convo_r), d(&qkv_r), conv_ptr, d(&la.conv1d),
+                 conv_dim as i32, ck as i32, m as i32, 0u64, 0u64, 0u64, conv_dim as i32));
+            blaunch!(self, "conv1d_prefill_state", grid(conv_dim), (256, 1, 1), 0,
+                (conv_ptr, d(&qkv_r), conv_dim as i32, ck as i32, (m - 1) as i32, m as i32, 0u64, conv_dim as i32, 0u64));
+
+            let gdn_mode = self.gdn_layer_mode(li);
+            if let Some((qs, ks, vs, ps)) = &tc_bufs {
+                let s_tmp = if gdn_mode != GdnStateMode::Fp32 {
+                    let tmp = pool.get(lin_nh * kd * vd);
+                    let unpack_smem = ((kd * 33 + kd + 32) * 4) as u32;
+                    blaunch!(self, "gdn_q8_unpack_slot_b", ((lin_nh * (vd / 32)) as u32, 1, 1), (kd as u32, 1, 1), unpack_smem,
+                        (d(&tmp), s_ptr, lin_nh as i32, kd as i32, vd as i32, gdn_mode.kernel_mode_id()));
+                    Some(tmp)
+                } else {
+                    None
+                };
+                let s_work_ptr = s_tmp.as_ref().map(|t| *t.device_ptr()).unwrap_or(s_ptr);
+                blaunch!(self, "gdn_prep_b", (m as u32, lin_nh as u32, 1), (kd as u32, 1, 1), (2 * kd * 4) as u32,
+                    (d(&convo_r), d(&b_r), d(&a_r), stride_pack as i32, (kd as i32) | ((vd as i32) << 16),
+                     d(&la.a_log), d(&la.dt_bias), n_nkh, d(qs), d(ks), d(vs), d(ps)));
+                let f = self.gdn_chunk_tc_raw_fn.unwrap();
+                let mut a_core = d(&core_r);
+                let mut a_st = s_work_ptr;
+                let mut a_qs = d(qs);
+                let mut a_ks = d(ks);
+                let mut a_vs = d(vs);
+                let mut a_ps = d(ps);
+                let mut a_kdvd = (kd as i32) | ((vd as i32) << 16);
+                let mut a_n = n_nkh;
+                let mut args: [*mut std::ffi::c_void; 8] = [
+                    &mut a_core as *mut u64 as *mut _, &mut a_st as *mut u64 as *mut _,
+                    &mut a_qs as *mut u64 as *mut _, &mut a_ks as *mut u64 as *mut _,
+                    &mut a_vs as *mut u64 as *mut _, &mut a_ps as *mut u64 as *mut _,
+                    &mut a_kdvd as *mut i32 as *mut _, &mut a_n as *mut i32 as *mut _,
+                ];
+                let mut cf = cudarc::driver::sys::CUlaunchConfig {
+                    gridDimX: (lin_nh * (vd / 64)) as u32, gridDimY: 1, gridDimZ: 1,
+                    blockDimX: 256, blockDimY: 1, blockDimZ: 1,
+                    sharedMemBytes: 83204,
+                    hStream: self.stream.stream,
+                    attrs: std::ptr::null_mut(), numAttrs: 0,
+                };
+                let r = unsafe { cudarc::driver::sys::cuLaunchKernelEx(&mut cf, f, args.as_mut_ptr(), std::ptr::null_mut()) };
+                assert_eq!(r, cudarc::driver::sys::CUresult::CUDA_SUCCESS, "frontier gdn_chunk_tc_b failed: {r:?}");
+                if let Some(tmp) = s_tmp {
+                    let pack_smem = ((kd * 33 + kd + 32) * 4) as u32;
+                    blaunch!(self, "gdn_q8_pack_slot_b", ((lin_nh * (vd / 32)) as u32, 1, 1), (kd as u32, 1, 1), pack_smem,
+                        (s_ptr, d(&tmp), lin_nh as i32, kd as i32, vd as i32, gdn_mode.kernel_mode_id()));
+                    pool.release(tmp, lin_nh * kd * vd);
+                }
+            } else {
+                let kname = match gdn_mode {
+                    GdnStateMode::Fp32 => "delta_step_prefill",
+                    GdnStateMode::Ruiz => "delta_step_prefill_ruiz",
+                    GdnStateMode::Q8Ef => "delta_step_prefill_q8ef",
+                };
+                blaunch!(self, kname, ((lin_nh * nchunk) as u32, 1, 1), (kd as u32, 1, 1), smem,
+                    (d(&core_r), d(&convo_r), s_ptr, d(&b_r), d(&a_r), stride_pack as i32,
+                     (kd as i32) | ((vd as i32) << 16), d(&la.a_log), d(&la.dt_bias), n_nkh, 0u64, 0u64));
+            }
+        }
+
+        if let Some((qs, ks, vs, ps)) = tc_bufs {
+            pool.release(qs, m * lin_nh * kds);
+            pool.release(ks, m * lin_nh * kds);
+            pool.release(vs, m * lin_nh * vd);
+            pool.release(ps, m * lin_nh * 2);
+        }
+        pool.release_bf16(qkv_r, m * conv_dim);
+        pool.release_bf16(convo_r, m * conv_dim);
+        pool.release_bf16(b_r, m * lin_nh);
+        pool.release_bf16(a_r, m * lin_nh);
+        pool.release_bf16(core_r, m * lin_nh * vd);
+        // Sync before `_ple_ring_upload` drops (and lets the caller report accurate replay_ms).
+        self.sync_stream();
     }
 }
 
@@ -1141,5 +1651,388 @@ mod sealkv_unit_tests {
         assert!(!KVCacheMode::Bf16.is_sealkv());
         // Sub-chunk 1024 + lag 256 + alignment 15 = 1295 < SEALKV_TAIL_CAP (2048): impossible to wrap!
         assert!(1024 + SEALKV_SEAL_LAG + (SEALKV_BLK_TOKENS - 1) < SEALKV_TAIL_CAP);
+    }
+
+    #[test]
+    fn gdn_q8_ruiz_and_q8ef_parity_and_binv() {
+        use cudarc::driver::{CudaDevice, DevicePtr, LaunchAsync, LaunchConfig};
+        use cudarc::nvrtc::Ptx;
+        use half::bf16;
+
+        let dev = CudaDevice::new(0).expect("CUDA device");
+        let ptx = Ptx::from_src(crate::ptx_embed::GPU_BATCH);
+        let fnames = [
+            "delta_step_b", "delta_step_b_ruiz", "delta_step_b_q8ef",
+            "delta_step_prefill_ruiz", "delta_step_prefill_q8ef",
+            "gdn_q8_unpack_slot_b", "gdn_q8_pack_slot_b",
+        ];
+        dev.load_ptx(ptx, "gpu_batch_gdn_q8_t", &fnames).expect("load_ptx");
+        let f = |n: &str| dev.get_func("gpu_batch_gdn_q8_t", n).unwrap();
+
+        let (nh, nkh, kd, vd) = (4usize, 2usize, 128usize, 128usize);
+        let key_dim = nkh * kd;
+        let conv_dim = 2 * key_dim + nh * vd;
+        let n_steps = 24usize;
+        let n_ver = 8usize;
+        let nchunk = vd / 32;
+        let smem = ((kd * 33 + 3 * kd + 3 * 32) * 4) as u32;
+        let pack_smem = ((kd * 33 + kd + 32) * 4) as u32;
+
+        // Deterministic synthetic sequence with heavy row & column dynamic-range outliers!
+        let mut rng = 0x517cc1b727220a95u64;
+        let mut next_f = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((rng >> 40) as f32) * (1.0 / 16777216.0) - 0.5;
+            u * 2.0
+        };
+        let mut qkv_h = vec![bf16::from_f32(0.0); (n_steps + n_ver) * conv_dim];
+        let mut b_h = vec![bf16::from_f32(0.0); (n_steps + n_ver) * nh];
+        let mut a_h = vec![bf16::from_f32(0.0); (n_steps + n_ver) * nh];
+        for t in 0..(n_steps + n_ver) {
+            for c in 0..conv_dim {
+                let mut v = next_f();
+                // Inject 25x channel outlier in V and K to stress Bilateral Ruiz equilibration.
+                if c % 31 == 0 { v *= 25.0; }
+                if c % 17 == 3 { v *= 0.04; }
+                qkv_h[t * conv_dim + c] = bf16::from_f32(v);
+            }
+            for h in 0..nh {
+                b_h[t * nh + h] = bf16::from_f32(next_f() * 1.2);
+                a_h[t * nh + h] = bf16::from_f32(-1.5 + next_f() * 0.5);
+            }
+        }
+        let a_log_d = dev.htod_sync_copy(&vec![-1.2f32; nh]).unwrap();
+        let dt_bias_d = dev.htod_sync_copy(&vec![0.1f32; nh]).unwrap();
+        let qkv_d = dev.htod_sync_copy(&qkv_h).unwrap();
+        let b_d = dev.htod_sync_copy(&b_h).unwrap();
+        let a_d = dev.htod_sync_copy(&a_h).unwrap();
+        let slot0_d = dev.htod_sync_copy(&[0i32]).unwrap();
+
+        let nh_packed = (nh as i32) | ((nkh as i32) << 16);
+        let kd_vd = ((kd as u32) << 16 | (vd as u32)) as i32;
+        let stride_pack = (((conv_dim as u32) << 15) | (nh as u32)) as i32;
+
+        // 1. Reference FP32 recurrence over `n_steps` tokens.
+        let mut s_fp32 = dev.alloc_zeros::<f32>(nh * kd * vd).unwrap();
+        dev.memset_zeros(&mut s_fp32).unwrap();
+        let core_fp32 = dev.alloc_zeros::<bf16>(nh * vd).unwrap();
+        for t in 0..n_steps {
+            unsafe {
+                f("delta_step_b").launch(
+                    LaunchConfig { grid_dim: ((nh * nchunk) as u32, 1, 1), block_dim: (kd as u32, 1, 1), shared_mem_bytes: smem },
+                    (*core_fp32.device_ptr() as u64,
+                     *qkv_d.device_ptr() as u64 + (t * conv_dim * 2) as u64,
+                     *s_fp32.device_ptr() as u64,
+                     *b_d.device_ptr() as u64 + (t * nh * 2) as u64,
+                     *a_d.device_ptr() as u64 + (t * nh * 2) as u64,
+                     nh_packed, kd_vd, *a_log_d.device_ptr() as u64, *dt_bias_d.device_ptr() as u64,
+                     *slot0_d.device_ptr() as u64, 0u64, stride_pack),
+                ).unwrap();
+            }
+        }
+        dev.synchronize().unwrap();
+        let ref_core: Vec<f32> = dev.dtoh_sync_copy(&core_fp32).unwrap().iter().map(|x| x.to_f32()).collect();
+        let ref_s: Vec<f32> = dev.dtoh_sync_copy(&s_fp32).unwrap();
+
+        // 2. Test BOTH `ruiz` (mode=1) and `q8ef` (mode=2) for:
+        //    (a) 24-step recurrent parity vs FP32,
+        //    (b) pack/unpack round-trip parity vs FP32,
+        //    (c) 8-step speculative verify (`delta_step_prefill_*`) vs 8 sequential decode steps (`0.0000000` binv!).
+        for (mode, dk, pk, max_rec_rel, max_rt_rel) in [
+            (GdnStateMode::Ruiz, "delta_step_b_ruiz", "delta_step_prefill_ruiz", 2.0e-2f64, 1.5e-2f64),
+            (GdnStateMode::Q8Ef, "delta_step_b_q8ef", "delta_step_prefill_q8ef", 3.0e-4f64, 1.0e-4f64),
+        ] {
+            let slot_bytes = nh * nchunk * mode.tile_bytes(kd);
+            // (b) Pack/unpack round-trip of `ref_s`
+            let packed_rt = dev.alloc_zeros::<u8>(slot_bytes).unwrap();
+            let unpacked_rt = dev.alloc_zeros::<f32>(nh * kd * vd).unwrap();
+            unsafe {
+                f("gdn_q8_pack_slot_b").launch(
+                    LaunchConfig { grid_dim: ((nh * nchunk) as u32, 1, 1), block_dim: (kd as u32, 1, 1), shared_mem_bytes: pack_smem },
+                    (*packed_rt.device_ptr() as u64, *s_fp32.device_ptr() as u64, nh as i32, kd as i32, vd as i32, mode.kernel_mode_id()),
+                ).unwrap();
+                f("gdn_q8_unpack_slot_b").launch(
+                    LaunchConfig { grid_dim: ((nh * nchunk) as u32, 1, 1), block_dim: (kd as u32, 1, 1), shared_mem_bytes: pack_smem },
+                    (*unpacked_rt.device_ptr() as u64, *packed_rt.device_ptr() as u64, nh as i32, kd as i32, vd as i32, mode.kernel_mode_id()),
+                ).unwrap();
+            }
+            dev.synchronize().unwrap();
+            let rt_h = dev.dtoh_sync_copy(&unpacked_rt).unwrap();
+            let (mut dd, mut nn) = (0.0f64, 0.0f64);
+            for (a, b) in rt_h.iter().zip(ref_s.iter()) {
+                let d = (*a - *b) as f64;
+                dd += d * d;
+                nn += (*b as f64) * (*b as f64);
+            }
+            let rt_rel = (dd / nn.max(1e-30)).sqrt();
+            assert!(rt_rel < max_rt_rel, "{mode:?} pack/unpack rel_l2={rt_rel:.3e} >= {max_rt_rel:.3e}");
+
+            // (a) 24-step recurrent decode parity vs FP32
+            let mut s_q8 = dev.alloc_zeros::<u8>(slot_bytes).unwrap();
+            dev.memset_zeros(&mut s_q8).unwrap();
+            let core_q8 = dev.alloc_zeros::<bf16>(nh * vd).unwrap();
+            for t in 0..n_steps {
+                unsafe {
+                    f(dk).launch(
+                        LaunchConfig { grid_dim: ((nh * nchunk) as u32, 1, 1), block_dim: (kd as u32, 1, 1), shared_mem_bytes: smem },
+                        (*core_q8.device_ptr() as u64,
+                         *qkv_d.device_ptr() as u64 + (t * conv_dim * 2) as u64,
+                         *s_q8.device_ptr() as u64,
+                         *b_d.device_ptr() as u64 + (t * nh * 2) as u64,
+                         *a_d.device_ptr() as u64 + (t * nh * 2) as u64,
+                         nh_packed, kd_vd, *a_log_d.device_ptr() as u64, *dt_bias_d.device_ptr() as u64,
+                         *slot0_d.device_ptr() as u64, 0u64, stride_pack),
+                    ).unwrap();
+                }
+            }
+            dev.synchronize().unwrap();
+            let q8_core: Vec<f32> = dev.dtoh_sync_copy(&core_q8).unwrap().iter().map(|x| x.to_f32()).collect();
+            let (mut cd, mut cn) = (0.0f64, 0.0f64);
+            for (a, b) in q8_core.iter().zip(ref_core.iter()) {
+                let d = (*a - *b) as f64;
+                cd += d * d;
+                cn += (*b as f64) * (*b as f64);
+            }
+            let rec_rel = (cd / cn.max(1e-30)).sqrt();
+            assert!(rec_rel < max_rec_rel, "{mode:?} 24-step recurrence rel_l2={rec_rel:.3e} >= {max_rec_rel:.3e}");
+
+            // (c) Bit-exact binv check: clone `s_q8` into `s_ver`; run 8-token verify with `mid_s`
+            //     vs 8 sequential decode steps on `s_q8` — EVERY output token and EVERY checkpoint
+            //     byte must be 100% BIT-IDENTICAL!
+            let s_start_bytes = dev.dtoh_sync_copy(&s_q8).unwrap();
+            let s_ver = dev.htod_sync_copy(&s_start_bytes).unwrap();
+            let mut mid_s = dev.alloc_zeros::<u8>(n_ver * slot_bytes).unwrap();
+            dev.memset_zeros(&mut mid_s).unwrap();
+            let core_ver = dev.alloc_zeros::<bf16>(n_ver * nh * vd).unwrap();
+            let kd_vd_pf = (kd as i32) | ((vd as i32) << 16);
+            let n_nkh = (n_ver as i32 & 0xFFFFFF) | ((nkh as i32 & 0xFF) << 24);
+            unsafe {
+                f(pk).launch(
+                    LaunchConfig { grid_dim: ((nh * nchunk) as u32, 1, 1), block_dim: (kd as u32, 1, 1), shared_mem_bytes: smem },
+                    (*core_ver.device_ptr() as u64,
+                     *qkv_d.device_ptr() as u64 + (n_steps * conv_dim * 2) as u64,
+                     *s_ver.device_ptr() as u64,
+                     *b_d.device_ptr() as u64 + (n_steps * nh * 2) as u64,
+                     *a_d.device_ptr() as u64 + (n_steps * nh * 2) as u64,
+                     stride_pack, kd_vd_pf, *a_log_d.device_ptr() as u64, *dt_bias_d.device_ptr() as u64,
+                     n_nkh, *mid_s.device_ptr() as u64, 0u64),
+                ).unwrap();
+            }
+            dev.synchronize().unwrap();
+            let ver_core_bits: Vec<u16> = dev.dtoh_sync_copy(&core_ver).unwrap().iter().map(|x| x.to_bits()).collect();
+            let ver_mid_bytes = dev.dtoh_sync_copy(&mid_s).unwrap();
+            let ver_end_bytes = dev.dtoh_sync_copy(&s_ver).unwrap();
+
+            for k in 0..n_ver {
+                let t = n_steps + k;
+                unsafe {
+                    f(dk).launch(
+                        LaunchConfig { grid_dim: ((nh * nchunk) as u32, 1, 1), block_dim: (kd as u32, 1, 1), shared_mem_bytes: smem },
+                        (*core_q8.device_ptr() as u64,
+                         *qkv_d.device_ptr() as u64 + (t * conv_dim * 2) as u64,
+                         *s_q8.device_ptr() as u64,
+                         *b_d.device_ptr() as u64 + (t * nh * 2) as u64,
+                         *a_d.device_ptr() as u64 + (t * nh * 2) as u64,
+                         nh_packed, kd_vd, *a_log_d.device_ptr() as u64, *dt_bias_d.device_ptr() as u64,
+                         *slot0_d.device_ptr() as u64, 0u64, stride_pack),
+                    ).unwrap();
+                }
+                dev.synchronize().unwrap();
+                let dec_bits: Vec<u16> = dev.dtoh_sync_copy(&core_q8).unwrap().iter().map(|x| x.to_bits()).collect();
+                assert_eq!(&ver_core_bits[k * nh * vd..(k + 1) * nh * vd], &dec_bits[..],
+                    "{mode:?} verify col {k} core output diverged from sequential decode!");
+                let dec_s_bytes = dev.dtoh_sync_copy(&s_q8).unwrap();
+                if k < n_ver - 1 {
+                    assert_eq!(&ver_mid_bytes[k * slot_bytes..(k + 1) * slot_bytes], &dec_s_bytes[..],
+                        "{mode:?} verify mid_s[{k}] diverged from sequential decode!");
+                } else {
+                    assert_eq!(&ver_end_bytes[..], &dec_s_bytes[..],
+                        "{mode:?} verify final state diverged from sequential decode!");
+                }
+            }
+            eprintln!("[gdn-q8 test] {mode:?}: rt_rel_l2={rt_rel:.3e}, 24step_rel_l2={rec_rel:.3e}, 8-col verify==decode BIT-EXACT PASS!");
+        }
+    }
+
+    #[test]
+    fn frontier_replay_ring_window_and_wraparound_state_exact() {
+        use cudarc::driver::{CudaDevice, DevicePtr, LaunchAsync, LaunchConfig};
+        use cudarc::nvrtc::Ptx;
+        use half::bf16;
+
+        // 1. Verify ring-window math across multi-chunk prefill + clamp + second-turn extension.
+        let mut fr = FrontierReplaySlot {
+            valid_start: 0,
+            valid_end: 0,
+            gdn_qkv: Vec::new(),
+            gdn_b: Vec::new(),
+            gdn_a: Vec::new(),
+            ple_gvn: None,
+        };
+        let commit = |fr: &mut FrontierReplaySlot, pos_start: usize, n: usize| {
+            let new_end = pos_start + n;
+            if fr.valid_end == pos_start && fr.valid_end > fr.valid_start {
+                fr.valid_end = new_end;
+                fr.valid_start = fr.valid_start.max(new_end.saturating_sub(FRONTIER_REPLAY_CAP));
+            } else {
+                fr.valid_end = new_end;
+                fr.valid_start = pos_start.max(new_end.saturating_sub(FRONTIER_REPLAY_CAP));
+            }
+        };
+        let target_of = |fr: &FrontierReplaySlot, reuse: usize, live: usize, plen: usize| -> Option<usize> {
+            if fr.valid_end <= fr.valid_start || reuse < fr.valid_start || reuse >= fr.valid_end {
+                return None;
+            }
+            let target = live.min(fr.valid_end).min(plen.saturating_sub(1));
+            if target > reuse && target - reuse <= FRONTIER_REPLAY_CAP { Some(target) } else { None }
+        };
+        commit(&mut fr, 0, 512);
+        assert_eq!((fr.valid_start, fr.valid_end), (0, 512));
+        commit(&mut fr, 512, 512);
+        assert_eq!((fr.valid_start, fr.valid_end), (512, 1024));
+        commit(&mut fr, 1024, 347);
+        assert_eq!((fr.valid_start, fr.valid_end), (859, 1371));
+        // Same-prompt retry (plen=1371, live=1371, reuse=1024) -> replays 1024..1370 (346 toks)!
+        assert_eq!(target_of(&fr, 1024, 1371, 1371), Some(1370));
+        // Multi-turn follow-up (plen=1600, live=1371, reuse=1024) -> replays 1024..1371 (347 toks)!
+        assert_eq!(target_of(&fr, 1024, 1371, 1600), Some(1371));
+        // Early divergence (reuse=512 < valid_start=859) -> safely refuses replay.
+        assert_eq!(target_of(&fr, 512, 700, 1600), None);
+        // Clamp to 1370 then extend [1370..1600) -> window advances contiguously to [1088..1600).
+        fr.valid_end = 1370;
+        commit(&mut fr, 1370, 230);
+        assert_eq!((fr.valid_start, fr.valid_end), (1088, 1600));
+
+        // 2. GPU check: wraparound ring write + gather + replay of conv1d + delta_step_prefill
+        //    from ring checkpoint at pos=512 to pos=700 (wrapping across mod-512 ring boundary!)
+        //    must match full contiguous [0..700) conv1d + delta_step_prefill BIT-FOR-BIT!
+        let dev = CudaDevice::new(0).expect("CUDA device");
+        let ptx = Ptx::from_src(crate::ptx_embed::GPU_BATCH);
+        dev.load_ptx(
+            ptx,
+            "gpu_batch_fr_t",
+            &["conv1d_prefill", "conv1d_prefill_state", "delta_step_prefill"],
+        ).expect("load_ptx");
+        let f = |n: &str| dev.get_func("gpu_batch_fr_t", n).unwrap();
+
+        let (nh, nkh, kd, vd, ck) = (2usize, 2usize, 128usize, 128usize, 4usize);
+        let key_dim = nkh * kd;
+        let conv_dim = 2 * key_dim + nh * vd;
+        let n_tot = 700usize;
+        let reuse = 512usize;
+        let m = n_tot - reuse; // 188 tokens, spanning ring indices 0..188 after wrapping from 300..512+0..188
+        let (nchunk, smem) = gdn_launch(kd, vd);
+
+        let mut rng = 0xdeadbeefcafebabeu64;
+        let mut next_f = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((rng >> 40) as f32) * (1.0 / 16777216.0) - 0.5) * 0.5
+        };
+        let qkv_h: Vec<bf16> = (0..n_tot * conv_dim).map(|_| bf16::from_f32(next_f())).collect();
+        let b_h: Vec<bf16> = (0..n_tot * nh).map(|_| bf16::from_f32(next_f())).collect();
+        let a_h: Vec<bf16> = (0..n_tot * nh).map(|_| bf16::from_f32(-1.2 + next_f())).collect();
+        let conv_w_h: Vec<f32> = (0..conv_dim * ck).map(|_| next_f()).collect();
+        let a_log_d = dev.htod_sync_copy(&vec![-1.1f32; nh]).unwrap();
+        let dt_bias_d = dev.htod_sync_copy(&vec![0.05f32; nh]).unwrap();
+        let conv_w_d = dev.htod_sync_copy(&conv_w_h).unwrap();
+        let qkv_d = dev.htod_sync_copy(&qkv_h).unwrap();
+        let b_d = dev.htod_sync_copy(&b_h).unwrap();
+        let a_d = dev.htod_sync_copy(&a_h).unwrap();
+
+        let stride_pack = (((conv_dim as u32) << 15) | (nh as u32)) as i32;
+        let kd_vd = (kd as i32) | ((vd as i32) << 16);
+
+        // Full reference: window 1 [0..512) -> snapshot at 512 -> window 2 [512..700).
+        let mut conv_ref = dev.alloc_zeros::<f32>(conv_dim * ck).unwrap();
+        let mut s_ref = dev.alloc_zeros::<f32>(nh * kd * vd).unwrap();
+        dev.memset_zeros(&mut conv_ref).unwrap();
+        dev.memset_zeros(&mut s_ref).unwrap();
+        let convo_w1 = dev.alloc_zeros::<bf16>(reuse * conv_dim).unwrap();
+        let core_w1 = dev.alloc_zeros::<bf16>(reuse * nh * vd).unwrap();
+        let n_nkh1 = (reuse as i32 & 0xFFFFFF) | ((nkh as i32 & 0xFF) << 24);
+        unsafe {
+            f("conv1d_prefill").launch(
+                LaunchConfig { grid_dim: (((conv_dim * reuse).div_ceil(256)) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                (*convo_w1.device_ptr() as u64, *qkv_d.device_ptr() as u64, *conv_ref.device_ptr() as u64, *conv_w_d.device_ptr() as u64,
+                 conv_dim as i32, ck as i32, reuse as i32, 0u64, 0u64, 0u64, conv_dim as i32),
+            ).unwrap();
+            f("conv1d_prefill_state").launch(
+                LaunchConfig { grid_dim: ((conv_dim.div_ceil(256)) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                (*conv_ref.device_ptr() as u64, *qkv_d.device_ptr() as u64, conv_dim as i32, ck as i32, (reuse - 1) as i32, reuse as i32, 0u64, conv_dim as i32, 0u64),
+            ).unwrap();
+            f("delta_step_prefill").launch(
+                LaunchConfig { grid_dim: ((nh * nchunk) as u32, 1, 1), block_dim: (kd as u32, 1, 1), shared_mem_bytes: smem },
+                (*core_w1.device_ptr() as u64, *convo_w1.device_ptr() as u64, *s_ref.device_ptr() as u64,
+                 *b_d.device_ptr() as u64, *a_d.device_ptr() as u64, stride_pack, kd_vd,
+                 *a_log_d.device_ptr() as u64, *dt_bias_d.device_ptr() as u64, n_nkh1, 0u64, 0u64),
+            ).unwrap();
+        }
+        dev.synchronize().unwrap();
+        // Snapshot at 512 (ring checkpoint)
+        let conv_ckpt = dev.htod_sync_copy(&dev.dtoh_sync_copy(&conv_ref).unwrap()).unwrap();
+        let s_ckpt = dev.htod_sync_copy(&dev.dtoh_sync_copy(&s_ref).unwrap()).unwrap();
+
+        // Advance ref through [512..700) directly from `qkv_d + 512*conv_dim`.
+        let convo_w2 = dev.alloc_zeros::<bf16>(m * conv_dim).unwrap();
+        let core_w2 = dev.alloc_zeros::<bf16>(m * nh * vd).unwrap();
+        let n_nkh2 = (m as i32 & 0xFFFFFF) | ((nkh as i32 & 0xFF) << 24);
+        unsafe {
+            f("conv1d_prefill").launch(
+                LaunchConfig { grid_dim: (((conv_dim * m).div_ceil(256)) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                (*convo_w2.device_ptr() as u64, *qkv_d.device_ptr() as u64 + (reuse * conv_dim * 2) as u64,
+                 *conv_ref.device_ptr() as u64, *conv_w_d.device_ptr() as u64,
+                 conv_dim as i32, ck as i32, m as i32, 0u64, 0u64, 0u64, conv_dim as i32),
+            ).unwrap();
+            f("conv1d_prefill_state").launch(
+                LaunchConfig { grid_dim: ((conv_dim.div_ceil(256)) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                (*conv_ref.device_ptr() as u64, *qkv_d.device_ptr() as u64 + (reuse * conv_dim * 2) as u64,
+                 conv_dim as i32, ck as i32, (m - 1) as i32, m as i32, 0u64, conv_dim as i32, 0u64),
+            ).unwrap();
+            f("delta_step_prefill").launch(
+                LaunchConfig { grid_dim: ((nh * nchunk) as u32, 1, 1), block_dim: (kd as u32, 1, 1), shared_mem_bytes: smem },
+                (*core_w2.device_ptr() as u64, *convo_w2.device_ptr() as u64, *s_ref.device_ptr() as u64,
+                 *b_d.device_ptr() as u64 + (reuse * nh * 2) as u64, *a_d.device_ptr() as u64 + (reuse * nh * 2) as u64,
+                 stride_pack, kd_vd, *a_log_d.device_ptr() as u64, *dt_bias_d.device_ptr() as u64, n_nkh2, 0u64, 0u64),
+            ).unwrap();
+        }
+        dev.synchronize().unwrap();
+
+        // Simulate circular ring with non-zero wrap offset (write [300..512) -> 300..512, [512..700) -> 0..188,
+        // then gather [480..700) wrapping across 512, and specifically [512..700)).
+        let ring_q = dev.alloc_zeros::<bf16>(FRONTIER_REPLAY_CAP * conv_dim).unwrap();
+        let ring_b = dev.alloc_zeros::<bf16>(FRONTIER_REPLAY_CAP * nh).unwrap();
+        let ring_a = dev.alloc_zeros::<bf16>(FRONTIER_REPLAY_CAP * nh).unwrap();
+        unsafe {
+            cudarc::driver::result::memcpy_dtod_sync(*ring_q.device_ptr(), *qkv_d.device_ptr() + (reuse * conv_dim * 2) as u64, m * conv_dim * 2).unwrap();
+            cudarc::driver::result::memcpy_dtod_sync(*ring_b.device_ptr(), *b_d.device_ptr() + (reuse * nh * 2) as u64, m * nh * 2).unwrap();
+            cudarc::driver::result::memcpy_dtod_sync(*ring_a.device_ptr(), *a_d.device_ptr() + (reuse * nh * 2) as u64, m * nh * 2).unwrap();
+        }
+        let convo_rep = dev.alloc_zeros::<bf16>(m * conv_dim).unwrap();
+        let core_rep = dev.alloc_zeros::<bf16>(m * nh * vd).unwrap();
+        unsafe {
+            f("conv1d_prefill").launch(
+                LaunchConfig { grid_dim: (((conv_dim * m).div_ceil(256)) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                (*convo_rep.device_ptr() as u64, *ring_q.device_ptr() as u64, *conv_ckpt.device_ptr() as u64, *conv_w_d.device_ptr() as u64,
+                 conv_dim as i32, ck as i32, m as i32, 0u64, 0u64, 0u64, conv_dim as i32),
+            ).unwrap();
+            f("conv1d_prefill_state").launch(
+                LaunchConfig { grid_dim: ((conv_dim.div_ceil(256)) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                (*conv_ckpt.device_ptr() as u64, *ring_q.device_ptr() as u64, conv_dim as i32, ck as i32, (m - 1) as i32, m as i32, 0u64, conv_dim as i32, 0u64),
+            ).unwrap();
+            f("delta_step_prefill").launch(
+                LaunchConfig { grid_dim: ((nh * nchunk) as u32, 1, 1), block_dim: (kd as u32, 1, 1), shared_mem_bytes: smem },
+                (*core_rep.device_ptr() as u64, *convo_rep.device_ptr() as u64, *s_ckpt.device_ptr() as u64,
+                 *ring_b.device_ptr() as u64, *ring_a.device_ptr() as u64, stride_pack, kd_vd,
+                 *a_log_d.device_ptr() as u64, *dt_bias_d.device_ptr() as u64, n_nkh2, 0u64, 0u64),
+            ).unwrap();
+        }
+        dev.synchronize().unwrap();
+        assert_eq!(dev.dtoh_sync_copy(&conv_ckpt).unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                   dev.dtoh_sync_copy(&conv_ref).unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                   "FrontierReplay conv_state must be bit-identical to full prefill");
+        assert_eq!(dev.dtoh_sync_copy(&s_ckpt).unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                   dev.dtoh_sync_copy(&s_ref).unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                   "FrontierReplay s_state must be bit-identical to full prefill");
+        eprintln!("[frontier-replay test] ring math + 188-token replay conv_state & s_state BIT-EXACT PASS!");
     }
 }

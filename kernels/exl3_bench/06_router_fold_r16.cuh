@@ -297,6 +297,371 @@ __device__ __forceinline__ void xq_router_fold_body_r16(
     }
 }
 
+// Phase FN1: Build per-active-expert active-row bitmask `rmask[slot]` (bit r set iff row r
+// routed to expert slot `slot`). 1 CTA x 256 threads (~1 us, 0 .local spills, id < 0 safe).
+// Lets `xq_had_suh_multi_m`, `wp20_moe_gu`, and `wp20_moe_dn` skip ~82% inactive rows bitwise-identically!
+extern "C" __global__ void __launch_bounds__(256) xq_moe_rmask(
+        const int* __restrict__ ids, const int* __restrict__ slotmap,
+        const int* __restrict__ esel, unsigned int* __restrict__ rmask,
+        int M, int topk) {
+    XQ_PDL_ENTRY();
+    const int tid = threadIdx.x;
+    const int live = *esel;
+    for (int s = tid; s < live; s += 256) rmask[s] = 0u;
+    __syncthreads();
+    const int tot = M * topk;
+    for (int idx = tid; idx < tot; idx += 256) {
+        const int e = ids[idx];
+        if (e >= 0) {
+            const int s = slotmap[e];
+            if (s >= 0 && s < live) {
+                const int r = idx / topk;
+                atomicOr(&rmask[s], 1u << r);
+            }
+        }
+    }
+}
+
+// Phase FN2: Budgeted MoE routing with Parseval / James-Stein renormalization (`--spec-profile fast`,
+// `--moe-budget 18:64`, opt-in only). 1 CTA x 256 threads, static smem ~16.7 KB, 0 .local spills,
+// CUDA-graph safe (reads `*budget_dev` per replay). Supports M <= 64, ne <= 512, topk <= 16.
+// - If `slotmap != nullptr` (decode/verify): writes `slotmap`, `idxmap`, `esel_dev`, `offs_gu`, `offs_d`,
+//   and (if `rmask != nullptr`) `rmask[slot]` in one launch!
+// - If `cand_init != nullptr` (wide_verify prefill path): initializes `cand_init[0..M*topk) = -1` so
+//   dropped slots (`id = -1`) remain `-1` in `xq_moe_combine_rows`.
+// - If `*budget_dev <= 0 || *budget_dev >= ne`: exact uncapped top-K routing.
+extern "C" __global__ void __launch_bounds__(256, 1) xq_moe_route_budget(
+        const float* __restrict__ logits,
+        int* __restrict__ ids, float* __restrict__ wts,
+        int* __restrict__ slotmap, int* __restrict__ idxmap, int* __restrict__ esel_dev,
+        unsigned long long* __restrict__ offs_gu, unsigned long long* __restrict__ offs_d,
+        unsigned int* __restrict__ rmask, int* __restrict__ cand_init,
+        const int* __restrict__ budget_dev,
+        int M, int ne, int topk, int keep_k, float parseval_beta, int use_parseval,
+        unsigned long long gu_words, unsigned long long d_words) {
+    XQ_PDL_ENTRY();
+    constexpr int MAXM = 64;
+    constexpr int CAND = 20;
+    constexpr int MAXE = 512;
+    __shared__ int s_cand_id[MAXM * CAND];
+    __shared__ float s_cand_p[MAXM * CAND];
+    __shared__ float s_sum_topk[MAXM];
+    __shared__ float s_mass[MAXE];
+    __shared__ int s_core[MAXE];
+    __shared__ int s_active[MAXE];
+    __shared__ float s_wval[8];
+    __shared__ int s_widx[8];
+    __shared__ int s_meta[4];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int cand = (ne < CAND) ? ne : CAND;
+    const int budget = budget_dev ? budget_dev[0] : 0;
+    const bool capped = (budget > 0 && budget < ne);
+
+    for (int e = tid; e < ne; e += 256) {
+        s_mass[e] = 0.0f;
+        s_core[e] = 0;
+        s_active[e] = -1;
+        if (slotmap) slotmap[e] = -1;
+    }
+    if (cand_init) {
+        const int tot = M * topk;
+        for (int i = tid; i < tot; i += 256) cand_init[i] = -1;
+    }
+    __syncthreads();
+
+    // 1. Per-row softmax + top-CAND extraction (8 warps stride over M <= 64 rows; zero local arrays spilled).
+    const int n_pick = capped ? cand : topk;
+    for (int r = warp; r < M; r += 8) {
+        const float* lg = logits + (size_t)r * ne;
+        float p[16];
+        float mx = -INFINITY;
+        #pragma unroll
+        for (int t = 0; t < 16; ++t) {
+            const int i = lane + 32 * t;
+            const float v = (i < ne) ? __ldcg(lg + i) : -INFINITY;
+            p[t] = v;
+            mx = fmaxf(mx, v);
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        float sm = 0.0f;
+        #pragma unroll
+        for (int t = 0; t < 16; ++t) {
+            const int i = lane + 32 * t;
+            const float ev = (i < ne) ? __expf(p[t] - mx) : 0.0f;
+            p[t] = ev;
+            sm += ev;
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sm += __shfl_xor_sync(0xffffffffu, sm, o);
+        const float inv_s = (sm > 0.0f) ? (1.0f / sm) : 0.0f;
+        #pragma unroll
+        for (int t = 0; t < 16; ++t) {
+            const int i = lane + 32 * t;
+            p[t] = (i < ne) ? (p[t] * inv_s) : -4.0f;
+        }
+        float sum_topk = 0.0f;
+        for (int j = 0; j < n_pick; ++j) {
+            float bv = -2.0f;
+            int bi = ne;
+            #pragma unroll
+            for (int t = 0; t < 16; ++t) {
+                const int i = lane + 32 * t;
+                if (p[t] > bv || (p[t] == bv && i < bi)) { bv = p[t]; bi = i; }
+            }
+            const unsigned key = (bv >= 0.0f) ? (__float_as_uint(bv) + 1u) : 0u;
+            const unsigned kmax = __reduce_max_sync(0xffffffffu, key);
+            const unsigned imin = __reduce_min_sync(0xffffffffu, (key == kmax) ? (unsigned)bi : 0xffffffffu);
+            if (kmax != 0u) { bv = __uint_as_float(kmax - 1u); bi = (int)imin; }
+            if (lane == 0) {
+                s_cand_id[r * CAND + j] = bi;
+                s_cand_p[r * CAND + j] = bv;
+                if (j < topk) sum_topk += bv;
+            }
+            #pragma unroll
+            for (int t = 0; t < 16; ++t) {
+                if (lane + 32 * t == bi) p[t] = -3.0f;
+            }
+        }
+        if (lane == 0) s_sum_topk[r] = sum_topk;
+    }
+    __syncthreads();
+
+    // 2. Elect active expert set `s_active[e] = 0..n_act-1`.
+    if (!capped) {
+        const int tot = M * topk;
+        for (int idx = tid; idx < tot; idx += 256) {
+            const int r = idx / topk, j = idx - r * topk;
+            const int e = s_cand_id[r * CAND + j];
+            if (e >= 0 && e < ne) s_core[e] = 1;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int n_act = 0;
+            for (int e = 0; e < ne; ++e) {
+                if (s_core[e]) {
+                    s_active[e] = n_act;
+                    if (slotmap) {
+                        slotmap[e] = n_act;
+                        idxmap[n_act] = e;
+                        offs_gu[n_act] = (unsigned long long)e * gu_words;
+                        offs_d[n_act] = (unsigned long long)e * d_words;
+                    }
+                    n_act++;
+                }
+            }
+            s_meta[3] = n_act;
+            if (esel_dev) *esel_dev = n_act;
+        }
+        __syncthreads();
+    } else {
+        // Aggregate top-K softmax probability mass across all M rows in fixed (r, j) order
+        // (100% deterministic across EP ranks — zero FP32 atomicAdd reassociation!).
+        for (int e = tid; e < ne; e += 256) {
+            float acc = 0.0f;
+            for (int r = 0; r < M; ++r) {
+                for (int j = 0; j < topk; ++j) {
+                    if (s_cand_id[r * CAND + j] == e) {
+                        acc += s_cand_p[r * CAND + j];
+                        break;
+                    }
+                }
+            }
+            s_mass[e] = acc;
+        }
+        __syncthreads();
+        // Adaptive core keep_eff step-down so union of core experts fits inside `budget`.
+        int keep_eff = (keep_k < topk) ? keep_k : topk;
+        if (keep_eff < 1) keep_eff = 1;
+        while (keep_eff >= 1) {
+            for (int e = tid; e < ne; e += 256) s_core[e] = 0;
+            __syncthreads();
+            const int tot_k = M * keep_eff;
+            for (int idx = tid; idx < tot_k; idx += 256) {
+                const int r = idx / keep_eff, j = idx - r * keep_eff;
+                const int e = s_cand_id[r * CAND + j];
+                if (e >= 0 && e < ne) s_core[e] = 1;
+            }
+            __syncthreads();
+            int lc = 0;
+            for (int e = tid; e < ne; e += 256) lc += s_core[e];
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) lc += __shfl_xor_sync(0xffffffffu, lc, o);
+            if (lane == 0) s_widx[warp] = lc;
+            __syncthreads();
+            if (tid == 0) {
+                int ctot = 0;
+                for (int w = 0; w < 8; ++w) ctot += s_widx[w];
+                s_meta[0] = ctot;
+            }
+            __syncthreads();
+            if (s_meta[0] <= budget || keep_eff <= 1) break;
+            keep_eff--;
+        }
+        // Unified priority score: every core expert (1e6 + mass) outranks every non-core expert (mass > 0).
+        for (int e = tid; e < ne; e += 256) {
+            const float m = s_mass[e];
+            s_mass[e] = s_core[e] ? (1e6f + m) : (m > 0.0f ? m : -1.0f);
+        }
+        if (tid == 0) s_meta[3] = 0;
+        __syncthreads();
+
+        // Phase FN2.2: Single-warp register-only top-budget election (0 __syncthreads() in the budget loop!).
+        // ne <= 512 -> 32 lanes x 16 regs covers all experts; 64 picks take < 1 us instead of 40 us of barriers!
+        if (warp == 0) {
+            float sc[16];
+            #pragma unroll
+            for (int t = 0; t < 16; ++t) {
+                const int e = lane + 32 * t;
+                sc[t] = (e < ne) ? s_mass[e] : -1.0f;
+            }
+            int n_act = 0;
+            for (int slot = 0; slot < budget; ++slot) {
+                float bv = -1.0f;
+                int bi = ne;
+                #pragma unroll
+                for (int t = 0; t < 16; ++t) {
+                    const int e = lane + 32 * t;
+                    if (sc[t] > bv || (sc[t] == bv && e < bi)) { bv = sc[t]; bi = e; }
+                }
+                const unsigned key = (bv > 0.0f) ? (__float_as_uint(bv) + 1u) : 0u;
+                const unsigned kmax = __reduce_max_sync(0xffffffffu, key);
+                if (kmax == 0u) break;
+                const int win_e = (int)__reduce_min_sync(0xffffffffu, (key == kmax) ? (unsigned)bi : 0xffffffffu);
+                if (win_e >= ne) break;
+                #pragma unroll
+                for (int t = 0; t < 16; ++t) {
+                    if (lane + 32 * t == win_e) sc[t] = -2.0f;
+                }
+                if (lane == 0) {
+                    s_active[win_e] = slot;
+                    if (slotmap) {
+                        slotmap[win_e] = slot;
+                        idxmap[slot] = win_e;
+                        offs_gu[slot] = (unsigned long long)win_e * gu_words;
+                        offs_d[slot] = (unsigned long long)win_e * d_words;
+                    }
+                }
+                n_act = slot + 1;
+            }
+            if (lane == 0) {
+                s_meta[3] = n_act;
+                if (esel_dev) *esel_dev = n_act;
+            }
+        }
+        __syncthreads();
+    }
+
+    // 3. Clear rmask[0..n_act) if requested, then per-row top-CAND pull + Parseval/James-Stein renorm.
+    const int n_act = s_meta[3];
+    if (rmask) {
+        for (int s = tid; s < n_act; s += 256) rmask[s] = 0u;
+    }
+    __syncthreads();
+
+    if (tid < M) {
+        const int r = tid;
+        int picked = 0;
+        float sum_kept = 0.0f;
+        for (int j = 0; j < n_pick && picked < topk; ++j) {
+            const int e = s_cand_id[r * CAND + j];
+            if (e >= 0 && e < ne && s_active[e] >= 0) {
+                sum_kept += s_cand_p[r * CAND + j];
+                picked++;
+            }
+        }
+        const float sum_topk = s_sum_topk[r];
+        float denom = (capped && use_parseval)
+            ? ((1.0f - parseval_beta) * sum_topk + parseval_beta * sum_kept)
+            : sum_kept;
+        if (!(denom > 1e-12f)) denom = (sum_kept > 1e-12f) ? sum_kept : 1.0f;
+        const float inv_d = 1.0f / denom;
+        int out_k = 0;
+        for (int j = 0; j < n_pick && out_k < topk; ++j) {
+            const int e = s_cand_id[r * CAND + j];
+            if (e >= 0 && e < ne && s_active[e] >= 0) {
+                ids[r * topk + out_k] = e;
+                wts[r * topk + out_k] = s_cand_p[r * CAND + j] * inv_d;
+                if (rmask && r < 32) atomicOr(&rmask[s_active[e]], 1u << r);
+                out_k++;
+            }
+        }
+        for (; out_k < topk; ++out_k) {
+            ids[r * topk + out_k] = -1;
+            wts[r * topk + out_k] = 0.0f;
+        }
+    }
+}
+
+// Phase FN2.2: Coalesced cp.async router GEMV only (m <= 16, K == 2560, N % 4 == 0) — feeds
+// `xq_moe_route_budget` at 9..=16 rows (~22 us vs 66.5 us for `xq_router_ks` + `xq_router_combine`!).
+// Dynamic smem = XQ_RFC_SMEM_R16 (20 KB); static smem = part[16 * XQ_RFD_RS] (18 KB).
+extern "C" __global__ void __launch_bounds__(256, 2)
+xq_router_gemv_c_r16(float* __restrict__ out, const __half* __restrict__ w, const __half* __restrict__ x,
+                     int M, int N, int K) {
+    XQ_PDL_ENTRY();
+    constexpr int MAXM = 16;
+    constexpr int PS = XQ_RFD_PS;
+    constexpr int RS = XQ_RFD_RS;
+    __shared__ float part[MAXM * RS];
+    extern __shared__ __align__(16) float4 xq_rfc_ws[];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int el = lane >> 3;
+    const int s = (warp << 3) | (lane & 7);
+    const int n = blockIdx.x * XQ_RF_EPB + el;
+    const int slice = K / XQ_RF_KS;
+    const int k0 = s * slice;
+    float acc[MAXM];
+    #pragma unroll
+    for (int r = 0; r < MAXM; r++) acc[r] = 0.0f;
+    if (slice == 40) {
+        float4* ws = xq_rfc_ws + warp * (XQ_RF_EPB * 40);
+        #pragma unroll
+        for (int q = 0; q < 5; ++q) {
+            const int f = (q << 5) | lane, ef = f / 40, c = f - ef * 40;
+            const int nf = blockIdx.x * XQ_RF_EPB + ef;
+            if (nf < N)
+                lmh_cp16((unsigned)__cvta_generic_to_shared(ws + f),
+                         w + (size_t)nf * K + warp * (8 * 40) + (c << 3));
+        }
+        asm volatile("cp.async.commit_group;\n\tcp.async.wait_group 0;\n" ::: "memory");
+        __syncwarp();
+        if (n < N) {
+            float4 wv5[5];
+            #pragma unroll
+            for (int q = 0; q < 5; ++q) wv5[q] = ws[el * 40 + (lane & 7) * 5 + q];
+            #pragma unroll
+            for (int q = 0; q < 5; ++q) {
+                const __half* wh = (const __half*)&wv5[q];
+                #pragma unroll
+                for (int r = 0; r < MAXM; r++) {
+                    if (r < M) {
+                        float4 xv = *(const float4*)(x + (size_t)r * K + k0 + (q << 3));
+                        const __half* xh_ = (const __half*)&xv;
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) acc[r] += __half2float(wh[j]) * __half2float(xh_[j]);
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < MAXM; r++) if (r < M) part[r * RS + el * PS + s] = acc[r];
+    __syncthreads();
+    if (tid < M * XQ_RF_EPB) {
+        const int r = tid / XQ_RF_EPB, e = tid % XQ_RF_EPB;
+        const int nn = blockIdx.x * XQ_RF_EPB + e;
+        if (nn < N) {
+            float a = 0.0f;
+            for (int q = 0; q < XQ_RF_KS; ++q) a += part[r * RS + e * PS + q];
+            out[(size_t)r * N + nn] = a;
+        }
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(256, 3)   // 3 blocks/SM: all ne/4 = 128 blocks in ONE wave
 xq_router_fold(float* out, const __half* __restrict__ w, const __half* __restrict__ x, int M, int N, int K,
                int* __restrict__ done_cnt, int* __restrict__ ids, float* __restrict__ wts, int k,

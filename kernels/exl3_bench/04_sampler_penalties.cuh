@@ -519,15 +519,15 @@ __device__ __forceinline__ float xq_rq_resw(int i, float w, int d, float tot, co
     return w;
 }
 
-// WP24 verify sampler: xq_sample_rows (steps 1-5 below are its code verbatim) + the real-q
-// rule on rows r < nratio staged with flag 2 (the draft d_r = d_vec[r], its proposal = list row
-// r). Every other sampled row — the bonus row, flag-1 rows — is xq_sample_rows exactly (same
-// draw, same id). Launched only by real-q verify graphs (never on the default path).
-extern "C" __global__ void __launch_bounds__(1024) xq_sample_rows_rq(
+// WP24 verify sampler implementation: RELAX=false is exact Leviathan/Chen (`xq_sample_rows_rq`,
+// bitwise unchanged); RELAX=true (`xq_sample_rows_rq_relax`, opt-in `--spec-profile fast`) adds
+// provable bounded-KL `accept_soft` (`u * e^{-s} * q'(d) < p(d)` inside the top-K & margin gate).
+template <bool RELAX>
+__device__ __forceinline__ void xq_sample_rows_rq_impl(
         int* __restrict__ out_ids, const __half* __restrict__ logits, int V,
         const unsigned int* __restrict__ samp, const int* __restrict__ d_vec,
-        const unsigned int* __restrict__ list, int nratio) {
-    XQ_PDL_ENTRY();
+        const unsigned int* __restrict__ list, int nratio,
+        int soft_gate_k, float soft_gate_margin, float soft_exp_neg_s) {
     const int row = blockIdx.x;
     const unsigned int* P = samp + row * 8;
     if (P[0] == 0u) return;
@@ -735,24 +735,61 @@ extern "C" __global__ void __launch_bounds__(1024) xq_sample_rows_rq(
         float qd = 0.0f;
         for (int j = 0; j < XQ_RQ_K; j++) if (l_id[j] == d && l_q[j] > 0.0f) { qd = l_q[j]; break; }
         if (!(qd > 0.0f)) {
-            // d outside its pass's list (a pass always samples from its list, so only a stale /
-            // foreign list lands here): the delta proposal 1{d} — exactly the match rule's law
             for (int j = 0; j < XQ_RQ_K; j++) { l_id[j] = -1; l_q[j] = 0.0f; }
             l_id[0] = d; l_q[0] = 1.0f; qd = 1.0f;
         }
         float wd = 0.0f;
+        unsigned int dk = 0u;
         if (d >= 0 && d < V) {
-            unsigned int k = xq_skey(L[d]);
-            if (k >= thr) {
-                float x = xq_skey_val(k);
+            dk = xq_skey(L[d]);
+            if (dk >= thr) {
+                float x = xq_skey_val(dk);
                 if (x >= mfloor) wd = __expf((x - lmax) * invT);
             }
         }
         const float ua = xq_rq_u24(seed, ctr, XQ_RQ_DOM_ACC);
-        s_acc = (tot > 0.0f && ua * qd * tot < wd) ? 1 : 0;
+        int acc = (tot > 0.0f && ua * qd * tot < wd) ? 1 : 0;
+        int need_rank = 0;
+        if constexpr (RELAX) {
+            if (!acc && tot > 0.0f && wd > 0.0f && soft_exp_neg_s < 1.0f
+                && (ua * qd * soft_exp_neg_s * tot < wd)) {
+                if (soft_gate_k <= 0) {
+                    acc = 1;
+                } else {
+                    const float ld = xq_skey_val(dk);
+                    if ((lmax - ld) <= soft_gate_margin) {
+                        need_rank = 1;
+                        s_u[2] = dk;
+                    }
+                }
+            }
+        }
+        s_acc = acc;
         s_d = d; s_tot = tot;
+        s_f[1] = wd;
+        if constexpr (RELAX) s_u[1] = (unsigned int)need_rank;
     }
     __syncthreads();
+    if constexpr (RELAX) {
+        if (s_u[1] != 0u) {
+            const int d = s_d;
+            const unsigned int dk = s_u[2];
+            unsigned int rcnt = 0u;
+            for (int i = tid; i < V; i += bs) {
+                unsigned int k = xq_skey(L[i]);
+                if (k > dk || (k == dk && i < d)) rcnt++;
+            }
+            for (int o = 16; o; o >>= 1) rcnt += __shfl_xor_sync(0xffffffffu, rcnt, o);
+            if (lane == 0) ush[wid] = rcnt;
+            __syncthreads();
+            if (tid == 0) {
+                unsigned int rtot = 0u;
+                for (int w = 0; w < nw; w++) rtot += ush[w];
+                if ((int)rtot < soft_gate_k) s_acc = 1;
+            }
+            __syncthreads();
+        }
+    }
     const float tot = s_tot;
     const int d = s_d;
     if (!(tot > 0.0f)) return;                              // no survivor at all: keep xq_argmax's id
@@ -783,11 +820,12 @@ extern "C" __global__ void __launch_bounds__(1024) xq_sample_rows_rq(
         }
         if (sel < 0) { sel = last; cum = 0.0f; for (int w = 0; w < sel; w++) cum += fsh[w]; }
         s_u[0] = (unsigned int)sel; s_f[0] = target - cum;
-        // R == 0: p == q' up to rounding, so a reject had probability ~0 — emit d (the limit law)
-        s_u[1] = R > 0.0f ? 1u : 0u;
+        // R == 0: p == q' up to rounding — emit d only when d has non-zero target weight
+        // (never emit a masked/zero-weight draft token; fall back to valid argmax in out_ids[row]).
+        s_u[1] = R > 0.0f ? 1u : (s_f[1] > 0.0f ? 2u : 0u);
     }
     __syncthreads();
-    if (s_u[1] == 0u) { if (tid == 0) out_ids[row] = d; return; }
+    if (s_u[1] != 1u) { if (tid == 0 && s_u[1] == 2u) out_ids[row] = d; return; }
     if (wid == (int)s_u[0]) {
         const float want = s_f[0];
         float base = 0.0f;
@@ -814,6 +852,69 @@ extern "C" __global__ void __launch_bounds__(1024) xq_sample_rows_rq(
             base += __shfl_sync(0xffffffffu, incl, 31);
         }
         if (lane == 0) out_ids[row] = (pick >= 0) ? pick : (lastidx >= 0 ? lastidx : d);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(1024) xq_sample_rows_rq(
+        int* __restrict__ out_ids, const __half* __restrict__ logits, int V,
+        const unsigned int* __restrict__ samp, const int* __restrict__ d_vec,
+        const unsigned int* __restrict__ list, int nratio) {
+    XQ_PDL_ENTRY();
+    xq_sample_rows_rq_impl<false>(out_ids, logits, V, samp, d_vec, list, nratio, 0, 0.0f, 1.0f);
+}
+
+extern "C" __global__ void __launch_bounds__(1024) xq_sample_rows_rq_relax(
+        int* __restrict__ out_ids, const __half* __restrict__ logits, int V,
+        const unsigned int* __restrict__ samp, const int* __restrict__ d_vec,
+        const unsigned int* __restrict__ list, int nratio,
+        int soft_gate_k, float soft_gate_margin, float soft_exp_neg_s) {
+    XQ_PDL_ENTRY();
+    xq_sample_rows_rq_impl<true>(out_ids, logits, V, samp, d_vec, list, nratio,
+                                 soft_gate_k, soft_gate_margin, soft_exp_neg_s);
+}
+
+// Phase FN2: Opt-in greedy relaxed acceptance (`--spec-profile fast`, `accept_top_k=3`, `accept_margin=2.0`).
+// Runs right before `xq_accept` / `xq_accept_seg`. Skips sampled rows (`samp[row*8] != 0`) and bonus rows
+// (`k_seg == 0 ? row >= nratio : row == seg[j].row0 + seg[j].len - 1`). Fast-exits in 2 loads if `d == best`
+// or `lmax - ld > margin`. Zero .local spills, 100% CUDA-graph safe.
+extern "C" __global__ void __launch_bounds__(1024) xq_greedy_relax_rows(
+        int* __restrict__ out_ids, const __half* __restrict__ logits, int V,
+        const unsigned int* __restrict__ samp, const int* __restrict__ d_vec,
+        const int* __restrict__ seg, int k_seg, int nratio, int top_k, float margin) {
+    XQ_PDL_ENTRY();
+    const int row = blockIdx.x;
+    if (k_seg > 0 && seg != nullptr) {
+        for (int j = 0; j < k_seg; ++j) {
+            if (row == seg[j * 4 + 1] + seg[j * 4 + 2] - 1) return;
+        }
+    } else if (row >= nratio) {
+        return;
+    }
+    if (samp != nullptr && samp[row * 8] != 0u) return;
+    const int best = out_ids[row];
+    const int d = d_vec[row];
+    if (d == best || d < 0 || d >= V || best < 0 || best >= V) return;
+    const unsigned short* L = reinterpret_cast<const unsigned short*>(logits) + (long long)row * V;
+    const unsigned int bk = xq_skey(L[best]);
+    const unsigned int dk = xq_skey(L[d]);
+    const float lmax = xq_skey_val(bk);
+    const float ld = xq_skey_val(dk);
+    if (!((lmax - ld) <= margin)) return;
+
+    __shared__ unsigned int ush[32];
+    const int tid = threadIdx.x, bs = blockDim.x, lane = tid & 31, wid = tid >> 5, nw = bs >> 5;
+    unsigned int rcnt = 0u;
+    for (int i = tid; i < V; i += bs) {
+        unsigned int k = xq_skey(L[i]);
+        if (k > dk || (k == dk && i < d)) rcnt++;
+    }
+    for (int o = 16; o; o >>= 1) rcnt += __shfl_xor_sync(0xffffffffu, rcnt, o);
+    if (lane == 0) ush[wid] = rcnt;
+    __syncthreads();
+    if (tid == 0) {
+        unsigned int rtot = 0u;
+        for (int w = 0; w < nw; ++w) rtot += ush[w];
+        if ((int)rtot < top_k) out_ids[row] = d;
     }
 }
 

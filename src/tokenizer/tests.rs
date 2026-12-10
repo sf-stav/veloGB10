@@ -6,7 +6,6 @@
     #[test]
     fn issue34_chat_template_flag_wins_and_missing_file_fails_loud() {
         use std::fs;
-        use std::path::PathBuf;
         let d = std::env::temp_dir().join(format!("tpl34_{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();

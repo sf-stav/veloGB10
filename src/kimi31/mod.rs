@@ -7,7 +7,7 @@
 //! Secondary targets: `bullix/kimi-k3.1-pro-exl3-1.0bpw` (EXL3 MUL1 `0x83DCD12D`, fits TP=4/8 for bring-up),
 //! native MXFP4 checkpoints (e.g. `vllm/Kimi-K3.1-Pro-pruned75` smoke tests).
 //!
-//! Designed for a `--head` host with large local NVMe shipping per-rank TP=8 shards to
+//! Designed for a `--head` with a large NVMe staging volume shipping per-rank TP=8 shards to
 //! `.11`–`.17` over Velo-Fabric (`TpBranch::Kimi31`, `row_bytes = 7168 * 4`).
 
 pub mod boot;
@@ -20,6 +20,7 @@ pub mod gpu;
 pub mod model;
 pub mod pack;
 pub mod serve;
+pub mod tfq5;
 pub mod tok;
 pub mod tp;
 pub mod vision;

@@ -18,6 +18,14 @@
     }
 
     #[test]
+    fn an_admit_already_shipped_in_this_iteration_counts_as_a_lane_that_will_run() {
+        assert_eq!(gate_decide(10, 30, 30, &[], false, true), GateDecision::Hold);
+        assert!(matches!(gate_decide(10, 30, 30, &[], false, false), GateDecision::Refuse(_)));
+        let gate = include_str!("tp_pool_gate.rs");
+        assert!(gate.contains("reserved > 0"), "an in-flight admit must count as 'a lane will run'");
+    }
+
+    #[test]
     fn a_short_pool_holds_while_a_lane_runs_and_refuses_when_nothing_will_free_room() {
         assert_eq!(gate_decide(50, 10, 0, &[], false, true), GateDecision::Hold);
         match gate_decide(50, 10, 0, &[], false, false) {
@@ -39,10 +47,21 @@
     }
 
     #[test]
-    fn victims_are_never_credited_while_tp_eviction_is_off() {
-        // the pages exist on paper, but under TP no eviction runs today: crediting them would ship a fatal
-        assert!(!TP_EVICTS, "turn the gate's crediting on in the same change that lets vmm_evict_idle run under TP");
+    fn victims_are_credited_under_tp_because_the_eviction_runs_on_every_rank() {
+        assert!(TP_EVICTS, "vmm_evict_idle runs under TP; the gate must credit what it frees");
+        assert_eq!(gate_decide(20, 5, 0, &[100], TP_EVICTS, true), GateDecision::Ship { pages: 20 });
+        assert_eq!(gate_decide(120, 5, 0, &[100], TP_EVICTS, true), GateDecision::Hold, "not enough: hold, do not ship");
         assert_eq!(gate_decide(20, 5, 0, &[100], false, true), GateDecision::Hold);
+    }
+
+    #[test]
+    fn the_idle_lane_eviction_no_longer_refuses_tp() {
+        let pre = include_str!("prefill.rs");
+        assert!(!pre.contains("!self.model.vmm_lazy() || self.tp.is_some()"),
+                "vmm_evict_idle still bails out on a TP rank");
+        let kv = include_str!("../kv_vmm.rs");
+        assert!(kv.contains("pub fn resolve_mode("), "the TP rule lives in one pure function");
+        assert!(kv.contains("Mode::Lazy if !tp || uniform_shards"), "a lazy pool needs identical page tables under TP");
     }
 
     #[test]

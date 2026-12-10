@@ -143,6 +143,9 @@ impl BatchScheduler {
         // GB of extra KV allocation on an audit boot; the serving layout is UNCHANGED when off.
         let kv_alloc_slots = if audit_on { n_state_slots } else { max_batch };
         let mut state = gpu.new_batch_state(kv_alloc_slots, n_state_slots, kv_stride);
+        if prefix_cache {
+            gpu.enable_frontier_replay(&mut state, max_batch);
+        }
         gpu.dev().synchronize().unwrap(); // ensure state allocs visible to non-blocking stream
         let mut pool = Pool::new(gpu.dev().clone());
         let mut bufs = gpu.new_decode_buffers(max_batch);
@@ -471,6 +474,13 @@ impl BatchScheduler {
             resident_dirty: true,
             pf: None,
             copy_arm,
+            df2_ema_yield: 3.5,
+            cadence_ema_yield: 2.0,
+            cadence_cooldown: 0,
+            gaad_stat_steps: 0,
+            gaad_stat_forced: 0,
+            tp_tokenizer_path: None,
+            tp_schema_vocab: None,
         };
         // COPY27B: the copy arm keeps the head's depth policy exploring (see MtpPolicy::explore_every).
         if s.copy_arm.is_some() { s.mtp.set_explore(COPY_MTP_EXPLORE_EVERY); s.mtp.open_deep(); }
@@ -534,6 +544,15 @@ impl BatchScheduler {
     pub async fn run(mut self) {
         self.tp_drill_notice();   // S-B9-CF-AGREE16B (W3): a lockstep drill flag at TP=1 is INERT, said once
         let mut oc_last: usize = 0; // PREHARD1 [ISSUES 104]: over-cap arrival accounting state
+        // Phase Q2: time-budgeted prefill/decode interleaving (`--decode-share`, default 0.5).
+        // When a cold 32K-250K prefill arrives alongside active decode streams, each prefill
+        // chunk credits `decode_owed_ns` proportionally so decode streams receive their fair
+        // wall-clock share (with per-step SSE yields) instead of stalling behind prefill.
+        let decode_share: f64 = crate::opts::get(crate::opt!("decode-share"))
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .unwrap_or(0.5)
+            .clamp(0.0, 0.95);
+        let mut decode_owed_ns: u128 = 0;
         loop {
             // F8 diagnosis (temporary, --loop-trace): split the wall around decode_step so the
             // serve-vs-bench per-step gap (261 vs 188 ms) can be attributed.
@@ -555,6 +574,7 @@ impl BatchScheduler {
                 }
             }
             if self.num_active() == 0 && self.pf.is_none() {
+                decode_owed_ns = 0;
                 crate::metrics::sched_idle(); // v0.7.3 gauge: about to block for work
                 match self.rx.recv().await {
                     Some(req) => self.admit(Self::intake(req)),
@@ -567,14 +587,51 @@ impl BatchScheduler {
             Self::count_over_cap_arrivals(self.num_active() + usize::from(self.pf.is_some()),
                                           self.rx.len(), self.max_batch, &mut oc_last);
             // One window of the in-flight prefill (no-op when nothing is prefilling).
+            let had_pf = self.pf.is_some();
+            let had_dec = self.num_active() > 0;
+            let t_pf = if had_pf && had_dec && decode_share > 0.0 {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             self.pf_advance();
+            if let Some(tp0) = t_pf {
+                let pf_ns = tp0.elapsed().as_nanos();
+                let credit = ((pf_ns as f64) * decode_share / (1.0 - decode_share)) as u128;
+                // Cap debt to 2s so a single huge chunk doesn't starve subsequent prefill chunks.
+                decode_owed_ns = decode_owed_ns.saturating_add(credit).min(2_000_000_000);
+            } else if !had_pf {
+                decode_owed_ns = 0;
+            }
             let b = self.num_active();
             let t_step = if loop_trace { Some(std::time::Instant::now()) } else { None };
             let t_yield0 = if loop_trace { Some(std::time::Instant::now()) } else { None };
-            if b > 0 { self.decode_step(b); }
+            if b > 0 {
+                crate::l2_pin::set_persisting_l2_phase(self.gpu.dev(), true);
+                let mut steps_done = 0usize;
+                loop {
+                    let cur_b = self.num_active();
+                    if cur_b == 0 {
+                        decode_owed_ns = 0;
+                        break;
+                    }
+                    let td0 = std::time::Instant::now();
+                    self.decode_step(cur_b);
+                    let dec_ns = td0.elapsed().as_nanos();
+                    steps_done += 1;
+                    if decode_owed_ns > 0 {
+                        decode_owed_ns = decode_owed_ns.saturating_sub(dec_ns);
+                    }
+                    // Yield to tokio after every decode step so SSE deltas flush immediately.
+                    tokio::task::yield_now().await;
+                    if decode_owed_ns == 0 || self.pf.is_none() || steps_done >= 64 {
+                        break;
+                    }
+                }
+            } else {
+                tokio::task::yield_now().await;
+            }
             let decode_ms = t_step.map(|t0| t0.elapsed().as_secs_f32() * 1e3);
-            // Yield to tokio so streaming handlers can flush SSE events between decode steps.
-            tokio::task::yield_now().await;
             if let (Some(t0), Some(ty0), Some(ta0), Some(dm)) = (t_step, t_yield0, t_admit, decode_ms) {
                 static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 static LAST: std::sync::OnceLock<std::sync::Mutex<std::time::Instant>> =
@@ -717,6 +774,14 @@ impl BatchScheduler {
         // and its client saw the body end 1.5 s in.
         let mut pending: Vec<BatchRequest> = Vec::new();
         let mut oc_last: usize = 0; // PREHARD1 [ISSUES 104]: over-cap arrival accounting state
+        // Phase Q2 (`--decode-share`, TP=2..8 SPMD-safe): rank 0 tracks decode debt and ships
+        // `TpEvent::SkipPrefill` so all mirrors skip `pf_advance()` on the exact same steps.
+        let decode_share: f64 = crate::opts::get(crate::opt!("decode-share"))
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .unwrap_or(0.5)
+            .clamp(0.0, 0.95);
+        let mut decode_owed_ns: u128 = 0;
+        let mut decode_burst_steps: usize = 0;
         loop {
             let mut events: Vec<crate::tp_serve::TpEvent> = Vec::new();
             if !closed {
@@ -775,6 +840,15 @@ impl BatchScheduler {
             if admit_now {
                 events.push(crate::tp_serve::TpEvent::Admit((&pending[0]).into()));
             }
+            let will_have_pf = self.pf.is_some() || admit_now;
+            let skip_prefill = decode_share > 0.0
+                && decode_owed_ns > 0
+                && self.num_active() > 0
+                && will_have_pf
+                && decode_burst_steps < 64;
+            if skip_prefill {
+                events.push(crate::tp_serve::TpEvent::SkipPrefill);
+            }
             // Fan the SAME per-step event list out to every node (world-1 mirrors). The head is the
             // hub; every mirror must replay an identical scheduler state at the same step index.
             let msg = crate::tp_serve::ServingMsg::Step(
@@ -784,12 +858,41 @@ impl BatchScheduler {
             }
             if admit_now { self.admit(pending.remove(0)); }
             // §3.5: the window advance sits at a FIXED POINT in the step — after the Step message
-            // has been shipped and after admissions, before `decode_step`. That is what keeps every
-            // prefill all-reduce pair-able by the mirror (the barrier structure changes in
-            // ORDERING relative to decode's own collectives, never in COUNT).
-            self.pf_advance();
+            // has been shipped and after admissions, before `decode_step`. When `skip_prefill` is
+            // set on the wire, every rank skips `pf_advance()` together in SPMD lockstep.
+            if !skip_prefill {
+                decode_burst_steps = 0;
+                let had_pf = self.pf.is_some();
+                let had_dec = self.num_active() > 0;
+                let t_pf = if had_pf && had_dec && decode_share > 0.0 {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
+                self.pf_advance();
+                if let Some(tp0) = t_pf {
+                    let pf_ns = tp0.elapsed().as_nanos();
+                    let credit = ((pf_ns as f64) * decode_share / (1.0 - decode_share)) as u128;
+                    decode_owed_ns = decode_owed_ns.saturating_add(credit).min(2_000_000_000);
+                } else if !had_pf {
+                    decode_owed_ns = 0;
+                }
+            }
             let b = self.num_active();
-            if b > 0 { self.decode_step(b); self.tp_agree_step(step)?; }
+            if b > 0 {
+                crate::l2_pin::set_persisting_l2_phase(self.gpu.dev(), true);
+                let td0 = std::time::Instant::now();
+                self.decode_step(b);
+                let dec_ns = td0.elapsed().as_nanos();
+                if decode_owed_ns > 0 {
+                    decode_owed_ns = decode_owed_ns.saturating_sub(dec_ns);
+                    if skip_prefill { decode_burst_steps += 1; }
+                }
+                self.tp_agree_step(step)?;
+            } else {
+                decode_owed_ns = 0;
+                decode_burst_steps = 0;
+            }
             // A cursor can exist while b == 0 (the whole batch is prefilling): nothing to agree
             // about yet, but the step index advances on both ranks identically because the cursor
             // policy is a pure function of state (one cursor, one window, no wall clock).
@@ -804,6 +907,43 @@ impl BatchScheduler {
             }
             // Yield to tokio so streaming handlers can flush SSE events between decode steps.
             tokio::task::yield_now().await;
+        }
+    }
+
+    /// W2 / GaaD TP mirror: record the synced `tokenizer.json` path so the mirror can rebuild
+    /// shipped `WireRequest::schema_spec` deterministically without per-step network traffic.
+    pub fn set_tp_tokenizer_path(&mut self, path: std::path::PathBuf) {
+        self.tp_tokenizer_path = Some(path);
+    }
+
+    /// Preload the mirror's `VocabTable` before `ServingMsg::Ready` so the first schema-constrained
+    /// request pays zero build latency on the worker rank.
+    pub fn preload_tp_schema_vocab(&mut self) {
+        if self.tp_schema_vocab.is_some() {
+            return;
+        }
+        let Some(path) = self.tp_tokenizer_path.as_ref() else { return; };
+        // Qwen4 packs use `tiktoken.model` (no `tokenizer.json`), which `QwenTokenizer::from_file`
+        // resolves automatically from `path.parent()`. Check that either file exists in the dir.
+        let has_tok = path.exists()
+            || path.parent().is_some_and(|d| d.join("tiktoken.model").exists());
+        if !has_tok {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        match crate::tokenizer::QwenTokenizer::from_file(&path.to_string_lossy()) {
+            Ok(tok) => {
+                let vt = crate::json_schema::VocabTable::build(tok.vocab_pieces());
+                crate::reprintln!(
+                    "[schema] TP mirror vocabulary table preloaded: {} ids ({:.0} ms)",
+                    vt.len(),
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+                self.tp_schema_vocab = Some(vt);
+            }
+            Err(e) => {
+                eprintln!("[schema] TP mirror tokenizer preload failed for {}: {e:#}", path.display());
+            }
         }
     }
 
@@ -834,14 +974,20 @@ impl BatchScheduler {
                 crate::tp_serve::ServingMsg::Step(se) => {
                     anyhow::ensure!(se.step == step,
                         "TP step desync: head sent step {}, mirror is at step {step}", se.step);
+                    let mut skip_prefill = false;
                     for ev in se.events {
                         match ev {
                             crate::tp_serve::TpEvent::Admit(w) => {
                                 let (tx, rx, _bl) = crate::server::tok_channel(); // mirror keepalive; LR-5 gated off under TP
                                 keepalive.push(rx);
-                                self.admit(w.into_request(tx));
+                                if w.schema_spec.is_some() && self.tp_schema_vocab.is_none() {
+                                    self.preload_tp_schema_vocab();
+                                }
+                                let req = w.into_request_with_schema(tx, self.tp_schema_vocab.as_ref())?;
+                                self.admit(req);
                             }
                             crate::tp_serve::TpEvent::RecordClear => {} // COPYREC1: EXL3 only (never shipped here)
+                            crate::tp_serve::TpEvent::SkipPrefill => { skip_prefill = true; }
                             crate::tp_serve::TpEvent::Cancel { lane } => {
                                 match self.lanes.get_mut(lane).and_then(|l| l.as_mut()) {
                                     Some(l) => l.tp_cancelled = true,
@@ -852,11 +998,14 @@ impl BatchScheduler {
                         }
                     }
                     // Symmetric with the head: replay the admissions, advance the SAME one window
-                    // of the SAME cursor, then decode. The replayed Admit events are the only input
-                    // either rank uses, so the two cursors cannot diverge.
-                    self.pf_advance();
+                    // of the SAME cursor (unless head shipped SkipPrefill), then decode.
+                    if !skip_prefill { self.pf_advance(); }
                     let b = self.num_active();
-                    if b > 0 { self.decode_step(b); self.tp_agree_step(step)?; }
+                    if b > 0 {
+                        crate::l2_pin::set_persisting_l2_phase(self.gpu.dev(), true);
+                        self.decode_step(b);
+                        self.tp_agree_step(step)?;
+                    }
                     step += 1;
                     tokio::task::yield_now().await;
                 }

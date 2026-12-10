@@ -245,17 +245,55 @@ static NetCtx* net_init_world2(int rank, const char* peer_ip, int tcp_port, cons
     c->dev_ctx_h->rounds        = 1;
     c->dev_ctx_h->nway_flags    = NULL;
 
-    struct ibv_qp_init_attr qia; memset(&qia,0,sizeof(qia));
-    qia.send_cq=c->cq_send; qia.recv_cq=c->cq_startup; qia.qp_type=IBV_QPT_RC;
-    qia.cap.max_send_wr=256; qia.cap.max_recv_wr=256; qia.cap.max_send_sge=1; qia.cap.max_recv_sge=1;
+    // Phase 1C (world==2): allocate a lock-free IBV_THREAD_DOMAIN parent domain + ibv_qp_ex so
+    // the single-QP hot path skips per-QP spinlocks & WR struct memsets and uses BlueFlame inline.
+    // Once proxy_running==1, ALL SQ/RQ operations (including net_exchange) run exclusively on the
+    // proxy thread so the IBV_THREAD_DOMAIN single-thread ownership contract holds strictly.
+    {
+        struct ibv_td_init_attr tda; memset(&tda, 0, sizeof(tda));
+        c->td = ibv_alloc_td(c->ctx, &tda);
+        if (c->td) {
+            struct ibv_parent_domain_init_attr pda; memset(&pda, 0, sizeof(pda));
+            pda.pd = c->pd; pda.td = c->td;
+            c->td_pd = ibv_alloc_parent_domain(c->ctx, &pda);
+            if (!c->td_pd) { ibv_dealloc_td(c->td); c->td = NULL; }
+        }
+    }
     // Phase 1C: request 512 B inline (BlueFlame zero-DMA-read on tiny head/Markov/agree frames), fall back to 256/64.
     const unsigned inl_try[3] = { 512u, 256u, 64u };
-    for (int t = 0; t < 3 && !c->qp; t++) {
-        qia.cap.max_inline_data = inl_try[t];
-        c->qp = ibv_create_qp(c->pd, &qia);
-        if (c->qp) c->max_inline = qia.cap.max_inline_data ? qia.cap.max_inline_data : inl_try[t];
+    {
+        struct ibv_pd* qp_pd = c->td_pd ? c->td_pd : c->pd;
+        for (int t = 0; t < 3 && !c->qp; t++) {
+            struct ibv_qp_init_attr_ex qex; memset(&qex, 0, sizeof(qex));
+            qex.send_cq = c->cq_send; qex.recv_cq = c->cq_startup; qex.qp_type = IBV_QPT_RC;
+            qex.cap.max_send_wr = 256; qex.cap.max_recv_wr = 256;
+            qex.cap.max_send_sge = 1; qex.cap.max_recv_sge = 1;
+            qex.cap.max_inline_data = inl_try[t];
+            qex.comp_mask = IBV_QP_INIT_ATTR_PD | IBV_QP_INIT_ATTR_SEND_OPS_FLAGS;
+            qex.pd = qp_pd;
+            qex.send_ops_flags = IBV_QP_EX_WITH_RDMA_WRITE | IBV_QP_EX_WITH_RDMA_WRITE_WITH_IMM;
+            c->qp = ibv_create_qp_ex(c->ctx, &qex);
+            if (c->qp) {
+                c->qpx = ibv_qp_to_qp_ex(c->qp);
+                c->max_inline = qex.cap.max_inline_data ? qex.cap.max_inline_data : inl_try[t];
+            }
+        }
+    }
+    if (!c->qp) {
+        struct ibv_qp_init_attr qia; memset(&qia,0,sizeof(qia));
+        qia.send_cq=c->cq_send; qia.recv_cq=c->cq_startup; qia.qp_type=IBV_QPT_RC;
+        qia.cap.max_send_wr=256; qia.cap.max_recv_wr=256; qia.cap.max_send_sge=1; qia.cap.max_recv_sge=1;
+        for (int t = 0; t < 3 && !c->qp; t++) {
+            qia.cap.max_inline_data = inl_try[t];
+            c->qp = ibv_create_qp(c->pd, &qia);
+            if (c->qp) c->max_inline = qia.cap.max_inline_data ? qia.cap.max_inline_data : inl_try[t];
+        }
     }
     if (!c->qp){ LOGE("create_qp"); return NULL; }
+    if (c->qpx) {
+        LOGE("TP=2 Phase 1C fast path ON (%s, ibv_wr_*, max_inline=%u B, S=%d)",
+             c->td_pd ? "lock-free IBV_THREAD_DOMAIN" : "standard PD", c->max_inline, TP_SIGNAL_EVERY);
+    }
 
     struct ibv_qp_attr a; memset(&a,0,sizeof(a));
     a.qp_state=IBV_QPS_INIT; a.pkey_index=0; a.port_num=c->port_num;
@@ -571,6 +609,12 @@ int net_set_recv_mode(NetCtx* c, int gpu) {
     return 0;
 }
 
+// Phase 1C (world==2): called by Rust right BEFORE spawning the proxy thread so main-thread
+// net_exchange immediately routes SQ/RQ ops to the proxy mailbox with zero startup race.
+void net_mark_proxy_starting(NetCtx* c) {
+    if (c) __atomic_store_n(&c->proxy_running, 1, __ATOMIC_RELEASE);
+}
+
 // The GPU's receive watermark (TP_F_RX_DONE) — the watchdog's v2 debt signal + diagnostics.
 uint64_t net_rx_done(const NetCtx* c) { return *flagp(c, TP_F_RX_DONE); }
 
@@ -667,6 +711,19 @@ void net_counters(NetCtx* c, unsigned long long* posted, unsigned long long* ret
     if (retired)    *retired    = c->retired_epochs;
     if (released)   *released   = c->released_epochs;
     if (tail_fires) *tail_fires = c->tail_fires;
+}
+
+// Phase 1C S=4 drain helper: ask the proxy thread to post a signaled 8 B scratch fence so any
+// trailing unsignaled epochs (posted % 4 != 0) retire promptly for net::drain_sends().
+void net_request_flush(NetCtx* c, uint64_t target_epoch) {
+    if (!c) return;
+    uint64_t cur = __atomic_load_n(&c->flush_req, __ATOMIC_RELAXED);
+    if (target_epoch > cur) {
+        __atomic_store_n(&c->flush_req, target_epoch, __ATOMIC_RELEASE);
+#if defined(__aarch64__)
+        __asm__ __volatile__("sev" ::: "memory");
+#endif
+    }
 }
 
 static inline unsigned bench_rand(NetCtx* c) {   // xorshift; no libc rand in the hot loop

@@ -4,12 +4,16 @@
 //! and BF16 (`original` core view, indexer, `kv_b_proj`, L0 dense MLP, routers), plus MXFP4 routed experts.
 
 use super::dp;
+use super::vmm::{VmmArena, WeightBuf};
+use crate::bf12::b32_pack_bf12;
 use crate::exl3::Codebook;
-use crate::kimi31::config::Kimi31Config;
+use crate::flint::pack::nv4_frag_into;
+use crate::kimi31::config::{Kimi31Config, KimiBf16PackMode, KimiHeadDtype};
 use crate::kimi31::pack::{Kimi31Pack, LinearStorage};
+use crate::kimi31::tfq5::{advise_hugepage_slice, load_tables, tfq5_layer_path, KimiTfp5Reader};
 use crate::kimi31::tp::shard::Rank;
 use anyhow::{bail, ensure, Context, Result};
-use cudarc::driver::{CudaDevice, CudaSlice};
+use cudarc::driver::{CudaDevice, CudaSlice, DeviceSlice};
 use std::sync::Arc;
 
 /// Unified linear projection (`[out_features, in_features]` logical semantics).
@@ -23,6 +27,21 @@ pub enum LinearWeight {
         bits: usize,
         codebook: Codebook,
     },
+    Nvfp4 {
+        w: WeightBuf<u8>, // F128 repacked E2M1 [out_features * in_features / 2] (2 MiB VMM arena when >= 2 MiB)
+        s: CudaSlice<u8>, // F128 repacked F8_E4M3 [out_features * in_features / 16]
+        gs: f32,          // ModelOpt weight_scale_2 (direct multiplier)
+        in_features: usize,
+        out_features: usize,
+    },
+    Bf12 {
+        w12: WeightBuf<u8>,      // lossless B32 packed [ntiles * (in_features/32) * 768] (2 MiB VMM arena when >= 2 MiB)
+        esc_off: CudaSlice<i32>, // [ntiles + 1]
+        esc_kv: CudaSlice<u64>,  // sorted (key<<16 | raw_bf16), >= 1 entry
+        eb: u32,                 // e_base in 1..=241
+        in_features: usize,
+        out_features: usize,
+    },
     Bf16 {
         weight: CudaSlice<u16>, // [out_features, in_features] bf16
         in_features: usize,
@@ -33,12 +52,35 @@ pub enum LinearWeight {
 impl LinearWeight {
     pub fn out_features(&self) -> usize {
         match self {
-            LinearWeight::Exl3 { out_features, .. } | LinearWeight::Bf16 { out_features, .. } => *out_features,
+            LinearWeight::Exl3 { out_features, .. }
+            | LinearWeight::Nvfp4 { out_features, .. }
+            | LinearWeight::Bf12 { out_features, .. }
+            | LinearWeight::Bf16 { out_features, .. } => *out_features,
         }
     }
     pub fn in_features(&self) -> usize {
         match self {
-            LinearWeight::Exl3 { in_features, .. } | LinearWeight::Bf16 { in_features, .. } => *in_features,
+            LinearWeight::Exl3 { in_features, .. }
+            | LinearWeight::Nvfp4 { in_features, .. }
+            | LinearWeight::Bf12 { in_features, .. }
+            | LinearWeight::Bf16 { in_features, .. } => *in_features,
+        }
+    }
+
+    /// W5-B: Valid `(device_ptr, byte_len)` span of the primary weight matrix (capped at `max_bytes`,
+    /// 128 B aligned) for interruptible RDMA-wait L2 prefetching during ConnectX-7 flight time.
+    pub fn weight_prefetch_span(&self, max_bytes: usize) -> (u64, u32) {
+        let (ptr, bytes) = match self {
+            LinearWeight::Nvfp4 { w, .. } => (w.device_ptr_u64(), w.len()),
+            LinearWeight::Exl3 { trellis, .. } => (dp(trellis), trellis.len() * 4),
+            LinearWeight::Bf12 { w12, .. } => (w12.device_ptr_u64(), w12.len()),
+            LinearWeight::Bf16 { weight, .. } => (dp(weight), weight.len() * 2),
+        };
+        let capped = bytes.min(max_bytes) & !127usize;
+        if capped == 0 {
+            (0, 0)
+        } else {
+            (ptr, capped as u32)
         }
     }
 }
@@ -135,10 +177,36 @@ pub enum RoutedExpertsBank {
         w2_p_ptrs: CudaSlice<u64>,
         w2_s_ptrs: CudaSlice<u64>,
     },
+    /// Variable-rate per-expert Asymmetric TFQ5 (`PWV5-2048` + `TFP5` v5, `rate_x2 in 3..=8`).
+    /// W1: TP-sharded along `moe_intermediate_size` (`i_local = 3072/W`, `e0 = 0, e1 = 896`)
+    /// so every rank runs all active experts with strict `1.000x` load balance!
+    Tfq5 {
+        i_local: usize,
+        e0: usize,
+        e1: usize,
+        w1_w_slab: WeightBuf<u32>,
+        w1_word_offs: CudaSlice<u64>, // [n_local] u32 word offset into w1_w_slab
+        w1_rx2: CudaSlice<u8>,        // [n_local] rate_x2 in 3..=8
+        w1_scales: CudaSlice<u16>,    // [n_local * (i_local/128) * 28] FP16
+        w1_su: CudaSlice<u16>,        // [n_local * 3584] FP16
+        w1_sv: CudaSlice<u16>,        // [n_local * i_local] FP16
+        w3_w_slab: WeightBuf<u32>,
+        w3_word_offs: CudaSlice<u64>,
+        w3_rx2: CudaSlice<u8>,
+        w3_scales: CudaSlice<u16>,
+        w3_su: CudaSlice<u16>,
+        w3_sv: CudaSlice<u16>,
+        w2_w_slab: WeightBuf<u32>,
+        w2_word_offs: CudaSlice<u64>,
+        w2_rx2: CudaSlice<u8>,
+        w2_scales: CudaSlice<u16>,    // [n_local * 28 * (i_local/128)] FP16
+        w2_su: CudaSlice<u16>,        // [n_local * i_local] FP16
+        w2_sv: CudaSlice<u16>,        // [n_local * 3584] FP16
+    },
 }
 
 pub struct LatentMoeWeights {
-    pub gate_w: CudaSlice<u16>,             // [E, H / world] BF16 (K-sharded across TP!)
+    pub gate_w: LinearWeight,               // [E, H / world] BF12/BF16 (K-sharded across TP!)
     pub gate_in_local: usize,               // H / world (896 at TP=8, 7168 at TP=1)
     pub gate_bias: CudaSlice<f32>,          // [E] F32
     pub routed_down: LinearWeight,          // [3584, H / world] (K-sharded across TP!)
@@ -165,28 +233,57 @@ pub struct LayerWeights {
 pub struct Kimi31Weights {
     pub cfg: Kimi31Config,
     pub rank: Rank,
-    pub embed_tokens: CudaSlice<u16>,       // [V_local, H] BF16
+    pub bf16_pack: KimiBf16PackMode,
+    pub head_dtype: KimiHeadDtype,
+    pub tfq5_lut_fp16: Option<CudaSlice<u16>>, // [2048] shared PWV5 FP16 codebook (when AsymTfq5)
+    pub tfq5_lut_e4m3: Option<CudaSlice<u8>>,  // [2048] shared PWV5 E4M3FN codebook (when AsymTfq5)
+    pub embed_tokens: WeightBuf<u16>,          // [V_local, H] BF16 (2 MiB VMM arena)
     pub layers: Vec<LayerWeights>,
     pub output_res: AttnResNormPair,
-    pub lm_head: LinearWeight,              // [V_local, H]
+    pub lm_head: LinearWeight,                 // [V_local, H]
 }
 
 impl Kimi31Weights {
     /// Load rank-local weights from the O_DIRECT NVMe stage cache (when warm) or fall back to
     /// reading the full checkpoint / pre-shipped per-rank shard directory.
     pub fn load(pack: &Kimi31Pack, dev: &Arc<CudaDevice>, rank: Rank) -> Result<Self> {
+        let bf16_pack = KimiBf16PackMode::from_opts()?;
+        let head_dtype = KimiHeadDtype::from_opts()?;
+        Self::load_with_modes(pack, dev, rank, bf16_pack, head_dtype)
+    }
+
+    pub fn load_with_modes(
+        pack: &Kimi31Pack,
+        dev: &Arc<CudaDevice>,
+        rank: Rank,
+        bf16_pack: KimiBf16PackMode,
+        head_dtype: KimiHeadDtype,
+    ) -> Result<Self> {
         let st_weights = crate::boot_report::Stage::begin("weights");
         let cfg = pack.cfg.clone();
-        if let Ok(Some(cached)) = super::stage::try_load(&pack.dir, &cfg, dev, &rank) {
+        if let Ok(Some(cached)) = super::stage::try_load(&pack.dir, &cfg, dev, &rank, bf16_pack, head_dtype) {
             st_weights.ok();
             return Ok(cached);
         }
         let h = cfg.hidden_size;
+        let vmm = VmmArena::new(dev).ok();
+
+        // 0. Load shared PWV5 codebook once when pack is AsymTfq5
+        let (tfq5_lut_fp16, tfq5_lut_e4m3) = if cfg.pack_format.is_tfq5() {
+            let tbl = load_tables(&pack.dir)?;
+            (
+                Some(dev.htod_sync_copy(&tbl.lut_fp16)?),
+                Some(dev.htod_sync_copy(&tbl.lut_e4m3)?),
+            )
+        } else {
+            (None, None)
+        };
 
         // 1. Vocab-sharded embeddings
         let embed_tokens = load_bf16_rows(
             pack,
             dev,
+            vmm.as_ref(),
             "language_model.model.embed_tokens.weight",
             rank.v0,
             rank.v1,
@@ -218,24 +315,27 @@ impl Kimi31Weights {
             )?;
 
             let attn = if cfg.is_kda(l) {
-                AttentionWeights::Kda(load_kda_layer(pack, dev, &format!("{p}.self_attn"), &rank, h)?)
+                AttentionWeights::Kda(load_kda_layer(pack, dev, vmm.as_ref(), &format!("{p}.self_attn"), &rank, h, bf16_pack)?)
             } else {
-                AttentionWeights::Dsa(load_dsa_layer(pack, dev, &format!("{p}.self_attn"), &rank, &cfg)?)
+                AttentionWeights::Dsa(load_dsa_layer(pack, dev, vmm.as_ref(), &format!("{p}.self_attn"), &rank, &cfg, bf16_pack)?)
             };
 
             let mlp = if !cfg.is_moe(l) {
                 MlpWeights::Dense(DenseMlpWeights {
-                    gate_proj: load_linear(pack, dev, &format!("{p}.mlp.gate_proj"), Some((rank.d0, rank.d1)), None)?,
-                    up_proj: load_linear(pack, dev, &format!("{p}.mlp.up_proj"), Some((rank.d0, rank.d1)), None)?,
-                    down_proj: load_linear(pack, dev, &format!("{p}.mlp.down_proj"), None, Some((rank.d0, rank.d1)))?,
+                    gate_proj: load_linear(pack, dev, vmm.as_ref(), &format!("{p}.mlp.gate_proj"), Some((rank.d0, rank.d1)), None, bf16_pack)?,
+                    up_proj: load_linear(pack, dev, vmm.as_ref(), &format!("{p}.mlp.up_proj"), Some((rank.d0, rank.d1)), None, bf16_pack)?,
+                    down_proj: load_linear(pack, dev, vmm.as_ref(), &format!("{p}.mlp.down_proj"), None, Some((rank.d0, rank.d1)), bf16_pack)?,
                 })
             } else {
                 MlpWeights::LatentMoe(load_latent_moe_layer(
                     pack,
                     dev,
+                    vmm.as_ref(),
+                    l,
                     &format!("{p}.block_sparse_moe"),
                     &rank,
                     &cfg,
+                    bf16_pack,
                 )?)
             };
 
@@ -260,7 +360,24 @@ impl Kimi31Weights {
             "language_model.model.output_attn_res_proj.weight",
             "language_model.model.norm.weight",
         )?;
-        let lm_head = load_linear(pack, dev, "language_model.lm_head", Some((rank.v0, rank.v1)), None)?;
+        let head_pack = if head_dtype.use_bf12() {
+            KimiBf16PackMode::Bf12
+        } else {
+            KimiBf16PackMode::Bf16
+        };
+        let lm_head = load_linear(pack, dev, vmm.as_ref(), "language_model.lm_head", Some((rank.v0, rank.v1)), None, head_pack)?;
+        if let Some(ref a) = vmm {
+            let (used, alloc) = a.stats_bytes();
+            if used > 0 {
+                crate::boot_report::notice(&format!(
+                    "kimi31 vmm_2m rank {}/{}: {:.2} GiB used / {:.2} GiB mapped (2 MiB pinned GPU VMM)",
+                    rank.rank,
+                    rank.world,
+                    used as f64 / (1u64 << 30) as f64,
+                    alloc as f64 / (1u64 << 30) as f64,
+                ));
+            }
+        }
 
         // Drop page-cache pages and trim CUDA pool + host heap so UMA MemAvailable stays maximal!
         pack.evict_cache();
@@ -270,6 +387,10 @@ impl Kimi31Weights {
         let weights = Self {
             cfg,
             rank,
+            bf16_pack,
+            head_dtype,
+            tfq5_lut_fp16,
+            tfq5_lut_e4m3,
             embed_tokens,
             layers,
             output_res,
@@ -307,11 +428,12 @@ fn load_f32_slice(pack: &Kimi31Pack, dev: &Arc<CudaDevice>, name: &str, start: u
 fn load_bf16_rows(
     pack: &Kimi31Pack,
     dev: &Arc<CudaDevice>,
+    vmm: Option<&Arc<VmmArena>>,
     name: &str,
     r0: usize,
     r1: usize,
     cols: usize,
-) -> Result<CudaSlice<u16>> {
+) -> Result<WeightBuf<u16>> {
     let ti = pack.info(name)?;
     let rows_on_disk = ti.shape[0];
     let want_rows = r1 - r0;
@@ -322,34 +444,7 @@ fn load_bf16_rows(
         let row_bytes = (cols * 2) as u64;
         pack.read_raw_range(name, (r0 as u64) * row_bytes, want_rows * cols * 2)?
     };
-    Ok(dev.htod_sync_copy(&bytes_to_u16(&raw))?)
-}
-
-fn load_bf16_cols(
-    pack: &Kimi31Pack,
-    dev: &Arc<CudaDevice>,
-    name: &str,
-    c0: usize,
-    c1: usize,
-) -> Result<CudaSlice<u16>> {
-    let ti = pack.info(name)?;
-    ensure!(ti.shape.len() == 2, "{name}: expected 2D BF16 tensor, got {:?}", ti.shape);
-    let rows = ti.shape[0];
-    let disk_cols = ti.shape[1];
-    let want_cols = c1 - c0;
-    let data_u16 = if disk_cols == want_cols {
-        bytes_to_u16(&pack.read_raw(name)?)
-    } else {
-        ensure!(c1 <= disk_cols, "{name}: col slice {c0}..{c1} > disk_cols {disk_cols}");
-        let full = bytes_to_u16(&pack.read_raw(name)?);
-        let mut sliced = Vec::with_capacity(rows * want_cols);
-        for r in 0..rows {
-            let base = r * disk_cols;
-            sliced.extend_from_slice(&full[base + c0..base + c1]);
-        }
-        sliced
-    };
-    Ok(dev.htod_sync_copy(&data_u16)?)
+    WeightBuf::upload(dev, vmm, &bytes_to_u16(&raw))
 }
 
 fn load_attnres_pair(
@@ -368,14 +463,16 @@ fn load_attnres_pair(
     Ok(AttnResNormPair { score_w, out_norm })
 }
 
-/// Load a linear projection (EXL3 MCG/MUL1 or BF16), optionally slicing `out` (`row_range`) or `in` (`col_range`).
-/// Handles BOTH full unsharded checkpoints AND pre-sliced shipped rank shards automatically!
+/// Load a linear projection (EXL3 MCG/MUL1, ModelOpt NVFP4, or BF16/lossless BF12), optionally slicing
+/// `out` (`row_range`) or `in` (`col_range`). Handles BOTH full checkpoints AND pre-sliced shipped rank shards!
 fn load_linear(
     pack: &Kimi31Pack,
     dev: &Arc<CudaDevice>,
+    vmm: Option<&Arc<VmmArena>>,
     prefix: &str,
     row_range: Option<(usize, usize)>,
     col_range: Option<(usize, usize)>,
+    bf16_pack: KimiBf16PackMode,
 ) -> Result<LinearWeight> {
     match pack.linear_storage(prefix)? {
         LinearStorage::Exl3 { codebook, bits } => {
@@ -444,6 +541,68 @@ fn load_linear(
                 codebook,
             })
         }
+        LinearStorage::Nvfp4 => {
+            let w_key = format!("{prefix}.weight");
+            let ws_key = format!("{prefix}.weight_scale");
+            let ws2_key = format!("{prefix}.weight_scale_2");
+            let tw = pack.info(&w_key)?;
+            ensure!(tw.shape.len() == 2 && tw.dtype == "U8", "{w_key}: expected 2D U8 NVFP4, got {} {:?}", tw.dtype, tw.shape);
+            let ts = pack.info(&ws_key)?;
+            ensure!(ts.shape.len() == 2 && ts.shape[0] == tw.shape[0] && ts.shape[1] == tw.shape[1] / 8,
+                "{ws_key}: shape {:?} inconsistent with {w_key} {:?}", ts.shape, tw.shape);
+            let disk_n = tw.shape[0];
+            let disk_k = tw.shape[1] * 2;
+            let (r0, r1) = row_range.unwrap_or((0, disk_n));
+            let (c0, c1) = col_range.unwrap_or((0, disk_k));
+            let want_n = r1 - r0;
+            let want_k = c1 - c0;
+            ensure!(
+                want_n % 16 == 0 && want_k % 64 == 0 && c0 % 16 == 0 && c1 % 16 == 0,
+                "{prefix}: NVFP4 slice must satisfy N%16==0, K%64==0, c%16==0 (got rows {r0}..{r1}, cols {c0}..{c1})"
+            );
+            let disk_k2 = disk_k / 2;
+            let disk_k16 = disk_k / 16;
+            let want_k2 = want_k / 2;
+            let want_k16 = want_k / 16;
+
+            let (codes, scales) = if disk_n == want_n && disk_k == want_k {
+                (pack.read_raw(&w_key)?, pack.read_raw(&ws_key)?)
+            } else if disk_k == want_k {
+                let c = pack.read_raw_range(&w_key, (r0 * disk_k2) as u64, want_n * disk_k2)?;
+                let s = pack.read_raw_range(&ws_key, (r0 * disk_k16) as u64, want_n * disk_k16)?;
+                (c, s)
+            } else {
+                let c_full = pack.read_raw_range(&w_key, (r0 * disk_k2) as u64, want_n * disk_k2)?;
+                let s_full = pack.read_raw_range(&ws_key, (r0 * disk_k16) as u64, want_n * disk_k16)?;
+                let mut c_out = vec![0u8; want_n * want_k2];
+                let mut s_out = vec![0u8; want_n * want_k16];
+                let c0_b = c0 / 2;
+                let c1_b = c1 / 2;
+                let c0_s = c0 / 16;
+                let c1_s = c1 / 16;
+                for r in 0..want_n {
+                    c_out[r * want_k2..(r + 1) * want_k2]
+                        .copy_from_slice(&c_full[r * disk_k2 + c0_b..r * disk_k2 + c1_b]);
+                    s_out[r * want_k16..(r + 1) * want_k16]
+                        .copy_from_slice(&s_full[r * disk_k16 + c0_s..r * disk_k16 + c1_s]);
+                }
+                (c_out, s_out)
+            };
+            let gs_vec = pack.read_f32(&ws2_key)?;
+            ensure!(gs_vec.len() == 1 && gs_vec[0].is_finite() && gs_vec[0] > 0.0,
+                "{ws2_key}: invalid weight_scale_2 {gs_vec:?}");
+            let mut w_frag = vec![0u8; codes.len()];
+            let mut s_frag = vec![0u8; scales.len()];
+            nv4_frag_into(&codes, &scales, want_n, want_k, &mut w_frag, &mut s_frag);
+            advise_hugepage_slice(&w_frag);
+            Ok(LinearWeight::Nvfp4 {
+                w: WeightBuf::upload(dev, vmm, &w_frag)?,
+                s: dev.htod_sync_copy(&s_frag)?,
+                gs: gs_vec[0],
+                in_features: want_k,
+                out_features: want_n,
+            })
+        }
         LinearStorage::Bf16 => {
             let w_key = format!("{prefix}.weight");
             let ti = pack.info(&w_key)?;
@@ -462,19 +621,38 @@ fn load_linear(
                 bytes_to_u16(&pack.read_raw_range(&w_key, (r0 as u64) * row_bytes, want_n * disk_k * 2)?)
             } else {
                 // Column slice (row-major [N, K])
-                let full = bytes_to_u16(&pack.read_raw(&w_key)?);
+                let row_bytes = (disk_k * 2) as u64;
+                let full = bytes_to_u16(&pack.read_raw_range(&w_key, (r0 as u64) * row_bytes, want_n * disk_k * 2)?);
                 let mut sliced = Vec::with_capacity(want_n * want_k);
-                for r in r0..r1 {
+                for r in 0..want_n {
                     let base = r * disk_k;
                     sliced.extend_from_slice(&full[base + c0..base + c1]);
                 }
                 sliced
             };
-            Ok(LinearWeight::Bf16 {
-                weight: dev.htod_sync_copy(&data_u16)?,
-                in_features: want_k,
-                out_features: want_n,
-            })
+            let use_bf12 = match bf16_pack {
+                KimiBf16PackMode::Bf16 => false,
+                KimiBf16PackMode::Bf12 => want_k % 32 == 0 && want_n % 2 == 0,
+                KimiBf16PackMode::Auto => want_k % 32 == 0 && want_k >= 128 && want_n >= 128 && want_n % 2 == 0,
+            };
+            if use_bf12 {
+                let p12 = b32_pack_bf12(&data_u16, want_n, want_k);
+                advise_hugepage_slice(&p12.buf);
+                Ok(LinearWeight::Bf12 {
+                    w12: WeightBuf::upload(dev, vmm, &p12.buf)?,
+                    esc_off: dev.htod_sync_copy(&p12.esc_off)?,
+                    esc_kv: dev.htod_sync_copy(&p12.esc_kv)?,
+                    eb: p12.e_base,
+                    in_features: want_k,
+                    out_features: want_n,
+                })
+            } else {
+                Ok(LinearWeight::Bf16 {
+                    weight: dev.htod_sync_copy(&data_u16)?,
+                    in_features: want_k,
+                    out_features: want_n,
+                })
+            }
         }
         LinearStorage::Mxfp4 => bail!("load_linear({prefix}): MXFP4 is supported only for routed MoE experts"),
     }
@@ -483,21 +661,23 @@ fn load_linear(
 fn load_kda_layer(
     pack: &Kimi31Pack,
     dev: &Arc<CudaDevice>,
+    vmm: Option<&Arc<VmmArena>>,
     p: &str,
     rank: &Rank,
     _h: usize,
+    bf16_pack: KimiBf16PackMode,
 ) -> Result<KdaLayerWeights> {
     let c0 = rank.h0 * 128;
     let c1 = rank.h1 * 128;
     Ok(KdaLayerWeights {
-        q_proj: load_linear(pack, dev, &format!("{p}.q_proj"), Some((c0, c1)), None)?,
-        k_proj: load_linear(pack, dev, &format!("{p}.k_proj"), Some((c0, c1)), None)?,
-        v_proj: load_linear(pack, dev, &format!("{p}.v_proj"), Some((c0, c1)), None)?,
-        g_proj: load_linear(pack, dev, &format!("{p}.g_proj"), Some((c0, c1)), None)?,
-        f_a_proj: load_linear(pack, dev, &format!("{p}.f_a_proj"), None, None)?,
-        f_b_proj: load_linear(pack, dev, &format!("{p}.f_b_proj"), Some((c0, c1)), None)?,
-        b_proj: load_linear(pack, dev, &format!("{p}.b_proj"), Some((rank.h0, rank.h1)), None)?,
-        o_proj: load_linear(pack, dev, &format!("{p}.o_proj"), None, Some((c0, c1)))?,
+        q_proj: load_linear(pack, dev, vmm, &format!("{p}.q_proj"), Some((c0, c1)), None, bf16_pack)?,
+        k_proj: load_linear(pack, dev, vmm, &format!("{p}.k_proj"), Some((c0, c1)), None, bf16_pack)?,
+        v_proj: load_linear(pack, dev, vmm, &format!("{p}.v_proj"), Some((c0, c1)), None, bf16_pack)?,
+        g_proj: load_linear(pack, dev, vmm, &format!("{p}.g_proj"), Some((c0, c1)), None, bf16_pack)?,
+        f_a_proj: load_linear(pack, dev, vmm, &format!("{p}.f_a_proj"), None, None, bf16_pack)?,
+        f_b_proj: load_linear(pack, dev, vmm, &format!("{p}.f_b_proj"), Some((c0, c1)), None, bf16_pack)?,
+        b_proj: load_linear(pack, dev, vmm, &format!("{p}.b_proj"), Some((rank.h0, rank.h1)), None, bf16_pack)?,
+        o_proj: load_linear(pack, dev, vmm, &format!("{p}.o_proj"), None, Some((c0, c1)), bf16_pack)?,
         q_conv1d: load_f32_slice(pack, dev, &format!("{p}.q_conv1d.weight"), c0 * 4, c1 * 4)?,
         k_conv1d: load_f32_slice(pack, dev, &format!("{p}.k_conv1d.weight"), c0 * 4, c1 * 4)?,
         v_conv1d: load_f32_slice(pack, dev, &format!("{p}.v_conv1d.weight"), c0 * 4, c1 * 4)?,
@@ -510,9 +690,11 @@ fn load_kda_layer(
 fn load_dsa_layer(
     pack: &Kimi31Pack,
     dev: &Arc<CudaDevice>,
+    vmm: Option<&Arc<VmmArena>>,
     p: &str,
     rank: &Rank,
     cfg: &Kimi31Config,
+    bf16_pack: KimiBf16PackMode,
 ) -> Result<DsaLayerWeights> {
     let h_local = rank.local_heads();
     let qb0 = rank.h0 * cfg.qk_head_dim();
@@ -541,18 +723,18 @@ fn load_dsa_layer(
     }
 
     Ok(DsaLayerWeights {
-        q_a_proj: load_linear(pack, dev, &format!("{p}.q_a_proj"), None, None)?,
+        q_a_proj: load_linear(pack, dev, vmm, &format!("{p}.q_a_proj"), None, None, bf16_pack)?,
         q_a_norm: load_bf16_vec(pack, dev, &format!("{p}.q_a_layernorm.weight"))?,
-        q_b_proj: load_linear(pack, dev, &format!("{p}.q_b_proj"), Some((qb0, qb1)), None)?,
-        kv_a_proj: load_linear(pack, dev, &format!("{p}.kv_a_proj_with_mqa"), None, None)?,
+        q_b_proj: load_linear(pack, dev, vmm, &format!("{p}.q_b_proj"), Some((qb0, qb1)), None, bf16_pack)?,
+        kv_a_proj: load_linear(pack, dev, vmm, &format!("{p}.kv_a_proj_with_mqa"), None, None, bf16_pack)?,
         kv_a_norm: load_bf16_vec(pack, dev, &format!("{p}.kv_a_layernorm.weight"))?,
         w_uk: dev.htod_sync_copy(&w_uk_host)?,
         w_uv: dev.htod_sync_copy(&w_uv_host)?,
-        g_proj: load_linear(pack, dev, &format!("{p}.g_proj"), Some((g0, g1)), None)?,
-        o_proj: load_linear(pack, dev, &format!("{p}.o_proj"), None, Some((g0, g1)))?,
-        idx_wq_b: load_linear(pack, dev, &format!("{p}.indexer.wq_b"), None, None)?,
-        idx_wk: load_linear(pack, dev, &format!("{p}.indexer.wk"), None, None)?,
-        idx_weights_proj: load_linear(pack, dev, &format!("{p}.indexer.weights_proj"), None, None)?,
+        g_proj: load_linear(pack, dev, vmm, &format!("{p}.g_proj"), Some((g0, g1)), None, bf16_pack)?,
+        o_proj: load_linear(pack, dev, vmm, &format!("{p}.o_proj"), None, Some((g0, g1)), bf16_pack)?,
+        idx_wq_b: load_linear(pack, dev, vmm, &format!("{p}.indexer.wq_b"), None, None, bf16_pack)?,
+        idx_wk: load_linear(pack, dev, vmm, &format!("{p}.indexer.wk"), None, None, bf16_pack)?,
+        idx_weights_proj: load_linear(pack, dev, vmm, &format!("{p}.indexer.weights_proj"), None, None, bf16_pack)?,
         idx_k_norm_w: load_bf16_vec(pack, dev, &format!("{p}.indexer.k_norm.weight"))?,
         idx_k_norm_b: load_bf16_vec(pack, dev, &format!("{p}.indexer.k_norm.bias"))?,
     })
@@ -561,9 +743,12 @@ fn load_dsa_layer(
 fn load_latent_moe_layer(
     pack: &Kimi31Pack,
     dev: &Arc<CudaDevice>,
+    vmm: Option<&Arc<VmmArena>>,
+    layer_idx: usize,
     p: &str,
     rank: &Rank,
     cfg: &Kimi31Config,
+    bf16_pack: KimiBf16PackMode,
 ) -> Result<LatentMoeWeights> {
     // K-shard BOTH router `gate.weight` [896, H/world] AND `routed_expert_down_proj` [3584, H/world]
     // along columns `[ru0, ru1)` (7168 / {1,2,4,8} = {7168,3584,1792,896}, always 128-aligned!):
@@ -572,17 +757,51 @@ fn load_latent_moe_layer(
     let ru_local = cfg.hidden_size / rank.world;
     let ru0 = rank.rank * ru_local;
     let ru1 = ru0 + ru_local;
-    let gate_w = load_bf16_cols(pack, dev, &format!("{p}.gate.weight"), ru0, ru1)?;
+    let gate_w = load_linear(pack, dev, vmm, &format!("{p}.gate"), None, Some((ru0, ru1)), bf16_pack)?;
     let gate_bias = load_f32_slice(pack, dev, &format!("{p}.gate.e_score_correction_bias"), 0, cfg.num_experts)?;
-    let routed_down = load_linear(pack, dev, &format!("{p}.routed_expert_down_proj"), None, Some((ru0, ru1)))?;
+    let routed_down = load_linear(pack, dev, vmm, &format!("{p}.routed_expert_down_proj"), None, Some((ru0, ru1)), bf16_pack)?;
     let routed_norm = load_bf16_vec(pack, dev, &format!("{p}.routed_expert_norm.weight"))?;
-    let routed_up = load_linear(pack, dev, &format!("{p}.routed_expert_up_proj"), Some((ru0, ru1)), None)?;
-    let shared_gate = load_linear(pack, dev, &format!("{p}.shared_experts.gate_proj"), Some((rank.s0, rank.s1)), None)?;
-    let shared_up = load_linear(pack, dev, &format!("{p}.shared_experts.up_proj"), Some((rank.s0, rank.s1)), None)?;
-    let shared_down = load_linear(pack, dev, &format!("{p}.shared_experts.down_proj"), None, Some((rank.s0, rank.s1)))?;
+    let routed_up = load_linear(pack, dev, vmm, &format!("{p}.routed_expert_up_proj"), Some((ru0, ru1)), None, bf16_pack)?;
+    let shared_gate = load_linear(pack, dev, vmm, &format!("{p}.shared_experts.gate_proj"), Some((rank.s0, rank.s1)), None, bf16_pack)?;
+    let shared_up = load_linear(pack, dev, vmm, &format!("{p}.shared_experts.up_proj"), Some((rank.s0, rank.s1)), None, bf16_pack)?;
+    let shared_down = load_linear(pack, dev, vmm, &format!("{p}.shared_experts.down_proj"), None, Some((rank.s0, rank.s1)), bf16_pack)?;
 
-    let probe_e0 = format!("{p}.experts.{}.w1", rank.e0);
-    let experts = match pack.linear_storage(&probe_e0).with_context(|| format!("expert bank {probe_e0}"))? {
+    let experts = if cfg.pack_format.is_tfq5() {
+        let tfp5_path = tfq5_layer_path(&pack.dir, layer_idx);
+        let reader = KimiTfp5Reader::open(&tfp5_path)?;
+        let h_layer = reader.load_tp_slice(
+            cfg.num_experts,
+            rank.mi0,
+            rank.mi1,
+            cfg.routed_expert_hidden_size,
+            cfg.moe_intermediate_size,
+        )?;
+        RoutedExpertsBank::Tfq5 {
+            i_local: rank.moe_inter_local(),
+            e0: 0,
+            e1: cfg.num_experts,
+            w1_w_slab: WeightBuf::upload(dev, vmm, &h_layer.w1_w)?,
+            w1_word_offs: dev.htod_sync_copy(&h_layer.w1_word_offs)?,
+            w1_rx2: dev.htod_sync_copy(&h_layer.w1_rx2)?,
+            w1_scales: dev.htod_sync_copy(&h_layer.w1_scales)?,
+            w1_su: dev.htod_sync_copy(&h_layer.w1_su)?,
+            w1_sv: dev.htod_sync_copy(&h_layer.w1_sv)?,
+            w3_w_slab: WeightBuf::upload(dev, vmm, &h_layer.w3_w)?,
+            w3_word_offs: dev.htod_sync_copy(&h_layer.w3_word_offs)?,
+            w3_rx2: dev.htod_sync_copy(&h_layer.w3_rx2)?,
+            w3_scales: dev.htod_sync_copy(&h_layer.w3_scales)?,
+            w3_su: dev.htod_sync_copy(&h_layer.w3_su)?,
+            w3_sv: dev.htod_sync_copy(&h_layer.w3_sv)?,
+            w2_w_slab: WeightBuf::upload(dev, vmm, &h_layer.w2_w)?,
+            w2_word_offs: dev.htod_sync_copy(&h_layer.w2_word_offs)?,
+            w2_rx2: dev.htod_sync_copy(&h_layer.w2_rx2)?,
+            w2_scales: dev.htod_sync_copy(&h_layer.w2_scales)?,
+            w2_su: dev.htod_sync_copy(&h_layer.w2_su)?,
+            w2_sv: dev.htod_sync_copy(&h_layer.w2_sv)?,
+        }
+    } else {
+        let probe_e0 = format!("{p}.experts.{}.w1", rank.e0);
+        match pack.linear_storage(&probe_e0).with_context(|| format!("expert bank {probe_e0}"))? {
         LinearStorage::Exl3 { codebook, bits } => {
             let n_loc = rank.local_experts();
             let load_exl3_bank = |wname: &str| -> Result<(
@@ -700,7 +919,10 @@ fn load_latent_moe_layer(
                 w2_s_ptrs,
             }
         }
-        LinearStorage::Bf16 => bail!("BF16 routed experts not supported in Kimi-K3.1"),
+        LinearStorage::Bf16 | LinearStorage::Nvfp4 => {
+            bail!("BF16/NVFP4 routed experts not supported in Kimi-K3.1 (use EXL3, MXFP4, or AsymTfq5)")
+        }
+        }
     };
 
     Ok(LatentMoeWeights {

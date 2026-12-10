@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cstdint>
 #include "tp_doorbell.h"
 
@@ -48,3 +49,5 @@ __device__ __forceinline__ __nv_bfloat16 f2b(float x) { return __float2bfloat16(
 #include "gpu_batch/15_gptq.cuh"
 #include "gpu_batch/16_moe_tfq5.cuh"
 #include "gpu_batch/17_kv_sealkv.cuh"
+#include "gpu_batch/18_moe_bf16_fp8.cuh"
+#include "gpu_batch/19_bf12.cuh"

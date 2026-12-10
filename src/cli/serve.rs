@@ -255,10 +255,9 @@ pub(crate) fn run_server(args: &[String]) {
     // Model-card presence-penalty default varies by model size (2B: 2.0, 4B+: 1.5). Temperature,
     // top_p and top_k defaults are resolved per request in server.rs (AppState::sampling_defaults
     // on the chat path, default_temperature()/.. on the legacy completions path).
-    // LOOPFIX (2026-11-06): by the model's IDENTITY (config.json), not its folder name — a "2b"
-    // substring also matched "122b" and missed the 0.8B, and the velogb10 runner's folder is
-    // "current_model". Qwen3.5 0.8B / 2B cards: 2.0; every other model 1.5, as before.
-    let default_presence_penalty = gb10_inference::server::qwen35_card(&model_path).map(|(_, p)| p).unwrap_or(1.5);
+    // Qwen3.5 0.8B / 2B cards: 2.0; larger Qwen3.5/3.6/3.8: 1.5; Qwen4 (qwen4_moe / qwen4_exp): 0.0
+    // (official generation_config.json / EXL3 Flash-Next parity); legacy fallback: 1.5.
+    let default_presence_penalty = gb10_inference::server::default_presence_penalty_for(&model_path);
 
     let default_rep_penalty = parse_arg(args, "--default-repetition-penalty").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0);
     let default_presence_penalty = parse_arg(args, "--default-presence-penalty").and_then(|s| s.parse::<f32>().ok()).unwrap_or(default_presence_penalty);

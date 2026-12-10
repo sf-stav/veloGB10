@@ -120,6 +120,14 @@ impl FwdModel {
         Ok(())
     }
 
+    /// SCHEMA-SPEC: stage a schema lane's FSM for the next `mtp_verify` (None = clear). The
+    /// verify masks each of its rows with the allowed set of the state that row continues, so
+    /// both greedy (T=0) and exact Leviathan sampled (T>0) rounds emit strictly schema-valid
+    /// tokens from the exact masked target distribution.
+    pub fn set_vspec(&self, sc: &mut Scratch, spec: Option<(Arc<crate::json_schema::SchemaMask>, u32, bool)>) {
+        sc.vspec = spec;
+    }
+
     /// WP15: seed `slot`'s penalty ring with the committed prompt positions 0..toks.len() (the
     /// chunk-prefilled prompt[..plen-1]; the seam step commits the last prompt token itself).
     /// Only the tail the largest window can reach is written.
@@ -154,7 +162,7 @@ impl FwdModel {
         // TP-H #4: under the vocab-parallel greedy tail the logits are per-rank SHARDS (not
         // replicated); the replicated output of the tail is the merged key row (value + global id)
         // and the ids — digest those instead.
-        let mut out: Vec<u64> = if self.vp_greedy(sc, rows) {
+        let mut out: Vec<u64> = if self.vp_greedy_for(sc, rows, sc.wp27_cls == crate::exl3_wp27::CLS_VERIFY) {
             let ks = self.dtoh(&sc.vp_keys)?;
             let ids = self.dtoh(&sc.argmax)?;
             (0..rows.min(16)).map(|r| fnv(&mut [ks[r] as u32, (ks[r] >> 32) as u32, ids[r] as u32].into_iter())).collect()
@@ -1052,6 +1060,7 @@ impl FwdModel {
             crate::boot_report::notice(&format!("PLE n-gram table: stays on SSD (--ple-ram auto: after the boot {:.1} GiB are free, the table needs {:.1} GiB + {:.1} GiB headroom; \
                       output is identical, decode ~1-2% slower; fewer lanes / a shorter --max-seq-len would let it move to RAM)",
                      gib(avail), gib(need), headroom as f64 / (1u64 << 30) as f64));
+            p.ensure_local_ssd_cache()?;
             return Ok(());
         }
         let t0 = std::time::Instant::now();

@@ -86,9 +86,10 @@ impl GpuModel {
                 for v in b.iter() { for by in v.to_bits().to_le_bytes() { x ^= by as u64; x = x.wrapping_mul(1099511628211); } }
                 x
             };
+            let s_ext_li = self.gdn_s_slot_bytes(li) / 4;
             let (mut hc, mut hs) = (0u64, 0u64);
             if let Some(v) = cs { let b = phys * conv_ext; if b + conv_ext <= v.len() { hc = fnv32(&v[b..b + conv_ext]); } }
-            if let Some(v) = ss { let b = phys * s_ext; if b + s_ext <= v.len() { hs = fnv32(&v[b..b + s_ext]); } }
+            if let Some(v) = ss { let b = phys * s_ext_li; if b + s_ext_li <= v.len() { hs = fnv32(&v[b..b + s_ext_li]); } }
             s.push_str(&format!(" l{li}c={:012x} l{li}s={:012x}", hc & 0xFFFFFFFFFFFF, hs & 0xFFFFFFFFFFFF));
         }
         s

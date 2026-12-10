@@ -97,6 +97,18 @@ pub fn use_direct_rsag_dual(n: usize, world: usize, eb: usize, min_bytes: usize,
     super::xchg::direct_rsag_fits(ha, world, eb, single_cap) && super::xchg::direct_rsag_fits(hb, world, eb, single_cap)
 }
 
+/// K17: whether an `n`-BF16-elem frame at `world >= 3` takes 1-rail RHT32+Q8_128 Direct RS+AG.
+pub fn use_direct_rsag_q8(n: usize, world: usize, min_bytes: usize, single_cap: usize) -> bool {
+    min_bytes > 0 && n * 2 >= min_bytes && super::xchg::direct_rsag_q8_fits(n, world, single_cap)
+}
+
+/// K17: whether an `n`-BF16-elem frame at `world >= 3` takes dual-rail RHT32+Q8_128 Direct RS+AG.
+pub fn use_direct_rsag_q8_dual(n: usize, world: usize, min_bytes: usize, single_cap: usize) -> bool {
+    if min_bytes == 0 || n * 2 < min_bytes { return false; }
+    let Some((ha, hb)) = super::xchg::dual_direct_rsag_q8_split(n, world) else { return false; };
+    super::xchg::direct_rsag_q8_fits(ha, world, single_cap) && super::xchg::direct_rsag_q8_fits(hb, world, single_cap)
+}
+
 /// Phase A: whether an `n`-float world-8 frame takes reduce-scatter + all-gather (single-rail).
 pub fn use_rsag8(n: usize, rsag_min: usize, single_cap: usize) -> bool {
     rsag_min > 0 && n * 4 >= rsag_min && n % 32 == 0 && (n / 2) * 4 + 64 <= crate::tp::TP_SLOT_BYTES && (n / 8) * 4 <= single_cap
@@ -314,7 +326,12 @@ impl RdmaXport {
                       super::xchg::RSAG_GATHER_B16, super::xchg::RSAGD_GATHER_B16,
                       super::xchg::RSAG_STAGE_F32, super::xchg::RSAGD_STAGE_F32,
                       super::xchg::RSAG_COLLECT_STAGE_F32, super::xchg::RSAGD_COLLECT_STAGE_F32,
-                      super::xchg::RSAG_GATHER_F32, super::xchg::RSAGD_GATHER_F32] {
+                      super::xchg::RSAG_GATHER_F32, super::xchg::RSAGD_GATHER_F32,
+                      super::xchg::RSAG_STAGE_BF16_Q8, super::xchg::RSAGD_STAGE_BF16_Q8,
+                      super::xchg::RSAG_COLLECT_STAGE_BF16_Q8, super::xchg::RSAGD_COLLECT_STAGE_BF16_Q8,
+                      super::xchg::RSAG_GATHER_BF16_Q8, super::xchg::RSAGD_GATHER_BF16_Q8,
+                      super::xchg::RSAG_COLLECT_STAGE_BF16_Q8_PIPE, super::xchg::RSAGD_COLLECT_STAGE_BF16_Q8_PIPE,
+                      super::xchg::RSAG_GATHER_BF16_Q8_PIPE, super::xchg::RSAGD_GATHER_BF16_Q8_PIPE] {
             let _ = crate::dsv41::gpu::raw_fn(kname);
         }
         crate::net::spawn_proxy(addr, TP_PROXY_CORE);
@@ -647,6 +664,78 @@ impl RdmaXport {
         (c >= g).then_some(c)
     }
 
+    /// K17: Optimal native BF16-in/BF16-out RHT32+Q8_128 Direct RS+AG chunk size (elements, multiple of
+    /// `256 * world` when dual-rail, else `128 * world`) — handles ~1.54M BF16 elems/call (1.97x less wire, 0 bf16<->f32!).
+    pub fn wide_bf16_direct_rsag_q8_chunk(&self, n: usize) -> Option<usize> {
+        if self.world < 3 || self.direct_rsag_min == 0 || n * 2 < self.direct_rsag_min { return None; }
+        if self.xchg.as_ref().filter(|x| x.pair).is_none() || self.single.is_none() { return None; }
+        let g = if self.dual.is_some() { 256 * self.world } else { 128 * self.world };
+        let cap_bound = if self.dual.is_some() { self.single_cap * 2 } else { self.single_cap };
+        let mut c = (cap_bound / g) * g;
+        if self.dual.is_some() {
+            while c > 0 && !use_direct_rsag_q8_dual(c, self.world, 1, self.single_cap) { c = c.saturating_sub(g); }
+        } else {
+            while c > 0 && !use_direct_rsag_q8(c, self.world, 1, self.single_cap) { c = c.saturating_sub(g); }
+        }
+        (c >= g).then_some(c)
+    }
+
+    /// K17: Execute one native BF16-in/BF16-out 2-RTT RHT32+Q8_128 Direct RS+AG chunk in-place on `bf16_ptr`.
+    pub fn all_reduce_bf16_rsag_q8_raw(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        fallback_stream: &CudaStream,
+        bf16_ptr: u64,
+        n: usize,
+    ) -> Result<bool> {
+        if self.world < 3 || n == 0 || n % (128 * self.world) != 0 { return Ok(false); }
+        let Some(x) = self.xchg.as_ref().filter(|x| x.pair) else { return Ok(false); };
+        let Some(s) = self.single.as_ref() else { return Ok(false); };
+        let st_u64 = if !raw_stream.is_null() { raw_stream as u64 } else { fallback_stream.stream as u64 };
+        if let Some(d) = self.dual.as_ref() {
+            if use_direct_rsag_q8_dual(n, self.world, 1, self.single_cap) {
+                x.direct_rsag_dual_bf16_q8(st_u64, s.ctx, d.ctx, bf16_ptr, n)
+                    .with_context(|| format!("velo-fabric world-{} dual-rail direct RS+AG bf16_q8", x.world))?;
+                return Ok(true);
+            }
+        }
+        if use_direct_rsag_q8(n, self.world, 1, self.single_cap) {
+            x.direct_rsag_bf16_q8(st_u64, s.ctx, bf16_ptr, n)
+                .with_context(|| format!("velo-fabric world-{} direct RS+AG bf16_q8", x.world))?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// W8-2: Execute a pipelined multi-chunk batch of native BF16 `Q8_128` Direct RS+AG frames (up to 4 chunks overlapped!).
+    pub fn all_reduce_bf16_rsag_q8_batch_raw(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        fallback_stream: &CudaStream,
+        chunks: &[(u64, usize)],
+        max_blocks: u32,
+    ) -> Result<bool> {
+        if self.world < 3 || chunks.is_empty() {
+            return Ok(false);
+        }
+        let Some(x) = self.xchg.as_ref().filter(|x| x.pair) else { return Ok(false); };
+        let Some(s) = self.single.as_ref() else { return Ok(false); };
+        let st_u64 = if !raw_stream.is_null() { raw_stream as u64 } else { fallback_stream.stream as u64 };
+        if let Some(d) = self.dual.as_ref() {
+            if chunks.iter().all(|&(_, n)| use_direct_rsag_q8_dual(n, self.world, 1, self.single_cap)) {
+                x.direct_rsag_dual_bf16_q8_batch(st_u64, s.ctx, d.ctx, chunks, max_blocks)
+                    .with_context(|| format!("velo-fabric world-{} dual-rail pipelined direct RS+AG bf16_q8", x.world))?;
+                return Ok(true);
+            }
+        }
+        if chunks.iter().all(|&(_, n)| use_direct_rsag_q8(n, self.world, 1, self.single_cap)) {
+            x.direct_rsag_bf16_q8_batch(st_u64, s.ctx, chunks, max_blocks)
+                .with_context(|| format!("velo-fabric world-{} pipelined direct RS+AG bf16_q8", x.world))?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Phase 1b: Native BF16-in / BF16-out 1-RTT dual-rail PDL all-reduce on `raw_stream` (no bf16<->f32 scratch).
     /// Returns `Ok(true)` when handled natively; `Ok(false)` when caller should fall back (e.g. n % 8 != 0 or > slot cap).
     pub fn all_reduce_bf16_io_raw(
@@ -856,6 +945,92 @@ impl RdmaXport {
         let st = raw_stream as u64;
         x.stage_only_act_f32(st, ctx1, ctx2, local, ha, hb)?;
         x.collect_g4_postnorm(st, ctx1, ctx2.unwrap_or(0), ha, hb, res, local, w_norm, dim, batch, eps, layer_scalar)?;
+        Ok(true)
+    }
+
+    /// Kimi-K3.1 K10: true when a BF16 activation frame of `n` elements can run 1-RTT single/dual-stage
+    /// consumer-fused collect without bypassing 2-RTT Direct RS+AG (`n * 2 < direct_rsag_min`).
+    pub fn can_fuse_k31_bf16(&self, n: usize) -> bool {
+        let bytes = n * 2;
+        if self.world >= 3 && self.direct_rsag_min > 0 && bytes >= self.direct_rsag_min {
+            return false;
+        }
+        self.single_or_dual_plan(n, 2).is_some()
+    }
+
+    /// Kimi-K3.1 K10+W5-B: Consumer-fused BF16 Stage + Collect + optional ResidualAdd + BF16 RMSNorm
+    /// + interruptible RDMA-wait L2 prefetch of `[pf_ptr, pf_ptr + pf_bytes)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn all_reduce_k31_resnorm_raw(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        normed: u64,
+        residual: u64,
+        local: u64,
+        w_norm: u64,
+        dim: usize,
+        batch: usize,
+        eps: f32,
+        round_norm_bf16: bool,
+        pf_ptr: u64,
+        pf_bytes: u32,
+    ) -> Result<bool> {
+        let n = batch * dim;
+        if batch == 0 || dim % 4 != 0 || dim > 8192 || !self.can_fuse_k31_bf16(n) {
+            return Ok(false);
+        }
+        let x = self.xchg.as_ref().unwrap();
+        let Some((ctx1, ctx2, ha, hb)) = self.single_or_dual_plan(n, 2) else {
+            return Ok(false);
+        };
+        let st = raw_stream as u64;
+        x.stage_only_raw_bytes(st, ctx1, ctx2, local, ha * 2, hb * 2)?;
+        x.collect_k31_resnorm(
+            st, ctx1, ctx2.unwrap_or(0), ha, hb,
+            normed, residual, local, w_norm, dim, batch, eps, round_norm_bf16,
+            pf_ptr, pf_bytes,
+        )?;
+        Ok(true)
+    }
+
+    /// Kimi-K3.1 K10+W5-B: Consumer-fused BF16 Stage + Collect + Block AttnRes Mix + Output RMSNorm
+    /// + interruptible RDMA-wait L2 prefetch of `[pf_ptr, pf_ptr + pf_bytes)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn all_reduce_k31_attnres_raw(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        prefix: u64,
+        local_delta: u64,
+        blocks: u64,
+        score_w: u64,
+        norm_w: u64,
+        out: u64,
+        m: usize,
+        h: usize,
+        max_blocks: usize,
+        delta_mode: i32,
+        write_idx: i32,
+        sources: i32,
+        eps: f32,
+        pf_ptr: u64,
+        pf_bytes: u32,
+    ) -> Result<bool> {
+        let n = m * h;
+        if m == 0 || h % 4 != 0 || h > 7168 || !self.can_fuse_k31_bf16(n) {
+            return Ok(false);
+        }
+        let x = self.xchg.as_ref().unwrap();
+        let Some((ctx1, ctx2, ha, hb)) = self.single_or_dual_plan(n, 2) else {
+            return Ok(false);
+        };
+        let st = raw_stream as u64;
+        x.stage_only_raw_bytes(st, ctx1, ctx2, local_delta, ha * 2, hb * 2)?;
+        x.collect_k31_attnres(
+            st, ctx1, ctx2.unwrap_or(0), ha, hb,
+            prefix, local_delta, blocks, score_w, norm_w, out,
+            m, h, max_blocks, delta_mode, write_idx, sources, eps,
+            pf_ptr, pf_bytes,
+        )?;
         Ok(true)
     }
 

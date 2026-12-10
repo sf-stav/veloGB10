@@ -57,7 +57,7 @@ mod tests {
             ("exl3_bench.ptx", 8),
             ("gpu_naive.ptx", 3),
             ("gpu_naive_draft.ptx", 1),
-            ("gpu_dsv41.ptx", 34),
+            ("gpu_dsv41.ptx", 32),
             ("gpu_fp4l.ptx", 0),
             ("gpu_inkling2.ptx", 32),
             ("gpu_gemma4.ptx", 0),

@@ -66,6 +66,26 @@ impl QwenTokenizer {
         Ok(encoding.get_ids().iter().map(|&x| x as u32).collect())
     }
 
+    /// Encode rendered template text with special-token recognition disabled only inside the
+    /// delimited literal message-text spans. Delimiters themselves are never encoded.
+    pub(crate) fn encode_chat_text_spans(&self, rendered: &str, delimiter: &str) -> Result<Vec<u32>> {
+        let spans = rendered.split(delimiter);
+        if spans.clone().count() % 2 == 0 {
+            anyhow::bail!("unbalanced chat text delimiters");
+        }
+        let mut literal = self.tokenizer.clone();
+        literal.set_encode_special_tokens(true);
+        let mut ids = Vec::new();
+        for (i, span) in spans.enumerate() {
+            if span.is_empty() { continue; }
+            let tokenizer = if i % 2 == 0 { &self.tokenizer } else { &literal };
+            let encoded = tokenizer.encode(span, false)
+                .map_err(|e| anyhow::anyhow!("Encoding failed: {}", e))?;
+            ids.extend_from_slice(encoded.get_ids());
+        }
+        Ok(ids)
+    }
+
     pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String> {
         let ids_u32: Vec<u32> = ids.iter().copied().collect();
         self.tokenizer.decode(&ids_u32, skip_special_tokens)

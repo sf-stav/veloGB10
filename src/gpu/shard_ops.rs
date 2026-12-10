@@ -13,7 +13,7 @@ use super::*;
 // -----------------------------------------------------------------------------------------------
 
 /// Which shard (if any) a tensor gets at load. Mirrors `tp_shard_weights`'s per-site choices.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LoadShardOp {
     None,
     /// Column-parallel, whole-M single segment (dense FFN gate/up, quantized LM head, MoE experts).
@@ -272,6 +272,15 @@ pub(super) fn shared_expert_shard_factor_for(cfg: &Config, world: usize, mixers:
     }
 }
 
+/// True iff every rank's E8 shared-expert `(s0, scnt)` span is 128-aligned (required by `W::Fp8Blk`
+/// 128×128 block-scale slicing; false on Qwen4 `si=512` at TP=3/6/8 where `Fp8Blk` stays replicated).
+pub(super) fn shared_expert_blk_aligned(cfg: &Config, world: usize, mixers: bool) -> bool {
+    world > 1 && (0..world).all(|r| {
+        let (s0, scnt) = shared_expert_span_for(cfg, r, world, mixers);
+        s0 % 128 == 0 && scnt % 128 == 0
+    })
+}
+
 /// Key for the parallel-assembly results map: the `gwn` name-group joined by a control char that
 /// never appears in tensor names. One entry per fused (or single) weight the pipeline produced.
 pub(super) fn akey(names: &[String]) -> String { names.join("\u{1f}") }
@@ -403,6 +412,18 @@ fn qwen_load_shard_op_inner(names: &[String], cfg: &Config, quantized: bool, ran
             (q_full + kv0 * hd, kvcnt * hd),
             (q_full + kv_full + kv0 * hd, kvcnt * hd),
         ]);
+    }
+    // Split quantized attention projections (mixed CHALICE-NVFP4 + Gold-BF16 QDA fallback, e.g. VeloQ1):
+    if names.len() == 1 && n.ends_with("self_attn.q_proj.weight") {
+        if attn_shard_factor_for(cfg, world, true) <= 1 { return LoadShardOp::None; }
+        let qmul = if cfg.attn_out_gate() { 2 } else { 1 };
+        let ((q0, qcnt), _) = attn_span_for(cfg, rank, world, true);
+        return LoadShardOp::ColSlices(vec![(q0 * hd * qmul, qcnt * hd * qmul)]);
+    }
+    if names.len() == 1 && (n.ends_with("self_attn.k_proj.weight") || n.ends_with("self_attn.v_proj.weight")) {
+        if attn_shard_factor_for(cfg, world, true) <= 1 { return LoadShardOp::None; }
+        let (_, (kv0, kvcnt)) = attn_span_for(cfg, rank, world, true);
+        return LoadShardOp::ColSlices(vec![(kv0 * hd, kvcnt * hd)]);
     }
     // E8: fused Qwen shared_expert gate+up ([gate (si) | up (si)] -> paired local slices).
     if e8_on && names.len() == 2 && n.ends_with(".mlp.shared_expert.gate_proj.weight") {
@@ -752,6 +773,114 @@ pub(crate) fn host_shard_nvfp4_row(wt: &[u8], st: &[u8], m: usize, k: usize, ran
         s_new.extend_from_slice(&st[s_src..s_src + nblk_local * 16]);
     }
     (q_new, s_new, k_local)
+}
+
+/// Per-tensor host-side BF16 TP sharding op for stock BF16 (`Qwen/Qwen4-35B-A3B`), stock FP8
+/// (`Qwen/Qwen4-35B-A3B-FP8`, whose Attention/GDN/dense layers are BF16), and `--dense-dtype bf16`.
+/// Mirrors `qwen_load_shard_op_rank`'s head/channel splits for `AttnIn::Split` and `GdnIn::Split`.
+/// `lm_head.weight` is vocab-sharded separately (E7) so `df2_full_head` borrow keeps working;
+/// `mtp.*`, `in_proj_b/a`, `shared_expert`, routers, norms, and embeddings stay replicated.
+pub(super) fn qwen_bf16_shard_op_rank(name: &str, cfg: &Config, rank: usize, world: usize) -> LoadShardOp {
+    if world <= 1 || name.starts_with("mtp.") {
+        return LoadShardOp::None;
+    }
+    let hd = cfg.head_dim;
+    let qmul = if cfg.attn_out_gate() { 2 } else { 1 };
+    if name.ends_with(".self_attn.q_proj.weight") {
+        if attn_shard_factor_for(cfg, world, true) <= 1 { return LoadShardOp::None; }
+        let ((q0, qcnt), _) = attn_span_for(cfg, rank, world, true);
+        return LoadShardOp::ColSlices(vec![(q0 * hd * qmul, qcnt * hd * qmul)]);
+    }
+    if name.ends_with(".self_attn.k_proj.weight") || name.ends_with(".self_attn.v_proj.weight") {
+        if attn_shard_factor_for(cfg, world, true) <= 1 { return LoadShardOp::None; }
+        let (_, (kv0, kvcnt)) = attn_span_for(cfg, rank, world, true);
+        return LoadShardOp::ColSlices(vec![(kv0 * hd, kvcnt * hd)]);
+    }
+    if name.ends_with(".self_attn.o_proj.weight") {
+        if attn_shard_factor_for(cfg, world, true) <= 1 { return LoadShardOp::None; }
+        let ((q0, qcnt), _) = attn_span_for(cfg, rank, world, true);
+        return LoadShardOp::RowSlice(q0 * hd, qcnt * hd);
+    }
+    if name.ends_with(".linear_attn.in_proj_qkv.weight") {
+        if gdn_shard_factor_for(cfg, world, true) <= 1 { return LoadShardOp::None; }
+        let (kd, vd) = (cfg.lin_k_dim, cfg.lin_v_dim);
+        let kdim = cfg.key_dim();
+        let (k0, kcnt) = gdn_k_span_for(cfg, rank, world, true);
+        let (v0, vcnt) = gdn_v_span_for(cfg, rank, world, true);
+        return LoadShardOp::ColSlices(vec![
+            (k0 * kd, kcnt * kd),
+            (kdim + k0 * kd, kcnt * kd),
+            (2 * kdim + v0 * vd, vcnt * vd),
+        ]);
+    }
+    if name.ends_with(".linear_attn.in_proj_z.weight") {
+        if gdn_shard_factor_for(cfg, world, true) <= 1 { return LoadShardOp::None; }
+        let vd = cfg.lin_v_dim;
+        let (v0, vcnt) = gdn_v_span_for(cfg, rank, world, true);
+        return LoadShardOp::ColSlices(vec![(v0 * vd, vcnt * vd)]);
+    }
+    if name.ends_with(".linear_attn.out_proj.weight") {
+        if gdn_shard_factor_for(cfg, world, true) <= 1 { return LoadShardOp::None; }
+        let vd = cfg.lin_v_dim;
+        let (v0, vcnt) = gdn_v_span_for(cfg, rank, world, true);
+        return LoadShardOp::RowSlice(v0 * vd, vcnt * vd);
+    }
+    LoadShardOp::None
+}
+
+/// Host-side 2D BF16 row-major `[m, k]` slice for `LoadShardOp::ColSlices` / `RowSlice`.
+pub(super) fn shard_bf16_2d(bv: &[half::bf16], m: usize, k: usize, op: &LoadShardOp) -> Vec<half::bf16> {
+    assert_eq!(bv.len(), m * k, "shard_bf16_2d len mismatch");
+    match op {
+        LoadShardOp::ColSlices(slices) => {
+            let total_rows: usize = slices.iter().map(|&(_, t)| t).sum();
+            let mut out = Vec::with_capacity(total_rows * k);
+            for &(r0, take) in slices {
+                out.extend_from_slice(&bv[r0 * k..(r0 + take) * k]);
+            }
+            out
+        }
+        &LoadShardOp::RowSlice(k0, k_local) => {
+            let mut out = Vec::with_capacity(m * k_local);
+            for r in 0..m {
+                out.extend_from_slice(&bv[r * k + k0..r * k + k0 + k_local]);
+            }
+            out
+        }
+        _ => bv.to_vec(),
+    }
+}
+
+/// Host-side 2D (EP × Inner-TP) slicer for stacked 3D BF16 MoE weights:
+///   - `is_gate_up == true`:  `bv` is `[ne, 2*mi, h]` → `[e1-e0, 2*(ni1-ni0), h]` (paired gate|up)
+///   - `is_gate_up == false`: `bv` is `[ne, h, mi]`   → `[e1-e0, h, ni1-ni0]`
+pub(super) fn shard_bf16_moe_3d(
+    bv: &[half::bf16], ne: usize, mi: usize, h: usize, is_gate_up: bool,
+    e0: usize, e1: usize, ni0: usize, ni1: usize,
+) -> Vec<half::bf16> {
+    let e_span = e1 - e0;
+    let ni_local = ni1 - ni0;
+    if is_gate_up {
+        assert_eq!(bv.len(), ne * 2 * mi * h, "shard_bf16_moe_3d gate_up len");
+        let mut out = Vec::with_capacity(e_span * 2 * ni_local * h);
+        for e in e0..e1 {
+            let base = e * 2 * mi * h;
+            out.extend_from_slice(&bv[base + ni0 * h..base + ni1 * h]);
+            out.extend_from_slice(&bv[base + (mi + ni0) * h..base + (mi + ni1) * h]);
+        }
+        out
+    } else {
+        assert_eq!(bv.len(), ne * h * mi, "shard_bf16_moe_3d down len");
+        let mut out = Vec::with_capacity(e_span * h * ni_local);
+        for e in e0..e1 {
+            let base = e * h * mi;
+            for r in 0..h {
+                let row = base + r * mi;
+                out.extend_from_slice(&bv[row + ni0..row + ni1]);
+            }
+        }
+        out
+    }
 }
 
 // ---- Launch-argument bit-packings (public PR #21) -------------------------------------------------

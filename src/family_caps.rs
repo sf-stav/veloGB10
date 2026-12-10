@@ -553,6 +553,7 @@ mod tests {
     const INFRA_AND_FAMILY_MODULES: &[&str] = &[
         // Crate roots & CLI / build plumbing
         "bin",
+        "ple_cache", // cross-family automatic local-NVMe PLE streaming cache (--ple-local-cache, --ple-cache-dir)
         "cli",
         "family_caps",
         "hf_cache",

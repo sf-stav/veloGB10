@@ -126,7 +126,7 @@ impl GpuModel {
         // records launches without executing them, so the device epoch must not move here; if it and the
         // published watermark disagree, a barrier is in flight and the graph would inherit a torn epoch.
         // Cheap, permanent, and the only thing standing between us and a very hard bug.
-        if self.tp_world == 2 && self.tp_fabric.is_none() {
+        if self.tp_world == 2 && self.tp_fabric.is_none() && self.tp_gpu_recv_on() {
             // I8/Q4 tripwire (TP=2 only): the barrier protocol must be QUIESCED at capture time.
             // The ready watermark is published ASYNCHRONOUSLY (K1 posts the epoch, the gate/ready
             // release follows) — at mxfp4=on the warmup's last all-reduce can leave the watermark
@@ -219,7 +219,7 @@ impl GpuModel {
         let stream = self.stream.stream;
 
         // I8/Q4 tripwire (TP=2): the barrier protocol must be QUIESCED at capture time.
-        if self.tp_world == 2 && self.tp_fabric.is_none() {
+        if self.tp_world == 2 && self.tp_fabric.is_none() && self.tp_gpu_recv_on() {
             let mut epoch = crate::net::traced_device_epoch();
             let mut ready = crate::net::traced_gpu_ready();
             for _ in 0..10_000 {
@@ -321,7 +321,7 @@ impl GpuModel {
         use cudarc::driver::sys;
         let stream = self.stream.stream;
 
-        if self.tp_world == 2 && self.tp_fabric.is_none() {
+        if self.tp_world == 2 && self.tp_fabric.is_none() && self.tp_gpu_recv_on() {
             let mut epoch = crate::net::traced_device_epoch();
             let mut ready = crate::net::traced_gpu_ready();
             for _ in 0..10_000 {
@@ -333,6 +333,12 @@ impl GpuModel {
             assert_eq!(epoch, ready, "verify sample graph capture with TP barrier in flight");
         }
 
+        let is_tree2 = tree2_a_len > 0 && tree2_a_len != VERIFY_MODE_FOREST;
+        // rq_cand_k == 1 encodes q=1 block verify (`verify_forward_sample`), >= 16 encodes real-q DWarp block verify.
+        let use_blk_graph = rq_cand_k > 0 && !is_tree2 && self.spec_verify_block_enabled();
+        if use_blk_graph {
+            let _ = self.sv_block_bufs();
+        }
         let warm = pool.get_bf16(1);
         pool.release_bf16(warm, 1);
 
@@ -364,11 +370,15 @@ impl GpuModel {
         let topk_ptr   = dtok_ptr + (MAX_VERIFY * 4) as u64;
         let cand_ptr   = *self.sv_cand.device_ptr() as u64;
         let smem = ((2 * 64usize + 2 * 256usize) * 4) as u32;
-        let is_tree2 = tree2_a_len > 0 && tree2_a_len != VERIFY_MODE_FOREST;
 
         match logits {
             VerifyLogitsInt::LocalB16 { buf: l, v_off, v_local } => {
-                self.dist_spec_verify_bf16(d(&l), v_off, v_local, dtok_ptr, qprob_ptr, cand_ptr, temps_ptr, topk_ptr, topp_ptr, n, rq_cand_k, is_tree2);
+                if use_blk_graph {
+                    let (_, greedy_k) = self.spec_relax_packed();
+                    self.dist_spec_verify_dist_bf16(d(&l), v_off, v_local, qprob_ptr, temps_ptr, topk_ptr, topp_ptr, n, greedy_k);
+                } else {
+                    self.dist_spec_verify_bf16(d(&l), v_off, v_local, dtok_ptr, qprob_ptr, cand_ptr, temps_ptr, topk_ptr, topp_ptr, n, if rq_cand_k >= 16 { rq_cand_k } else { 0 }, is_tree2);
+                }
                 pool.release_bf16(l, v_local * n);
             }
             VerifyLogitsInt::Full(VerifyLogits::F32(l)) => {
@@ -381,7 +391,15 @@ impl GpuModel {
                 pool.release(l, vocab * n);
             }
             VerifyLogitsInt::Full(VerifyLogits::B16(l)) => {
-                if rq_cand_k > 0 {
+                if use_blk_graph {
+                    let blk = self.sv_block_bufs();
+                    let (_, greedy_k) = self.spec_relax_packed();
+                    let dk_packed = ((greedy_k as i32) << 16) | (n as i32);
+                    blaunch!(self, "spec_verify_dist_b", (n as u32,1,1), (256,1,1), 0,
+                        (*blk.dist_packed.device_ptr() as u64, *blk.dist_n.device_ptr() as u64,
+                         d(&l), qprob_ptr, temps_ptr, topk_ptr, topp_ptr,
+                         vocab as i32, dk_packed));
+                } else if rq_cand_k >= 16 {
                     let mut depth_packed = if rq_cand_k == 16 { n as i32 } else { ((rq_cand_k as i32) << 16) | (n as i32) };
                     if is_tree2 { depth_packed |= 1 << 30; }
                     blaunch!(self, "spec_verify_realq_b", (n as u32,1,1), (256,1,1), smem,

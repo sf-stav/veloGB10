@@ -57,15 +57,25 @@ impl FwdModel {
     /// -> merged ids in sc.argmax). Only a greedy, unpenalized, non-ratio-rule step / verify round
     /// with <= 16 rows takes it; everything else runs the replicated head.
     pub(super) fn vp_greedy(&self, sc: &Scratch, m: usize) -> bool {
-        // a logprobs step (sc.lp_live) needs full logits rows: it takes the sampled rows' tail
-        self.vp_greedy_st(sc.samp_live || sc.lp_live, sc.pen_live, sc.rq_live, m)
+        self.vp_greedy_for(sc, m, true)
     }
 
-    /// `vp_greedy` for an explicit sampler state (S-B9-CF-PACK5: the packed graph FAMILIES are keyed
-    /// and captured per state without mutating the packed scratch's shadows).
+    pub(super) fn vp_greedy_for(&self, sc: &Scratch, m: usize, is_verify: bool) -> bool {
+        self.vp_greedy_inner(sc.samp_live || sc.lp_live, sc.pen_live, sc.rq_live, m, is_verify)
+    }
+
+    /// `vp_greedy` for an explicit sampler state (S-B9-CF-PACK5: packed verify graphs, always verify).
     pub(super) fn vp_greedy_st(&self, samp: bool, pen: bool, rq: bool, m: usize) -> bool {
+        self.vp_greedy_inner(samp, pen, rq, m, true)
+    }
+
+    fn vp_greedy_inner(&self, samp: bool, pen: bool, rq: bool, m: usize, is_verify: bool) -> bool {
+        let greedy_relax = is_verify && m >= 2 && {
+            let sp = crate::gpu::spec_profile_cfg(true);
+            sp.accept_top_k > 1 && sp.accept_margin > 0.0
+        };
         let pow2_dec = self.tp.as_ref().is_some_and(|t| (t.world as usize).is_power_of_two() && t.dec.is_some());
-        pow2_dec && self.lm_head_vp.is_some() && (1..=16).contains(&m) && !samp && !pen && !rq
+        pow2_dec && self.lm_head_vp.is_some() && (1..=16).contains(&m) && !samp && !pen && !rq && !greedy_relax
             && !GATE_VP_OFF.load(AtOrd::Relaxed) && !GATE_VP_GATHER.load(AtOrd::Relaxed)
     }
 
@@ -73,25 +83,41 @@ impl FwdModel {
     /// shard GEMM + row all-gather tail (vp_gather_rows / vp_gather_rows_w4 / vp_gather_rows_fabric) and
     /// then the unchanged pen / argmax / sampler.
     pub(super) fn vp_gather(&self, sc: &Scratch, m: usize) -> bool {
-        self.vp_gather_st(sc.samp_live || sc.lp_live, sc.pen_live, sc.rq_live, m)
+        self.vp_gather_for(sc, m, true)
     }
 
-    /// `vp_gather` for an explicit sampler state (see `vp_greedy_st`).
+    pub(super) fn vp_gather_for(&self, sc: &Scratch, m: usize, is_verify: bool) -> bool {
+        self.vp_gather_inner(sc.samp_live || sc.lp_live, sc.pen_live, sc.rq_live, m, is_verify)
+    }
+
+    /// `vp_gather` for an explicit sampler state (packed verify graphs, always verify).
     pub(super) fn vp_gather_st(&self, samp: bool, pen: bool, rq: bool, m: usize) -> bool {
+        self.vp_gather_inner(samp, pen, rq, m, true)
+    }
+
+    fn vp_gather_inner(&self, samp: bool, pen: bool, rq: bool, m: usize, is_verify: bool) -> bool {
         if self.lm_head_vp.is_none() || !(1..=16).contains(&m) || GATE_VP_OFF.load(AtOrd::Relaxed) { return false; }
         let world = match self.tp.as_ref() {
             Some(t) if matches!(t.world, 2 | 3 | 4 | 6 | 8) => t.world as usize,
             _ => return false,
         };
         if GATE_VP_GATHER.load(AtOrd::Relaxed) { return true; }
-        // Non-pow2 worlds (TP3/TP6) also use Velo-Fabric 1-RTT vp_gather for greedy rows when vp_sampled is on.
-        vp_sampled_on() && (samp || pen || rq || !world.is_power_of_two())
+        let greedy_relax = is_verify && m >= 2 && {
+            let sp = crate::gpu::spec_profile_cfg(true);
+            sp.accept_top_k > 1 && sp.accept_margin > 0.0
+        };
+        // Non-pow2 worlds (TP3/TP6) and opt-in --spec-profile fast greedy verify use Velo-Fabric 1-RTT vp_gather.
+        vp_sampled_on() && (samp || pen || rq || greedy_relax || !world.is_power_of_two())
     }
 
     /// Graph-key bits for the vp tails: bit 45 = the greedy key-exchange tail (TP-H #4), bit 46 = the
     /// TP-H2 row all-gather tail. Both are capture-time properties of the graph.
     pub(super) fn vp_key(&self, sc: &Scratch, m: usize) -> usize {
-        self.vp_key_st(sc.samp_live || sc.lp_live, sc.pen_live, sc.rq_live, m)
+        self.vp_key_for(sc, m, true)
+    }
+
+    pub(super) fn vp_key_for(&self, sc: &Scratch, m: usize, is_verify: bool) -> usize {
+        ((self.vp_greedy_for(sc, m, is_verify) as usize) << 45) | ((self.vp_gather_for(sc, m, is_verify) as usize) << 46)
     }
 
     /// `vp_key` for an explicit sampler state (see `vp_greedy_st`).

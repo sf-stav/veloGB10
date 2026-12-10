@@ -42,7 +42,7 @@ pub(crate) struct FxDhs {
 /// clamped to [-7, 7]; parallel over rows).
 pub(crate) fn dhs_build(dev: &Arc<CudaDevice>, fp: &Fp4lPack, n2: usize) -> Result<FxDhs> {
     let (n, k) = fp.shape2("lm_head.weight")?;
-    anyhow::ensure!(n2 <= n && n2 % 128 == 0 && n2 / 128 <= 512 && k % 64 == 0 && k <= 4096,
+    anyhow::ensure!(n2 <= n && n2 % 128 == 0 && n2 / 128 <= 1024 && k % 64 == 0 && k <= 4096,
                     "FP4L draft-head screen: {n2} rows of [{n}, {k}] outside the kernels' contract");
     let raw = fp.raw_range("lm_head.weight", 0, (n2 * k * 2) as u64)?;
     let mut q = vec![0u8; n2 * k / 2];
@@ -76,7 +76,7 @@ pub(crate) fn dhs_logits(l: &Launcher, dhs: &FxDhs, head: &Quad, x: u64, logits:
     let nblk = dhs.n2 / 128;
     crate::metrics::fp4l_gemm("bf16", 1);
     xflaunch!(l, "xf_dhs_screen", (nblk as u32, 1, 1), (256, 1, 1), 0, (&dhs.q, &dhs.s, x, &dhs.bmax, logits, dhs.k as i32))?;
-    xflaunch!(l, "xf_dhs_select", (1, 1, 1), (512, 1, 1), 0, (&dhs.bmax, &dhs.cand, nblk as i32))?;
+    xflaunch!(l, "xf_dhs_select", (1, 1, 1), (1024, 1, 1), 0, (&dhs.bmax, &dhs.cand, nblk as i32))?;
     xflaunch!(l, "xf_dhs_rescore", (DHS_T as u32, 1, 1), (256, 1, 1), 0, (w, x, logits, &dhs.cand, dhs.k as i32))
 }
 
@@ -93,7 +93,7 @@ pub(crate) fn dhs_logits_m(l: &Launcher, dhs: &FxDhs, head: &Quad, x: u64, logit
     crate::metrics::fp4l_gemm("bf16", m);
     xflaunch!(l, "xf_dhs_screen_m", (nblk as u32, 1, 1), (256, 1, 1), smem as u32,
               (&dhs.q, &dhs.s, x, &dhs.bmax, logits, dhs.k as i32, dhs.n2 as i32, m as i32))?;
-    xflaunch!(l, "xf_dhs_select_m", (m as u32, 1, 1), (512, 1, 1), 0, (&dhs.bmax, &dhs.cand, nblk as i32))?;
+    xflaunch!(l, "xf_dhs_select_m", (m as u32, 1, 1), (1024, 1, 1), 0, (&dhs.bmax, &dhs.cand, nblk as i32))?;
     xflaunch!(l, "xf_dhs_rescore_m", (DHS_T as u32, m as u32, 1), (256, 1, 1), 0,
               (w, x, logits, &dhs.cand, dhs.k as i32, dhs.n2 as i32))
 }

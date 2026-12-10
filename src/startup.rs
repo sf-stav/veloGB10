@@ -262,7 +262,7 @@ pub fn config_lines(args: &[String]) -> Vec<String> {
         or_default(kv.as_deref(), if isg4 {
             "bf12 (lossless dual sliding+global)"
         } else if isk31 {
-            "bf12 (lossless compressed NoPE MLA)"
+            "nvfp4-mla (NVFP4 NoPE MLA + INT8 indexer)"
         } else {
             "per model"
         })));

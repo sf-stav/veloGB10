@@ -785,6 +785,226 @@ extern "C" __global__ void moe_router_topk_b(int* ids, float* wts, const __nv_bf
     }
 }
 
+// Phase Q4: Budgeted Verify-Batch MoE Router (`moe_router_topk_budget_b`) — explicit opt-in
+// (`--spec-profile fast` / `--moe-budget`). 1 CTA x 256 threads, ZERO atomics, ZERO .local spills,
+// 100% CUDA-graph safe (reads `budget_dev[0]` per replay).
+// - Every token keeps its top `keep_eff = clamp(2*budget/B, 2, keep)` experts guaranteed (or
+//   `keep` if `keep < 2`).
+// - Remaining budget slots up to `budget` are filled by experts with highest aggregate top-K
+//   softmax probability mass across the `B` verify rows (tie-break to lower expert id).
+// - Each row then pulls up to `K` experts from its top-20 router candidates that lie in the
+//   selected set (in rank order: its top `keep_eff` first, then free shared-set rides from ranks
+//   `keep_eff..20`).
+// - Weights use Parseval / James-Stein renormalization (`use_parseval != 0`):
+//       `denom = (1 - beta) * sum_topk + beta * sum_kept` (default `beta = -0.25`)
+//   or plain `denom = sum_kept` when `use_parseval == 0`.
+// - Unused slots receive `id = -1, wt = 0.0f` when `allow_neg1 != 0` (TFQ5 skips `id < 0`),
+//   or `id = picked[0], wt = 0.0f` when `allow_neg1 == 0` (dense/NVFP4).
+// Supports `E <= 512`, `K <= 16`, `2 <= B <= 16`.
+extern "C" __global__ __launch_bounds__(256, 1) void moe_router_topk_budget_b(
+    int* __restrict__ ids, float* __restrict__ wts,
+    const __nv_bfloat16* __restrict__ logits,
+    const int* __restrict__ budget_dev,
+    int E, int K, int B, int keep, float parseval_beta, int flags)
+{
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const bool use_parseval = (flags & 1) != 0;
+    const bool allow_neg1   = (flags & 2) != 0;
+    const int budget = budget_dev ? budget_dev[0] : 0;
+    const int C = (E < 20) ? E : 20;
+
+    int keep_eff = keep;
+    if (keep_eff > K) keep_eff = K;
+    if (keep_eff < 1) keep_eff = 1;
+    if (budget > 0 && keep_eff >= 2 && B > 0) {
+        int dyn = (2 * budget) / B;
+        if (dyn < 2) dyn = 2;
+        if (dyn < keep_eff) keep_eff = dyn;
+    }
+
+    __shared__ float s_row[8][512];     // 16 KiB: 8 warps compute 8 rows in parallel (2 passes for B<=16)
+    __shared__ int   s_cid[16][20];     // 1.28 KiB: top-C candidate expert ids per row
+    __shared__ float s_cp[16][20];      // 1.28 KiB: full-softmax probabilities of top-C candidates
+    __shared__ float s_sum_topk[16];    // 64 B: row top-K probability sum
+    __shared__ float s_score[512];      // 2 KiB: aggregate top-K probability mass across B rows
+    __shared__ unsigned s_core[16];     // 64 B: bitmask of guaranteed top-keep_eff experts (up to 512)
+    __shared__ unsigned s_set[16];      // 64 B: bitmask of final active expert set (up to 512)
+
+    // Stage 1: Full softmax over E + exact top-C (C=20) extraction per row (8 rows in parallel).
+    for (int pass = 0; pass < 2; ++pass) {
+        const int b = warp + pass * 8;
+        if (b < B) {
+            float* rw = s_row[warp];
+            float mx = -1e30f;
+            for (int e = lane; e < E; e += 32) {
+                const float v = __bfloat162float(logits[e + (long long)b * E]);
+                rw[e] = v;
+                if (v > mx) mx = v;
+            }
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, o));
+
+            float z = 0.0f;
+            for (int e = lane; e < E; e += 32) {
+                const float ev = __expf(rw[e] - mx);
+                rw[e] = ev;
+                z += ev;
+            }
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) z += __shfl_xor_sync(0xFFFFFFFFu, z, o);
+            const float inv_z = (z > 0.0f) ? (1.0f / z) : 0.0f;
+            for (int e = lane; e < E; e += 32) rw[e] *= inv_z;
+            __syncwarp();
+
+            float topk_sum = 0.0f;
+            for (int j = 0; j < C; ++j) {
+                float bv = -1.0f;
+                int bi = E;
+                for (int e = lane; e < E; e += 32) {
+                    const float pv = rw[e];
+                    if (pv > bv || (pv == bv && e < bi)) { bv = pv; bi = e; }
+                }
+                #pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, o);
+                    const int   oi = __shfl_xor_sync(0xFFFFFFFFu, bi, o);
+                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                }
+                if (lane == 0) {
+                    const int id = (bi >= 0 && bi < E) ? bi : 0;
+                    s_cid[b][j] = id;
+                    s_cp[b][j]  = (bv > 0.0f) ? bv : 0.0f;
+                    if (j < K) topk_sum += s_cp[b][j];
+                    rw[id] = -2.0f;
+                }
+                __syncwarp();
+            }
+            if (lane == 0) s_sum_topk[b] = topk_sum;
+        }
+    }
+    __syncthreads();
+
+    // Stage 2: Build aggregate top-K score per expert and core bitmask (top-keep_eff of all rows).
+    // If the union of top-keep_eff experts exceeds `budget`, step `keep_eff` down (never below 2)
+    // so the distinct-expert budget cap is actually honored on wide verify batches (e.g. M=8..16).
+    const int n_words = (E + 31) >> 5;
+    if (tid < 16) {
+        s_core[tid] = 0u;
+        s_set[tid]  = 0u;
+    }
+    __syncthreads();
+
+    for (int w = warp; w < n_words; w += 8) {
+        const int e = (w << 5) | lane;
+        if (e < E) {
+            float sc = 0.0f;
+            for (int b = 0; b < B; ++b) {
+                for (int j = 0; j < K; ++j) {
+                    if (s_cid[b][j] == e) {
+                        sc += s_cp[b][j];
+                        break;
+                    }
+                }
+            }
+            s_score[e] = sc;
+        }
+    }
+    __syncthreads();
+
+    int core_cnt = 0;
+    for (;;) {
+        for (int w = warp; w < n_words; w += 8) {
+            const int e = (w << 5) | lane;
+            bool is_core = false;
+            if (e < E) {
+                for (int b = 0; b < B && !is_core; ++b) {
+                    for (int j = 0; j < keep_eff; ++j) {
+                        if (s_cid[b][j] == e) { is_core = true; break; }
+                    }
+                }
+            }
+            const unsigned core_mask = __ballot_sync(0xFFFFFFFFu, is_core);
+            if (lane == 0) s_core[w] = core_mask;
+        }
+        __syncthreads();
+        core_cnt = 0;
+        for (int w = 0; w < n_words; ++w) core_cnt += __popc(s_core[w]);
+        if (budget <= 0 || core_cnt <= budget || keep_eff <= 2) break;
+        keep_eff--;
+        __syncthreads();
+    }
+    const int need = (budget > core_cnt) ? (budget - core_cnt) : 0;
+
+    // Deterministic exact rank selection (zero atomics, zero sort): select top `need` non-core
+    // experts with positive top-K mass (tie-break to lower expert id).
+    for (int w = warp; w < n_words; w += 8) {
+        const int e = (w << 5) | lane;
+        bool sel = false;
+        if (e < E) {
+            const bool is_core = ((s_core[w] >> lane) & 1u) != 0u;
+            if (is_core) {
+                sel = true;
+            } else if (budget <= 0) {
+                // budget <= 0 sentinel: keep all active top-K experts (exact fallback)
+                sel = (s_score[e] > 0.0f);
+            } else if (need > 0 && s_score[e] > 0.0f) {
+                const float my_sc = s_score[e];
+                int ahead = 0;
+                for (int e2 = 0; e2 < E; ++e2) {
+                    if (((s_core[e2 >> 5] >> (e2 & 31)) & 1u) != 0u) continue;
+                    const float o_sc = s_score[e2];
+                    if (o_sc > my_sc || (o_sc == my_sc && e2 < e)) {
+                        ahead++;
+                    }
+                }
+                sel = (ahead < need);
+            }
+        }
+        const unsigned set_mask = __ballot_sync(0xFFFFFFFFu, sel);
+        if (lane == 0) s_set[w] = set_mask;
+    }
+    __syncthreads();
+
+    // Stage 3: Per-row pick from top-C candidates in s_set + Parseval / James-Stein renorm.
+    // Two register-only passes over j = 0..C-1 (zero thread-local arrays -> zero .local spills!).
+    if (tid < B) {
+        const int b = tid;
+        int picked = 0;
+        int first_id = 0;
+        float sum_kept = 0.0f;
+        for (int j = 0; j < C && picked < K; ++j) {
+            const int e = s_cid[b][j];
+            if (((s_set[e >> 5] >> (e & 31)) & 1u) != 0u) {
+                if (picked == 0) first_id = e;
+                sum_kept += s_cp[b][j];
+                picked++;
+            }
+        }
+        const float sum_topk = s_sum_topk[b];
+        float denom = use_parseval
+            ? ((1.0f - parseval_beta) * sum_topk + parseval_beta * sum_kept)
+            : sum_kept;
+        if (denom < 1e-12f) denom = 1e-12f;
+        const float inv_d = 1.0f / denom;
+        const int pad_id = allow_neg1 ? -1 : first_id;
+        int slot = 0;
+        for (int j = 0; j < C && slot < K; ++j) {
+            const int e = s_cid[b][j];
+            if (((s_set[e >> 5] >> (e & 31)) & 1u) != 0u) {
+                ids[slot + b * K] = e;
+                wts[slot + b * K] = s_cp[b][j] * inv_d;
+                slot++;
+            }
+        }
+        for (; slot < K; ++slot) {
+            ids[slot + b * K] = pad_id;
+            wts[slot + b * K] = 0.0f;
+        }
+    }
+}
+
 // Router (hy_v3): logits [E, B] col-major, bias [E] fp32. Per token: score_e = sigmoid(logit_e) in
 // fp32; top-K selected by score_e + bias_e (the learned noaux balancing bias — SELECTION ONLY); the
 // combine weights are the UN-biased sigmoid scores at the selected indices, renormalized

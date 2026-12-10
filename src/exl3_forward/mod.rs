@@ -496,6 +496,11 @@ struct PleDev {
     norm_conv_w: CudaSlice<u16>,
     conv_w: CudaSlice<u16>,     // [10240*4] f16, row-major [d][k]
     shards: Vec<std::fs::File>, // 128 trellis shard files
+    /// Source file path per shard (used by `ple_cache` to detect NAS/HDD mounts and stage to local NVMe).
+    shard_paths: Vec<std::path::PathBuf>,
+    /// Local NVMe flat PLE cache (auto-staged when streaming PLE from NAS/HDD via `ple_cache`).
+    /// For both EXL3 trellis and FP4L NVFP4 (interleaved 90-B rows), row `uid` sits at `uid * row_bytes`.
+    local_ssd: std::sync::OnceLock<crate::ple_cache::StagedPleFile>,
     // RAM-resident n-gram table (owner flag 2026-09-25; the reference implementation's EXL3_NGRAM_STREAM=0): each
     // shard's data section read once at load. None = per-token pread through the page cache —
     // measured 0.35 ms/round host when the cache holds the working set, 2.0-2.7 ms when GPU
@@ -817,6 +822,10 @@ pub struct Scratch {
     offs_d: CudaSlice<u64>,
     idxmap: CudaSlice<i32>,
     esel: CudaSlice<i32>, // S-A3-f Item 2: device live-expert count ([1])
+    rmask: CudaSlice<u32>, // Phase FN1: per-active-expert active-row bitmask ([emax])
+    moe_budget_dev: CudaSlice<i32>, // Phase FN2: 1-int device cap for opt-in --moe-budget
+    moe_budget_cur: i32, // host shadow for moe_budget_dev (avoids redundant htod uploads)
+    moe_emax_cap: usize, // Phase FN2.2: grid emax cap during verify capture (0 = full idxmap.len())
     xh_e: CudaSlice<u16>,
     ygu_raw: CudaSlice<u16>,
     ygu: CudaSlice<u16>,
@@ -926,6 +935,11 @@ pub struct Scratch {
     vmask: CudaSlice<u32>,
     vmask_flags: CudaSlice<i32>,
     vmask_live: bool,
+    // SCHEMA-SPEC: a schema lane's FSM for the NEXT speculative verify (`set_vspec`): the
+    // lane's JSON-schema machine, its state after the round's input token b, and whether the
+    // constraint is armed. ONE-SHOT: `mtp_verify` takes it, builds one allowed-token mask per
+    // verify row by walking the drafts through the machine, and stages them with set_vmask.
+    vspec: Option<(Arc<crate::json_schema::SchemaMask>, u32, bool)>,
     /// Logprobs at TP (owner 2026-11-02): a lane of this step reports log probabilities, so the LM-head tail must
     /// leave FULL logits rows (the TP row gather / the replicated head, as for a sampled row) instead of the
     /// vocabulary-parallel greedy key exchange. Set per step by the scheduler from its lanes (identical on every
@@ -1118,6 +1132,10 @@ pub struct PrefillScratch {
     offs_row: CudaSlice<i32>,
     cnt: CudaSlice<i32>,
     moerows: CudaSlice<i32>,
+    // Phase FN2: wide_verify budgeted MoE routing cap (0 = uncapped, never active during prompt prefill)
+    moe_budget_dev: CudaSlice<i32>,
+    moe_budget_cur: i32,
+    in_wide_verify: bool,
     // PLE
     ple_emb: CudaSlice<u16>,
     ple_key16: CudaSlice<u16>,
@@ -1398,3 +1416,6 @@ mod rope_tests;
 mod spill_region_tests;
 #[cfg(test)]
 mod dsplitk_tests;
+/// SCHEMA-SPEC host-only tests for `schema_verify_masks` row/state alignment and `vmask_key` bit 47.
+#[cfg(test)]
+mod schema_verify_tests;

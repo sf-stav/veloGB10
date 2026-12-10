@@ -128,10 +128,10 @@ impl FwdModel {
                   (&mut sc.x, xs, (r0 * h) as i64, n as i32))?;
         // the verify's own lm_head tail (verify_kernels): at TP the vocab-parallel greedy key merge or the shard row
         // all-gather give every rank the same ids / full rows; at TP=1 (no shard) the replicated head, as before
-        if self.vp_greedy(sc, m) {
+        if self.vp_greedy_for(sc, m, false) {
             self.vp_greedy_tail(&l, sc, m)?;
         } else {
-            if self.vp_gather(sc, m) {
+            if self.vp_gather_for(sc, m, false) {
                 self.vp_gather_tail(&l, sc, m)?;
             } else {
                 exl3_chain(&l, &self.lm_head, &sc.x, &mut sc.chain_xh, &mut sc.chain_yraw, &mut sc.logits, m, &sc.chain_ws)?;

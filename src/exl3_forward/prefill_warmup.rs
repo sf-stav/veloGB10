@@ -280,6 +280,10 @@ impl FwdModel {
                   "xq_tp_wait_add_dec", "xq_tp_wait_add_dec_single", "xq_argmax_rows_vp", "xq_tp_wait_keys", "xq_vp_gather_k1", "xq_vp_gather_k2", "xq_vp_gather4_k1", "xq_vp_gather4_k2", "xq_dh_screen_k1", "xq_moe_gu_epi", "xq_moe_gu_epi_sh",
                   WP20_GU_FOLD_FN, "xq_moe_dn_epi_k8", "xq_moe_dn_epi_sh_k8", "xq_moe_dn_epi_k10", "xq_moe_dn_epi_sh_k10",
                   "xq_moe_gu_epi_c2", "xq_moe_gu_epi_c4", "xq_moe_gu_epi_b4", "xq_moe_gu_epi_b4_c2", "xq_moe_gu_epi_b4_c4",
+                  "xq_moe_gu_epi_m", "xq_moe_gu_epi_c2_m", "xq_moe_gu_epi_c4_m", "xq_moe_gu_epi_f_m", "xq_moe_dn_epi_k10_m",
+                  "xq_moe_gu_epi_b4_m", "xq_moe_gu_epi_b4_c2_m", "xq_moe_gu_epi_b4_c4_m", "xq_moe_dn_epi_b4_k10_m",
+                  "xq_moe_gu_epi_b2_m", "xq_moe_gu_epi_b2_c2_m", "xq_moe_gu_epi_b2_c4_m", "xq_moe_dn_epi_b2_k10_m",
+                  "xq_moe_route_budget", "xq_router_gemv_c_r16", "xq_greedy_relax_rows", "xq_sample_rows_rq_relax",
                   "xq_moe_dn_epi_b4_k10"] {
             let _ = xq_raw_fn(f);
         }
@@ -323,7 +327,7 @@ impl FwdModel {
                     if step_ok {
                         // decode step: m = 1 (seam steps, control rounds) up to every lane (batched plain lanes)
                         for m in 1..=lanes {
-                            let key = gkey_of(m, sparse, qb) | sk(sc) | self.vp_key(sc, m);
+                            let key = gkey_of(m, sparse, qb) | sk(sc) | self.vp_key_for(sc, m, false);
                             if self.graphs.lock().unwrap().contains_key(&key) { continue; }
                             if over() { note += cap_str; return Ok(()); }
                             sc.qsa_grid_nblk = qg;
@@ -331,11 +335,12 @@ impl FwdModel {
                         }
                     }
                     let Some(h) = head else { continue };
+                    let fast_ema = !dds && crate::gpu::spec_profile_cfg(true).fast;
                     for s in 0..lanes {
                         if verify_ok {
-                            let widths: Vec<usize> = if dds { (2..=k + 1).collect() } else { vec![k + 1] };
+                            let widths: Vec<usize> = if dds || fast_ema { (2..=k + 1).collect() } else { vec![k + 1] };
                             for m in widths {
-                                let key = vkey_of(s, m, sparse, qb) | sk(sc) | rq_verify_key(sc) | self.vp_key(sc, m);
+                                let key = vkey_of(s, m, sparse, qb) | sk(sc) | rq_verify_key(sc) | self.vp_key_for(sc, m, true);
                                 if self.graphs.lock().unwrap().contains_key(&key) { continue; }
                                 if over() { note += cap_str; return Ok(()); }
                                 sc.qsa_grid_nblk = qg;
@@ -352,11 +357,20 @@ impl FwdModel {
                                     self.capture_pass_graph(&l, sc, h, i, sparse, key);
                                 }
                             } else {
-                                let key = dkey_of(s, k, sparse, qb) | self.pen_draft_key(sc) | sk(sc);
-                                if !self.graphs.lock().unwrap().contains_key(&key) {
-                                    if over() { note += cap_str; return Ok(()); }
-                                    sc.qsa_grid_nblk = qg;
-                                    self.capture_draft_graph(&l, sc, h, k, sparse, key);
+                                let mut dk_list: Vec<usize> = if fast_ema {
+                                    vec![5, 7, 10, k].into_iter().filter(|&kd| kd >= 1 && kd <= k).collect()
+                                } else {
+                                    vec![k]
+                                };
+                                dk_list.sort_unstable();
+                                dk_list.dedup();
+                                for kd in dk_list {
+                                    let key = dkey_of(s, kd, sparse, qb) | self.pen_draft_key(sc) | sk(sc);
+                                    if !self.graphs.lock().unwrap().contains_key(&key) {
+                                        if over() { note += cap_str; return Ok(()); }
+                                        sc.qsa_grid_nblk = qg;
+                                        self.capture_draft_graph(&l, sc, h, kd, sparse, key);
+                                    }
                                 }
                             }
                         }

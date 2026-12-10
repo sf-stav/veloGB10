@@ -7,8 +7,9 @@
 //! `vmm_pages_freed`), never from a second formula. The node never runs the gate: holding a request is head-only
 //! state (the waiting deque), and a refused request never ships.
 //!
-//! Dormant today: on a TP rank `kv_vmm::mode_from_opts` falls back to the stock allocation (one notice line at bind),
-//! and the gate runs only with a lazy pool under TP. Contributed by @AbsolomBane (veloGB10 #43).
+//! Live with a lazy pool under TP: `kv_vmm::mode_from_opts` serves it when every rank's page table is identical
+//! (uniform KV-head shards), which is what makes this head-only arithmetic exact for every rank. Contributed by
+//! @AbsolomBane (veloGB10 #43) and @ccgauvin94 (veloGB10 #66/#67).
 
 use super::*;
 
@@ -23,10 +24,10 @@ pub(super) enum GateDecision {
     Refuse(String),
 }
 
-/// Under TP the idle-lane eviction is still single-box only (`vmm_evict_idle` returns early when `self.tp` is set),
-/// so the gate must not count pages an eviction would free: none would be freed. Turn this on in the same change
-/// that lets the eviction run under TP.
-pub(super) const TP_EVICTS: bool = false;
+/// TP: the idle-lane eviction runs on every rank (`vmm_evict_idle`), because every rank's page table is identical
+/// under a uniform KV-head shard (see `kv_vmm::resolve_mode`), so the pages an eviction frees on the head are freed
+/// on every rank at the same program point. The gate may therefore charge victims, exactly as a single box does.
+pub(super) const TP_EVICTS: bool = true;
 
 /// The decision, pure: `need` pages for the prompt; `free` pages unmapped now; `reserved` pages already charged to
 /// Admits this head shipped but no rank has applied yet; `victims` = pages each idle victim would free, in the
@@ -82,7 +83,11 @@ impl Exl3Scheduler {
                 .filter(|&&(_, v)| !pending_free.contains(&v))
                 .map(|&(_, v)| self.model.vmm_pages_freed(v, 0).unwrap_or(0)).collect()
         } else { Vec::new() };
-        let running = self.lanes.iter().enumerate().any(|(s, l)| l.is_some() && !pending_free.contains(&s));
+        // "a lane will still decode" must include an Admit this head already shipped in this iteration: it has
+        // not APPLIED yet, so `self.lanes` still shows that slot free, and reading only the applied state refused
+        // a burst instead of holding it for its turn.
+        let running = reserved > 0
+            || self.lanes.iter().enumerate().any(|(s, l)| l.is_some() && !pending_free.contains(&s));
         gate_decide(need, free, reserved, &victims, TP_EVICTS, running)
     }
 }

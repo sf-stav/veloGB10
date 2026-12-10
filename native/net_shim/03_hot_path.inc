@@ -8,25 +8,150 @@
 //   [8..16) = TP_LEN_TAG(epoch, wire) (eliminates WR0 and the N-way len_peer[e] cache-line collision).
 typedef struct { uint64_t epoch; uint64_t len_tag; } TpCommit16;
 
-// Post every currently-ready epoch as ONE linked WR list (round-3 R3a: drain what is ready, never wait
-// to form a batch). World-2 primary links can carry pipelined (G > 1) asymmetric sequence-parallel
-// exchanges (send_len != recv_len when prompt_len is odd), so ship WR0 (8 B inline len_tag -> len_peer[e])
-// alongside payload+tail and 16 B inline TpCommit16 (single-epoch fast path reads pcf[1] directly;
-// multi-epoch bursts fall back to len_peer[e], never assuming local_len == peer_len).
+// World==2 control-plane RDMA_WRITE_WITH_IMM send helper (used by pre-proxy net_exchange on main
+// thread and post-proxy net_proxy_loop_world2 on proxy thread so IBV_THREAD_DOMAIN stays 1-threaded).
+static int w2_post_xchg_send(NetCtx* c, int nbytes, uint64_t g) {
+    void* sptr = net_send_hptr(c);
+    uint64_t raddr = xchg_remote_slot(c, g);
+    uint32_t rkey = control_remote_rkey(c);
+    if (c->qpx) {
+        struct ibv_qp_ex* qpx = c->qpx;
+        ibv_wr_start(qpx);
+        qpx->wr_id = TP_XCHG_WR_ID;
+        qpx->wr_flags = IBV_SEND_SIGNALED;
+        ibv_wr_rdma_write_imm(qpx, rkey, raddr, (__be32)g);
+        ibv_wr_set_sge(qpx, c->mr->lkey, (uint64_t)sptr, (uint32_t)nbytes);
+        return ibv_wr_complete(qpx);
+    }
+    struct ibv_sge sge; memset(&sge, 0, sizeof(sge));
+    sge.addr = (uint64_t)sptr; sge.length = (uint32_t)nbytes; sge.lkey = c->mr->lkey;
+    struct ibv_send_wr wr, *bad = NULL; memset(&wr, 0, sizeof(wr));
+    wr.sg_list = &sge; wr.num_sge = 1; wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+    wr.send_flags = IBV_SEND_SIGNALED; wr.imm_data = (uint32_t)g; wr.wr_id = TP_XCHG_WR_ID;
+    wr.wr.rdma.remote_addr = raddr; wr.wr.rdma.rkey = rkey;
+    return ibv_post_send(c->qp, &wr, &bad);
+}
+
+// Phase 1C S=4 drain fence (proxy-thread only, preserving single-threaded IBV_THREAD_DOMAIN):
+// posts an 8 B inline signaled write of 0 to the dedicated scratch padding at TP_F_ABORT + 8 with
+// wr_id = epoch. RC FIFO order guarantees every prior unsignaled epoch <= epoch has retired when
+// this CQE lands in drain_cq(), advancing c->retired_epochs and TP_F_TX_RETIRED to epoch.
+static int w2_post_flush_fence(NetCtx* c, uint64_t epoch) {
+    uint64_t zero = 0;
+    uint64_t raddr = c->remote_addr + TP_F_ABORT + 8;
+    uint32_t rkey = c->remote_rkey;
+    if (c->qpx) {
+        struct ibv_qp_ex* qpx = c->qpx;
+        ibv_wr_start(qpx);
+        qpx->wr_id = epoch;
+        qpx->wr_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
+        ibv_wr_rdma_write(qpx, rkey, raddr);
+        ibv_wr_set_inline_data(qpx, &zero, 8);
+        return ibv_wr_complete(qpx);
+    }
+    struct ibv_sge sg = { .addr = (uint64_t)&zero, .length = 8, .lkey = 0 };
+    struct ibv_send_wr wr, *bad = NULL; memset(&wr, 0, sizeof(wr));
+    wr.wr_id = epoch; wr.opcode = IBV_WR_RDMA_WRITE; wr.sg_list = &sg; wr.num_sge = 1;
+    wr.send_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
+    wr.wr.rdma.remote_addr = raddr; wr.wr.rdma.rkey = rkey;
+    return ibv_post_send(c->qp, &wr, &bad);
+}
+
+// Post every currently-ready epoch as ONE batch (round-3 R3a: drain what is ready, never wait
+// to form a batch). Phase 1C upgrades for world==2:
+//   - Lock-free IBV_THREAD_DOMAIN + ibv_wr_* (zero QP mutex, zero WR memset, BlueFlame doorbell)
+//   - IBV_SEND_INLINE on payload WR whenever pay_len <= c->max_inline (zero DMA read for <=512 B)
+//   - S=4 CQE signaling (TP_SIGNAL_EVERY=4; R=8 >= 4 preserves I3/I4 while cutting CQE DMA 4x;
+//     falls back to S=1 for tail_drill / cq_hold / ts_on bench hooks)
+//   - Drops dead WR0 (len_tag) when c->recv_gpu!=0 (2 WRs instead of 3); keeps WR0 when !c->recv_gpu
+//     so pipelined asymmetric SP prefill (send_len != recv_len) stays 100% exact.
 // --tp-tail-drill (test only): every 4096th epoch INVERTS payload/commit — len_tag, commit, payload (signaled).
 static int post_range(NetCtx* c, uint64_t first, uint64_t last) {
     unsigned cnt = (unsigned)(last - first + 1);
     if (cnt > TP_MAX_POST_BATCH) cnt = TP_MAX_POST_BATCH;
 
+    volatile uint64_t* len_local = (volatile uint64_t*)((char*)c->hbuf + TP_LEN_LOCAL_OFF);
+    const int need_len_wr = !c->recv_gpu;
+    const int use_s4 = (!c->cq_hold && !c->ts_on);
+
+    if (c->qpx) {
+        struct ibv_qp_ex* qpx = c->qpx;
+        uint64_t tags[TP_MAX_POST_BATCH];
+        unsigned lens[TP_MAX_POST_BATCH];
+        for (unsigned i = 0; i < cnt; i++) {
+            uint64_t e = first + i;
+            uint64_t tag = len_local[e & (TP_LEN_EPOCHS - 1)];
+            uint64_t len = TP_LEN_TAG_BYTES(tag);
+            if (TP_LEN_TAG_EPOCH(tag) != e || len == 0 || len > c->slot_stride - TP_TAIL_BYTES) {
+                LOGE("LEN-RING DESYNC at epoch %llu: len_local[%llu]=%016llx (epoch bits %llu, len %llu, capacity %u)",
+                     (unsigned long long)e, (unsigned long long)(e & (TP_LEN_EPOCHS - 1)),
+                     (unsigned long long)tag, (unsigned long long)TP_LEN_TAG_EPOCH(tag),
+                     (unsigned long long)len, c->slot_stride - TP_TAIL_BYTES);
+                tp_set_abort(c, 9);
+                return -1;
+            }
+            tags[i] = tag;
+            lens[i] = (unsigned)len;
+        }
+        ibv_wr_start(qpx);
+        for (unsigned i = 0; i < cnt; i++) {
+            uint64_t e = first + i;
+            TpCommit16 cm = { e, tags[i] };
+            const int invert = c->tail_drill && (e % 4096 == 0);
+            const unsigned pay_len = lens[i] + TP_TAIL_BYTES;
+            const int pay_inline = (pay_len <= c->max_inline);
+            void* sptr = send_slot(c, e);
+            const uint64_t pay_raddr = peer_recv_raddr(c, e);
+            const uint64_t cm_raddr = c->remote_addr + TP_F_PEER_COMMITTED;
+            const int sig = (use_s4 && !invert)
+                ? (((++c->qp_posted[0]) & (TP_SIGNAL_EVERY - 1)) == 0)
+                : 1;
+
+            if (need_len_wr) {
+                qpx->wr_id = e;
+                qpx->wr_flags = IBV_SEND_INLINE;
+                ibv_wr_rdma_write(qpx, c->remote_rkey,
+                                  c->remote_addr + TP_LEN_PEER_OFF + (e & (TP_LEN_EPOCHS - 1)) * 8ull);
+                ibv_wr_set_inline_data(qpx, &cm.len_tag, 8);
+            }
+            if (!invert) {
+                qpx->wr_id = e;
+                qpx->wr_flags = pay_inline ? IBV_SEND_INLINE : 0;
+                ibv_wr_rdma_write(qpx, c->remote_rkey, pay_raddr);
+                if (pay_inline) ibv_wr_set_inline_data(qpx, sptr, pay_len);
+                else            ibv_wr_set_sge(qpx, c->mr->lkey, (uint64_t)sptr, pay_len);
+
+                qpx->wr_id = e;
+                qpx->wr_flags = IBV_SEND_INLINE | (sig ? IBV_SEND_SIGNALED : 0);
+                ibv_wr_rdma_write(qpx, c->remote_rkey, cm_raddr);
+                ibv_wr_set_inline_data(qpx, &cm, sizeof(TpCommit16));
+            } else {
+                qpx->wr_id = e;
+                qpx->wr_flags = IBV_SEND_INLINE;
+                ibv_wr_rdma_write(qpx, c->remote_rkey, cm_raddr);
+                ibv_wr_set_inline_data(qpx, &cm, sizeof(TpCommit16));
+
+                qpx->wr_id = e;
+                qpx->wr_flags = IBV_SEND_SIGNALED | (pay_inline ? IBV_SEND_INLINE : 0);
+                ibv_wr_rdma_write(qpx, c->remote_rkey, pay_raddr);
+                if (pay_inline) ibv_wr_set_inline_data(qpx, sptr, pay_len);
+                else            ibv_wr_set_sge(qpx, c->mr->lkey, (uint64_t)sptr, pay_len);
+            }
+        }
+        int rc = ibv_wr_complete(qpx);
+        if (rc) { LOGE("post_range(qpx) rc=%d (%s)", rc, strerror(rc)); tp_set_abort(c, 3); return -1; }
+        c->posted_epochs += cnt;
+        if (c->ts_on) { uint64_t t = now_ns(); for (unsigned i = 0; i < cnt; i++) stamp(c, first+i, TP_CTS_POSTED, t); }
+        return (int)cnt;
+    }
+
     struct ibv_send_wr wr[3 * TP_MAX_POST_BATCH];
     struct ibv_sge     sg[3 * TP_MAX_POST_BATCH];
     TpCommit16         cmv[TP_MAX_POST_BATCH];      // 16 B inline {epoch, len_tag}; copied into WQE at post time
-
-    volatile uint64_t* len_local = (volatile uint64_t*)((char*)c->hbuf + TP_LEN_LOCAL_OFF);
+    unsigned nw = 0;
 
     for (unsigned i = 0; i < cnt; i++) {
         uint64_t e = first + i;
-        // This epoch's wire length. K1 published it before gpu_ready; verify the generation.
         uint64_t tag = len_local[e & (TP_LEN_EPOCHS - 1)];
         uint64_t len = TP_LEN_TAG_BYTES(tag);
         if (TP_LEN_TAG_EPOCH(tag) != e || len == 0 || len > c->slot_stride - TP_TAIL_BYTES) {
@@ -39,48 +164,49 @@ static int post_range(NetCtx* c, uint64_t first, uint64_t last) {
         }
         cmv[i].epoch = e;
         cmv[i].len_tag = tag;
-        // Drill: does this epoch ship commit-before-payload?
         const int invert = c->tail_drill && (e % 4096 == 0);
-        const int li = 0;                     // len_tag WR always first
-        const int pi = invert ? 2 : 1;        // payload WR slot within the triple
-        const int ci = invert ? 1 : 2;        // commit WR slot within the triple
+        const unsigned pay_len = (unsigned)(len + TP_TAIL_BYTES);
+        const int pay_inline = (pay_len <= c->max_inline);
+        const int sig = (use_s4 && !invert)
+            ? (((++c->qp_posted[0]) & (TP_SIGNAL_EVERY - 1)) == 0)
+            : 1;
 
-        sg[3*i+li] = (struct ibv_sge){ .addr = (uint64_t)&cmv[i].len_tag, .length = 8, .lkey = 0 };
-        sg[3*i+pi] = (struct ibv_sge){ .addr   = (uint64_t)send_slot(c, e),
-                                       .length = (unsigned)(len + TP_TAIL_BYTES),
-                                       .lkey   = c->mr->lkey };
-        sg[3*i+ci] = (struct ibv_sge){ .addr = (uint64_t)&cmv[i], .length = sizeof(TpCommit16), .lkey = 0 };
+        unsigned base = nw;
+        unsigned per = need_len_wr ? 3u : 2u;
+        memset(&wr[base], 0, per * sizeof(wr[0]));
 
-        memset(&wr[3*i], 0, 3 * sizeof(wr[0]));
+        if (need_len_wr) {
+            sg[base] = (struct ibv_sge){ .addr = (uint64_t)&cmv[i].len_tag, .length = 8, .lkey = 0 };
+            wr[base].wr_id = e; wr[base].opcode = IBV_WR_RDMA_WRITE;
+            wr[base].sg_list = &sg[base]; wr[base].num_sge = 1;
+            wr[base].send_flags = IBV_SEND_INLINE;
+            wr[base].wr.rdma.remote_addr = c->remote_addr + TP_LEN_PEER_OFF + (e & (TP_LEN_EPOCHS - 1)) * 8ull;
+            wr[base].wr.rdma.rkey = c->remote_rkey;
+            base++;
+        }
+        const unsigned pi = invert ? (base + 1) : base;
+        const unsigned ci = invert ? base : (base + 1);
 
-        // len_tag WR -> peer len_peer[e % TP_LEN_EPOCHS]
-        wr[3*i+li].wr_id      = e;
-        wr[3*i+li].opcode     = IBV_WR_RDMA_WRITE;
-        wr[3*i+li].sg_list    = &sg[3*i+li]; wr[3*i+li].num_sge = 1;
-        wr[3*i+li].send_flags = IBV_SEND_INLINE;
-        wr[3*i+li].wr.rdma.remote_addr = c->remote_addr + TP_LEN_PEER_OFF + (e & (TP_LEN_EPOCHS - 1)) * 8ull;
-        wr[3*i+li].wr.rdma.rkey        = c->remote_rkey;
+        sg[pi] = (struct ibv_sge){ .addr = (uint64_t)send_slot(c, e), .length = pay_len,
+                                   .lkey = pay_inline ? 0 : c->mr->lkey };
+        sg[ci] = (struct ibv_sge){ .addr = (uint64_t)&cmv[i], .length = sizeof(TpCommit16), .lkey = 0 };
 
-        // payload WR
-        wr[3*i+pi].wr_id      = e;
-        wr[3*i+pi].opcode     = IBV_WR_RDMA_WRITE;
-        wr[3*i+pi].sg_list    = &sg[3*i+pi]; wr[3*i+pi].num_sge = 1;
-        wr[3*i+pi].send_flags = invert ? IBV_SEND_SIGNALED : 0;
-        wr[3*i+pi].wr.rdma.remote_addr = peer_recv_raddr(c, e);
-        wr[3*i+pi].wr.rdma.rkey        = c->remote_rkey;
+        wr[pi].wr_id = e; wr[pi].opcode = IBV_WR_RDMA_WRITE;
+        wr[pi].sg_list = &sg[pi]; wr[pi].num_sge = 1;
+        wr[pi].send_flags = (invert ? IBV_SEND_SIGNALED : 0) | (pay_inline ? IBV_SEND_INLINE : 0);
+        wr[pi].wr.rdma.remote_addr = peer_recv_raddr(c, e);
+        wr[pi].wr.rdma.rkey = c->remote_rkey;
 
-        // commit WR (16 B inline {epoch, len_tag} -> peer_committed[0..16))
-        wr[3*i+ci].wr_id      = e;
-        wr[3*i+ci].opcode     = IBV_WR_RDMA_WRITE;
-        wr[3*i+ci].sg_list    = &sg[3*i+ci]; wr[3*i+ci].num_sge = 1;
-        wr[3*i+ci].send_flags = IBV_SEND_INLINE | (invert ? 0 : IBV_SEND_SIGNALED);
-        wr[3*i+ci].wr.rdma.remote_addr = c->remote_addr + TP_F_PEER_COMMITTED;
-        wr[3*i+ci].wr.rdma.rkey        = c->remote_rkey;
+        wr[ci].wr_id = e; wr[ci].opcode = IBV_WR_RDMA_WRITE;
+        wr[ci].sg_list = &sg[ci]; wr[ci].num_sge = 1;
+        wr[ci].send_flags = IBV_SEND_INLINE | ((!invert && sig) ? IBV_SEND_SIGNALED : 0);
+        wr[ci].wr.rdma.remote_addr = c->remote_addr + TP_F_PEER_COMMITTED;
+        wr[ci].wr.rdma.rkey = c->remote_rkey;
 
-        wr[3*i+0].next = &wr[3*i+1];
-        wr[3*i+1].next = &wr[3*i+2];
-        wr[3*i+2].next = (i + 1 < cnt) ? &wr[3*(i+1)] : NULL;
+        nw += per;
     }
+    for (unsigned k = 0; k + 1 < nw; k++) wr[k].next = &wr[k + 1];
+    wr[nw - 1].next = NULL;
 
     struct ibv_send_wr* bad = NULL;
     int rc = ibv_post_send(c->qp, &wr[0], &bad);
@@ -440,6 +566,12 @@ void net_proxy_loop(NetCtx* c, int core) {
     net_proxy_loop_nway(c, core);
 }
 
+#if defined(__aarch64__)
+static inline void tp_gpu_ready_barrier(void) { __asm__ __volatile__("dmb ishld" ::: "memory"); }
+#else
+static inline void tp_gpu_ready_barrier(void) { __atomic_thread_fence(__ATOMIC_ACQUIRE); }
+#endif
+
 // The pre-P3 world==2 proxy loop, byte-for-byte (single QP, single peer_committed/cpu_done).
 static void net_proxy_loop_world2(NetCtx* c, int core) {
     // Own cq_send from here on: net_exchange polls only cq_startup + the xchg_send_done handoff.
@@ -471,7 +603,7 @@ static void net_proxy_loop_world2(NetCtx* c, int core) {
     unsigned  wdog_ticks = 0;      // spin counter so the clock is read rarely
     ProxyIdle idle; proxy_idle_init(&idle, c->recv_gpu ? 1 : 2);   // CPUIDLE: park after --proxy-idle-us with nothing owed; owed park on the line the wait needs
 
-    while (!c->aborted && !__atomic_load_n(flagp(c, TP_F_ABORT), __ATOMIC_ACQUIRE)) {
+    while (!__atomic_load_n(&c->aborted, __ATOMIC_RELAXED) && !__atomic_load_n(flagp(c, TP_F_ABORT), __ATOMIC_RELAXED)) {
         int did_work = 0;
 
         // -- WATCHDOG: is there posted work the peer has not matched? (cheap: no clock read) --
@@ -511,9 +643,10 @@ static void net_proxy_loop_world2(NetCtx* c, int core) {
             wdog_since = 0;
         }
 
-        // -- SEND: the watermark says payload for every epoch <= w is in the send ring --
-        uint64_t w = __atomic_load_n(flagp(c, TP_F_GPU_READY), __ATOMIC_ACQUIRE);
+        // -- SEND: relaxed poll on GPU_READY; issue dmb ishld ONLY when w >= next_to_post! --
+        uint64_t w = __atomic_load_n(flagp(c, TP_F_GPU_READY), __ATOMIC_RELAXED);
         if (w >= next_to_post) {
+            tp_gpu_ready_barrier();
             if (c->ts_on) { uint64_t t = now_ns(); for (uint64_t e = next_to_post; e <= w; e++) stamp(c, e, TP_CTS_READY, t); }
             if (c->inject_delay_us_max) bench_delay_us(c, c->inject_delay_us_max);
             int posted = post_range(c, next_to_post, w);
@@ -554,14 +687,55 @@ static void net_proxy_loop_world2(NetCtx* c, int core) {
         {
             uint64_t ao = *flagp(c, TP_F_AGREE_OUT);
             if (ao != c->agree_last) {
-                struct ibv_sge sg = { .addr = (uint64_t)&ao, .length = 8, .lkey = 0 };
-                struct ibv_send_wr wr, *bad = NULL; memset(&wr, 0, sizeof(wr));
-                wr.wr_id = 0; wr.opcode = IBV_WR_RDMA_WRITE; wr.sg_list = &sg; wr.num_sge = 1;
-                wr.send_flags = IBV_SEND_INLINE;      /* unsignaled: the peer's spin is the ack */
-                wr.wr.rdma.remote_addr = c->remote_addr + TP_F_AGREE_IN;
-                wr.wr.rdma.rkey = c->remote_rkey;
-                if (ibv_post_send(c->qp, &wr, &bad)) { tp_set_abort(c, 5); break; }
+                int rc;
+                if (c->qpx) {
+                    struct ibv_qp_ex* qpx = c->qpx;
+                    ibv_wr_start(qpx);
+                    qpx->wr_id = 0;
+                    qpx->wr_flags = IBV_SEND_INLINE; /* unsignaled: the peer's spin is the ack */
+                    ibv_wr_rdma_write(qpx, c->remote_rkey, c->remote_addr + TP_F_AGREE_IN);
+                    ibv_wr_set_inline_data(qpx, &ao, 8);
+                    rc = ibv_wr_complete(qpx);
+                } else {
+                    struct ibv_sge sg = { .addr = (uint64_t)&ao, .length = 8, .lkey = 0 };
+                    struct ibv_send_wr wr, *bad = NULL; memset(&wr, 0, sizeof(wr));
+                    wr.wr_id = 0; wr.opcode = IBV_WR_RDMA_WRITE; wr.sg_list = &sg; wr.num_sge = 1;
+                    wr.send_flags = IBV_SEND_INLINE;      /* unsignaled: the peer's spin is the ack */
+                    wr.wr.rdma.remote_addr = c->remote_addr + TP_F_AGREE_IN;
+                    wr.wr.rdma.rkey = c->remote_rkey;
+                    rc = ibv_post_send(c->qp, &wr, &bad);
+                }
+                if (rc) { tp_set_abort(c, 5); break; }
                 c->agree_last = ao;
+                did_work = 1;
+            }
+        }
+
+        // -- PHASE 1C XCHG MAILBOX: service main-thread net_exchange RQ replenishments & sends
+        //    exclusively on the proxy thread so IBV_THREAD_DOMAIN remains strictly single-threaded! --
+        if (__atomic_load_n(&c->xchg_recv_replenish, __ATOMIC_RELAXED) > 0) {
+            int nrep = __atomic_exchange_n(&c->xchg_recv_replenish, 0, __ATOMIC_ACQ_REL);
+            for (int r = 0; r < nrep; r++) {
+                struct ibv_recv_wr rw, *rb = NULL; memset(&rw, 0, sizeof(rw)); rw.num_sge = 0;
+                if (ibv_post_recv(c->qp, &rw, &rb)) { LOGE("proxy post_recv replenish"); tp_set_abort(c, 3); break; }
+            }
+            did_work = 1;
+        }
+        if (__atomic_load_n(&c->xchg_post_req, __ATOMIC_ACQUIRE)) {
+            int rc = w2_post_xchg_send(c, c->xchg_req_nbytes, c->xchg_req_gen);
+            c->xchg_req_rc = rc;
+            __atomic_store_n(&c->xchg_post_req, 0, __ATOMIC_RELEASE);
+            did_work = 1;
+        }
+        uint64_t fl = __atomic_load_n(&c->flush_req, __ATOMIC_ACQUIRE);
+        if (fl && !c->cq_hold) {
+            if (c->retired_epochs >= fl) {
+                __atomic_store_n(&c->flush_req, 0, __ATOMIC_RELEASE);
+            } else if (c->posted_epochs >= fl) {
+                int rc = w2_post_flush_fence(c, c->posted_epochs);
+                if (rc) { LOGE("w2_post_flush_fence rc=%d (%s)", rc, strerror(rc)); tp_set_abort(c, 3); break; }
+                c->qp_posted[0] = 0;
+                __atomic_store_n(&c->flush_req, 0, __ATOMIC_RELEASE);
                 did_work = 1;
             }
         }
@@ -722,13 +896,13 @@ static void net_proxy_loop_nway(NetCtx* c, int core) {
     unsigned  wdog_ticks = 0;
     ProxyIdle idle; proxy_idle_init(&idle, c->recv_gpu ? 1 : 2);   // C37: WFET owed-wait on GPU_READY (v2) or missing peer's commit line (v1)
 
-    while (!c->aborted && !__atomic_load_n(flagp(c, TP_F_ABORT), __ATOMIC_ACQUIRE)) {
+    while (!c->aborted && !__atomic_load_n(flagp(c, TP_F_ABORT), __ATOMIC_RELAXED)) {
         int did_work = 0;
 
         // TP-4F2: a ctx with a parent (the single-stage reduce ctx) follows the primary link's abort — one
-        // plain load per iteration; every other ctx has parent == NULL and skips this entirely.
+        // relaxed load per iteration (avoids ARM64 ldar in hot spin); every other ctx skips this.
         if (c->parent) {
-            uint64_t pv = __atomic_load_n(flagp(c->parent, TP_F_ABORT), __ATOMIC_ACQUIRE);
+            uint64_t pv = __atomic_load_n(flagp(c->parent, TP_F_ABORT), __ATOMIC_RELAXED);
             if (pv || c->parent->aborted) { tp_set_abort(c, (pv ? pv : 1ull) | (1ull << 61)); break; }
         }
 
@@ -753,9 +927,10 @@ static void net_proxy_loop_nway(NetCtx* c, int core) {
             wdog_since = 0;
         }
 
-        // -- SEND: the watermark says payload for every epoch <= w is in the send ring --
-        uint64_t w = __atomic_load_n(flagp(c, TP_F_GPU_READY), __ATOMIC_ACQUIRE);
+        // -- SEND: relaxed poll on GPU_READY; issue dmb ishld ONLY when w >= next_to_post! --
+        uint64_t w = __atomic_load_n(flagp(c, TP_F_GPU_READY), __ATOMIC_RELAXED);
         if (w >= next_to_post) {
+            tp_gpu_ready_barrier();
             if (c->ts_on) { uint64_t t = now_ns(); for (uint64_t e = next_to_post; e <= w; e++) stamp(c, e, TP_CTS_READY, t); }
             if (c->inject_delay_us_max) bench_delay_us(c, c->inject_delay_us_max);
             // Post ONE epoch at a time: consecutive epochs go to DIFFERENT partners (round schedule),
@@ -806,11 +981,51 @@ static void net_proxy_loop_nway(NetCtx* c, int core) {
             if (drained < 0) break;
             if (drained > 0) did_work = 1;
         }
-
-        // -- ABORT FAN-OUT (B8 §1.5-7): mirror any peer's abort locally — one plain load per peer
-        //    per iteration (I6). world>2 agree rides net_exchange_one (P5), never TP_F_AGREE_OUT, so
-        //    the pairwise AGREE-shipping arm that lived here was dead code and is intentionally gone.
+        // Phase 1C S=4 drain fence for oneshot_uniform N-way contexts (mirrors world==2):
         {
+            uint64_t fl = __atomic_load_n(&c->flush_req, __ATOMIC_ACQUIRE);
+            if (fl && !c->cq_hold) {
+                if (c->retired_epochs >= fl || !c->oneshot_uniform) {
+                    __atomic_store_n(&c->flush_req, 0, __ATOMIC_RELEASE);
+                } else if (c->posted_epochs >= fl) {
+                    uint64_t zero = 0;
+                    int ok = 1;
+                    for (int p = 0; p < c->world; p++) {
+                        if (p == c->rank) continue;
+                        if ((c->qp_posted[p] & (TP_SIGNAL_EVERY - 1)) == 0) continue;
+                        PeerLink* pl = &c->peers[p];
+                        uint64_t raddr = pl->remote_addr + TP_F_ABORT + 8;
+                        int rc;
+                        if (pl->qpx) {
+                            struct ibv_qp_ex* qpx = pl->qpx;
+                            ibv_wr_start(qpx);
+                            qpx->wr_id = TP_ONESHOT_TAG(c->posted_epochs, p);
+                            qpx->wr_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
+                            ibv_wr_rdma_write(qpx, pl->remote_rkey, raddr);
+                            ibv_wr_set_inline_data(qpx, &zero, 8);
+                            rc = ibv_wr_complete(qpx);
+                        } else {
+                            struct ibv_sge sg = { .addr = (uint64_t)&zero, .length = 8, .lkey = 0 };
+                            struct ibv_send_wr wr, *bad = NULL; memset(&wr, 0, sizeof(wr));
+                            wr.wr_id = TP_ONESHOT_TAG(c->posted_epochs, p);
+                            wr.opcode = IBV_WR_RDMA_WRITE; wr.sg_list = &sg; wr.num_sge = 1;
+                            wr.send_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
+                            wr.wr.rdma.remote_addr = raddr; wr.wr.rdma.rkey = pl->remote_rkey;
+                            rc = ibv_post_send(pl->qp, &wr, &bad);
+                        }
+                        if (rc) { LOGE("nway flush_fence p=%d rc=%d (%s)", p, rc, strerror(rc)); tp_set_abort(c, 3); ok = 0; break; }
+                        c->qp_posted[p] = 0;
+                    }
+                    if (!ok) break;
+                    __atomic_store_n(&c->flush_req, 0, __ATOMIC_RELEASE);
+                    did_work = 1;
+                }
+            }
+        }
+
+        // -- ABORT FAN-OUT (B8 §1.5-7): mirror any peer's abort locally. Checked every 64 idle polls
+        //    (< 2 us detection) instead of reading 7 peer cache lines on every critical-path spin!
+        if (!did_work && ((idle.ticks & 0x3Fu) == 0u)) {
             uint64_t peer_ab = 0;
             for (int p = 0; p < c->world; p++) {
                 if (p == c->rank) continue;
@@ -933,6 +1148,30 @@ recv_out:
     // Best-effort unsigned inline WRs; peers poll these slots in the loop above.
     {
         uint64_t ab = *flagp(c, TP_F_ABORT);
+        if (!c->aborted && ab != 0) {
+            // Direct write into TP_F_ABORT without tp_set_abort (device status 11 timeout OR unexpected overwrite):
+            // log full context identity & flags block so the exact culprit ctx & surrounding bytes are never lost!
+            LOGE("DIRECT TP_F_ABORT rank=%d world=%d os_uni=%d has_parent=%d slot_stride=%u hbuf=%p posted=%llu retired=%llu dev_epoch=%llu gpu_ready=%llu rx_done=%llu code=%llu (%#018llx)",
+                 c->rank, c->world, c->oneshot_uniform ? 1 : 0, c->parent ? 1 : 0, c->slot_stride, c->hbuf,
+                 (unsigned long long)c->posted_epochs, (unsigned long long)c->retired_epochs,
+                 (unsigned long long)(c->dev_ctx_h ? c->dev_ctx_h->epoch : 0),
+                 (unsigned long long)*flagp(c, TP_F_GPU_READY),
+                 (unsigned long long)*flagp(c, TP_F_RX_DONE),
+                 (unsigned long long)ab, (unsigned long long)ab);
+            if (ab != 11ull) {
+                volatile uint64_t* qw = (volatile uint64_t*)c->hbuf;
+                for (int row = 0; row < 64; row += 8) {
+                    LOGE("  hbuf+%03x: %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx",
+                         row * 8,
+                         (unsigned long long)qw[row + 0], (unsigned long long)qw[row + 1],
+                         (unsigned long long)qw[row + 2], (unsigned long long)qw[row + 3],
+                         (unsigned long long)qw[row + 4], (unsigned long long)qw[row + 5],
+                         (unsigned long long)qw[row + 6], (unsigned long long)qw[row + 7]);
+                }
+            }
+            wdog_dump(c, c->posted_epochs, c->retired_epochs);
+            c->aborted = 1;
+        }
         // TP-4F2: this ctx's abort (a kernel's device status, a guard, the watchdog) must reach the primary
         // link too — its agree / step checks are the ones the host reads. Never overwrite an abort code the
         // parent already carries.
@@ -1001,15 +1240,29 @@ static int nway_recv_slot_at(NetCtx* c, uint64_t e, int p, char* slot) {
 // drain it, so every outstanding unsignaled WR becomes observably retired. Returns 0 on success.
 int net_flush(NetCtx* c) {
     uint64_t v = 0;
-    struct ibv_sge sg = { .addr = (uint64_t)&v, .length = 8, .lkey = 0 };
-    struct ibv_send_wr wr, *bad = NULL; memset(&wr, 0, sizeof(wr));
-    wr.wr_id = 0; wr.opcode = IBV_WR_RDMA_WRITE; wr.sg_list = &sg; wr.num_sge = 1;
-    wr.send_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
     // write into our own scratch at the peer: the last 8 B of its flags block is unused padding.
     // world>2 rides the control QP (head<->node); world==2 this is the single QP (identical).
-    wr.wr.rdma.remote_addr = control_remote_addr(c) + TP_F_ABORT + 8;
-    wr.wr.rdma.rkey = control_remote_rkey(c);
-    if (ibv_post_send(control_qp(c), &wr, &bad)) { LOGE("flush post_send"); return -1; }
+    uint64_t raddr = control_remote_addr(c) + TP_F_ABORT + 8;
+    uint32_t rkey = control_remote_rkey(c);
+    int rc;
+    if (c->world == 2 && c->qpx) {
+        struct ibv_qp_ex* qpx = c->qpx;
+        ibv_wr_start(qpx);
+        qpx->wr_id = 0;
+        qpx->wr_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
+        ibv_wr_rdma_write(qpx, rkey, raddr);
+        ibv_wr_set_inline_data(qpx, &v, 8);
+        rc = ibv_wr_complete(qpx);
+    } else {
+        struct ibv_sge sg = { .addr = (uint64_t)&v, .length = 8, .lkey = 0 };
+        struct ibv_send_wr wr, *bad = NULL; memset(&wr, 0, sizeof(wr));
+        wr.wr_id = 0; wr.opcode = IBV_WR_RDMA_WRITE; wr.sg_list = &sg; wr.num_sge = 1;
+        wr.send_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
+        wr.wr.rdma.remote_addr = raddr;
+        wr.wr.rdma.rkey = rkey;
+        rc = ibv_post_send(control_qp(c), &wr, &bad);
+    }
+    if (rc) { LOGE("flush post_send"); return -1; }
     for (;;) {
         struct ibv_wc wc; int n = ibv_poll_cq(c->cq_send, 1, &wc);
         if (n < 0) return -1;

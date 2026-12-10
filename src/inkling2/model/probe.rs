@@ -149,8 +149,52 @@ pub fn probe_full(dir: &Path, ref_dir: Option<&str>, steps: usize, decode_tc: bo
     for i in 1..outs.len() {
         let e = rel_l2(&outs[i], &outs[0]);
         let same = argmax(&outs[i]) == argmax(&outs[0]);
-        println!("INK2_FULL path {} vs chunk2048: logits rel-L2 {e:.2e}, argmax {}", i, if same { "same" } else { "DIFFERENT" });
+        let bit_diff = outs[i].iter().zip(&outs[0]).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        println!("INK2_FULL path {} vs chunk2048: logits rel-L2 {e:.2e}, bitwise_diff {bit_diff}/{v}, argmax {}",
+                 i, if same { "same" } else { "DIFFERENT" });
         if !same || e > 5e-2 { fails += 1; }
+    }
+    // ---- 2a. Issue #56 diagnostic: RAM prefix-hit parity across seed tails of 1 / 16 / 17 rows
+    // (1 & 16 hit the <=16 CUDA-core split-KV tail class; 17 hits the >16 TC prefill tail class).
+    // Reports bitwise logit diffs, rel-L2, and multi-row verify argmax under MR-TC Off vs On.
+    {
+        let base_seed = 2048usize;
+        let cont_len = 2048 + 64;
+        let cont_ids = &ids[..cont_len];
+        lanes[0].pos = 0;
+        prefill_chunked(&g, &mut ws, &mut lanes, 0, cont_ids, 2048)?;
+        let cold_lg = g.logits_host(&ws, 1)?[..v].to_vec();
+        let cold_id = argmax(&cold_lg);
+        let mut snap = g.new_snap(&lanes[0])?;
+        g.bind_lanes(&mut ws, &lanes)?;
+        let prev_mr_tc = super::super::tp::kern::mr_tc_mode();
+        for tail in [1usize, 16, 17] {
+            let seed_len = base_seed + tail;
+            lanes[0].pos = 0;
+            prefill_chunked(&g, &mut ws, &mut lanes, 0, &cont_ids[..seed_len], 2048)?;
+            g.snap_save(&lanes[0], &mut snap)?;
+            // Restore from RAM snap and prefill the remaining suffix.
+            g.snap_restore(&lanes[0], &snap, seed_len)?;
+            lanes[0].pos = seed_len;
+            prefill_chunked(&g, &mut ws, &mut lanes, 0, &cont_ids[seed_len..], 2048)?;
+            let hit_lg = g.logits_host(&ws, 1)?[..v].to_vec();
+            let bit_diff = hit_lg.iter().zip(&cold_lg).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            let e = rel_l2(&hit_lg, &cold_lg);
+            let hit_id = argmax(&hit_lg);
+            // Compare 6-row verify argmax with MR-TC Off vs On at pos >= 1024.
+            let mut verify_ids = [0usize; 2];
+            let probe_toks: Vec<u32> = (0..6).map(|j| ids[cont_len + j]).collect();
+            for (mi, mode) in [super::super::tp::kern::MrTcMode::Off, super::super::tp::kern::MrTcMode::On].into_iter().enumerate() {
+                super::super::tp::kern::set_mr_tc_mode(mode);
+                g.verify_lanes(&mut ws, &lanes, &[(0, &probe_toks)], false)?;
+                let vlg = g.logits_host(&ws, probe_toks.len())?;
+                verify_ids[mi] = argmax(&vlg[(probe_toks.len() - 1) * v..probe_toks.len() * v]);
+            }
+            super::super::tp::kern::set_mr_tc_mode(prev_mr_tc);
+            crate::rprintln!("INK2_FULL prefix_hit tail={tail}: logits rel-L2 {e:.2e}, bitwise_diff {bit_diff}/{v}, next cold={cold_id} hit={hit_id}, verify_row5 mr_off={} mr_on={}",
+                     verify_ids[0], verify_ids[1]);
+            if e > 5e-2 { fails += 1; }
+        }
     }
     // ---- 2b. S4: the tiled prefill GEMM (ink_proj_tile) vs the K1 one (ink_proj_wide), bitwise, + timing at 2,048 rows
     {

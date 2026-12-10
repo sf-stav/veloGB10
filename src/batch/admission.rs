@@ -328,7 +328,7 @@ without them (this line prints once per boot)"));
             None
         };
 
-        let (phys, reuse, from, live_at_admit) = if let Some((pidx, pid, pat)) = pool_hit {
+        let (phys, mut reuse, from, live_at_admit) = if let Some((pidx, pid, pat)) = pool_hit {
             let Some(s) = pick_miss_slot(&mut self.free_slots, &self.slot_cache, self.prefix_cache) else {
                 crate::reprintln!("[req] DROPPED: no free physical slot (free_slots=0) — caller capacity accounting disagrees with the slot table");
                 let _ = req.tx.send(TokEvent::Finish { reason: "capacity".to_string() });
@@ -408,6 +408,28 @@ without them (this line prints once per boot)"));
                     // Phase-8 [pfhash]: state ACTUALLY sitting in the slot right after the ring
                     // restore — compare against [ring-hash] printed at snapshot time (cold run).
                     eprintln!("[pre-hash] reuse={}{}", reuse, self.gpu.pf_hash(&self.state, phys, None));
+                }
+                // Milestone 4 (Item #7): FrontierReplay — advance GDN + PLE state from the 512-grid
+                // ring checkpoint `reuse` up to `target` (<= live, <= valid_end, < plen) via
+                // state-only conv1d + GDN recurrence + PLE conv state, skipping up to 511 full
+                // 40-layer MoE+FA+HC prefill tokens!
+                if let Some(target) = self.gpu.frontier_replay_target(
+                    &self.state, phys, reuse, live_at_admit, req.prompt.len(),
+                ) {
+                    if images_compatible(&self.slot_cache_images[phys], &req_imgs, target) {
+                        let t_fr = std::time::Instant::now();
+                        let old_reuse = reuse;
+                        self.gpu.frontier_replay_slot(
+                            &mut self.pool, &mut self.state, phys, old_reuse, target, &req.prompt[..target],
+                        );
+                        reuse = target;
+                        crate::reprintln!(
+                            "[req] frontier-replay: slot={phys} {old_reuse} -> {target} (+{} toks state-only in {:.2}ms, plen={})",
+                            target - old_reuse,
+                            t_fr.elapsed().as_secs_f64() * 1000.0,
+                            req.prompt.len(),
+                        );
+                    }
                 }
             }
             _ => {}
@@ -552,7 +574,8 @@ without them (this line prints once per boot)"));
         let will_use_df2 = will_use_mtp && is_df2_src(src)
             && self.df2.is_some() && self.df2_prime.is_some()
             && (live_count == 0 || (df2_bank_on && live_count < self.max_batch && !self.cov_trace && self.step_dump.is_none()))
-            && (reuse == 0 || df2_carry) && req_schema.is_none();
+            && (reuse == 0 || df2_carry)
+            && (req_schema.is_none() || crate::batch::gaad::gaad_enabled());
         // WI1: the DSpark twin of will_use_df2. A6 softens the prefix carve-out: a prefix-hit
         // lane whose slot carries a valid DSpark ring for the reused range (dspark_carry) keeps
         // the DSpark path — the ring rows [0, reuse) are exactly valid and only the suffix gets
@@ -676,6 +699,7 @@ without them (this line prints once per boot)"));
             // but its rows PAST reuse are the previous request's — clamp the watermarks so this
             // request's windows re-dequant their own tail (KV past reuse gets overwritten).
             self.gpu.clamp_kv_mirrors(&mut self.state, phys, reuse);
+            self.gpu.frontier_clamp(&mut self.state, phys, reuse);
         }
         let suffix = &prompt[reuse..];
         if reuse > 0 {
@@ -878,12 +902,20 @@ without them (this line prints once per boot)"));
             // thinking-stripped turns) hits `From_::Ckpt` instead of missing.
             if let Some(ck) = c.ckpt_at { if w0 < ck && ck < w1 { w1 = ck; } }   // stop at the boundary
         }
-        // A6: stop at the next ring-checkpoint boundary so the GDN state passes exactly
-        // through it and can be snapshotted below (prefix-cache re-chunking is the
-        // documented caveat; the ring slack is bounded by RING_CKPT_STRIDE).
+        // A6 / Phase Q2: honour fixed multi-scale RING_ANCHORS (512..65536) AND the final
+        // rolling-tail window (last 8 x 512 = 4096 tokens) without chopping the middle of a
+        // 32K-250K cold prompt into discarded 512-token fragments (preserves the exact final
+        // 16 ring slots while letting BM=64 wide prefill run uncut 4K-8K chunks!).
         if self.prefix_cache {
-            let rb = ((w0 / RING_CKPT_STRIDE) + 1) * RING_CKPT_STRIDE;
-            if w0 < rb && rb < w1 { w1 = rb; }
+            let tail_slots = RING_CKPT_K.saturating_sub(RING_ANCHORS.len());
+            let tail_start = plen.saturating_sub(tail_slots * RING_CKPT_STRIDE);
+            if let Some(&anc) = RING_ANCHORS.iter().find(|&&a| w0 < a && a < w1) {
+                w1 = anc;
+            } else if w1 > tail_start {
+                let base_w = w0.max(tail_start);
+                let rb = ((base_w / RING_CKPT_STRIDE) + 1) * RING_CKPT_STRIDE;
+                if w0 < rb && rb < w1 { w1 = rb; }
+            }
         }
         // PLAN/TRIPWIRE_SPEC.md §3.2 + SCHEDULER_2LANE §5 gate 4: the WINDOW CENSUS. `--pool-census`
         // only, and NEVER on for a timing run. This is the artifact the scheduler's P4 gate diffs:

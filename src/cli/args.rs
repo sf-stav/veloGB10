@@ -73,6 +73,15 @@ pub(crate) fn cli_opts_bridge(args: &[String]) {
                 }
                 opts::set(opt!("kv-cache"), "bf12");
             }
+            "nvfp4-mla" => {
+                let md = parse_arg(args, "--model-dir");
+                let ok_k31 = md.map_or(false, gb10_inference::kimi31::serve::is_kimi31_pack);
+                if !ok_k31 {
+                    eprintln!("--kv-cache nvfp4-mla is supported for Kimi-K3.1-Pro models");
+                    std::process::exit(1);
+                }
+                opts::set(opt!("kv-cache"), "nvfp4-mla");
+            }
             // EXL3 engine formats (exl3_forward::kv_fmt_from_opts; WP25 q8 = the reference implementation's scheme).
             // This bridge runs for every mode, so without these arms `--kv-cache fp8` on an EXL3
             // server/probe exited here before exl3_serve ever parsed it. An NVFP4 model never reads

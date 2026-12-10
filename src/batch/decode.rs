@@ -51,7 +51,7 @@ impl BatchScheduler {
     /// Wave 3 (#3): Ensure `df2`'s active ring holds lane `i`'s committed prefix at `lane.pos`.
     /// Zero-cost no-op when already active; performs one ~0.08 ms async D2D swap from `slot_rings`
     /// when returning from concurrent `b = 2..=4` packed DWarp back to single-lane `b == 1`.
-    fn ensure_df2_ring_for_lane(&mut self, i: usize) -> bool {
+    pub(super) fn ensure_df2_ring_for_lane(&mut self, i: usize) -> bool {
         let Some(l) = self.lanes[i].as_ref() else { return false; };
         if !l.df2_primed || l.df2_stale { return false; }
         let (phys, pos) = (l.phys, l.pos);
@@ -140,13 +140,41 @@ impl BatchScheduler {
         let df2_live = policy_active && is_df2_src(src) && self.df2.is_some() && b == 1
             && !self.lanes.get(0).and_then(|l| l.as_ref())
                    .map_or(false, |l| l.schema.is_some());
-        // Wave 3 (#3): Concurrent multi-lane packed DWarp (`b = 2..=4`) using per-slot rings +
-        // ONE packed multi-lane forest verify (supports T > 0 real-q, T == 0 greedy, and mixed!).
+        // Cadence (`--cadence auto|on|off`, default auto): extend packed multi-lane DWarp beyond
+        // the legacy c <= 4 cap inside ONE MAX_VERIFY=16 forest verify (exact Leviathan T>0 +
+        // greedy T=0, SPMD-identical). Live GB10 A/Bs on BOTH TP=1 (152 vs 163 tok/s) AND TP=2
+        // (c=5: 189 vs 221 tok/s, c=6: 187 vs 231 tok/s) proved plain Phase-B beats packed c>=5
+        // for d=2048 DWarp-v2 due to serial draft/ring-swap overhead, so `auto` caps d=2048 at
+        // p <= 4 across all TP worlds and unlocks p <= 6 only for narrow drafters (d <= 1024);
+        // explicit `--cadence on` unlocks p <= 8.
+        static CADENCE_MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let cadence_mode = *CADENCE_MODE.get_or_init(|| {
+            match crate::opts::var(crate::opt!("cadence")).ok().as_deref() {
+                Some(v) if v.eq_ignore_ascii_case("off") => 0u8,
+                Some(v) if v.eq_ignore_ascii_case("on") => 2u8,
+                _ => 1u8, // auto
+            }
+        });
+        let max_packed_lanes = match cadence_mode {
+            0 => 4usize,
+            m => {
+                if b >= 5 && self.cadence_cooldown > 0 {
+                    self.cadence_cooldown -= 1;
+                    4usize
+                } else if m == 2 {
+                    8usize
+                } else if crate::dflash2::hidden() <= 1024 {
+                    6usize
+                } else {
+                    4usize
+                }
+            }
+        };
         let df2_packed_lanes: Vec<usize> = if policy_active
             && is_df2_src(src)
             && self.df2.is_some()
             && self.df2_sink_tree.is_some()
-            && b >= 2 && b <= 4
+            && b >= 2 && b <= max_packed_lanes
             && !self.cov_trace
             && self.step_dump.is_none()
             && self.df2.as_ref().is_some_and(|d| d.slot_ring_bank_enabled())
@@ -200,10 +228,21 @@ impl BatchScheduler {
         let acct_depth_now = self.mtp.depth();
         let acct_pre: Vec<(bool, usize)> = (0..b).map(|i| self.lanes[i].as_ref()
             .map_or((false, 0), |l| (l.in_reason, l.generated))).collect();
-        if self.copy_arm.is_some() {
+        // GaaD (`--gaad auto|on|off`, default ON): for a lone JSON-schema lane, run zero-draft
+        // forced-token chains (`|V_valid| == 1`, 100% lossless at any T>=0) and DWarp schema-spliced
+        // drafts verified under `set_verify_mask` BEFORE falling back to MTP or Phase-B decode.
+        let mut gaad_served = false;
+        if b == 1 && !finished[0] && schema_lane {
+            if let Some(done) = self.gaad_schema_step(0) {
+                gaad_served = true;
+                served[0] = true;
+                if done { finished[0] = true; }
+            }
+        }
+        if !gaad_served && (self.copy_arm.is_some() || (b == 1 && !finished[0] && crate::batch::gaad::gaad_tools_enabled())) {
             use crate::exl3_serve::{copy_span_count_skip, CopySkip};
             if b != 1 {
-                copy_span_count_skip(CopySkip::Concurrent);
+                if self.copy_arm.is_some() { copy_span_count_skip(CopySkip::Concurrent); }
             } else {
                 let lane = self.lanes[0].as_ref().unwrap();
                 // a lane without live drafter state still takes BARE copy rounds when the verify's
@@ -225,10 +264,19 @@ impl BatchScheduler {
                     bare(CopySkip::SpecOff)
                 };
                 match mode {
-                    Err(r) => copy_span_count_skip(r),
+                    Err(r) => { if self.copy_arm.is_some() { copy_span_count_skip(r); } }
                     Ok(m) => {
-                        let mut p = self.copy_propose(0, m);
-                        if self.gpu.tp_world() > 1 { p = Self::copy_tp_agree(p); }
+                        let mut p = if self.copy_arm.is_some() {
+                            self.copy_propose(0, m)
+                        } else {
+                            None
+                        };
+                        if p.is_none() {
+                            p = self.gaad_tool_propose(0, m);
+                        }
+                        if self.gpu.tp_world() > 1 && self.copy_arm.is_some() {
+                            p = Self::copy_tp_agree(p);
+                        }
                         if let Some(p) = p {
                             copy_served = true;
                             served[0] = true;
@@ -238,8 +286,8 @@ impl BatchScheduler {
                 }
             }
         }
-        if copy_served {
-            // the copy round served the lone lane (the drafter's round did not run this step)
+        if gaad_served || copy_served {
+            // served by GaaD or copy-span this step
         } else if df2_packed_live {
             for &i in &df2_packed_lanes { served[i] = true; }
             for (i, fin) in self.df2_packed_step(&df2_packed_lanes) {
@@ -656,6 +704,39 @@ impl BatchScheduler {
         let pe = crate::gpu::PEN_EXTRA;
         let slots = vec![phys; cap];
         let extra = pen_draft_extras(drafts, cap, pe);
+        Some(self.verify_pen_upload(&slots, &extra, Some((rep_pen, presence_pen, freq_pen)), None))
+    }
+
+    /// Per-column verify penalty for a 2-branch DWarp Pivot-Tree:
+    /// columns `0..=a_drafts.len()` get `a_drafts[0..t]`;
+    /// columns `1+a_drafts.len()..` get `[b1_tok, b_tail[0..k]]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn make_penalty_tree2(&mut self, i: usize, a_drafts: &[u32], b1_tok: u32, b_tail: &[u32],
+                           rep_pen: f32, presence_pen: f32, freq_pen: f32, has_penalty: bool)
+                           -> Option<crate::gpu::VerifyPenalty> {
+        if !has_penalty { return None; }
+        self.pen_sync(&[i]);
+        let phys = self.lanes[i].as_ref().unwrap().phys as i32;
+        let cap = crate::gpu::MAX_VERIFY;
+        let pe = crate::gpu::PEN_EXTRA;
+        let slots = vec![phys; cap];
+        let mut extra = vec![-1i32; cap * pe];
+        let a_len = a_drafts.len();
+        for col in 1..=a_len.min(cap.saturating_sub(1)) {
+            for (k, &tok) in a_drafts[..col.min(pe)].iter().enumerate() {
+                extra[col * pe + k] = tok as i32;
+            }
+        }
+        let b_base = 1 + a_len;
+        let b_total = 1 + b_tail.len();
+        for step in 0..b_total {
+            let col = b_base + step;
+            if col >= cap { break; }
+            if pe > 0 { extra[col * pe] = b1_tok as i32; }
+            for (k, &tok) in b_tail[..step.min(b_tail.len()).min(pe.saturating_sub(1))].iter().enumerate() {
+                extra[col * pe + 1 + k] = tok as i32;
+            }
+        }
         Some(self.verify_pen_upload(&slots, &extra, Some((rep_pen, presence_pen, freq_pen)), None))
     }
 

@@ -309,6 +309,11 @@ pub(super) fn node_serve_tp(dir: &std::path::Path, head_ip: std::net::IpAddr, mu
     // PLAN/25 Phase 0: run the coverage-trace op sequence in lockstep with the head when the
     // session was launched with --df2-step-dump; the node's step_dump stays None (no records).
     scheduler.set_cov_trace(tpc.df2_step_dump);
+    // W2 / GaaD TP: give the mirror the synced tokenizer.json and preload its VocabTable before
+    // Ready so schema-constrained requests (and GaaD) run in full SPMD lockstep across TP=2..8
+    // with zero first-request stall.
+    scheduler.set_tp_tokenizer_path(dir.join("tokenizer.json"));
+    scheduler.preload_tp_schema_vocab();
     send_serving(&mut stream, &ServingMsg::Ready)?;
     println!("NODE — READY; entering SPMD mirror loop");
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;

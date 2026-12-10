@@ -571,6 +571,15 @@ impl FwdModel {
                           (&mut wb.ple_sh, &self.ple_state, pe, (j as i64) * pe, (sg[0] as i64) * pe))?;
             }
         }
+        let sp_cfg = crate::gpu::spec_profile_cfg(true);
+        wb.psc.in_wide_verify = true;
+        if sp_cfg.moe_budget_active() {
+            let bud = sp_cfg.budget_for_lanes(ns) as i32;
+            if wb.psc.moe_budget_cur != bud {
+                self.dev.htod_sync_copy_into(&[bud], &mut wb.psc.moe_budget_dev)?;
+                wb.psc.moe_budget_cur = bud;
+            }
+        }
         let t1 = std::time::Instant::now();
         let _tc = tune::enter(tune::Ctx::prefill(r));
         self.wide_trunk(&l, wb, &segs, r)?;
@@ -599,11 +608,24 @@ impl FwdModel {
         let nb = wp09_am_nb(r);
         xqlaunch!(l, "xq_argmax_rows", (nb as u32, r as u32, 1), (256, 1, 1), 0,
                   (&mut wb.argmax, 0i32, &wb.logits, 0i64, v as i64, v as i32, &mut wb.am_part, &mut wb.am_cnt))?;
+        let sp_cfg = crate::gpu::spec_profile_cfg(true);
         if rq_live {
-            xqlaunch!(l, "xq_sample_rows_rq", (r as u32, 1, 1), (1024, 1, 1), 0,
-                      (&mut wb.argmax, &wb.logits, v as i32, &wb.samp, &wb.d_dev, &wb.rq_list, (r - 1) as i32))?;
+            if sp_cfg.accept_soft > 0.0 {
+                xqlaunch!(l, "xq_sample_rows_rq_relax", (r as u32, 1, 1), (1024, 1, 1), 0,
+                          (&mut wb.argmax, &wb.logits, v as i32, &wb.samp, &wb.d_dev, &wb.rq_list, (r - 1) as i32,
+                           sp_cfg.soft_gate_k as i32, sp_cfg.soft_gate_margin, (-sp_cfg.accept_soft).exp()))?;
+            } else {
+                xqlaunch!(l, "xq_sample_rows_rq", (r as u32, 1, 1), (1024, 1, 1), 0,
+                          (&mut wb.argmax, &wb.logits, v as i32, &wb.samp, &wb.d_dev, &wb.rq_list, (r - 1) as i32))?;
+            }
         } else if samp_live {
             xqlaunch!(l, "xq_sample_rows", (r as u32, 1, 1), (1024, 1, 1), 0, (&mut wb.argmax, &wb.logits, v as i32, &wb.samp))?;
+        }
+        if sp_cfg.accept_top_k > 1 && sp_cfg.accept_margin > 0.0 {
+            xqlaunch!(l, "xq_greedy_relax_rows", (r as u32, 1, 1), (1024, 1, 1), 0,
+                      (&mut wb.argmax, &wb.logits, v as i32, &wb.samp, &wb.d_dev,
+                       *wb.seg.device_ptr() as u64, ns as i32, (r - 1) as i32,
+                       sp_cfg.accept_top_k as i32, sp_cfg.accept_margin))?;
         }
         if samp_live {
             // NIGHT1 follow-up (PR #51): this blocking NULL-stream upload would wait for the whole packed verify above inside the

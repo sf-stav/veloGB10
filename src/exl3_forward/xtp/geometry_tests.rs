@@ -361,6 +361,47 @@
         assert_eq!(at, base + total);
     }
 
+    /// KVPOOL: `kv_heads_uniform` must be the derived statement "every rank's pool-backed position planes are
+    /// the same size", derived from `trunk_cfg_rank` over every accepted `(nkv, world)` and pinning that the
+    /// split leaves the five global indexer/draft planes untouched.
+    #[test]
+    fn kv_heads_uniform_is_derived_from_the_trunk_split() {
+        let mut checked = 0usize;
+        for nkv in 1..=8usize {
+            for w in 1..=8usize {
+                let mut c = cfg();
+                c.num_kv_heads = nkv;
+                if w == 1 {
+                    assert!(kv_heads_uniform(nkv, w));
+                    continue;
+                }
+                if c.num_heads % w != 0 { continue; }
+                let ranked: Option<Vec<crate::qwen::Config>> = (0..w).map(|r| trunk_cfg_rank(&c, r, w).ok()).collect();
+                let Some(ranks) = ranked else {
+                    assert!(!kv_heads_uniform(nkv, w), "nkv {nkv} w {w}: a split trunk_cfg_rank refuses is not uniform");
+                    continue;
+                };
+                checked += 1;
+                let (h, hd) = (ranks[0].num_kv_heads, ranks[0].head_dim);
+                let derived = ranks.iter().all(|t| t.num_kv_heads == h && t.head_dim == hd);
+                assert_eq!(kv_heads_uniform(nkv, w), derived,
+                           "nkv {nkv} w {w}: the uniform test must equal the trunk split's own answer ({:?})",
+                           ranks.iter().map(|t| t.num_kv_heads).collect::<Vec<_>>());
+                for t in &ranks {
+                    assert_eq!((t.indexer_head_dim, t.indexer_compress_ratio),
+                               (c.indexer_head_dim, c.indexer_compress_ratio),
+                               "the five non-trunk planes are sized from the GLOBAL cfg: the split must not touch them");
+                }
+            }
+        }
+        assert!(checked >= 12, "the table must actually exercise the split ({checked} pairs)");
+        assert!(kv_heads_uniform(5, 1), "one rank: nothing to disagree with");
+        assert!(!kv_heads_uniform(5, 2) && !kv_heads_uniform(5, 3));
+        assert!(kv_heads_uniform(2, 2));
+        assert!(kv_heads_uniform(8, 8));
+        assert!(!kv_heads_uniform(4, 3));
+    }
+
     #[test]
     fn embedded_numbers_match_the_real_pack_when_present() {
         let c = cfg();

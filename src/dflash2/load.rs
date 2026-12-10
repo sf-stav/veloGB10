@@ -170,6 +170,9 @@ fn assign(w: &mut Dflash2Weights, name: &str, v: Vec<f32>) -> Result<(), anyhow:
         "head.conf_fc1.bias" => dw(w).conf_fc1_b = v,
         "head.conf_fc2.weight" => dw(w).conf_fc2_w = v,
         "head.conf_fc2.bias" => dw(w).conf_fc2_b = v,
+        // NarrowSpec DWarp-v3 adapters (present iff hidden != trunk_hidden)
+        "embed_proj.weight" => dw(w).embed_proj = v,
+        "head_proj.weight" => dw(w).head_proj = v,
         _ => {
             // layer tensors: `layers.{i}.{suffix}`
             let rest = name.strip_prefix("layers.").ok_or_else(|| anyhow::anyhow!("bad name {name}"))?;

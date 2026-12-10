@@ -283,12 +283,128 @@ two bf16 halves, |x - hi - lo| <= 2^-17|x|), argmax {argok}/{nr} identical -> {}
     Ok(ok)
 }
 
+fn probe_layer_tfq5(dev: &Arc<CudaDevice>, pack: &Inkling2Pack, l: usize, ids: &[usize]) -> Result<bool> {
+    let c = &pack.cfg;
+    let (h, ii, ne) = (c.hidden, c.inter, c.n_experts);
+    let nt = 256usize.min(ids.len());
+    let nref = 8usize;
+    let mut ok = true;
+    let t0 = std::time::Instant::now();
+    let rk = crate::inkling2::tp::shard::Rank::solo_for_cfg(c);
+    let lay = MoeLayerDev::load_for_rank(dev, pack, l, &rk)?;
+    let avg_bpw = lay.tfq5.as_ref().map_or(0.0, |t| t.avg_bpw);
+    println!("INK2_MOE_TFQ5 L{l} (avg {avg_bpw:.3} bpw): loaded in {:.2} s", t0.elapsed().as_secs_f64());
+
+    let w = pack.plain(&format!("{P}layers.{l}.mlp_norm.weight"))?;
+    let name = format!("{P}embed.weight");
+    let mut x = vec![0f32; nt * h];
+    for (t, &id) in ids[..nt].iter().enumerate() {
+        let r = pack.st.plain_f32_range(&name, id * h, (id + 1) * h)?;
+        let ms: f64 = r.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / h as f64;
+        let inv = 1.0 / ((ms as f32) + c.eps).sqrt();
+        for j in 0..h { x[t * h + j] = r[j] * inv * w[j]; }
+    }
+    let xd = dev.htod_copy(x.clone())?;
+    let rw = pack.plain(&format!("{P}layers.{l}.mlp.gate.weight"))?;
+    let rb = pack.plain(&format!("{P}layers.{l}.mlp.gate.bias"))?;
+    let lref = matmul(&x[..nref * h], nref, &rw, ne, h);
+    let mut sel = Vec::with_capacity(nref);
+    for t in 0..nref {
+        let sc: Vec<f32> = lref[t * ne..(t + 1) * ne].iter().map(|&v| sigmoid(v)).collect();
+        let mut idx: Vec<usize> = (0..ne).collect();
+        idx.sort_by(|&a, &b| (sc[b] + rb[b]).partial_cmp(&(sc[a] + rb[a])).unwrap().then(a.cmp(&b)));
+        let top = &idx[..TOPK];
+        let s: f32 = top.iter().map(|&e| sc[e]).sum();
+        sel.push(top.iter().map(|&e| (e, sc[e] / (s + 1e-20) * c.route_scale)).collect::<Vec<_>>());
+    }
+    // Exact CPU FP32 reference for first nref tokens
+    let mut uniq: Vec<usize> = sel.iter().flat_map(|v| v.iter().map(|p| p.0)).collect();
+    uniq.sort();
+    uniq.dedup();
+    let mut ex_map: BTreeMap<usize, (Vec<f32>, Vec<f32>)> = BTreeMap::new();
+    for e in uniq {
+        let (_, _, w13) = pack.expert_f32(l, e, "w13")?;
+        let (_, _, w2) = pack.expert_f32(l, e, "w2")?;
+        ex_map.insert(e, (w13, w2));
+    }
+    let mut refs = Vec::with_capacity(nref);
+    for t in 0..nref {
+        let xr = &x[t * h..(t + 1) * h];
+        let mut acc = vec![0f64; h];
+        for &(e, wgt) in &sel[t] {
+            let (w13, w2) = &ex_map[&e];
+            let gu = matmul(xr, 1, w13, 2 * ii, h);
+            let a: Vec<f32> = (0..ii).map(|i| softcap(gu[i], c.gate_softcap) * sigmoid(gu[i]) * softcap(gu[ii + i], c.up_softcap)).collect();
+            let y = matmul(&a, 1, w2, h, ii);
+            for j in 0..h { acc[j] += (y[j] * wgt) as f64; }
+        }
+        refs.push(acc.into_iter().map(|v| v as f32).collect::<Vec<_>>());
+    }
+
+    let sc = MoeScratch::new_for_pack(dev, c, &rk, nt, false, true)?;
+    let outd = dev.alloc_zeros::<f32>(nt * h)?;
+    // Decode M=1
+    let mut out1 = Vec::with_capacity(nref);
+    let mut w1 = 0f64;
+    for t in 0..nref {
+        moe::forward(dev, &lay, &sc, dptr(&xd, t * h), dptr(&outd, 0), 1)?;
+        let r = dev.dtoh_sync_copy(&outd)?[..h].to_vec();
+        w1 = w1.max(rel_l2(&r, &refs[t]));
+        out1.push(r);
+    }
+    let ok1 = w1 < 2e-3;
+    println!("INK2_MOE_TFQ5 L{l} decode M=1 vs CPU FP32 ({nref} tok): worst rel-L2 {w1:.2e} (tol 2e-3) -> {}", if ok1 { "PASS" } else { "FAIL" });
+    ok &= ok1;
+
+    // Verify M=8
+    moe::forward(dev, &lay, &sc, dptr(&xd, 0), dptr(&outd, 0), nref)?;
+    let o8 = dev.dtoh_sync_copy(&outd)?;
+    let mut w8 = 0f64;
+    for t in 0..nref { w8 = w8.max(rel_l2(&o8[t * h..(t + 1) * h], &refs[t])); }
+    let ok8 = w8 < 2e-3;
+    println!("INK2_MOE_TFQ5 L{l} verify M={nref} vs CPU FP32: worst rel-L2 {w8:.2e} (tol 2e-3) -> {}", if ok8 { "PASS" } else { "FAIL" });
+    ok &= ok8;
+
+    // Prefill M=nt (FP8 TC super-batched Q15.16)
+    moe::forward(dev, &lay, &sc, dptr(&xd, 0), dptr(&outd, 0), nt)?;
+    let op = dev.dtoh_sync_copy(&outd)?;
+    let mut wp = 0f64;
+    let mut cp = 1f64;
+    for t in 0..nref {
+        let a = &op[t * h..(t + 1) * h];
+        let b = &refs[t];
+        wp = wp.max(rel_l2(a, b));
+        let (mut dot, mut na, mut nb) = (0f64, 0f64, 0f64);
+        for (&x, &y) in a.iter().zip(b) { dot += x as f64 * y as f64; na += (x as f64).powi(2); nb += (y as f64).powi(2); }
+        cp = cp.min(dot / (na.sqrt() * nb.sqrt()).max(1e-30));
+    }
+    let okp = wp < 9e-2 && cp > 0.997;
+    println!("INK2_MOE_TFQ5 L{l} prefill M={nt} (FP8 SB Q15.16) vs CPU FP32: worst rel-L2 {wp:.2e} (tol 9e-2), min cos {cp:.5} (tol 0.997) -> {}", if okp { "PASS" } else { "FAIL" });
+    ok &= okp;
+
+    for m in [1usize, 8, nt] {
+        let tm = time_ms(dev, 2, 10, &mut || moe::forward(dev, &lay, &sc, dptr(&xd, 0), dptr(&outd, 0), m))?;
+        println!("INK2_MOE_TFQ5_TIME L{l} M={m:>3}: {:.1} us", tm * 1e3);
+    }
+    Ok(ok)
+}
+
 pub fn probe_moe(dir: &Path) -> Result<()> {
     let pack = Inkling2Pack::open(dir)?;
     let dev = CudaDevice::new(0)?;
     load_module(&dev)?;
     let ids = token_ids(pack.cfg.unpadded_vocab);
     let mut ok = true;
+    if pack.is_tfq5() {
+        let last = pack.cfg.layers.saturating_sub(1);
+        for l in [0usize, last] {
+            ok &= probe_layer_tfq5(&dev, &pack, l, &ids)?;
+            if last == 0 { break; }
+        }
+        if !ok { bail!("INK2_MOE_PROBE_FAIL (see the FAIL lines)"); }
+        println!("INK2_MOE_PROBE_OK");
+        return Ok(());
+    }
     let nv = (0..pack.cfg.layers).find(|&l| pack.exp_fmt[l] == ExpFmt::Nvfp4);
     let mx = (0..pack.cfg.layers).find(|&l| pack.exp_fmt[l] == ExpFmt::Mxfp8);
     for l in [nv, mx].into_iter().flatten() {

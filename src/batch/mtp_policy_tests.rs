@@ -115,3 +115,48 @@
         let hist = run(&mut p, &hz, MTP_EVAL_WINDOW as usize + 8, 4);
         assert!(hist.iter().all(|&d| d == 3), "up-switched without clearing the margin; history {hist:?}");
     }
+
+#[test]
+fn curvek_ewma_adapts_down_on_workload_shift() {
+    let r = vec![(2048usize, vec![(2, 1.10), (3, 1.18), (4, 1.28), (6, 1.48), (8, 1.72)])];
+    let mut pol = MtpPolicy::new(true, None, None, r);
+    // 200 high-acceptance code steps -> should climb deep (d >= 6)
+    for _ in 0..200 {
+        pol.record_step(7, 6, 7);
+        pol.tick(1024);
+    }
+    let deep_d = pol.depth();
+    assert!(deep_d >= 6, "expected deep depth on high-accept code, got {deep_d}");
+    // Workload abruptly shifts to hard prose -> EWMA should step down promptly!
+    for s in 0..160 {
+        let acc = if s % 2 == 0 { 1 } else { 0 };
+        pol.record_step((pol.depth() - 1) as u64, acc, acc + 1);
+        pol.tick(1024);
+    }
+    assert!(pol.depth() < deep_d, "CurveK EWMA should step down on workload shift (was {deep_d}, now {})", pol.depth());
+}
+
+#[test]
+fn curvek_depth2_never_decays_deeper_hazards_into_d8_explosion() {
+    // Reproduces the live B4 bug: after observing low @2 (~45%) and dropping to d=2,
+    // 128 steps of high @1 (~82%) at d=2 must NOT decay hz_ewma[1..] to zero and jump 2 -> 8.
+    let r = vec![(2048usize, vec![(2, 1.21), (3, 1.39), (4, 1.56), (6, 1.94), (8, 2.33)])];
+    let mut pol = MtpPolicy::new(true, None, None, r);
+    // Initial window at d=4 with @1=0.65, @2=0.45 -> drops to d=2 or d=3
+    for s in 0..160 {
+        let d = (pol.depth() - 1) as u64;
+        let acc = if s % 10 < 3 { 2 } else if s % 10 < 6 { 1 } else { 0 };
+        let a = acc.min(d);
+        pol.record_step(d, a, a + 1);
+        pol.tick(200);
+    }
+    // Next 200 steps with high @1 (82%) while shallow -> must stay <= 4, NEVER jump to 8!
+    for s in 0..200 {
+        let d = (pol.depth() - 1) as u64;
+        let acc = if s % 5 != 0 { 1 } else { 0 };
+        let a = acc.min(d);
+        pol.record_step(d, a, a + 1);
+        pol.tick(200);
+        assert!(pol.depth() <= 4, "CurveK exploded to depth={} after shallow @1 burst!", pol.depth());
+    }
+}

@@ -445,15 +445,17 @@ this line prints once per boot)"));
         // seam decode step's sc.resid — exact, same composition as the bench-mtp
         // prime and every round's re-prime), then feed the head the last prompt
         // token with that tap (round 1's draft-extend reuses tap_row 0).
-        // A JSON-schema lane decodes plain steps (its mask does not cover the verify rows yet); a lane that reports log
-        // probabilities speculates like any other (round_emit reads the round's verify rows).
-        if self.model.mtp.is_some() && !crate::exl3_forward::mtp_disabled_by_opt() && req.schema.is_some() {
+        // SCHEMA-SPEC (opt-in --json-schema-mtp on, TP=1): both greedy (T=0) and sampled (T>0)
+        // schema lanes speculate with per-row schema masking (exact masked argmax at T=0; lossless
+        // Leviathan rejection sampling on masked target p at T>0). Default off = plain decode.
+        let schema_spec_ok = req.schema.is_none() || (schema_mtp_on() && self.tp.is_none());
+        if self.model.mtp.is_some() && !crate::exl3_forward::mtp_disabled_by_opt() && !schema_spec_ok {
             // the speed such a request pays, visible to scripts/owner_check.py (velogb10_spec_off_lanes_total)
             crate::metrics::spec_off_lane(true);
         }
-        // log probabilities keep speculation (round_emit reads the round's verify rows); a schema lane decodes
-        // plain steps until its mask covers the verify rows
-        let mtp = if self.model.mtp.is_some() && !crate::exl3_forward::mtp_disabled_by_opt() && req.schema.is_none() {
+        // log probabilities keep speculation (round_emit reads the round's verify rows); schema
+        // lanes speculate when opt-in --json-schema-mtp on is enabled on TP=1.
+        let mtp = if self.model.mtp.is_some() && !crate::exl3_forward::mtp_disabled_by_opt() && schema_spec_ok {
             match self.mtp_prime(free, *req.prompt.last().unwrap(), plen) {
                 Ok(()) => {
                     if crate::exl3_forward::a_xcheck_on() {
@@ -493,8 +495,10 @@ this line prints once per boot)"));
             }
             _ => (None, Vec::new()),
         };
-        let copy = match (self.copy_arm, mtp.is_some()) {
-            (Some(arm), true) => {
+        // SCHEMA-SPEC: copy-span rounds (copy_round / cpv) stay off schema lanes so every
+        // schema verify goes through the masked neural mtp_verify path.
+        let copy = match (self.copy_arm, mtp.is_some(), req.schema.is_none()) {
+            (Some(arm), true, true) => {
                 let th = std::time::Instant::now();
                 let mut ctx = Vec::with_capacity(req.prompt.len() + 1);
                 ctx.extend_from_slice(&req.prompt);

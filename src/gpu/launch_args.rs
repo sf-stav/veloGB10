@@ -47,23 +47,24 @@ pub(crate) fn pack_nh(nh: usize, hd: usize, nkv: usize) -> i32 {
     ((nh << 20) | (hd << 10) | nkv) as i32
 }
 
-/// `bs_packed` = stride(bits 0-18) | ns_grid(19-24) | batch(25-30) | q_pitch(31-49), a u64 (the
-/// splitk family unpacks `& 0x7FFFF`, `(>> 19) & 0x3F`, `(>> 25) & 0x3F`, `(>> 31) & 0x7FFFF`).
-/// `stride` is the KV cache's positions per slot, i.e. the served window.
+/// `bs_packed` = stride(bits 0-19) | ns_grid(20-25) | batch(26-31) | q_pitch(32-51), a u64 (the
+/// splitk family unpacks `& 0xFFFFF`, `(>> 20) & 0x3F`, `(>> 26) & 0x3F`, `(>> 32) & 0xFFFFF`).
+/// `stride` is the KV cache's positions per slot, i.e. the served window (< 2^20 = 1,048,576, matching
+/// `exl3_forward::MAX_POS_PACKED` and `pack_qsa_geom`).
 pub(crate) fn pack_bs(stride: usize, ns_grid: usize, batch: usize, q_pitch: usize) -> u64 {
-    assert!(stride < (1 << 19) && ns_grid < (1 << 6) && batch < (1 << 6) && q_pitch < (1 << 19),
-            "bs_packed field overflow (stride {stride} and q_pitch {q_pitch} < 2^19, ns_grid {ns_grid} and \
+    assert!(stride < (1 << 20) && ns_grid < (1 << 6) && batch < (1 << 6) && q_pitch < (1 << 20),
+            "bs_packed field overflow (stride {stride} and q_pitch {q_pitch} < 2^20, ns_grid {ns_grid} and \
              batch {batch} < 2^6) - lower --max-seq-len");
-    ((q_pitch as u64) << 31) | ((batch as u64) << 25) | ((ns_grid as u64) << 19) | (stride as u64)
+    ((q_pitch as u64) << 32) | ((batch as u64) << 26) | ((ns_grid as u64) << 20) | (stride as u64)
 }
 
-/// `stride_nkv` = kv_stride(bits 0-18) | nkv(19-31) for rmsnorm_rope_kvwrite_b / _q4_b (`& 0x7FFFF`,
-/// `(unsigned) >> 19`). `kv_stride` is the KV cache's positions per slot.
+/// `stride_nkv` = kv_stride(bits 0-19) | nkv(20-31) for rmsnorm_rope_kvwrite_b / _q4_b (`& 0xFFFFF`,
+/// `(unsigned) >> 20`). `kv_stride` is the KV cache's positions per slot (< 2^20 = 1,048,576).
 pub(crate) fn pack_stride_nkv(nkv: usize, kv_stride: usize) -> u32 {
-    assert!(kv_stride < (1 << 19) && nkv < (1 << 13),
-            "stride_nkv field overflow (kv_stride {kv_stride} < 2^19 cache positions per slot, nkv {nkv} < 2^13) \
+    assert!(kv_stride < (1 << 20) && nkv < (1 << 12),
+            "stride_nkv field overflow (kv_stride {kv_stride} < 2^20 cache positions per slot, nkv {nkv} < 2^12) \
              - lower --max-seq-len");
-    ((nkv as u32) << 19) | (kv_stride as u32)
+    ((nkv as u32) << 20) | (kv_stride as u32)
 }
 
 /// The QSA geometry word = stride(bits 0-19) | qk_dim(20-39) | nblk_stride(40-59); the qsa_* kernels

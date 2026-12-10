@@ -212,7 +212,62 @@ impl FwdModel {
         let fused = fused_ok && (m <= 8 || fold);
         let rxc = fused && rxc_flag;
         let fxc = fold && fxc_flag;
-        if !fused || rxc {
+        let sp_cfg = crate::gpu::spec_profile_cfg(true);
+        let budget_route = sc.wp27_cls == crate::exl3_wp27::CLS_VERIFY
+            && sp_cfg.moe_budget_active()
+            && m >= 2 && m <= 16
+            && ne <= 512
+            && topk <= 16
+            && !wp20_check_on();
+        let mut rmask_built = false;
+        if budget_route {
+            if moe.router_bf {
+                // FP4L: stored-bf16 router logits (fp32 out, split-K fixup; batch-invariant) -> xq_moe_route_budget
+                let fxs = sc.fxs.as_ref().context("FP4L stored-bf16 router: the Scratch has no FP4L buffers")?;
+                crate::metrics::fp4l_twin("router");
+                fp4l_fwd::bf_gemm(l, &moe.router, *sc.x.device_ptr() as u64, 0, *sc.logits_r.device_ptr() as u64, m, h, ne,
+                                  &fxs.ws_r, &fxs.cnt_r)?;
+            } else if m <= 8 && fused_ok {
+                xqlaunch!(l, "xq_router_fused", ((ne / 4) as u32, 1, 1), (256, 1, 1), 0,
+                         (&mut sc.logits_r, &moe.router, &sc.x, m as i32, ne as i32, h as i32))?;
+            } else if m > 8 && m <= 16 && coal && ne % 4 == 0 && h == 64 * 40 && {
+                static RG_SMO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *RG_SMO.get_or_init(|| r16_smem_optin(&self.dev, "xq_router_gemv_c_r16", RFC_SMEM_R16 as i32))
+            } {
+                xqlaunch_raw!(l, "xq_router_gemv_c_r16", ((ne / 4) as u32, 1, 1), (256, 1, 1), RFC_SMEM_R16,
+                    (*sc.logits_r.device_ptr() as u64, *moe.router.device_ptr() as u64, *sc.x.device_ptr() as u64,
+                     m as i32, ne as i32, h as i32))?;
+            } else if rks > 1 && sc.router_ws.len() >= rw_need {
+                xqlaunch!(l, "xq_router_ks", (((ne as u32) + 255) / 256, m as u32, rks), (256, 1, 1), 0,
+                         (&mut sc.router_ws, &moe.router, &sc.x, m as i32, ne as i32, h as i32, rks as i32))?;
+                let mn = (m * ne) as u32;
+                xqlaunch!(l, "xq_router_combine", ((mn + 255) / 256, 1, 1), (256, 1, 1), 0,
+                         (&sc.router_ws, &mut sc.logits_r, m as i32, ne as i32, rks as i32))?;
+            } else {
+                xqlaunch!(l, "xq_gemm_f16_f32_v", (((ne as u32) + 255) / 256, m as u32, 1), (256, 1, 1), 0,
+                         (&mut sc.logits_r, &moe.router, &sc.x, m as i32, ne as i32, h as i32))?;
+            }
+            // Under EP (TP=2..8), xq_moe_route_budget writes only replicated global ids/wts (pass 0 for local
+            // route tables); xq_moe_route_ep + xq_moe_rmask below build this rank's local slotmap/idxmap/rmask.
+            let is_ep = moe.ep.is_some();
+            let (sm_p, ix_p, es_p, ogu_p, od_p, rm_p) = if is_ep {
+                (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            } else {
+                (*sc.slotmap.device_ptr() as u64, *sc.idxmap.device_ptr() as u64, *sc.esel.device_ptr() as u64,
+                 *sc.offs_gu.device_ptr() as u64, *sc.offs_d.device_ptr() as u64, *sc.rmask.device_ptr() as u64)
+            };
+            xqlaunch_raw!(l, "xq_moe_route_budget", (1u32, 1, 1), (256, 1, 1), 0,
+                (*sc.logits_r.device_ptr() as u64,
+                 *sc.ids.device_ptr() as u64, *sc.wts.device_ptr() as u64,
+                 sm_p, ix_p, es_p, ogu_p, od_p, rm_p, 0u64,
+                 *sc.moe_budget_dev.device_ptr() as u64,
+                 m as i32, ne as i32, topk as i32, sp_cfg.moe_keep as i32,
+                 sp_cfg.moe_parseval_beta, i32::from(sp_cfg.moe_parseval),
+                 moe.gu_words, moe.d_words))?;
+            rmask_built = !is_ep;
+        }
+        let mut ep_routed = false; // TP-G lever #5: the fold built this rank's EP tables
+        if !budget_route && (!fused || rxc) {
         if m > 8 {
             // S-B9-CF-R16B: the receipt's router half must name the TRUE entry — at m > 8
             // this legacy ks chain is what serves the width whenever the fold does not take
@@ -253,7 +308,7 @@ impl FwdModel {
                  (&sc.ids, m as i32, topk as i32, ne as i32, &mut sc.slotmap, &mut sc.idxmap,
                   &mut sc.esel, &mut sc.offs_gu, &mut sc.offs_d, moe.gu_words, moe.d_words))?;
         }
-        if fused && m <= 8 && (!fold || fxc) {
+        if !budget_route && fused && m <= 8 && (!fold || fxc) {
             let snap = if rxc {
                 self.dsync()?;
                 Some((self.dtoh(&sc.logits_r)?, self.dtoh(&sc.ids)?,
@@ -307,8 +362,7 @@ impl FwdModel {
                 if dl + di + dw + dr > 0 { anyhow::bail!("fused routing diverges from the reference path"); }
             }
         }
-        let mut ep_routed = false; // TP-G lever #5: the fold built this rank's EP tables
-        if fold {
+        if !budget_route && fold {
             // Reference for the XCHECK = whatever ran above: the ks path (ROUTER_XCHECK) or the
             // S-A3-z pair (--wp10-xcheck). Eager only (syncs + dtoh).
             let snap = if rxc || fxc {
@@ -476,7 +530,11 @@ impl FwdModel {
             xqlaunch_raw!(l, "xq_route_log", (1u32, 1, 1), (256, 1, 1), 0,
                           (&sc.ids, m as i32, topk as i32, moe.li as i32, pb, ROUTE_LOG_CAP as i32, pc))?;
         }
-        let emax = sc.idxmap.len() as i32; // w*topk — the padded per-step expert cap
+        let emax = if budget_route && sc.moe_emax_cap > 0 {
+            sc.moe_emax_cap.min(sc.idxmap.len()) as i32
+        } else {
+            sc.idxmap.len() as i32 // w*topk — the padded per-step expert cap
+        };
         // A5 WP20: expert word diet + MoE glue as last-arrival epilogues (default on, bitwise):
         // xq_had_suh_multi -> xq_moe_gu_epi -> shared expert -> xq_moe_dn_epi_k<topk>. The code
         // below this block is the old launch sequence — --wp20-off=1, --wp20-epi=0, an
@@ -494,7 +552,13 @@ impl FwdModel {
                                 else { self.wp20_select(l, sc, m, emax as usize, moe_coop, moe.bits) };
         let wp20_chk = wp20.is_some() && wp20_check_on() && !stream_capturing(l);
         if let Some(sel) = wp20 {
-            if !wp20_chk { return self.moe_wp20(l, sc, moe, m, emax, sel, &mut wp27); }
+            if !wp20_chk {
+                if !rmask_built && m >= 2 && m <= 16 && matches!(moe.bits, 2 | 3 | 4) && sel.topk == 10 {
+                    xqlaunch!(l, "xq_moe_rmask", (1u32, 1, 1), (256, 1, 1), 0,
+                              (&sc.ids, &sc.slotmap, &sc.esel, &mut sc.rmask, m as i32, topk as i32))?;
+                }
+                return self.moe_wp20(l, sc, moe, m, emax, sel, &mut wp27);
+            }
             wp20_log_once((6, 0, 0), || "WP20 XCHECK (--exl3-moe-epi-check=1): each eager MoE call runs the pre-WP20 \
                                          sequence (no diet) then the WP20 path and diffs xhd/yd/moe_out bitwise; captured \
                                          graphs record the WP20 path only".to_string());

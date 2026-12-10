@@ -207,3 +207,41 @@
         assert_eq!(moe_2d_span_for(256, 512, 128, 5, 6, true), (3, 2, (171, 256), (256, 512)));
         assert_eq!(moe_2d_span_for(256, 512, 128, 7, 8, true), (2, 4, (128, 256), (384, 512)));
     }
+
+    #[test]
+    fn veloq1_mixed_split_attn_gdn_shard_ops_match_bf16() {
+        // Real VeloQ1 layers mix CHALICE-NVFP4 and Gold-BF16 inside self_attn (e.g. L3: q=NVFP4, k/v/o=BF16;
+        // L11: q/v=NVFP4, k/o=BF16) and linear_attn (e.g. L5: qkv/out=BF16, z/a/b=NVFP4).
+        // Quantized single-name shard ops MUST agree identically with BF16 shard ops on every rank & world!
+        let mut c = cfg(0, 16, 2, 16, 32, 248320, 256, 512);
+        c.head_dim = 256;
+        c.lin_k_dim = 128;
+        c.lin_v_dim = 128;
+        c.moe_intermediate_size = 512;
+        let names = [
+            "model.language_model.layers.3.self_attn.q_proj.weight",
+            "model.language_model.layers.3.self_attn.k_proj.weight",
+            "model.language_model.layers.3.self_attn.v_proj.weight",
+            "model.language_model.layers.3.self_attn.o_proj.weight",
+            "model.language_model.layers.5.linear_attn.in_proj_qkv.weight",
+            "model.language_model.layers.5.linear_attn.in_proj_z.weight",
+            "model.language_model.layers.5.linear_attn.in_proj_a.weight",
+            "model.language_model.layers.5.linear_attn.in_proj_b.weight",
+            "model.language_model.layers.5.linear_attn.out_proj.weight",
+            "mtp.layers.0.self_attn.q_proj.weight",
+        ];
+        for w in [2usize, 3, 4, 6, 8] {
+            for r in 0..w {
+                for &nm in &names {
+                    let q_op = qwen_load_shard_op_rank(&[nm.to_string()], &c, true, r, w);
+                    let b_op = qwen_bf16_shard_op_rank(nm, &c, r, w);
+                    assert_eq!(q_op, b_op, "VeloQ1 split shard mismatch for {nm} at r={r}/w={w}");
+                    if nm.contains("in_proj_a") || nm.contains("in_proj_b") || nm.starts_with("mtp.") {
+                        assert_eq!(q_op, LoadShardOp::None, "{nm} must stay replicated");
+                    } else {
+                        assert_ne!(q_op, LoadShardOp::None, "{nm} must shard at w={w}");
+                    }
+                }
+            }
+        }
+    }

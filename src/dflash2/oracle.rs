@@ -286,6 +286,9 @@ pub struct DwarpV1Weights {
     pub conf_fc1_b: Vec<f32>,     // [64]
     pub conf_fc2_w: Vec<f32>,     // [1, 64]
     pub conf_fc2_b: Vec<f32>,     // [1]
+    // Optional NarrowSpec DWarp-v3 adapters (empty when hidden == trunk_hidden)
+    pub embed_proj: Vec<f32>,     // [hidden, trunk_hidden]
+    pub head_proj: Vec<f32>,      // [trunk_hidden, hidden]
 }
 
 /// The full draft-model weight set (the 81 tensors, or 97 for DWarp-v1, minus the target-borrowed embed/head).

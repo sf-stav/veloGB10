@@ -102,9 +102,9 @@ impl GpuModel {
             (dst_tokens_ptr, stage_ptr, world as i32, stride_u64 as i32, batch as i32));
     }
 
-    /// Distributed vocab-parallel top-64 gather helper (shared by `sample_merge_b`, `spec_verify_merge_b`, `spec_verify_realq_merge_b`).
-    pub(super) fn dist_gather_topk64_bf16(&self, local_logits: u64, temps_ptr: u64, topk_ptr: u64,
-                                          v_off: usize, v_local: usize, batch: usize) -> u64 {
+    /// Distributed vocab-parallel top-64 gather helper (shared by `sample_merge_b`, `spec_verify_merge_b`, `spec_verify_realq_merge_b`, `spec_verify_dist_merge_b`).
+    pub(super) fn dist_gather_topk64_bf16_gk(&self, local_logits: u64, temps_ptr: u64, topk_ptr: u64,
+                                             v_off: usize, v_local: usize, batch: usize, greedy_k: usize) -> u64 {
         let fab = self.tp_fabric.as_ref().expect("dist_gather_topk64_bf16 requires tp_fabric");
         let rank = self.tp_rank.max(0) as usize;
         let world = self.tp_world as usize;
@@ -112,12 +112,33 @@ impl GpuModel {
         let stage_ptr = *self.tp_topk_stage.device_ptr() as u64;
         let own_ptr = stage_ptr + (rank * per_rank_bytes) as u64;
         let voff_vloc = ((v_off as u64) << 32) | (v_local as u64);
+        let batch_gk = ((greedy_k as i32) << 16) | (batch as i32);
         blaunch!(self, "topk64_local_pack_b", (batch as u32, 1, 1), (256, 1, 1), 0,
-            (own_ptr, local_logits, temps_ptr, topk_ptr, voff_vloc, batch as i32));
+            (own_ptr, local_logits, temps_ptr, topk_ptr, voff_vloc, batch_gk));
         let spans: Vec<(usize, usize)> = (0..world).map(|r| (r * per_rank_bytes, per_rank_bytes)).collect();
         fab.all_gather_bytes_raw(self.stream.stream, &self.stream, stage_ptr, &spans)
             .expect("velo-fabric dist topk64 all-gather");
         stage_ptr
+    }
+
+    pub(super) fn dist_gather_topk64_bf16(&self, local_logits: u64, temps_ptr: u64, topk_ptr: u64,
+                                          v_off: usize, v_local: usize, batch: usize) -> u64 {
+        self.dist_gather_topk64_bf16_gk(local_logits, temps_ptr, topk_ptr, v_off, v_local, batch, 1)
+    }
+
+    /// Distributed vocab-parallel target distribution emission for Sun Exact Block Verification
+    /// & opt-in `--spec-profile fast` relaxed accept (`spec_verify_dist_merge_b` -> `sv_blk`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dist_spec_verify_dist_bf16(&self, local_logits: u64, v_off: usize, v_local: usize,
+                                             minp_ptr: u64, temps_ptr: u64, topk_ptr: u64, topp_ptr: u64,
+                                             n: usize, greedy_k: usize) {
+        let stage_ptr = self.dist_gather_topk64_bf16_gk(local_logits, temps_ptr, topk_ptr, v_off, v_local, n, greedy_k);
+        let blk = self.sv_block_bufs();
+        let dk_packed = ((greedy_k as i32) << 16) | (n as i32);
+        blaunch!(self, "spec_verify_dist_merge_b", (n as u32, 1, 1), (256, 1, 1), 0,
+            (*blk.dist_packed.device_ptr() as u64, *blk.dist_n.device_ptr() as u64,
+             stage_ptr, minp_ptr, temps_ptr, topk_ptr, topp_ptr,
+             self.tp_world, dk_packed));
     }
 
     /// Distributed vocab-parallel decode sampling (`topk64_local_pack_b` + 1-RTT gather + `sample_merge_b`).

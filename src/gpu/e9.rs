@@ -80,7 +80,9 @@ pub(super) fn e11_raw_kernels() -> Option<&'static E11RawKernels> {
                      "gemm_moe_mma_fp4_fold_x2", "gemm_moe_mma_fp4_fold_rast",
                      "gemm_moe_mma_fp4_fold_lb5", "gemm_moe_mma_fp4_fold_lb4",
                      "tfq5_moe_build_tiles_b", "tfq5_moe_gu_part_b", "tfq5_moe_gu_epilogue_b",
-                     "tfq5_moe_down_b", "tfq5_moe_combine_bf16_b"] {
+                     "tfq5_moe_down_b", "tfq5_moe_combine_bf16_b",
+                     "tfq5_moe_build_tiles_bm64_b", "tfq5_moe_gu_wide_fp8_b",
+                     "tfq5_moe_gu_epilogue_fp8_b", "tfq5_moe_down_wide_fp8_b"] {
             let cname = std::ffi::CString::new(name).unwrap();
             let mut f: sys::CUfunction = std::ptr::null_mut();
             let r = unsafe { sys::cuModuleGetFunction(&mut f, module, cname.as_ptr()) };
