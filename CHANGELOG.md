@@ -37,10 +37,6 @@
   prefix-hit MR-TC parity documentation + diagnostic (#56).
   **Thanks to @AbsolomBane.**
 
-Also: SPEED-TECH verified speedup library, `gpu_dsv41.ptx` spill ratchet
-tightened (34 → 32), seed_prefill sidecar routed via ShardReader, and CLI help
-snapshot refresh.
-
 ## v0.8.3 — Kimi-K3.1-Pro, Amazon Ergo, Qwen4-35B-A3B, MiniCPM5-15B, Flint-v1.1, engine-wide OpenAI parity
 
 Five new model families and a large engine-wide parity & performance push:
