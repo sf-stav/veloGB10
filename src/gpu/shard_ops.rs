@@ -281,6 +281,14 @@ pub(super) fn shared_expert_blk_aligned(cfg: &Config, world: usize, mixers: bool
     })
 }
 
+/// True iff every rank's E8 shared-expert `(s0, scnt)` span is 32-aligned (required by NVFP4 `RowSlice`).
+pub(super) fn shared_expert_nvfp4_aligned(cfg: &Config, world: usize, mixers: bool) -> bool {
+    world > 1 && (0..world).all(|r| {
+        let (s0, scnt) = shared_expert_span_for(cfg, r, world, mixers);
+        s0 % 32 == 0 && scnt % 32 == 0
+    })
+}
+
 /// Key for the parallel-assembly results map: the `gwn` name-group joined by a control char that
 /// never appears in tensor names. One entry per fused (or single) weight the pipeline produced.
 pub(super) fn akey(names: &[String]) -> String { names.join("\u{1f}") }
@@ -431,6 +439,15 @@ fn qwen_load_shard_op_inner(names: &[String], cfg: &Config, quantized: bool, ran
         let si = cfg.shared_expert_intermediate_size;
         let (s0, scnt) = shared_expert_span_for(cfg, rank, world, true);
         return LoadShardOp::ColSlices(vec![(s0, scnt), (si + s0, scnt)]);
+    }
+    // E8: unfused Qwen shared_expert gate/up (mixed-dtype QDA layers such as VeloQ1 NVFP4+FP8/BF16).
+    if e8_on && names.len() == 1
+        && (n.ends_with(".mlp.shared_expert.gate_proj.weight")
+            || n.ends_with(".mlp.shared_expert.up_proj.weight"))
+    {
+        if shared_expert_shard_factor_for(cfg, world, true) <= 1 { return LoadShardOp::None; }
+        let (s0, scnt) = shared_expert_span_for(cfg, rank, world, true);
+        return LoadShardOp::ColSlices(vec![(s0, scnt)]);
     }
     // Fused GDN in_proj: [qkv | z | b | a] — per-head col-slices via `gdn_k_span_for`/`gdn_v_span_for`; b/a whole.
     if names.len() == 4 && n.ends_with("linear_attn.in_proj_qkv.weight") {
@@ -777,13 +794,14 @@ pub(crate) fn host_shard_nvfp4_row(wt: &[u8], st: &[u8], m: usize, k: usize, ran
 
 /// Per-tensor host-side BF16 TP sharding op for stock BF16 (`Qwen/Qwen4-35B-A3B`), stock FP8
 /// (`Qwen/Qwen4-35B-A3B-FP8`, whose Attention/GDN/dense layers are BF16), and `--dense-dtype bf16`.
-/// Mirrors `qwen_load_shard_op_rank`'s head/channel splits for `AttnIn::Split` and `GdnIn::Split`.
-/// `lm_head.weight` is vocab-sharded separately (E7) so `df2_full_head` borrow keeps working;
-/// `mtp.*`, `in_proj_b/a`, `shared_expert`, routers, norms, and embeddings stay replicated.
+/// Mirrors `qwen_load_shard_op_rank`'s head/channel splits for `AttnIn::Split`, `GdnIn::Split`,
+/// and unfused/BF16 `shared_expert`. `lm_head.weight` is vocab-sharded separately (E7) so
+/// `df2_full_head` borrow keeps working; `mtp.*`, `in_proj_b/a`, routers, norms, and embeddings stay replicated.
 pub(super) fn qwen_bf16_shard_op_rank(name: &str, cfg: &Config, rank: usize, world: usize) -> LoadShardOp {
     if world <= 1 || name.starts_with("mtp.") {
         return LoadShardOp::None;
     }
+    let e8_on = crate::opts::var(crate::opt!("e8-no-shard")).map_or(true, |v| v != "1");
     let hd = cfg.head_dim;
     let qmul = if cfg.attn_out_gate() { 2 } else { 1 };
     if name.ends_with(".self_attn.q_proj.weight") {
@@ -824,6 +842,18 @@ pub(super) fn qwen_bf16_shard_op_rank(name: &str, cfg: &Config, rank: usize, wor
         let vd = cfg.lin_v_dim;
         let (v0, vcnt) = gdn_v_span_for(cfg, rank, world, true);
         return LoadShardOp::RowSlice(v0 * vd, vcnt * vd);
+    }
+    if e8_on && (name.ends_with(".mlp.shared_expert.gate_proj.weight")
+                 || name.ends_with(".mlp.shared_expert.up_proj.weight"))
+    {
+        if shared_expert_shard_factor_for(cfg, world, true) <= 1 { return LoadShardOp::None; }
+        let (s0, scnt) = shared_expert_span_for(cfg, rank, world, true);
+        return LoadShardOp::ColSlices(vec![(s0, scnt)]);
+    }
+    if e8_on && name.ends_with(".mlp.shared_expert.down_proj.weight") {
+        if shared_expert_shard_factor_for(cfg, world, true) <= 1 { return LoadShardOp::None; }
+        let (s0, scnt) = shared_expert_span_for(cfg, rank, world, true);
+        return LoadShardOp::RowSlice(s0, scnt);
     }
     LoadShardOp::None
 }

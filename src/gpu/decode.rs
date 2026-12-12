@@ -202,17 +202,31 @@ impl GpuModel {
     /// Count newly committed output tokens: `(slot, token)` pairs into pen_cnt_dev.
     pub fn pen_count_add(&self, bufs: &mut DecodeBuffers, pairs: &[(i32, i32)]) {
         let v = self.cfg.vocab_size;
-        for chunk in pairs.chunks(PEN_ADD_CAP) {
-            let slots: Vec<i32> = chunk.iter().map(|p| p.0).collect();
-            let toks: Vec<i32> = chunk.iter().map(|p| p.1).collect();
-            // Host-blocking NULL-stream copies order before the kernel on the blocking compute
-            // stream (invariant I1); the staging buffers are reused only after this launch.
-            self.dev.htod_sync_copy_into(&slots, &mut bufs.pen_add_slots_dev.slice_mut(0..chunk.len())).unwrap();
-            self.dev.htod_sync_copy_into(&toks, &mut bufs.pen_add_toks_dev.slice_mut(0..chunk.len())).unwrap();
-            blaunch!(self, "pen_count_add_b", (((chunk.len() + 255) / 256) as u32,1,1), (256,1,1), 0,
+        let total_chunks = (pairs.len() + PEN_ADD_CAP - 1) / PEN_ADD_CAP;
+        for (ci, chunk) in pairs.chunks(PEN_ADD_CAP).enumerate() {
+            let n = chunk.len();
+            for (j, &(sl, tk)) in chunk.iter().enumerate() {
+                bufs.pen_add_slots_host[j] = sl;
+                bufs.pen_add_toks_host[j] = tk;
+            }
+            // Stream-ordered async H2D on `self.stream`: avoids NULL-stream `CU_CTX_SCHED_SPIN`
+            // host blocking while preserving exact ordering before `pen_count_add_b`.
+            unsafe {
+                cudarc::driver::result::memcpy_htod_async(
+                    *bufs.pen_add_slots_dev.device_ptr() as cudarc::driver::sys::CUdeviceptr,
+                    &bufs.pen_add_slots_host[..n],
+                    self.stream.stream,
+                ).expect("htod_async pen_add_slots");
+                cudarc::driver::result::memcpy_htod_async(
+                    *bufs.pen_add_toks_dev.device_ptr() as cudarc::driver::sys::CUdeviceptr,
+                    &bufs.pen_add_toks_host[..n],
+                    self.stream.stream,
+                ).expect("htod_async pen_add_toks");
+            }
+            blaunch!(self, "pen_count_add_b", (((n + 255) / 256) as u32,1,1), (256,1,1), 0,
                 (*bufs.pen_cnt_dev.device_ptr() as u64, *bufs.pen_add_slots_dev.device_ptr() as u64,
-                 *bufs.pen_add_toks_dev.device_ptr() as u64, chunk.len() as i32, v as i32));
-            if chunk.len() == PEN_ADD_CAP { self.sync_stream(); } // the next chunk reuses the staging
+                 *bufs.pen_add_toks_dev.device_ptr() as u64, n as i32, v as i32));
+            if ci + 1 < total_chunks { self.sync_stream(); } // next chunk reuses host+device staging
         }
     }
 
@@ -230,6 +244,20 @@ impl GpuModel {
             pen_pbits_dev: self.dev.htod_sync_copy(&vec![0u32; max_batch * pen_words_for(self.cfg.vocab_size)]).unwrap(),
             pen_add_slots_dev: self.dev.htod_sync_copy(&vec![-1i32; PEN_ADD_CAP]).unwrap(),
             pen_add_toks_dev: self.dev.htod_sync_copy(&vec![-1i32; PEN_ADD_CAP]).unwrap(),
+            pen_add_slots_host: vec![-1i32; PEN_ADD_CAP],
+            pen_add_toks_host: vec![-1i32; PEN_ADD_CAP],
+            tokens_host: vec![0i32; max_batch],
+            pos_host: vec![0i32; max_batch],
+            slot_ids_host: (0..max_batch as i32).collect(),
+            rep_pen_host: vec![1.0f32; max_batch],
+            presence_host: vec![0.0f32; max_batch],
+            frequency_host: vec![0.0f32; max_batch],
+            temps_host: vec![1.0f32; max_batch],
+            topk_host: vec![1i32; max_batch],
+            topp_host: vec![1.0f32; max_batch],
+            minp_host: vec![0.0f32; max_batch],
+            seeds_host: vec![0u32; max_batch],
+            seeds_key_host: vec![0u64; max_batch],
             pen_slots: max_batch,
             temps_dev: self.dev.htod_sync_copy(&vec![1.0f32; max_batch]).unwrap(),
             topk_dev: self.dev.htod_sync_copy(&vec![1i32; max_batch]).unwrap(),

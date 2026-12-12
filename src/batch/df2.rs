@@ -1835,10 +1835,11 @@ impl BatchScheduler {
         let sel_k = crate::dflash2::selector_top_k();
         let cost_prof = self.gpu.dwarp_cost_profile();
         let cal_scale = self.dwarp_cal_scale();
-        let (has_dual_b8, has_packed_b4, df2_stream) = {
+        let (has_dual_b8, has_packed_b4, df2_stream, batched_b_lane) = {
             let d = self.df2.as_ref().unwrap();
-            (d.has_dual_b8(), d.has_packed_b4(), d.stream_raw())
+            (d.has_dual_b8(), d.has_packed_b4(), d.stream_raw(), d.packed_b_lane_for(p))
         };
+        let use_batched_packed = batched_b_lane.is_some();
         let req_eff_block = if (m_cap_base <= 4 || p >= 5) && has_packed_b4 {
             4
         } else if crate::dflash2::block() >= 16 && has_dual_b8 {
@@ -1877,9 +1878,115 @@ impl BatchScheduler {
             carry_cand_k: usize,
         }
 
-        // ---- Stage A: per-lane B=8/B=4 DWarp draft + GPU-direct sv_cand pack ----
+        // ---- Stage A: batched multi-lane DWarp-v2 draft (1x drafter, 1x lm_head, 0 B ring swaps)
+        //      or legacy serial per-lane fallback (stock sel_k=16 / GB10_DF2_BATCH_DRAFT=0) ----
         let mut ls: Vec<PL> = Vec::with_capacity(p);
         let mut global = 0usize;
+        if let Some(b_lane) = batched_b_lane {
+            let ell = b_lane - 1;
+            struct PreLane {
+                i: usize, phys: usize, committed: u32, main_pos: usize, generated: usize,
+                max_new: usize, ignore_eos: bool, min_new: usize, greedy: bool,
+                temperature: f32, top_k: usize, top_p: f32, min_p: f32,
+                rep_pen: f32, presence_pen: f32, freq_pen: f32, step_key: u64,
+                sel_seeds: Vec<u32>, carry_tail: Vec<u32>,
+            }
+            let pre: Vec<PreLane> = lane_idxs.iter().map(|&i| {
+                let l = self.lanes[i].as_ref().unwrap();
+                let sel_seeds: Vec<u32> = (0..ell)
+                    .map(|j| rng_u32(l.seed, RNG_DOM_DF2_SEL, j)).collect();
+                PreLane {
+                    i, phys: l.phys, committed: l.last_tok, main_pos: l.pos,
+                    generated: l.generated, max_new: l.max_new, ignore_eos: l.ignore_eos,
+                    min_new: l.min_new, greedy: l.greedy, temperature: l.temperature,
+                    top_k: l.top_k, top_p: l.top_p, min_p: l.min_p,
+                    rep_pen: l.rep_penalty, presence_pen: l.presence_penalty,
+                    freq_pen: l.frequency_penalty, step_key: l.seed,
+                    sel_seeds, carry_tail: l.df2_carry_tail.clone(),
+                }
+            }).collect();
+            let batch_in: Vec<crate::dflash2::round::PackedDraftLaneIn<'_>> = pre.iter().map(|pl| {
+                crate::dflash2::round::PackedDraftLaneIn {
+                    phys: pl.phys,
+                    main_pos: pl.main_pos,
+                    anchor: pl.committed,
+                    greedy: pl.greedy,
+                    temperature: pl.temperature,
+                    top_k: pl.top_k,
+                    top_p: pl.top_p,
+                    min_p: pl.min_p,
+                    sel_seeds: &pl.sel_seeds,
+                    carry_tail: &pl.carry_tail,
+                }
+            }).collect();
+            self.gpu.record_df2_pack_and_wait_on(df2_stream);
+            let (batch_out, walk_out_ptrs) = {
+                let df2 = self.df2.as_mut().unwrap();
+                let out = df2.draft_round_packed_batch(&batch_in, b_lane)
+                    .expect("df2_packed_step draft_round_packed_batch");
+                (out, df2.walk_out_ptrs())
+            };
+            let adapt_on = crate::dflash2::dwarp_adapt_enabled();
+            for (lane_ord, (pl, out)) in pre.into_iter().zip(batch_out.into_iter()).enumerate() {
+                let rem_after = p - 1 - lane_ord;
+                let m_cap = if p <= 4 {
+                    b_lane
+                } else {
+                    let avail = crate::gpu::MAX_VERIFY.saturating_sub(global + rem_after * 2);
+                    let fair = (crate::gpu::MAX_VERIFY - global).div_ceil(p - lane_ord);
+                    avail.min(fair.max(2)).min(b_lane).max(1)
+                };
+                let conf_probs = if adapt_on { Some(out.conf_probs) } else { None };
+                let m_l = if p >= 5
+                    && conf_probs.as_ref().and_then(|cp| cp.first()).map_or(false, |&p0| p0 * cal_scale < 0.22)
+                {
+                    1usize
+                } else {
+                    let eff_pos = if self.gpu.cfg().is_q4() && self.gpu.cfg().indexer_budget > 0 {
+                        pl.main_pos.min(self.gpu.qsa_limit())
+                    } else {
+                        pl.main_pos
+                    };
+                    let relax_on = self.gpu.spec_relax_packed().0 != 0 && self.gpu.spec_verify_block_enabled();
+                    let bgt_total = self.gpu.moe_budget_for_lanes(p);
+                    let lane_bgt = if bgt_total > 0 { Some((bgt_total / p.max(1)).max(8)) } else { None };
+                    match &conf_probs {
+                        Some(cp) => match dwarp_pick_action_prof_full(
+                            cp, m_cap, cost_prof, eff_pos, false, 0.0, 0.0, cal_scale, false,
+                            lane_bgt, relax_on,
+                        ) {
+                            DwarpAction::Chain(m) => m.min(m_cap),
+                            DwarpAction::Tree2 { n, .. } => n.min(m_cap),
+                        },
+                        None => m_cap,
+                    }.min(1 + ell).max(if p >= 5 && m_cap == 1 { 1 } else { 2 })
+                };
+                let v_drafts = m_l - 1;
+                if !pl.greedy && v_drafts > 0 {
+                    self.gpu.pack_sv_cand_from_df2(
+                        global, walk_out_ptrs.0, walk_out_ptrs.1, out.cand_elem_off, v_drafts, sel_k,
+                    );
+                }
+                let (carry_cand_tok, carry_cand_q, carry_cand_k) = if !pl.greedy {
+                    (Some(out.top4_tok), Some(out.top4_q), 4usize)
+                } else if crate::dflash2::dwarp_edit_mode() == crate::dflash2::DwarpEditMode::Auto {
+                    (Some(out.top4_tok), None, 4usize)
+                } else {
+                    (None, None, 4usize)
+                };
+                ls.push(PL {
+                    i: pl.i, phys: pl.phys, committed: pl.committed, main_pos: pl.main_pos,
+                    generated: pl.generated, max_new: pl.max_new, ignore_eos: pl.ignore_eos,
+                    min_new: pl.min_new, greedy: pl.greedy, temperature: pl.temperature,
+                    top_k: pl.top_k, top_p: pl.top_p, min_p: pl.min_p,
+                    rep_pen: pl.rep_pen, presence_pen: pl.presence_pen, freq_pen: pl.freq_pen,
+                    step_key: pl.step_key, start: global, n: m_l, v_drafts, eff_block: b_lane,
+                    drafts: out.tokens, q_rows: if pl.greedy { Vec::new() } else { out.q_rows },
+                    conf_probs, carry_cand_tok, carry_cand_q, carry_cand_k,
+                });
+                global += m_l;
+            }
+        } else {
         for (lane_ord, &i) in lane_idxs.iter().enumerate() {
             let rem_after = p - 1 - lane_ord;
             let m_cap = if p <= 4 {
@@ -1987,6 +2094,7 @@ impl BatchScheduler {
             });
             global += m_l;
         }
+        }
         let round_ms = step_t0.elapsed().as_secs_f32() * 1e3;
         let ntot = global;
         assert!(ntot <= crate::gpu::MAX_VERIFY, "df2_packed_step ntot {ntot} > MAX_VERIFY");
@@ -2073,6 +2181,11 @@ impl BatchScheduler {
         let eps = 1e-12f32;
         let mut results: Vec<(usize, bool)> = Vec::with_capacity(p);
         let mut total_emitted_step = 0usize;
+        let mut batched_inj: Vec<crate::dflash2::round::PackedInjectLane> = if use_batched_packed {
+            Vec::with_capacity(p)
+        } else {
+            Vec::new()
+        };
         for (l_idx, l) in ls.iter().enumerate().rev() {
             let (nacc, emitted) = if let Some(ref br) = blk_res {
                 let (b_nacc, b_term) = br[l_idx];
@@ -2121,7 +2234,13 @@ impl BatchScheduler {
             }
             self.record_decode_ring_ckpts(l.phys, l.main_pos, nacc, snapshot + l.start);
 
-            {
+            if use_batched_packed {
+                batched_inj.push(crate::dflash2::round::PackedInjectLane {
+                    phys: l.phys,
+                    main_pos: l.main_pos,
+                    tap_cols: (l.start..l.start + nacc + 1).collect(),
+                });
+            } else {
                 let tap_path: Vec<usize> = (l.start..l.start + nacc + 1).collect();
                 let df2 = self.df2.as_mut().unwrap();
                 df2.activate_slot_ring_ex(l.phys, l.main_pos, false);
@@ -2185,6 +2304,12 @@ impl BatchScheduler {
             results.push((l.i, finished));
         }
 
+        if use_batched_packed && !batched_inj.is_empty() {
+            let df2 = self.df2.as_mut().unwrap();
+            df2.inject_packed_batch(&wide_sink, &batched_inj)
+                .expect("df2_packed_step inject_packed_batch");
+        }
+
         if self.df2_stat_steps != self.df2_stat_published {
             self.df2_stat_published = self.df2_stat_steps;
             crate::tel::publish_df2(
@@ -2212,7 +2337,7 @@ impl BatchScheduler {
         if p >= 5 {
             let y_lane = total_emitted_step as f32 / p as f32;
             self.cadence_ema_yield = self.cadence_ema_yield * 0.90 + y_lane * 0.10;
-            let break_even = 1.0 + 0.055 * p as f32;
+            let break_even = if use_batched_packed { 1.15 } else { 1.0 + 0.055 * p as f32 };
             if self.cadence_ema_yield < break_even {
                 self.cadence_cooldown = 64;
                 self.cadence_ema_yield = break_even + 0.35; // optimistic reset for next re-probe

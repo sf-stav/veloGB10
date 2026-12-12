@@ -868,7 +868,7 @@ mod h5_direct_print_baseline_tests {
             ("src/gpu/moe_batch.rs", 2),
             ("src/gpu/mtp.rs", 5),
             ("src/gpu/pool.rs", 28),
-            ("src/gpu/prefill.rs", 17),
+            ("src/gpu/prefill.rs", 16), // v0.8.5 (bff20ff7): VeloQ1 SM121a prefill rework, one direct print removed (conscious baseline update)
             ("src/gpu/probes_gemm.rs", 31),
             ("src/gpu/probes_mxfp4.rs", 46),
             ("src/gpu/probes_verify.rs", 27),

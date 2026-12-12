@@ -6,7 +6,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --chunked-prefill <auto|sarathi>   Wave 7 (C32a) chunked-prefill interleaving policy: auto (default: peak prefill throughput with 512/1024-token chunks) or sarathi (opt-in low-ITL-jitter mode: tightens to 256/128-token chunks + decode piggybacking while decode lanes run, cutting p99 ITL stutter by ~2.75x; 100% lossless)  [auto]
     --color <auto|always|never>        ANSI color in terminal output: auto (default) = color when stdout/stderr is a TTY (plain when piped or redirected); always = force ANSI color even over pipes; never = plain text  [auto]
     --cpu-sample                       sample on the CPU instead of the GPU  [off]
-    --decode-share <TEXT>              Time-budgeted prefill/decode interleaving share (0.0 = 1 window per decode step legacy, 0.5 = 50/50 wall-clock fair share under TP=1 / deterministic ratio under TP>1 so concurrent decode streams never stall behind 32K-250K prefills)  [0.5]
+    --decode-share <TEXT>              Time-budgeted prefill/decode interleaving share (0.0 = default prefill-first with 1 decode step per concurrent prefill chunk for fast C=4/C=8 batching and <=0.7s gap; 0.5 = 50/50 wall-clock decode bias)  [0.0]
     --exec-mode <symmetric|elastic-pool>
                                        Cluster execution topology: symmetric (default single TP group across all boxes) or elastic-pool (C4: split boxes into DP independent TP sub-clusters of --pool-tp boxes behind a prefix-affinity streaming HTTP router)  [symmetric]
     --exit-on-fatal <on|off>           sticky CUDA error / scheduler panic: exit 70 so a supervisor restarts (default; off = engine DEAD, /health 503)  [on]
@@ -544,7 +544,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --no-verify-graph                  NVFP4: no verify graph (escape; some probes set it)  [off]
     --pf-mixer4 <TEXT>                 NVFP4 prefill 4-bit mixer set (safe | all)  [unset]
     --pf-rm-nocache                    NVFP4 prefill: no row-major cache  [off]
-    --prefill-bf16-binv <on|off>       NVFP4 bf16 prefill batch-invariance path  [on]
+    --prefill-bf16-binv <on|off>       NVFP4 bf16 prefill batch-invariance path  [off]
     --prefill-scalar                   scalar prefill path  [off]
     --q4-dense-attn                    NVFP4 q4 dense attention  [off]
     --qsa-scalar                       NVFP4 scalar QSA  [off]

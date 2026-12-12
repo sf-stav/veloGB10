@@ -728,7 +728,6 @@ impl GpuModel {
                 let (relax, _) = self.spec_relax_packed();
                 self.launch_spec_block_verify(&[0], &[n], &[seeds[0]], cand_k, relax);
             }
-            self.sync_stream();
             let mw = self.mtp_hidden_width();
             let vout = pool.get_bf16(mw * n);
             unsafe {
@@ -740,13 +739,24 @@ impl GpuModel {
                 ).expect("dtod verify sample rq resid");
             }
             if use_blk {
+                // Phase P0: coalesce 3 host-GPU syncs into ONE stream sync after async DtoH!
                 let blk = self.sv_block_bufs();
-                let nacc_v = self.dev.dtoh_sync_copy(&blk.out_nacc).unwrap();
-                let term_v = self.dev.dtoh_sync_copy(&blk.out_term).unwrap();
-                let nacc = nacc_v[0] as usize;
-                let term = term_v[0] as u32;
+                let mut nacc_h = [0i32; 1];
+                let mut term_h = [0i32; 1];
+                unsafe {
+                    cudarc::driver::result::memcpy_dtoh_async(
+                        &mut nacc_h, *blk.out_nacc.device_ptr() as cudarc::driver::sys::CUdeviceptr, self.stream.stream,
+                    ).expect("dtoh blk nacc");
+                    cudarc::driver::result::memcpy_dtoh_async(
+                        &mut term_h, *blk.out_term.device_ptr() as cudarc::driver::sys::CUdeviceptr, self.stream.stream,
+                    ).expect("dtoh blk term");
+                }
+                self.sync_stream();
+                let nacc = nacc_h[0] as usize;
+                let term = term_h[0] as u32;
                 return (VerifySample { p_of_draft: Vec::new(), resid_tok: Vec::new(), bonus_tok: term, block_result: Some((nacc, term)) }, vout);
             }
+            self.sync_stream();
             let p_vec = self.dev.dtoh_sync_copy(&self.sv_p).unwrap();
             let r_vec = self.dev.dtoh_sync_copy(&self.sv_r).unwrap();
             let p_of_draft: Vec<f32> = p_vec[..n - 1].to_vec();

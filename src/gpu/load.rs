@@ -818,6 +818,7 @@ impl GpuModel {
         // VARIANT so the assembly's own dispatch sees the shapes — the shape asserts must run
         // on the REAL pass only (they'd fire on every dummy otherwise).
         let record_pass = std::cell::Cell::new(true);
+        let sharded_shared = std::cell::RefCell::new(std::collections::HashSet::<String>::new());
         let mut assemble = |mut gwn: &mut dyn FnMut(&[String]) -> W,
                             mut gf: &mut dyn FnMut(&str) -> S|
             -> (W, S, Option<W>, Vec<GpuLayer>, Option<GpuMtpLayer>, Option<GpuHc>)
@@ -1070,9 +1071,22 @@ impl GpuModel {
                     let s_is_blk = fp8_is_blk.contains(&sg_name)
                         || fp8_is_blk.contains(&su_name)
                         || fp8_is_blk.contains(&sd_name);
-                    let shared_sharded = e8_on && sgu.is_some() && sal_main
+                    let s_has_nv4 = variants.get(&sg_name).copied() == Some(1)
+                        || variants.get(&su_name).copied() == Some(1)
+                        || variants.get(&sd_name).copied() == Some(1);
+                    let s_all_present = variants.contains_key(&sg_name)
+                        && variants.contains_key(&su_name)
+                        && variants.contains_key(&sd_name);
+                    let shared_sharded = e8_on && !dequant_at_load && exp_sharded && s_all_present && sal_main
                         && shared_expert_shard_factor_for(&cfg, w_u, true) > 1
-                        && (!s_is_blk || shared_expert_blk_aligned(&cfg, w_u, true));
+                        && (!s_is_blk || shared_expert_blk_aligned(&cfg, w_u, true))
+                        && (!s_has_nv4 || shared_expert_nvfp4_aligned(&cfg, w_u, true));
+                    if record_pass.get() && shared_sharded {
+                        let mut ss = sharded_shared.borrow_mut();
+                        ss.insert(sg_name.clone());
+                        ss.insert(su_name.clone());
+                        ss.insert(sd_name.clone());
+                    }
                     let si_local = if shared_sharded {
                         shared_expert_span_for(&cfg, rank_u, w_u, true).1
                     } else {
@@ -1087,6 +1101,13 @@ impl GpuModel {
                             assert!(gu_m == 0 || gu_m == 2 * si_local,
                                     "{lp}: shared_expert.gate_up M={gu_m} != 2*si_local={} (shared_sharded={shared_sharded})",
                                     2 * si_local);
+                        } else {
+                            let sg_m = w_m(&smlp.gate);
+                            let su_m = w_m(&smlp.up);
+                            assert!(sg_m == 0 || sg_m == si_local,
+                                    "{lp}: shared_expert.gate_proj M={sg_m} != si_local={si_local} (shared_sharded={shared_sharded})");
+                            assert!(su_m == 0 || su_m == si_local,
+                                    "{lp}: shared_expert.up_proj M={su_m} != si_local={si_local} (shared_sharded={shared_sharded})");
                         }
                     }
                     Ffn::Moe(GpuMoe {
@@ -1322,7 +1343,7 @@ impl GpuModel {
                                     scales:  dev.alloc_zeros::<u8>(1).unwrap(),
                                     gs:      dev.alloc_zeros::<f32>(1).unwrap(), m: 16, k: 16 },
                     2 => W::Fp8 { data:      dev.alloc_zeros::<u8>(1).unwrap(),
-                                  row_scale: dev.alloc_zeros::<f32>(1).unwrap(), m: 16, k: 16 },
+                                  row_scale: dev.alloc_zeros::<f32>(1).unwrap(), m: 16, k: 16, k32: false },
                     _ => W::Bf16(dev.alloc_zeros::<half::bf16>(1).unwrap()),
                 }
             };
@@ -1379,13 +1400,10 @@ impl GpuModel {
                                  std::sync::Condvar::new()));
         let job_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut pushed: Vec<bool> = vec![false; recorded.len()];
-        // Layers whose shared_expert gate+up were fused into a 2-name group — ONLY those layers
-        // have `shared_sharded = true` under TP, so mixed QDA-fallback layers (e.g. VeloQ1 where
-        // gate=NVFP4, up=BF16, down=NVFP4) keep `down_proj` replicated at full K = si.
-        let fused_shared_down: std::collections::HashSet<String> = recorded.iter()
-            .filter(|names| names.len() == 2 && names[0].ends_with(".mlp.shared_expert.gate_proj.weight"))
-            .map(|names| names[0].replace(".mlp.shared_expert.gate_proj.weight", ".mlp.shared_expert.down_proj.weight"))
-            .collect();
+        // Exact set of `.mlp.shared_expert.*` tensor names whose layer has `shared_sharded = true`
+        // under TP (both fused uniform layers AND unfused mixed-dtype QDA layers such as VeloQ1
+        // NVFP4+FP8/BF16). Recorded by `load_ffn` above so the host sharders and `load_ffn` always agree.
+        let sharded_shared_set: std::collections::HashSet<String> = sharded_shared.borrow().clone();
         // Push every recorded group whose parts are ALL present. Called after each shard and
         // once more after the loop (when every group is complete).
         fn push_ready_jobs(recorded: &[Vec<String>], pushed: &mut [bool],
@@ -1395,7 +1413,7 @@ impl GpuModel {
                            job_q: &std::sync::Arc<(std::sync::Mutex<std::collections::VecDeque<AssembleJob>>, std::sync::Condvar)>,
                            sal: Option<usize>, cfg: &crate::qwen::Config, world: usize, PIPE_CAP_BYTES: usize,
                            presliced: &std::collections::HashSet<String>,
-                           fused_shared_down: &std::collections::HashSet<String>) {
+                           sharded_shared_set: &std::collections::HashSet<String>) {
             for (idx, names) in recorded.iter().enumerate() {
                 if pushed[idx] { continue; }
                 if gpu_q4_sharded.contains_key(&names[0]) { pushed[idx] = true; continue; } // hy3 inline bands
@@ -1411,9 +1429,8 @@ impl GpuModel {
                         } else {
                             qwen_load_shard_op_rank(names, cfg, true, rank_s, world)
                         };
-                        if names.len() == 1
-                            && names[0].ends_with(".mlp.shared_expert.down_proj.weight")
-                            && !fused_shared_down.contains(&names[0])
+                        if names[0].contains(".mlp.shared_expert.")
+                            && !sharded_shared_set.contains(&names[0])
                         {
                             op = LoadShardOp::None;
                         }
@@ -1702,7 +1719,7 @@ impl GpuModel {
                                     } else {
                                         W::Fp8 {
                                             data:      dev_ref.htod_sync_copy(&wt).unwrap(),
-                                            row_scale: dev_ref.htod_sync_copy(&rs).unwrap(), m, k }
+                                            row_scale: dev_ref.htod_sync_copy(&rs).unwrap(), m, k, k32: false }
                                     }
                                 } else {
                                     let data = unsafe { dev_ref.alloc::<u8>(wt.len()).unwrap() };
@@ -1719,7 +1736,7 @@ impl GpuModel {
                                     if nb_k > 0 {
                                         W::Fp8Blk { data, blk_scale: scales, nb_k, m, k }
                                     } else {
-                                        W::Fp8 { data, row_scale: scales, m, k }
+                                        W::Fp8 { data, row_scale: scales, m, k, k32: false }
                                     }
                                 }
                             }
@@ -2264,7 +2281,12 @@ impl GpuModel {
                                         (None, shape[0] * shape[1], shape[2])
                                     }
                                 } else if cfg.family != crate::qwen::Family::HyV3 && shape.len() == 2 {
-                                    let op = qwen_bf16_shard_op_rank(&name, &cfg, rank_s, w_u);
+                                    let mut op = qwen_bf16_shard_op_rank(&name, &cfg, rank_s, w_u);
+                                    if name.contains(".mlp.shared_expert.")
+                                        && !sharded_shared_set.contains(&name)
+                                    {
+                                        op = LoadShardOp::None;
+                                    }
                                     if !matches!(op, LoadShardOp::None) {
                                         let (me, ke) = match &op {
                                             LoadShardOp::ColSlices(slices) => (slices.iter().map(|&(_, t)| t).sum(), shape[1]),
@@ -2337,7 +2359,7 @@ impl GpuModel {
             t_shard_loop += t_iter0.elapsed();
             // STREAMING LOAD: drain this shard's ready groups while the next shard is read.
             push_ready_jobs(&recorded, &mut pushed, &host_q4, &host_q8, &gpu_q4_sharded,
-                            &job_q, sal, &cfg, world.max(1) as usize, PIPE_CAP_BYTES, &presliced, &fused_shared_down);
+                            &job_q, sal, &cfg, world.max(1) as usize, PIPE_CAP_BYTES, &presliced, &sharded_shared_set);
             load_prog.add(shard_bytes[i]);
         }
         load_prog.finish();
@@ -2349,7 +2371,7 @@ impl GpuModel {
                     return Err(e);
                 }
                 // all parts are now present: push every remaining group, then release the workers.
-                push_ready_jobs(&recorded, &mut pushed, hq4, hq8, &gpu_q4_sharded, jq, sal_c, &cfg, world_c, PIPE_CAP_BYTES, &presliced, &fused_shared_down);
+                push_ready_jobs(&recorded, &mut pushed, hq4, hq8, &gpu_q4_sharded, jq, sal_c, &cfg, world_c, PIPE_CAP_BYTES, &presliced, &sharded_shared_set);
                 jdone.store(true, std::sync::atomic::Ordering::Relaxed);
                 jq.1.notify_all();
                 drop(tx);   // the uploader's recv ends once the workers' senders drop
@@ -2414,6 +2436,7 @@ impl GpuModel {
                     row_scale: dev.htod_sync_copy(&srs).unwrap(),
                     m: rows.len(),
                     k,
+                    k32: false,
                 })
             } else if let Some(full) = gpu_bf16.get(&head_name) {
                 // bf16 head (hy_v3 by recipe; a Qwen pack with a bf16 LM head; --dequant-at-load):
@@ -2712,7 +2735,7 @@ impl GpuModel {
                 let row_scale = dev.htod_sync_copy(&rs)?;
                 crate::deprintln!("[tp] rank {} — DFlash2 full FP8 lm_head kept for the round (at-load, {} x {} rows)",
                           sal.unwrap_or(0), m, cfg.hidden_size);
-                df2_full_head_lc = Some(W::Fp8 { data, row_scale, m, k });
+                df2_full_head_lc = Some(W::Fp8 { data, row_scale, m, k, k32: false });
             }
         }
 
@@ -2904,6 +2927,6 @@ impl GpuModel {
         let seed_emitters = seed_prefill::SeedEmitterBank::try_load(
             &dev, &cfg, std::path::Path::new(model_dir), sal.unwrap_or(0), world as usize,
         )?;
-        Ok((Self { dev, blas, stream, cfg: cfg.clone(), embed, lm_head, final_norm, layers, mtp, k, bk, cos_table, sin_table, sc_pos, sc_rope, sc_slot, sc_winsrc, sc_parent, sc_path, sc_tok, sc_pstart, moe_ids, moe_wts, moe_g, moe_g_pf, sc_i1a, sc_i1b, sv_pf, sv_ki, sv_sd, sv_cand, sv_p, sv_r, mr_tok, mr_pos, verify_params, verify_resid, verify_graphs, verify_sample_graphs, gdn_slot_tables, sv_t20: std::sync::OnceLock::new(), sv_t20_scratch: std::sync::OnceLock::new(), sv_blk: std::sync::OnceLock::new(), moe_budget_dev: std::sync::OnceLock::new(), in_verify: std::sync::atomic::AtomicBool::new(false), vmask_words, vmask_flags, vmask_words_ptr: std::sync::atomic::AtomicU64::new(0), vmask_flags_ptr: std::sync::atomic::AtomicU64::new(0), deq_scratch, fp8e_map, fp8e_scratch, splitk_partials, tp_f32_scratch, tp_topk_stage, mtp_sids, draft_head, draft_ids, lm_head_sharded: lm_head_sharded_lc, gdn_chunk_raw_fn: gdn_chunk_load_raw_fn(), gdn_chunk_tc_raw_fn: gdn_chunk_tc_load_raw_fn(), tp_sharded_at_load: sal.is_some(), kv_quant, kv_tq, kv_tq_b3, kv_k8v4, kv_k8v8, kv_sealkv, kv_sealkv_k2v2, sealkv_lut_f16, tq_tables, mxfp4, hc_mixer, tp_rank: 0, tp_world: world, tp_ctx_dptr: 0, tp_fabric: None, head_visits: None, dflash_tap: dflash_tap_out, df2_capture: df2_capture_out, df2_capture_tree: None, df2_prime: None, dspark_capture: None, dspark_capture_tree: None, dspark_prime: None, dflash_lm_head: dflash_full_lm_head, df2_full_head: df2_full_head_lc, df2_q_head: std::sync::OnceLock::new(), tfq5_lut, tfq5_lut_e4m3, tfq5_scratch, tfq5_global_bpw, tfq5_pf_scratch: std::sync::Mutex::new(None), dense_moe_scratch, dense_moe_pf_scratch: std::sync::Mutex::new(None), moe_pf_router: std::sync::Mutex::new(None), df2_pack_ev: std::sync::OnceLock::new(), seed_emitters, gptq_tap: std::sync::Mutex::new(None), rotated: Default::default(), rot_small: parking_lot::Mutex::new(None), w4a4: None, igs_by_name, igs_tap: std::sync::Mutex::new(None) }, cfg))
+        Ok((Self { dev, blas, stream, cfg: cfg.clone(), embed, lm_head, final_norm, layers, mtp, k, bk, cos_table, sin_table, sc_pos, sc_rope, sc_slot, sc_winsrc, sc_parent, sc_path, sc_tok, sc_pstart, moe_ids, moe_wts, moe_g, moe_g_pf, sc_i1a, sc_i1b, sv_pf, sv_ki, sv_sd, sv_cand, sv_p, sv_r, mr_tok, mr_pos, verify_params, verify_resid, verify_graphs, verify_sample_graphs, gdn_slot_tables, sv_t20: std::sync::OnceLock::new(), sv_t20_scratch: std::sync::OnceLock::new(), sv_blk: std::sync::OnceLock::new(), moe_budget_dev: std::sync::OnceLock::new(), in_verify: std::sync::atomic::AtomicBool::new(false), vmask_words, vmask_flags, vmask_words_ptr: std::sync::atomic::AtomicU64::new(0), vmask_flags_ptr: std::sync::atomic::AtomicU64::new(0), deq_scratch, fp8e_map, fp8e_scratch, splitk_partials, tp_f32_scratch, tp_topk_stage, mtp_sids, draft_head, draft_ids, lm_head_sharded: lm_head_sharded_lc, gdn_chunk_raw_fn: gdn_chunk_load_raw_fn(), gdn_chunk_tc_raw_fn: gdn_chunk_tc_load_raw_fn(), tp_sharded_at_load: sal.is_some(), kv_quant, kv_tq, kv_tq_b3, kv_k8v4, kv_k8v8, kv_sealkv, kv_sealkv_k2v2, sealkv_lut_f16, tq_tables, mxfp4, hc_mixer, tp_rank: 0, tp_world: world, tp_ctx_dptr: 0, tp_fabric: None, sp_hc_rs_elems: std::sync::atomic::AtomicUsize::new(0), head_visits: None, dflash_tap: dflash_tap_out, df2_capture: df2_capture_out, df2_capture_tree: None, df2_prime: None, dspark_capture: None, dspark_capture_tree: None, dspark_prime: None, dflash_lm_head: dflash_full_lm_head, df2_full_head: df2_full_head_lc, df2_q_head: std::sync::OnceLock::new(), tfq5_lut, tfq5_lut_e4m3, tfq5_scratch, tfq5_global_bpw, tfq5_pf_scratch: std::sync::Mutex::new(None), dense_moe_scratch, dense_moe_pf_scratch: std::sync::Mutex::new(None), moe_pf_router: std::sync::Mutex::new(None), df2_pack_ev: std::sync::OnceLock::new(), seed_emitters, gptq_tap: std::sync::Mutex::new(None), rotated: Default::default(), rot_small: parking_lot::Mutex::new(None), w4a4: None, igs_by_name, igs_tap: std::sync::Mutex::new(None) }, cfg))
     }
 }

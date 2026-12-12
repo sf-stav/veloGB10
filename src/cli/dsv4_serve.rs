@@ -725,7 +725,7 @@ pub(super) fn dsv4_tp_serve_server(
             mm.rt.tp_ctx_dptr = ctx.link.ctx_device_ptr();
             mm.tp_rank = 0; // R3.2: enables the vocab-parallel maxloc head (rank 0 = first vocab half)
             let ctx_addr = ctx.link.ctx_addr();
-            gb10_inference::net::spawn_proxy(ctx_addr, 19);
+            gb10_inference::net::spawn_proxy(ctx_addr, 4);
             eprintln!("[dsv4-tp] rank 0/2 — RDMA proxy up ({nbytes} B/decode-ring)");
             tp_attached = true;
         }

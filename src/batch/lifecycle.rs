@@ -204,6 +204,9 @@ impl BatchScheduler {
             gpu.set_df2_capture_tree(ws.clone());
             Some(ws)
         } else { None };
+        // Phase P3: Unify all per-row `W::Fp8` weights in-place to single `k32` panels BEFORE
+        // capturing decode CUDA graphs (0 B duplication, eliminates lazy `fp8e_map` ~3.1 GiB!).
+        gpu.unify_fp8_k32_inplace();
         let mut graphs = std::collections::HashMap::new();
         if smem_bytes <= 48 * 1024 {
             if crate::boot_report::debug() {
@@ -257,6 +260,10 @@ impl BatchScheduler {
         // per slot) must be zeroed: alloc_zeros is cuMemAllocAsync which does NOT zero, and stale
         // GPU garbage in unwritten MTP KV positions would yield nondeterministic drafts. Zero on the
         // COMPUTE stream (ordered with all later kernels), then sync.
+        let defer_mtp_kv = mtp_has_head
+            && df2.is_some()
+            && is_df2_src(mtp.spec_source());
+        let mtp_kv_allocated = mtp_has_head && !defer_mtp_kv;
         let (mtp_kc, mtp_vc, mtp_h_prev, mtp_h_save, mtp_h_scratch, mtp_cur_hidden,
              mtp_pen_slots, mtp_pen_extra, mtp_pen_rep, mtp_pen_presence, mtp_pen_freq,
              mtp_draft_pen_tokens, mtp_draft_pen_counts, mtp_draft_pen_rep, mtp_draft_pen_presence,
@@ -280,22 +287,34 @@ impl BatchScheduler {
                 let mut kc: Vec<B> = Vec::with_capacity(max_batch);
                 let mut vc: Vec<B> = Vec::with_capacity(max_batch);
                 let mut hp: Vec<B> = Vec::with_capacity(max_batch);
-                for _ in 0..max_batch {
-                    // qwen4_exp QSA: the head's raw-key cache rides at the end of its K buffer
-                    // (mtp_kc_elems) so the (kc, vc, kv_stride) plumbing stays untouched.
-                    let k = dev.alloc_zeros::<half::bf16>(gpu.mtp_kc_elems(kv_stride)).unwrap();
-                    let v = dev.alloc_zeros::<half::bf16>(nkv * kv_stride * hd).unwrap();
-                    let p = dev.alloc_zeros::<half::bf16>(h).unwrap();
-                    gpu.memset_compute_stream(*k.device_ptr(), gpu.mtp_kc_elems(kv_stride) * 2);
-                    gpu.memset_compute_stream(*v.device_ptr(), kv_bytes);
-                    kc.push(k);
-                    vc.push(v);
-                    hp.push(p);
+                if defer_mtp_kv {
+                    let saved_gb = (max_batch as f64) * ((gpu.mtp_kc_elems(kv_stride) * 2 + kv_bytes) as f64) / (1024.0 * 1024.0 * 1024.0);
+                    crate::reprintln!(
+                        "[mtp] Phase P3: deferring MTP KV allocation ({saved_gb:.2} GiB saved while DWarp-v2 is active; lazy-allocates on demand)"
+                    );
+                    for _ in 0..max_batch {
+                        kc.push(dev.alloc_zeros::<half::bf16>(1).unwrap());
+                        vc.push(dev.alloc_zeros::<half::bf16>(1).unwrap());
+                        hp.push(dev.alloc_zeros::<half::bf16>(h).unwrap());
+                    }
+                } else {
+                    for _ in 0..max_batch {
+                        // qwen4_exp QSA: the head's raw-key cache rides at the end of its K buffer
+                        // (mtp_kc_elems) so the (kc, vc, kv_stride) plumbing stays untouched.
+                        let k = dev.alloc_zeros::<half::bf16>(gpu.mtp_kc_elems(kv_stride)).unwrap();
+                        let v = dev.alloc_zeros::<half::bf16>(nkv * kv_stride * hd).unwrap();
+                        let p = dev.alloc_zeros::<half::bf16>(h).unwrap();
+                        gpu.memset_compute_stream(*k.device_ptr(), gpu.mtp_kc_elems(kv_stride) * 2);
+                        gpu.memset_compute_stream(*v.device_ptr(), kv_bytes);
+                        kc.push(k);
+                        vc.push(v);
+                        hp.push(p);
+                    }
+                    gpu.sync_stream(); // ensure MTP KV zeroing visible before any primed lane reads it
                 }
                 let save = dev.alloc_zeros::<half::bf16>(h).unwrap();
                 let scr = dev.alloc_zeros::<half::bf16>(h).unwrap();
                 let cur = dev.alloc_zeros::<half::bf16>(h).unwrap();
-                gpu.sync_stream(); // ensure MTP KV zeroing visible before any primed lane reads it
                 // Penalty buffers for the verify path (depth positions). bf16 lanes already keep
                 // penalties via the normal path; MTP greedy lanes now keep theirs too.
                 let mp = crate::gpu::MAX_PEN_TOKENS;
@@ -350,16 +369,38 @@ impl BatchScheduler {
                 d.enable_slot_ring_bank(max_batch);
             }
         }
-        let pool_gb = crate::opts::ranged(crate::opt!("prefix-pool-gb"))
+        let cli_args: Vec<String> = std::env::args().collect();
+        let prefill_chunk = crate::arg_value(&cli_args, "--prefill-chunk")
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|v| v.clamp(512, PREFILL_CHUNK))
+            .unwrap_or(PREFILL_CHUNK);
+        let pool_gb_req = crate::opts::ranged(crate::opt!("prefix-pool-gb"))
             .unwrap_or(32).max(0) as u64;
         let pool_floor_gb = crate::opts::ranged(crate::opt!("prefix-pool-floor-gb"))
             .unwrap_or(20).max(0) as u64;
+        // Phase P0 (B2): On TP=1 UMA, dynamically bound `PrefixPool` by actual post-load
+        // `MemAvailable - max(pool_floor_gb, 24 GiB)` so high-concurrency/270K boots never OOM.
+        let pool_gb = if gpu.tp_world() <= 1 && pool_gb_req > 0 {
+            if let Some(avail_bytes) = crate::memwatch::mem_available_bytes() {
+                let reserve = pool_floor_gb.max(24) << 30;
+                let safe_gb = avail_bytes.saturating_sub(reserve) >> 30;
+                pool_gb_req.min(safe_gb)
+            } else {
+                pool_gb_req
+            }
+        } else {
+            pool_gb_req
+        };
         let pool_cap = if prefix_cache && pool_gb > 0 { pool_gb << 30 } else { 0 };
         let prefix_pool = crate::prefix_pool::Pool::<BatchPoolEntry>::new(pool_cap);
         crate::metrics::pfx_pool_state(pool_cap, 0, 0);
         if pool_cap > 0 {
             crate::reprintln!(
-                "[cache] prefix pool ON — up to {pool_gb} GiB/box across lanes (floor {pool_floor_gb} GiB on TP=1; DWarp ring carry included; --prefix-pool-gb 0 = off)"
+                "[cache] prefix pool ON — up to {pool_gb} GiB/box across lanes (requested {pool_gb_req} GiB, floor {pool_floor_gb} GiB on TP=1; DWarp ring carry included; --prefix-pool-gb 0 = off)"
+            );
+        } else if prefix_cache && pool_gb_req > 0 {
+            crate::reprintln!(
+                "[cache] prefix pool auto-capped to 0 GiB on TP=1 UMA (MemAvailable below reserve; live/ckpt/ring slot cache stays active)"
             );
         }
         let mut s = Self {
@@ -371,6 +412,8 @@ impl BatchScheduler {
             slot_ckpt_seq: vec![Vec::new(); max_batch],
             slot_cache_images: vec![Vec::new(); max_batch],
             slot_ckpt_images: vec![Vec::new(); max_batch],
+            slot_ckpt_first_tok: vec![None; max_batch],
+            slot_ckpt_mtp_h: vec![None; max_batch],
             prompt_ckpt_slot,
             ring_ckpt_slot,
             slot_ring_len: vec![vec![0usize; RING_CKPT_K]; max_batch],
@@ -383,11 +426,14 @@ impl BatchScheduler {
             tree_draft,
             mtp_lanes,
             pf_inline: false,
+            prefill_chunk,
             gpu_sample,
             sample_graphs,
             mtp,
             mtp_kc,
             mtp_vc,
+            mtp_kv_allocated,
+            slot_mtp_primed_len: vec![0usize; max_batch],
             mtp_h_prev,
             mtp_h_save,
             mtp_h_scratch,
@@ -403,6 +449,11 @@ impl BatchScheduler {
             mtp_pen_rep,
             mtp_pen_presence,
             mtp_pen_freq,
+            mtp_pen_slots_host: vec![-1i32; crate::gpu::MAX_VERIFY],
+            mtp_pen_extra_host: vec![-1i32; crate::gpu::MAX_VERIFY * crate::gpu::PEN_EXTRA],
+            mtp_pen_rep_host: vec![1.0f32; crate::gpu::MAX_VERIFY],
+            mtp_pen_presence_host: vec![0.0f32; crate::gpu::MAX_VERIFY],
+            mtp_pen_freq_host: vec![0.0f32; crate::gpu::MAX_VERIFY],
             mtp_draft_pen_tokens,
             mtp_draft_pen_counts,
             mtp_draft_pen_rep,
@@ -544,48 +595,95 @@ impl BatchScheduler {
     pub async fn run(mut self) {
         self.tp_drill_notice();   // S-B9-CF-AGREE16B (W3): a lockstep drill flag at TP=1 is INERT, said once
         let mut oc_last: usize = 0; // PREHARD1 [ISSUES 104]: over-cap arrival accounting state
-        // Phase Q2: time-budgeted prefill/decode interleaving (`--decode-share`, default 0.5).
-        // When a cold 32K-250K prefill arrives alongside active decode streams, each prefill
-        // chunk credits `decode_owed_ns` proportionally so decode streams receive their fair
-        // wall-clock share (with per-step SSE yields) instead of stalling behind prefill.
+        // Phase P5: default `--decode-share` = 0.0 (prefill-first with 1 decode step per 4096-tok
+        // concurrent chunk): keeps live inter-token gap <= ~0.4-0.7s while admitting staggered
+        // multi-user prefills ~2x faster so all streams converge into batched C=4/C=8 decode.
+        // Pass `--decode-share 0.5` for legacy 50/50 wall-clock decode bias on ultra-long prompts.
         let decode_share: f64 = crate::opts::get(crate::opt!("decode-share"))
             .and_then(|v| v.trim().parse::<f64>().ok())
-            .unwrap_or(0.5)
+            .unwrap_or(0.0)
             .clamp(0.0, 0.95);
         let mut decode_owed_ns: u128 = 0;
+        let mut pending: Vec<BatchRequest> = Vec::new();
+        let mut closed = false;
         loop {
             // F8 diagnosis (temporary, --loop-trace): split the wall around decode_step so the
             // serve-vs-bench per-step gap (261 vs 188 ms) can be attributed.
             let loop_trace = crate::opts::var(crate::opt!("loop-trace")).is_ok();
             let t_admit = if loop_trace { Some(std::time::Instant::now()) } else { None };
-            // Admit queued requests into free lanes (front-packed). Capacity counts BOTH the
-            // decode-eligible lanes and the in-flight cursor: a mid-prefill request already owns a
-            // physical slot, so it must not be oversubscribed.
-            // `self.pf.is_none()` is re-tested EVERY iteration: a successful admit creates a
-            // cursor, and at most one may exist (the shared df2/dspark rounds are primed
-            // window-by-window). Without that term a max-batch>=3 server would try to admit a
-            // second request and silently drop the first cursor's prefill.
-            while self.pf.is_none()
-                  && self.num_active() + usize::from(self.pf.is_some()) < self.max_batch
-                  && self.lanes[self.num_active()].is_none() {
-                match self.rx.try_recv() {
-                    Ok(req) => self.admit(Self::intake(req)),
-                    Err(_) => break,
+            if !closed {
+                loop {
+                    let projected = self.num_active() + pending.len() + usize::from(self.pf.is_some());
+                    if projected >= self.max_batch || self.lanes[projected].is_some() { break; }
+                    match self.rx.try_recv() {
+                        Ok(req) => pending.push(Self::intake(req)),
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => { closed = true; break; }
+                    }
+                }
+                if self.num_active() == 0 && pending.is_empty() && self.pf.is_none() && !closed {
+                    decode_owed_ns = 0;
+                    crate::metrics::sched_idle(); // v0.7.3 gauge: about to block for work
+                    match self.rx.recv().await {
+                        Some(req) => {
+                            pending.push(Self::intake(req));
+                            // Tiny idle-wakeup burst coalesce (3 ms) when a short packable prompt
+                            // wakes an idle multi-batch server so simultaneous `C=2..8` HTTP
+                            // arrivals pack 4/4 or 8/8 in ONE 40-layer sweep instead of 1 + (k-1).
+                            let coalesce_us: u64 = 3000;
+                            if coalesce_us > 0
+                                && self.max_batch >= 2
+                                && pending[0].prompt.len() <= 511
+                                && !pending[0].prompt_logprobs
+                            {
+                                let deadline = tokio::time::Instant::now()
+                                    + std::time::Duration::from_micros(coalesce_us);
+                                while self.num_active() + pending.len() < self.max_batch {
+                                    let projected = self.num_active() + pending.len();
+                                    if self.lanes[projected].is_some() { break; }
+                                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                                    if rem.is_zero() { break; }
+                                    match tokio::time::timeout(rem, self.rx.recv()).await {
+                                        Ok(Some(r)) => pending.push(Self::intake(r)),
+                                        Ok(None) => { closed = true; break; }
+                                        Err(_) => break,
+                                    }
+                                }
+                            } else {
+                                tokio::task::yield_now().await;
+                                loop {
+                                    let projected = self.num_active() + pending.len();
+                                    if projected >= self.max_batch || self.lanes[projected].is_some() { break; }
+                                    match self.rx.try_recv() {
+                                        Ok(r) => pending.push(Self::intake(r)),
+                                        Err(mpsc::error::TryRecvError::Empty) => break,
+                                        Err(mpsc::error::TryRecvError::Disconnected) => { closed = true; break; }
+                                    }
+                                }
+                            }
+                        }
+                        None => closed = true,
+                    }
                 }
             }
-            if self.num_active() == 0 && self.pf.is_none() {
-                decode_owed_ns = 0;
-                crate::metrics::sched_idle(); // v0.7.3 gauge: about to block for work
-                match self.rx.recv().await {
-                    Some(req) => self.admit(Self::intake(req)),
-                    // Fall THROUGH (no `continue`): the cursor just created must get its first
-                    // window this iteration, or the loop blocks on an empty channel forever.
-                    None => break,
+            if closed && pending.is_empty() && self.num_active() == 0 && self.pf.is_none() {
+                break;
+            }
+            // Admit either a packed multi-prompt short-prompt batch (`k >= 2`, one 40-layer sweep!)
+            // or a single request into the prefill cursor.
+            if self.pf.is_none() && !pending.is_empty() {
+                let avail_slots = self.max_batch.saturating_sub(self.num_active());
+                let k_pack = self.count_packable_short_prefix(&pending, avail_slots);
+                if k_pack >= 2 {
+                    let batch: Vec<BatchRequest> = pending.drain(0..k_pack).collect();
+                    self.admit_packed_short_batch(batch);
+                } else {
+                    self.admit(pending.remove(0));
                 }
             }
-            // PREHARD1 [ISSUES 104]: over-cap arrival accounting (waiting = the channel backlog).
+            // PREHARD1 [ISSUES 104]: over-cap arrival accounting (waiting = pending + channel backlog).
             Self::count_over_cap_arrivals(self.num_active() + usize::from(self.pf.is_some()),
-                                          self.rx.len(), self.max_batch, &mut oc_last);
+                                          pending.len() + self.rx.len(), self.max_batch, &mut oc_last);
             // One window of the in-flight prefill (no-op when nothing is prefilling).
             let had_pf = self.pf.is_some();
             let had_dec = self.num_active() > 0;
@@ -774,11 +872,12 @@ impl BatchScheduler {
         // and its client saw the body end 1.5 s in.
         let mut pending: Vec<BatchRequest> = Vec::new();
         let mut oc_last: usize = 0; // PREHARD1 [ISSUES 104]: over-cap arrival accounting state
-        // Phase Q2 (`--decode-share`, TP=2..8 SPMD-safe): rank 0 tracks decode debt and ships
-        // `TpEvent::SkipPrefill` so all mirrors skip `pf_advance()` on the exact same steps.
+        // Phase Q2 / Phase P5 (`--decode-share`, TP=2..8 SPMD-safe, default 0.0): rank 0 tracks
+        // decode debt when `decode_share > 0` and ships `TpEvent::SkipPrefill` so all mirrors skip
+        // `pf_advance()` on the exact same steps.
         let decode_share: f64 = crate::opts::get(crate::opt!("decode-share"))
             .and_then(|v| v.trim().parse::<f64>().ok())
-            .unwrap_or(0.5)
+            .unwrap_or(0.0)
             .clamp(0.0, 0.95);
         let mut decode_owed_ns: u128 = 0;
         let mut decode_burst_steps: usize = 0;
@@ -801,7 +900,43 @@ impl BatchScheduler {
                 if self.num_active() == 0 && pending.is_empty() && self.pf.is_none() && !closed {
                     crate::metrics::sched_idle(); // H3: about to block for work (busy must not stick at 1)
                     match self.rx.recv().await {
-                        Some(req) => pending.extend(Self::refuse_logprobs(Self::intake(req))),
+                        Some(req) => {
+                            pending.extend(Self::refuse_logprobs(Self::intake(req)));
+                            // Tiny idle-wakeup burst coalesce (3 ms) so simultaneous `C=2..8` HTTP
+                            // arrivals pack 4/4 or 8/8 in ONE 40-layer sweep before shipping `Admit`.
+                            let coalesce_us: u64 = 3000;
+                            if coalesce_us > 0
+                                && self.max_batch >= 2
+                                && !pending.is_empty()
+                                && pending[0].prompt.len() <= 511
+                                && !pending[0].prompt_logprobs
+                            {
+                                let deadline = tokio::time::Instant::now()
+                                    + std::time::Duration::from_micros(coalesce_us);
+                                while self.num_active() + pending.len() < self.max_batch {
+                                    let projected = self.num_active() + pending.len();
+                                    if self.lanes[projected].is_some() { break; }
+                                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                                    if rem.is_zero() { break; }
+                                    match tokio::time::timeout(rem, self.rx.recv()).await {
+                                        Ok(Some(r)) => pending.extend(Self::refuse_logprobs(Self::intake(r))),
+                                        Ok(None) => { closed = true; break; }
+                                        Err(_) => break,
+                                    }
+                                }
+                            } else {
+                                tokio::task::yield_now().await;
+                                loop {
+                                    let projected = self.num_active() + pending.len();
+                                    if projected >= self.max_batch || self.lanes[projected].is_some() { break; }
+                                    match self.rx.try_recv() {
+                                        Ok(r) => pending.extend(Self::refuse_logprobs(Self::intake(r))),
+                                        Err(mpsc::error::TryRecvError::Empty) => break,
+                                        Err(mpsc::error::TryRecvError::Disconnected) => { closed = true; break; }
+                                    }
+                                }
+                            }
+                        }
                         None => closed = true,
                     }
                 }
@@ -810,11 +945,16 @@ impl BatchScheduler {
             // backlog — the TP head owns both halves of the trunk queue).
             Self::count_over_cap_arrivals(self.num_active() + usize::from(self.pf.is_some()),
                                           pending.len() + self.rx.len(), self.max_batch, &mut oc_last);
-            // AT MOST ONE admission per step, and its `Admit` event is shipped in THIS step's event
-            // list — the mirror admits exactly what the wire says, so the two ranks can never hold a
-            // different number of cursors. (Draining several requests and admitting them all, as the
-            // pre-cursor loop did, is impossible now: only one prefill cursor may exist.)
+            // Admit either a packed multi-prompt short-prompt batch (`k_pack >= 2`, shipped as
+            // `k_pack` `TpEvent::Admit` events in THIS step — zero wire-schema change!) or ONE
+            // single request into the prefill cursor.
             let admit_now = self.pf.is_none() && !pending.is_empty();
+            let k_pack = if admit_now {
+                let avail_slots = self.max_batch.saturating_sub(self.num_active());
+                self.count_packable_short_prefix(&pending, avail_slots)
+            } else {
+                0
+            };
             // Shutdown only when NOTHING is left — including an in-flight prefill cursor: sending
             // Shutdown while a cursor is mid-prefill would exit the mirror with a half-prefilled
             // lane on the head (§3.4's one new teardown hazard).
@@ -837,10 +977,14 @@ impl BatchScheduler {
                     events.push(crate::tp_serve::TpEvent::Cancel { lane: i });
                 }
             }
-            if admit_now {
+            if k_pack >= 2 {
+                for req in pending.iter().take(k_pack) {
+                    events.push(crate::tp_serve::TpEvent::Admit(req.into()));
+                }
+            } else if admit_now {
                 events.push(crate::tp_serve::TpEvent::Admit((&pending[0]).into()));
             }
-            let will_have_pf = self.pf.is_some() || admit_now;
+            let will_have_pf = self.pf.is_some() || (admit_now && k_pack < 2);
             let skip_prefill = decode_share > 0.0
                 && decode_owed_ns > 0
                 && self.num_active() > 0
@@ -856,7 +1000,12 @@ impl BatchScheduler {
             for s in streams.iter_mut() {
                 crate::tp_serve::send_serving(s, &msg)?;
             }
-            if admit_now { self.admit(pending.remove(0)); }
+            if k_pack >= 2 {
+                let batch: Vec<BatchRequest> = pending.drain(0..k_pack).collect();
+                self.admit_packed_short_batch(batch);
+            } else if admit_now {
+                self.admit(pending.remove(0));
+            }
             // §3.5: the window advance sits at a FIXED POINT in the step — after the Step message
             // has been shipped and after admissions, before `decode_step`. When `skip_prefill` is
             // set on the wire, every rank skips `pf_advance()` together in SPMD lockstep.
@@ -975,6 +1124,7 @@ impl BatchScheduler {
                     anyhow::ensure!(se.step == step,
                         "TP step desync: head sent step {}, mirror is at step {step}", se.step);
                     let mut skip_prefill = false;
+                    let mut admits: Vec<BatchRequest> = Vec::new();
                     for ev in se.events {
                         match ev {
                             crate::tp_serve::TpEvent::Admit(w) => {
@@ -984,7 +1134,7 @@ impl BatchScheduler {
                                     self.preload_tp_schema_vocab();
                                 }
                                 let req = w.into_request_with_schema(tx, self.tp_schema_vocab.as_ref())?;
-                                self.admit(req);
+                                admits.push(req);
                             }
                             crate::tp_serve::TpEvent::RecordClear => {} // COPYREC1: EXL3 only (never shipped here)
                             crate::tp_serve::TpEvent::SkipPrefill => { skip_prefill = true; }
@@ -996,6 +1146,11 @@ impl BatchScheduler {
                                 }
                             }
                         }
+                    }
+                    if admits.len() >= 2 {
+                        self.admit_packed_short_batch(admits);
+                    } else if let Some(req) = admits.pop() {
+                        self.admit(req);
                     }
                     // Symmetric with the head: replay the admissions, advance the SAME one window
                     // of the SAME cursor (unless head shipped SkipPrefill), then decode.
@@ -1078,6 +1233,7 @@ impl BatchScheduler {
                 schema: None,
                 thinking_budget: None,
                 logprobs: None,
+                prompt_logprobs: false,
             });
             // The bench harness has no scheduler loop of its own, so it drains the cursor inline —
             // the SAME window sequence (one window per call), just without interleaving. This keeps
@@ -1104,6 +1260,7 @@ impl BatchScheduler {
                     TokEvent::Admitted { .. } => {}
                     TokEvent::StopInfo { .. } => {} // [gen]-line data only
                     TokEvent::Logprob { .. } => {} // not requested by this drain
+                    TokEvent::PromptLogprobs(_) => {}
                 }
             }
             // Keep the source set for the next job's ADMIT (the lane priming consults it).

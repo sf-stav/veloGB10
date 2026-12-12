@@ -396,7 +396,7 @@ impl GpuModel {
                     self.gemm_act(qkv_emit, h_cut, &mut qkv, h, conv_dim, n_bulk);
                     self.gemm_act(b_emit, h_cut, &mut b, h, lin_nh, n_bulk);
                     self.gemm_act(a_emit, h_cut, &mut a, h, lin_nh, n_bulk);
-                    self.frontier_record_gdn(state, slot, li, pos_start, n_bulk, d(&qkv), d(&b), d(&a), lin_nh);
+                    self.frontier_record_gdn(state, slot, li, pos_start, n_bulk, d(&qkv), conv_dim, d(&b), d(&a), lin_nh);
 
                     let conv_off = (slot * conv_dim * ck * 4) as u64;
                     let s_slot_b = self.gdn_s_slot_bytes(li);

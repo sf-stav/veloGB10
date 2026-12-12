@@ -12,10 +12,12 @@ pub(super) async fn chat_completions(
     let Json(mut req) = match payload { Ok(j) => j, Err(e) => return bad_json(e) };
     // Log the request parameters the client sent (useful for debugging OpenWebUI behavior)
     crate::dreprintln!(
-        "[req] params  temp={:?} top_p={:?} top_k={:?} max_tok={:?} max_completion_tok={:?} rep_pen={:?} presence={:?} freq={:?} stream={} effort={:?} think_budget={:?} ctk={}",
+        "[req] params  temp={:?} top_p={:?} top_k={:?} max_tok={:?} max_completion_tok={:?} rep_pen={:?} presence={:?} freq={:?} stream={} effort={:?} reasoning={} think_budget={:?} ctk={}",
         req.temperature, req.top_p, req.top_k,
         req.max_tokens, req.max_completion_tokens, req.repetition_penalty, req.presence_penalty, req.frequency_penalty,
-        req.stream, req.reasoning_effort, req.thinking_token_budget,
+        req.stream, req.reasoning_effort,
+        req.reasoning.as_ref().map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+        req.thinking_token_budget,
         req.chat_template_kwargs.as_ref().map(|v| v.to_string()).unwrap_or_else(|| "-".into())
     );
     if !req.unused_fields.is_empty() {
@@ -112,37 +114,61 @@ and the NVFP4 server do)", m.summary()));
             "message": e.to_string(), "type": "invalid_request_error", "code": "invalid_chat_template_kwargs",
         }}))).into_response();
     }
-    // Support top-level `thinking` (bool | "on"|"off"|"enabled"|"disabled" | {"type":"enabled"|"disabled"})
-    // and top-level `enable_thinking` (bool) when `chat_template_kwargs.enable_thinking` is not already set.
+    // Parse nested OpenAI/OpenRouter/OpenCode `reasoning` (`{"effort": "low", "enabled": ..., "max_tokens": ...}`).
+    let parsed_reasoning = match parse_reasoning_field(req.reasoning.as_ref()) {
+        Ok(p) => p,
+        Err(msg) => return bad_effort(msg),
+    };
+    let ctk_effort = match take_ctk_reasoning_effort(req.chat_template_kwargs.as_mut()) {
+        Ok(e) => e,
+        Err(msg) => return bad_effort(msg),
+    };
+    // Support top-level `thinking` (bool | "on"|"off"|"enabled"|"disabled" | {"type":"enabled"|"disabled","budget_tokens":N}),
+    // top-level `enable_thinking` (bool), and `reasoning.enabled` when `chat_template_kwargs.enable_thinking` is not set.
+    let mut thinking_obj_budget: Option<usize> = None;
     let top_think: Option<bool> = match req.thinking.as_ref().filter(|v| !v.is_null()) {
-        None => req.enable_thinking,
+        None => req.enable_thinking.or(parsed_reasoning.enable_thinking),
         Some(serde_json::Value::Bool(b)) => Some(*b),
         Some(serde_json::Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "on" | "true" | "enabled" | "1" => Some(true),
             "off" | "false" | "disabled" | "0" | "none" => Some(false),
             _ => return bad_param("'thinking' must be a boolean or {\"type\": \"enabled\" | \"disabled\"}".into()),
         },
-        Some(serde_json::Value::Object(o)) => match o.get("type").and_then(|t| t.as_str()) {
-            Some("enabled") => Some(true),
-            Some("disabled") => Some(false),
-            _ => return bad_param("'thinking.type' must be \"enabled\" or \"disabled\"".into()),
-        },
+        Some(serde_json::Value::Object(o)) => {
+            if let Some(bv) = o.get("budget_tokens").filter(|x| !x.is_null()) {
+                match parse_budget_value(bv, "thinking.budget_tokens") {
+                    Ok(b) => thinking_obj_budget = b,
+                    Err(msg) => return bad_param(msg),
+                }
+            }
+            match o.get("type").and_then(|t| t.as_str()) {
+                Some("enabled") => Some(true),
+                Some("disabled") => Some(false),
+                _ => return bad_param("'thinking.type' must be \"enabled\" or \"disabled\"".into()),
+            }
+        }
         Some(_) => return bad_param("'thinking' must be a boolean or {\"type\": \"enabled\" | \"disabled\"}".into()),
     };
+    if req.thinking_token_budget.is_none() {
+        req.thinking_token_budget = parsed_reasoning.budget.or(thinking_obj_budget);
+    }
     if let Some(et) = top_think {
         let ctk = req.chat_template_kwargs.get_or_insert_with(|| serde_json::json!({}));
         if let Some(obj) = ctk.as_object_mut() {
             obj.entry("enable_thinking".to_string()).or_insert(serde_json::Value::Bool(et));
         }
     }
+    // Precedence: top-level `reasoning_effort` > nested `reasoning.effort` > `chat_template_kwargs.reasoning_effort`.
+    req.reasoning_effort = req.reasoning_effort
+        .take()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .or(parsed_reasoning.effort)
+        .or(ctk_effort);
     // An unknown effort is the CLIENT's error: a 400 naming the accepted values, never the
     // template's raise surfacing as a plain-text 500.
     if let Some(e) = req.reasoning_effort.as_deref() {
-        if !matches!(e, "" | "none" | "off" | "minimal" | "no_think" | "low" | "medium" | "high" | "xhigh" | "max") {
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": {
-                "message": format!("reasoning_effort must be one of none|minimal|low|medium|high|xhigh|max (got '{e}')"),
-                "type": "invalid_request_error", "code": "invalid_reasoning_effort",
-            }}))).into_response();
+        if !is_valid_reasoning_effort(e) {
+            return bad_effort(format!("reasoning_effort must be one of none|minimal|low|medium|high|xhigh|max (got '{e}')"));
         }
     }
     let effort_owned = resolve_reasoning_effort(&state.tokenizer, req.reasoning_effort.as_deref(),
@@ -430,6 +456,7 @@ and the NVFP4 server do)", m.summary()));
         schema: schema_mask.clone(),
         thinking_budget: req.thinking_token_budget,
         logprobs: logprobs_n,
+        prompt_logprobs: false,
     };
     if admit_gate_busy() { return server_busy(); } // LR-4: --max-waiting
     // WP02: a DEAD engine or a gone scheduler is a 503, never a request that hangs or reads "length"
@@ -577,6 +604,7 @@ and the NVFP4 server do)", m.summary()));
                 }
                 TokEvent::StopInfo { p, rank, sampled } => { stop_info = Some((p, rank, sampled)); }
                 TokEvent::Logprob { logprob, top } => { pending_lp = Some((logprob, top)); }
+                TokEvent::PromptLogprobs(_) => {}
                 TokEvent::Finish { reason } => { sched_reason = Some(reason.clone()); finish = reason; break; }
             }
         }

@@ -80,12 +80,9 @@ pub(super) async fn tokenize(State(state): State<AppState>, Json(body): Json<ser
             Some(serde_json::Value::Array(a)) => Some(a.clone()),
             Some(_) => return bad("'tools' must be an array".into()),
         };
-        let effort = resolve_reasoning_effort(&state.tokenizer,
-                                              body.get("reasoning_effort").and_then(|v| v.as_str()),
-                                              state.reasoning_effort.as_deref());
         // W1: the messages mode of /v1/tokenize renders EXACTLY like chat_completions, including
-        // `chat_template_kwargs` — otherwise tokenize(messages) diverges from usage.prompt_tokens.
-        let kw = match body.get("chat_template_kwargs") {
+        // `chat_template_kwargs` and nested `reasoning` — otherwise tokenize(messages) diverges from usage.prompt_tokens.
+        let mut kw = match body.get("chat_template_kwargs") {
             None | Some(serde_json::Value::Null) => None,
             Some(v @ serde_json::Value::Object(_)) => Some(v.clone()),
             Some(_) => return bad("'chat_template_kwargs' must be a JSON object".into()),
@@ -93,6 +90,33 @@ pub(super) async fn tokenize(State(state): State<AppState>, Json(body): Json<ser
         if let Err(e) = crate::tokenizer::enable_thinking_kwarg(kw.as_ref()) {
             return bad(e.to_string());
         }
+        let parsed_reasoning = match parse_reasoning_field(body.get("reasoning")) {
+            Ok(p) => p,
+            Err(e) => return bad(e),
+        };
+        let ctk_effort = match take_ctk_reasoning_effort(kw.as_mut()) {
+            Ok(e) => e,
+            Err(e) => return bad(e),
+        };
+        if let Some(et) = parsed_reasoning.enable_thinking {
+            let ctk = kw.get_or_insert_with(|| serde_json::json!({}));
+            if let Some(obj) = ctk.as_object_mut() {
+                obj.entry("enable_thinking".to_string()).or_insert(serde_json::Value::Bool(et));
+            }
+        }
+        let raw_effort = body.get("reasoning_effort")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .or(parsed_reasoning.effort)
+            .or(ctk_effort);
+        if let Some(e) = raw_effort.as_deref() {
+            if !is_valid_reasoning_effort(e) {
+                return bad(format!("reasoning_effort must be one of none|minimal|low|medium|high|xhigh|max (got '{e}')"));
+            }
+        }
+        let effort = resolve_reasoning_effort(&state.tokenizer,
+                                              raw_effort.as_deref(),
+                                              state.reasoning_effort.as_deref());
         let rendered = match state.tokenizer.apply_chat_template(
             &msgs, tools.as_deref(), effort.as_deref(), kw.as_ref(), state.thinking) {
             Ok(p) => p,

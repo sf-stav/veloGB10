@@ -668,7 +668,7 @@ impl GpuModel {
     pub fn gptq_w_bf16(&self, data: &[half::bf16]) -> W { W::Bf16(self.dev.htod_sync_copy(data).unwrap()) }
     pub fn gptq_w_fp8(&self, q: crate::quant::Fp8Tensor) -> W {
         let data = crate::quant::repack_fp8_mma(&q.qweight, q.m, q.k);
-        W::Fp8 { data: self.dev.htod_sync_copy(&data).unwrap(), row_scale: self.dev.htod_sync_copy(&q.row_scale).unwrap(), m: q.m, k: q.k }
+        W::Fp8 { data: self.dev.htod_sync_copy(&data).unwrap(), row_scale: self.dev.htod_sync_copy(&q.row_scale).unwrap(), m: q.m, k: q.k, k32: false }
     }
     pub fn gptq_upload_bf16(&self, data: &[half::bf16]) -> B { self.dev.htod_sync_copy(data).unwrap() }
     pub fn gptq_sync(&self) { self.sync_stream(); }

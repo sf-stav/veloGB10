@@ -914,7 +914,9 @@
         let pf = code(body(nv, "fn pf_advance(&mut self) {"));
         assert_eq!(pf.matches(&touch).count(), 1);
         assert_eq!(pf[..pf.find(&touch).unwrap()].matches("return").count(), 2);
-        assert_eq!((nv.matches(&touch).count(), nv.matches(&round_start).count()), (2, 1));
+        // Packed multi-prompt short-prompt prefill pass completes -> the signal too.
+        assert_eq!(code(body(nv, "fn admit_packed_short_batch(&mut self,")).matches(&touch).count(), 1);
+        assert_eq!((nv.matches(&touch).count(), nv.matches(&round_start).count()), (3, 1));
         assert!(nv.matches(&idle).count() >= 2);
     }
 

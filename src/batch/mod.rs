@@ -98,7 +98,11 @@ pub enum TokEvent {
     /// logprob; most likely first). Computed by a log-softmax over the step's logits row after
     /// the repetition / presence / frequency penalties and any JSON-schema mask, before
     /// temperature and top-k / top-p / min-p truncation.
+    /// Logprob for every emitted token...
     Logprob { logprob: f32, top: Vec<(u32, f32)> },
+    /// Phase P0: teacher-forced FP64 prompt logprobs `[log P(prompt[1]|..), ..., log P(prompt[plen-1]|..)]`
+    /// sent once at the end of prefill for `/v1/completions` (`echo=true, logprobs>=1` or `prompt_logprobs`).
+    PromptLogprobs(Vec<f32>),
 }
 
 /// A request submitted to the scheduler.
@@ -148,6 +152,8 @@ pub struct BatchRequest {
     /// each `Tok`, with the n (0..=20) most likely alternatives. `None` = none (no extra work).
     /// Honoured by the EXL3 serve path at TP=1 (such a lane decodes plain, no speculation).
     pub logprobs: Option<u8>,
+    /// Phase P0: compute teacher-forced FP64 prompt logprobs (`echo=true, logprobs>=1` or `prompt_logprobs`).
+    pub prompt_logprobs: bool,
 }
 
 struct Lane {
@@ -352,6 +358,7 @@ struct PfCursor {
     /// Speculation decisions taken at ADMISSION (unchanged, §2: `will_use_df2`/`will_use_dspark`
     /// are decided once, never per window).
     will_use_mtp: bool,
+    mtp_primed_ok: bool,
     will_use_df2: bool,
     will_use_dspark: bool,
     df2_carry: bool,
@@ -359,6 +366,8 @@ struct PfCursor {
     /// Window-loop state (moved verbatim).
     first_tok: u32,
     first_sent: bool,
+    prompt_logprobs: bool,
+    prompt_lps: Vec<f32>,
     pf_hash_str: String,
     df2_primed_ok: bool,
     dspark_primed_ok: bool,
@@ -682,9 +691,12 @@ pub fn spec_source_for(domain: &str, ctx: usize, dspark_tau_table: &[(String, us
 /// pub(crate): the grouped-MoE prefill scratch in gpu.rs sizes itself off this bound (and asserts
 /// batch×k against it at dispatch) — a window-size change must never silently overflow the scratch.
 pub const PREFILL_CHUNK: usize = 8192;
-/// Wave 4B: Smaller SPMD-deterministic prefill window when `--prefix-cache off` and co-resident
-/// lanes are actively decoding, cutting inter-token latency freezes by 4× without hurting idle TTFT.
-pub const PREFILL_CHUNK_CONC: usize = 2048;
+/// Wave 4B / Phase P5: Smaller SPMD-deterministic prefill window when co-resident lanes are
+/// actively decoding, bounding inter-token streaming gap to ~0.35–0.70 s without starving incoming
+/// staggered prefills (512-aligned for ring checkpoints; doubles MoE weight reuse vs 2048).
+pub const PREFILL_CHUNK_CONC: usize = 4096;
+/// Dense-attention safety cap past 32K context so O(L²) non-QSA models keep inter-token gaps <= ~1.2 s.
+pub const PREFILL_CHUNK_CONC_DENSE_LONG: usize = 2048;
 
 /// F8 acceptance A6/B6 (2026-09-06): block-granular GDN checkpoints. The whole-slot cache
 /// held the GDN state at exactly TWO points (live end + prompt boundary); tool-calling
@@ -736,6 +748,8 @@ pub(super) struct BatchPoolEntry {
     pub(super) snap: crate::gpu::SlotPrefixSnap,
     pub(super) df2_ring: Option<crate::dflash2::round::SavedSlotRing>,
     pub(super) imgs: Vec<ImageIdentity>,
+    pub(super) first_tok: Option<u32>,
+    pub(super) mtp_h: Option<Vec<half::bf16>>,
 }
 
 pub struct BatchScheduler {
@@ -798,6 +812,13 @@ pub struct BatchScheduler {
     /// a changed image at a reused position breaks the reuse (see [`ImageIdentity`] / [`images_compatible`]).
     slot_cache_images: Vec<Vec<ImageIdentity>>,
     slot_ckpt_images: Vec<Vec<ImageIdentity>>,
+    /// Exact argmax first generated token produced at the end of prefilling `slot_ckpt_seq[phys]`
+    /// (`Some(tok)` iff `slot_ckpt_seq[phys]` holds a full prompt-end checkpoint — enables
+    /// zero-prefill instant verbatim replay with `reuse == plen`).
+    slot_ckpt_first_tok: Vec<Option<u32>>,
+    /// Pre-norm backbone hidden `[rw]` saved at the end of prefilling `slot_ckpt_seq[phys]`
+    /// (when MTP is active), restored into `mtp_h_prev[phys]` on `reuse == plen` replay.
+    slot_ckpt_mtp_h: Vec<Option<Vec<half::bf16>>>,
     /// First of `max_batch` state slots holding the prompt checkpoints (lane i -> prompt_ckpt_slot + i).
     prompt_ckpt_slot: usize,
     /// First of `max_batch * RING_CKPT_K` state slots holding the periodic GDN ring
@@ -828,6 +849,8 @@ pub struct BatchScheduler {
     /// P11 W5a: --prefill-sched inline — drain the whole prefill inside admission (the pre-P10
     /// schedule). Default false = the cursor schedule.
     pf_inline: bool,
+    /// Phase P0: active prefill chunk width (`--prefill-chunk`, clamped `512..=PREFILL_CHUNK`).
+    prefill_chunk: usize,
     /// Reuse a cached prefix instead of prefilling it again. OFF by default, and that is a deliberate
     /// correctness choice, not caution: reusing a prefix RE-CHUNKS the prefill, and prefill runs on
     /// cuBLAS, which picks a different kernel per shape (AGENTS.md §2.4). So a cached turn is not
@@ -858,6 +881,12 @@ pub struct BatchScheduler {
     /// hd/16×9]` bytes under the 4-bit KV cache). Indexed by `Lane::phys`. Empty when MTP is disabled.
     mtp_kc: Vec<B>,
     mtp_vc: Vec<B>,
+    /// Phase P3: True iff full-size `mtp_kc`/`mtp_vc` buffers are allocated (deferred lazily while
+    /// DWarp-v2 is active to save ~4.4 GiB VRAM at 327K context).
+    mtp_kv_allocated: bool,
+    /// Phase P3: Length of the valid primed MTP KV prefix on each physical slot (0 when unprimed,
+    /// skipped under DWarp-v2, or restored from `prefix_pool`).
+    slot_mtp_primed_len: Vec<usize>,
     /// Per-physical-slot MTP hidden cursor `[h]` bf16: the pre-norm backbone hidden at the last
     /// committed position (seeds the next draft chain). Empty when MTP is disabled.
     mtp_h_prev: Vec<B>,
@@ -891,6 +920,12 @@ pub struct BatchScheduler {
     mtp_pen_rep: Option<cudarc::driver::CudaSlice<f32>>,     // [depth]
     mtp_pen_presence: Option<cudarc::driver::CudaSlice<f32>>, // [depth]
     mtp_pen_freq: Option<cudarc::driver::CudaSlice<f32>>,    // [depth]
+    /// Persistent host staging Vecs for `verify_pen_upload` (`memcpy_htod_async` on `gpu.stream`).
+    mtp_pen_slots_host: Vec<i32>,
+    mtp_pen_extra_host: Vec<i32>,
+    mtp_pen_rep_host: Vec<f32>,
+    mtp_pen_presence_host: Vec<f32>,
+    mtp_pen_freq_host: Vec<f32>,
     /// Persistent penalty buffers for the MTP DRAFT path (1 column, for the MTP head before
     /// sampling). Like mtp_pen_* but sized for batch=1.
     mtp_draft_pen_tokens: Option<cudarc::driver::CudaSlice<i32>>,  // [MAX_PEN_TOKENS]

@@ -375,88 +375,131 @@ impl GpuModel {
     /// `hc_up_mix_fp8_b` + 32-block vectorized `hc_winj_b` (zero `dd`/`uu` DRAM traffic, 48-SM saturated).
     pub(crate) fn hc_pre_p(&self, pool: &mut Pool, out: &B, inj: Option<&S>, resid_ptr: u64,
                            hc: &GpuHc, batch: usize, pend_post: Option<&B>) {
+        self.hc_pre_p_ptrs(pool, d(out), inj.map(d).unwrap_or(0), resid_ptr, hc, batch, pend_post.map(d).unwrap_or(0));
+    }
+
+    /// Raw-pointer variant of `hc_pre_p` supporting TP=2 Sequence-Parallel HC-4 (`sp_n = n/2` slices)
+    /// and last-token-only final norm without temporary copies. Uses the Phase P5 3-kernel zero-`fp8_quant_pack`
+    /// fused MXFP8 tile (`hc_inj_norm_winj_mx8_b` -> `hc_down_silu_mx8_out_b` -> `hc_up_mix_mx8_b`) whenever
+    /// eligible (`batch >= 64`, MXFP8 FP8 prefill enabled).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hc_pre_p_ptrs(&self, pool: &mut Pool, out_base: u64, inj_base: u64, resid_ptr: u64,
+                                hc: &GpuHc, batch: usize, y_base: u64) {
         let cfg = &self.cfg;
         let h = cfg.hidden_size; let hcn = cfg.hc_count; let rw = cfg.resid_width(); let lr = cfg.hc_lowrank;
-        const HC_L2_TILE: usize = 512;
+        const HC_L2_TILE: usize = 768;
+        let (hc_blk, hc_sm) = if h % 8 == 0 { (256u32, 0u32) } else { (1024u32, 4096u32) };
+        let use_fused_norm_winj = batch > MAX_VERIFY && h <= 2048 && h % 8 == 0 && hcn == 4;
         if batch > HC_L2_TILE {
-            // Phase Q2b: tile `hc_pre_p` into 512-token L2-resident slices (`hn` 8 MiB + `uu` 8 MiB
-            // = 16 MiB < GB10 24 MiB L2) instead of thrashing 268 MiB through LPDDR5x twice/layer!
+            // Phase P2 / P5: L2-resident 768-token tiling (`hn` 12 MB + `bq_hn` 6 MB + weights 4 MB < 24 MB L2):
+            //   - Fast path (`hc_pre_fused_mx8_tile`): 3 kernels total, ZERO `fp8_quant_pack_mx8_b` launches,
+            //     ZERO `hn` DRAM re-read for quant, ZERO `dd` BF16 round-trip, 96 CTAs = 2.0 waves on 48 SMs!
             let hn = pool.get_bf16(rw * HC_L2_TILE);
-            let mut dd = pool.get_bf16(lr * HC_L2_TILE);
-            let mut uu = pool.get_bf16(rw * HC_L2_TILE);
-            let out_base = d(out);
-            let inj_base = inj.map(d).unwrap_or(0);
-            let y_base = pend_post.map(d).unwrap_or(0);
+            let mut dd_opt: Option<B> = None;
+            let mut uu_opt: Option<B> = None;
+            let winj_ptr = hc.inject.as_ref().map(d).unwrap_or(0);
             let mut t0 = 0usize;
             while t0 < batch {
                 let ns = (batch - t0).min(HC_L2_TILE);
                 let r_ptr = resid_ptr + (t0 * rw * 2) as u64;
                 let o_ptr = out_base + (t0 * h * 2) as u64;
-                let i_ptr = if inj.is_some() { inj_base + (t0 * hcn * 4) as u64 } else { 0 };
-                if pend_post.is_some() {
-                    let y_ptr = y_base + (t0 * h * 2) as u64;
-                    blaunch!(self, "hc_inj_norm_b", ((ns * hcn) as u32,1,1), (1024,1,1), 4096u32,
-                        (d(&hn), r_ptr, y_ptr, i_ptr, d(&hc.norm), h as i32, hcn as i32, ns as i32, fbits(cfg.rms_eps)));
-                } else {
-                    blaunch!(self, "hc_norm_b", ((ns * hcn) as u32,1,1), (1024,1,1), 4096u32,
-                        (d(&hn), r_ptr, d(&hc.norm), h as i32, hcn as i32, ns as i32, fbits(cfg.rms_eps)));
+                let i_ptr = if inj_base != 0 { inj_base + (t0 * hcn * 4) as u64 } else { 0 };
+                let y_ptr = if y_base != 0 { y_base + (t0 * h * 2) as u64 } else { 0 };
+                if self.hc_pre_fused_mx8_tile(pool, hc, d(&hn), r_ptr, y_ptr, i_ptr, o_ptr, h, hcn, lr, ns) {
+                    t0 += ns;
+                    continue;
                 }
-                self.gemm_act(&hc.down, &hn, &mut dd, rw, lr, ns);
-                blaunch!(self, "silu_div_b", grid(lr * ns), (256,1,1), 0, (d(&dd), hcn as f32, (lr * ns) as i32));
-                self.gemm_act(&hc.up, &dd, &mut uu, lr, rw, ns);
-                if rw % 8 == 0 {
-                    blaunch!(self, "hc_mix_b", (ns as u32,1,1), (1024,1,1), 4096u32,
-                        (o_ptr, 0u64, d(&hn), d(&uu), 0u64, h as i32, hcn as i32, ns as i32));
-                    if let Some(w) = &hc.inject {
-                        if inj.is_some() {
-                            blaunch!(self, "hc_winj_b", ((ns * hcn) as u32, 1, 1), (256,1,1), 0,
-                                (i_ptr, d(&hn), d(w), rw as i32, hcn as i32, ns as i32));
-                        }
-                    }
+                let dd = dd_opt.get_or_insert_with(|| pool.get_bf16(lr * HC_L2_TILE));
+                let did_winj = if use_fused_norm_winj {
+                    blaunch!(self, "hc_inj_norm_winj_b", (ns as u32, 1, 1), (256, 1, 1), 0,
+                        (d(&hn), r_ptr, y_ptr, i_ptr, d(&hc.norm), winj_ptr, h as i32, hcn as i32, ns as i32, fbits(cfg.rms_eps)));
+                    true
                 } else {
-                    let (ip, wp) = match (inj, &hc.inject) {
-                        (Some(_), Some(w)) => (i_ptr, d(w)),
-                        _ => (0, 0),
-                    };
-                    blaunch!(self, "hc_mix_b", (ns as u32,1,1), (1024,1,1), 4096u32,
-                        (o_ptr, ip, d(&hn), d(&uu), wp, h as i32, hcn as i32, ns as i32));
+                    if y_base != 0 {
+                        blaunch!(self, "hc_inj_norm_b", ((ns * hcn) as u32,1,1), (hc_blk,1,1), hc_sm,
+                            (d(&hn), r_ptr, y_ptr, i_ptr, d(&hc.norm), h as i32, hcn as i32, ns as i32, fbits(cfg.rms_eps)));
+                    } else {
+                        blaunch!(self, "hc_norm_b", ((ns * hcn) as u32,1,1), (hc_blk,1,1), hc_sm,
+                            (d(&hn), r_ptr, d(&hc.norm), h as i32, hcn as i32, ns as i32, fbits(cfg.rms_eps)));
+                    }
+                    false
+                };
+                if !self.gemm_fp8_hc_down_silu_prefill(&hc.down, &hn, dd, rw, lr, hcn, ns) {
+                    self.gemm_act(&hc.down, &hn, dd, rw, lr, ns);
+                    blaunch!(self, "silu_div_b", grid(lr * ns), (256,1,1), 0, (d(dd), hcn as f32, (lr * ns) as i32));
+                }
+                if !self.gemm_fp8_hc_up_mix_prefill(&hc.up, dd, d(&hn), o_ptr, lr, h, hcn, ns) {
+                    let uu = uu_opt.get_or_insert_with(|| pool.get_bf16(rw * HC_L2_TILE));
+                    self.gemm_act(&hc.up, dd, uu, lr, rw, ns);
+                    if rw % 8 == 0 {
+                        blaunch!(self, "hc_mix_b", (ns as u32,1,1), (hc_blk,1,1), hc_sm,
+                            (o_ptr, 0u64, d(&hn), d(uu), 0u64, h as i32, hcn as i32, ns as i32));
+                    } else {
+                        let (ip, wp) = if !did_winj && inj_base != 0 && winj_ptr != 0 {
+                            (i_ptr, winj_ptr)
+                        } else {
+                            (0, 0)
+                        };
+                        blaunch!(self, "hc_mix_b", (ns as u32,1,1), (1024,1,1), 4096u32,
+                            (o_ptr, ip, d(&hn), d(uu), wp, h as i32, hcn as i32, ns as i32));
+                    }
+                }
+                if !did_winj && rw % 8 == 0 && inj_base != 0 && winj_ptr != 0 {
+                    blaunch!(self, "hc_winj_b", ((ns * hcn) as u32, 1, 1), (256,1,1), 0,
+                        (i_ptr, d(&hn), winj_ptr, rw as i32, hcn as i32, ns as i32));
                 }
                 t0 += ns;
             }
             pool.release_bf16(hn, rw * HC_L2_TILE);
-            pool.release_bf16(dd, lr * HC_L2_TILE);
-            pool.release_bf16(uu, rw * HC_L2_TILE);
+            if let Some(dd) = dd_opt { pool.release_bf16(dd, lr * HC_L2_TILE); }
+            if let Some(uu) = uu_opt { pool.release_bf16(uu, rw * HC_L2_TILE); }
             return;
         }
         let hn = pool.get_bf16(rw * batch);
-        if let Some(y_prev) = pend_post {
-            let inj_prev = inj.expect("hc_pre_p: pend_post requires inj");
-            blaunch!(self, "hc_inj_norm_b", ((batch * hcn) as u32,1,1), (1024,1,1), 4096u32,
-                (d(&hn), resid_ptr, d(y_prev), d(inj_prev), d(&hc.norm), h as i32, hcn as i32, batch as i32, fbits(cfg.rms_eps)));
-        } else {
-            blaunch!(self, "hc_norm_b", ((batch * hcn) as u32,1,1), (1024,1,1), 4096u32,
-                (d(&hn), resid_ptr, d(&hc.norm), h as i32, hcn as i32, batch as i32, fbits(cfg.rms_eps)));
+        if batch >= 64
+            && self.hc_pre_fused_mx8_tile(pool, hc, d(&hn), resid_ptr, y_base, inj_base, out_base, h, hcn, lr, batch)
+        {
+            pool.release_bf16(hn, rw * batch);
+            return;
         }
+        let winj_ptr = hc.inject.as_ref().map(d).unwrap_or(0);
+        let did_winj_small = if use_fused_norm_winj {
+            blaunch!(self, "hc_inj_norm_winj_b", (batch as u32, 1, 1), (256, 1, 1), 0,
+                (d(&hn), resid_ptr, y_base, inj_base, d(&hc.norm), winj_ptr, h as i32, hcn as i32, batch as i32, fbits(cfg.rms_eps)));
+            true
+        } else {
+            if y_base != 0 {
+                assert!(inj_base != 0, "hc_pre_p: pend_post requires inj");
+                blaunch!(self, "hc_inj_norm_b", ((batch * hcn) as u32,1,1), (hc_blk,1,1), hc_sm,
+                    (d(&hn), resid_ptr, y_base, inj_base, d(&hc.norm), h as i32, hcn as i32, batch as i32, fbits(cfg.rms_eps)));
+            } else {
+                blaunch!(self, "hc_norm_b", ((batch * hcn) as u32,1,1), (hc_blk,1,1), hc_sm,
+                    (d(&hn), resid_ptr, d(&hc.norm), h as i32, hcn as i32, batch as i32, fbits(cfg.rms_eps)));
+            }
+            false
+        };
         if batch <= MAX_VERIFY && h % 16 == 0 && lr % 16 == 0 && rw % 16 == 0
             && !self.is_rotated(&hc.down) && !self.is_rotated(&hc.up)
         {
             if let (
-                W::Fp8 { data: dw, row_scale: ds, .. },
-                W::Fp8 { data: uw, row_scale: us, .. },
+                W::Fp8 { data: dw, row_scale: ds, k32: dk32, .. },
+                W::Fp8 { data: uw, row_scale: us, k32: uk32, .. },
             ) = (&hc.down, &hc.up) {
                 // SK = 6 on M=256 (16 tiles) -> 96 blocks = exact 2.0 waves on 48 SMs (zero wave tail!).
-                let sk = if (rw / 16) >= 6 { 6usize } else { 1usize };
+                let sk = if (rw / if *dk32 { 32 } else { 16 }) >= 6 { 6usize } else { 1usize };
                 let dd_part = pool.get(sk * batch * lr);
-                blaunch!(self, "hc_down_sk_fp8_b", ((lr / 16) as u32, sk as u32, 1), (256,1,1), 0,
+                let kd_name = if *dk32 { "hc_down_sk_fp8_k32_b" } else { "hc_down_sk_fp8_b" };
+                blaunch!(self, kd_name, ((lr / 16) as u32, sk as u32, 1), (256,1,1), 0,
                     (d(&dd_part), *dw.device_ptr() as u64, d(&hn), lr as i32, rw as i32, batch as i32, sk as i32));
                 // 8-warp `hc_up_mix_fp8_b`: MMA_SMEM = 2048 floats = 8192 B + dd_sh[batch * lr] bf16.
                 let smem = (2048 * 4 + batch * lr * 2) as u32;
-                blaunch!(self, "hc_up_mix_fp8_b", ((h / 16) as u32, 1, 1), (256,1,1), smem,
-                    (d(out), *uw.device_ptr() as u64, d(us), d(&hn), d(&dd_part), d(ds),
+                let ku_name = if *uk32 { "hc_up_mix_fp8_k32_b" } else { "hc_up_mix_fp8_b" };
+                blaunch!(self, ku_name, ((h / 16) as u32, 1, 1), (256,1,1), smem,
+                    (out_base, *uw.device_ptr() as u64, d(us), d(&hn), d(&dd_part), d(ds),
                      h as i32, hcn as i32, lr as i32, batch as i32, sk as i32));
-                if let (Some(i), Some(w)) = (inj, &hc.inject) {
+                if inj_base != 0 && winj_ptr != 0 {
                     blaunch!(self, "hc_winj_b", ((batch * hcn) as u32, 1, 1), (256,1,1), 0,
-                        (d(i), d(&hn), d(w), rw as i32, hcn as i32, batch as i32));
+                        (inj_base, d(&hn), winj_ptr, rw as i32, hcn as i32, batch as i32));
                 }
                 pool.release(dd_part, sk * batch * lr);
                 pool.release_bf16(hn, rw * batch);
@@ -464,36 +507,46 @@ impl GpuModel {
             }
         }
         let mut dd = pool.get_bf16(lr * batch);
-        self.gemm_act(&hc.down, &hn, &mut dd, rw, lr, batch);
-        blaunch!(self, "silu_div_b", grid(lr * batch), (256,1,1), 0, (d(&dd), hcn as f32, (lr * batch) as i32));
-        let mut uu = pool.get_bf16(rw * batch);
-        self.gemm_act(&hc.up, &dd, &mut uu, lr, rw, batch);
-        if rw % 8 == 0 {
-            blaunch!(self, "hc_mix_b", (batch as u32,1,1), (1024,1,1), 4096u32,
-                (d(out), 0u64, d(&hn), d(&uu), 0u64, h as i32, hcn as i32, batch as i32));
-            if let (Some(i), Some(w)) = (inj, &hc.inject) {
-                blaunch!(self, "hc_winj_b", ((batch * hcn) as u32, 1, 1), (256,1,1), 0,
-                    (d(i), d(&hn), d(w), rw as i32, hcn as i32, batch as i32));
+        if !self.gemm_fp8_hc_down_silu_prefill(&hc.down, &hn, &mut dd, rw, lr, hcn, batch) {
+            self.gemm_act(&hc.down, &hn, &mut dd, rw, lr, batch);
+            blaunch!(self, "silu_div_b", grid(lr * batch), (256,1,1), 0, (d(&dd), hcn as f32, (lr * batch) as i32));
+        }
+        if !self.gemm_fp8_hc_up_mix_prefill(&hc.up, &dd, d(&hn), out_base, lr, h, hcn, batch) {
+            let mut uu = pool.get_bf16(rw * batch);
+            self.gemm_act(&hc.up, &dd, &mut uu, lr, rw, batch);
+            if rw % 8 == 0 {
+                blaunch!(self, "hc_mix_b", (batch as u32,1,1), (hc_blk,1,1), hc_sm,
+                    (out_base, 0u64, d(&hn), d(&uu), 0u64, h as i32, hcn as i32, batch as i32));
+            } else {
+                let (inj_ptr, wp): (u64, u64) = if !did_winj_small && inj_base != 0 && winj_ptr != 0 {
+                    (inj_base, winj_ptr)
+                } else {
+                    (0, 0)
+                };
+                blaunch!(self, "hc_mix_b", (batch as u32,1,1), (1024,1,1), 4096u32,
+                    (out_base, inj_ptr, d(&hn), d(&uu), wp, h as i32, hcn as i32, batch as i32));
             }
-        } else {
-            let (inj_ptr, winj_ptr): (u64, u64) = match (inj, &hc.inject) {
-                (Some(i), Some(w)) => (d(i), d(w)),
-                _ => (0, 0),
-            };
-            blaunch!(self, "hc_mix_b", (batch as u32,1,1), (1024,1,1), 4096u32,
-                (d(out), inj_ptr, d(&hn), d(&uu), winj_ptr, h as i32, hcn as i32, batch as i32));
+            pool.release_bf16(uu, rw * batch);
+        }
+        if !did_winj_small && rw % 8 == 0 && inj_base != 0 && winj_ptr != 0 {
+            blaunch!(self, "hc_winj_b", ((batch * hcn) as u32, 1, 1), (256,1,1), 0,
+                (inj_base, d(&hn), winj_ptr, rw as i32, hcn as i32, batch as i32));
         }
         pool.release_bf16(hn, rw * batch);
         pool.release_bf16(dd, lr * batch);
-        pool.release_bf16(uu, rw * batch);
     }
 
     /// Hyper-connection POST: resid[s] += inj[s] * out, for every stream s.
     pub(crate) fn hc_post(&self, resid_ptr: u64, out: &B, inj: &S, batch: usize) {
+        self.hc_post_ptrs(resid_ptr, d(out), d(inj), batch);
+    }
+
+    /// Raw-pointer variant of `hc_post`.
+    pub(crate) fn hc_post_ptrs(&self, resid_ptr: u64, out_ptr: u64, inj_ptr: u64, batch: usize) {
         let cfg = &self.cfg;
         let h = cfg.hidden_size; let hcn = cfg.hc_count; let rw = cfg.resid_width();
         blaunch!(self, "hc_inject_b", grid(rw * batch), (256,1,1), 0,
-            (resid_ptr, d(out), d(inj), h as i32, hcn as i32, batch as i32));
+            (resid_ptr, out_ptr, inj_ptr, h as i32, hcn as i32, batch as i32));
     }
 
     /// Embedding gather into the RESIDUAL layout: [h, batch] on the classic families, the hc-stream
@@ -545,6 +598,25 @@ impl GpuModel {
     pub(crate) fn ple_forward(&self, pool: &mut Pool, resid_ptr: u64, ple: &GpuPle, state: &BatchGpuState,
                               tokens_ptr: u64, slot_ids_ptr: u64, slot0: usize, parent_ptr: u64, chain: bool,
                               n: usize, ckpt_slot: Option<usize>, decode: bool, fr_pos_start: Option<usize>) {
+        self.ple_forward_snaps(pool, resid_ptr, ple, state, tokens_ptr, slot_ids_ptr, slot0, parent_ptr,
+                               chain, n, ckpt_slot, decode, fr_pos_start, &[]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ple_forward_snaps(&self, pool: &mut Pool, resid_ptr: u64, ple: &GpuPle, state: &BatchGpuState,
+                              tokens_ptr: u64, slot_ids_ptr: u64, slot0: usize, parent_ptr: u64, chain: bool,
+                              n: usize, ckpt_slot: Option<usize>, decode: bool, fr_pos_start: Option<usize>,
+                              in_chunk_snaps: &[(usize, usize)]) {
+        self.ple_forward_snaps_ex(pool, resid_ptr, ple, state, tokens_ptr, slot_ids_ptr, slot0, parent_ptr,
+                                  chain, n, ckpt_slot, decode, fr_pos_start, in_chunk_snaps, &[]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ple_forward_snaps_ex(&self, pool: &mut Pool, resid_ptr: u64, ple: &GpuPle, state: &BatchGpuState,
+                              tokens_ptr: u64, slot_ids_ptr: u64, slot0: usize, parent_ptr: u64, chain: bool,
+                              n: usize, ckpt_slot: Option<usize>, decode: bool, fr_pos_start: Option<usize>,
+                              in_chunk_snaps: &[(usize, usize)],
+                              packed_commits: &[(usize, usize)]) {
         assert!(tokens_ptr != 0, "qwen4_exp PLE needs the column token ids on device");
         assert!(n <= ple.stage_rows, "PLE staging holds {} tokens, forward has {n}", ple.stage_rows);
         let cfg = &self.cfg;
@@ -670,19 +742,20 @@ impl GpuModel {
         // 4. key / value projections, grouped norms, gate
         let mut key = pool.get_bf16(rw * n);
         self.gemm_act(&ple.key_proj, &emb, &mut key, pdim, rw, n);
+        let (ple_blk, ple_sm) = if h % 8 == 0 { (256u32, 0u32) } else { (1024u32, 4096u32) };
         let kn = pool.get_bf16(rw * n);
-        blaunch!(self, "hc_norm_b", ((n * hcn) as u32,1,1), (1024,1,1), 4096u32,
+        blaunch!(self, "hc_norm_b", ((n * hcn) as u32,1,1), (ple_blk,1,1), ple_sm,
             (d(&kn), d(&key), d(&ple.norm_key), h as i32, hcn as i32, n as i32, fbits(cfg.rms_eps)));
         let mut val = pool.get_bf16(h * n);
         self.gemm_act(&ple.value_proj, &emb, &mut val, pdim, h, n);
         let qn = pool.get_bf16(rw * n);
-        blaunch!(self, "hc_norm_b", ((n * hcn) as u32,1,1), (1024,1,1), 4096u32,
+        blaunch!(self, "hc_norm_b", ((n * hcn) as u32,1,1), (ple_blk,1,1), ple_sm,
             (d(&qn), resid_ptr, d(&ple.norm_query), h as i32, hcn as i32, n as i32, fbits(cfg.rms_eps)));
         let gv = pool.get_bf16(rw * n);
         blaunch!(self, "ple_gate_b", ((n * hcn) as u32,1,1), (1024,1,1), 4096u32,
             (d(&gv), d(&kn), d(&qn), d(&val), h as i32, hcn as i32, n as i32));
         let gvn = pool.get_bf16(rw * n);
-        blaunch!(self, "hc_norm_b", ((n * hcn) as u32,1,1), (1024,1,1), 4096u32,
+        blaunch!(self, "hc_norm_b", ((n * hcn) as u32,1,1), (ple_blk,1,1), ple_sm,
             (d(&gvn), d(&gv), d(&ple.norm_conv), h as i32, hcn as i32, n as i32, fbits(cfg.rms_eps)));
         if let Some(pos_start) = fr_pos_start {
             if !decode {
@@ -716,15 +789,34 @@ impl GpuModel {
                 blaunch!(self, "ple_ring_commit_b", (n as u32,1,1), (32,1,1), 0,
                     (ring_ptr, ck as i32, ring_ptr, tokens_ptr, slot_ids_ptr, slot0 as i32, parent_ptr, chain_i, ng as i32, n as i32, -1i32));
             }
-            // Main-slot commit: the last column's state → scratch slot → the column's own slot.
+            // Phase P3: in-chunk multi-scale ring checkpoints (captured before `slot0` is mutated).
+            for &(rel_len, dst_slot) in in_chunk_snaps {
+                debug_assert!(rel_len > 0 && rel_len < n && dst_slot != slot0);
+                let col_i = (rel_len - 1) as i32;
+                blaunch!(self, "ple_dconv_state_b", (gx, 1, 1), (256,1,1), 0,
+                    (d(cs), dst_slot as i32, d(cs), slot_ids_ptr, slot0 as i32, parent_ptr, chain_i, d(&gvn), rw as i32, l as i32, n as i32, col_i));
+                blaunch!(self, "ple_ring_commit_b", (1u32,1,1), (32,1,1), 0,
+                    (ring_ptr, dst_slot as i32, ring_ptr, tokens_ptr, slot_ids_ptr, slot0 as i32, parent_ptr, chain_i, ng as i32, n as i32, col_i));
+            }
+            // Main-slot commit: either per-segment packed multi-prompt commits or single-slot commit.
             let scratch = state.ple_scratch_slot;
-            blaunch!(self, "ple_dconv_state_b", (gx, 1, 1), (256,1,1), 0,
-                (d(cs), scratch as i32, d(cs), slot_ids_ptr, slot0 as i32, parent_ptr, chain_i, d(&gvn), rw as i32, l as i32, n as i32, (n - 1) as i32));
-            blaunch!(self, "ple_ring_commit_b", (1u32,1,1), (32,1,1), 0,
-                (ring_ptr, scratch as i32, ring_ptr, tokens_ptr, slot_ids_ptr, slot0 as i32, parent_ptr, chain_i, ng as i32, n as i32, (n - 1) as i32));
-            // Destination = the last column's lane slot, read ON DEVICE (slot_ids[n-1]) so the
-            // commit stays capture-legal (no dtoh); uniform slot0 when there is no slot array.
-            self.ple_copy_slot_idx(state, scratch, slot0, slot_ids_ptr, n - 1);
+            if !packed_commits.is_empty() {
+                for &(last_col, dst_slot) in packed_commits {
+                    blaunch!(self, "ple_dconv_state_b", (gx, 1, 1), (256,1,1), 0,
+                        (d(cs), scratch as i32, d(cs), slot_ids_ptr, dst_slot as i32, parent_ptr, chain_i, d(&gvn), rw as i32, l as i32, n as i32, last_col as i32));
+                    blaunch!(self, "ple_ring_commit_b", (1u32,1,1), (32,1,1), 0,
+                        (ring_ptr, scratch as i32, ring_ptr, tokens_ptr, slot_ids_ptr, dst_slot as i32, parent_ptr, chain_i, ng as i32, n as i32, last_col as i32));
+                    self.ple_copy_slot_idx(state, scratch, dst_slot, 0, 0);
+                }
+            } else {
+                blaunch!(self, "ple_dconv_state_b", (gx, 1, 1), (256,1,1), 0,
+                    (d(cs), scratch as i32, d(cs), slot_ids_ptr, slot0 as i32, parent_ptr, chain_i, d(&gvn), rw as i32, l as i32, n as i32, (n - 1) as i32));
+                blaunch!(self, "ple_ring_commit_b", (1u32,1,1), (32,1,1), 0,
+                    (ring_ptr, scratch as i32, ring_ptr, tokens_ptr, slot_ids_ptr, slot0 as i32, parent_ptr, chain_i, ng as i32, n as i32, (n - 1) as i32));
+                // Destination = the last column's lane slot, read ON DEVICE (slot_ids[n-1]) so the
+                // commit stays capture-legal (no dtoh); uniform slot0 when there is no slot array.
+                self.ple_copy_slot_idx(state, scratch, slot0, slot_ids_ptr, n - 1);
+            }
         }
         if let Some(dir) = &ple_trace {
             self.sync_stream();

@@ -36,6 +36,7 @@ impl GpuModel {
             let mut map = self.fp8e_map.lock().unwrap();
             if !map.contains_key(&wptr) {
                 let buf = dev.alloc_zeros::<u8>(outn * inn).unwrap();
+                dev.synchronize().unwrap(); // NULL-stream alloc/memset must complete before non-blocking self.stream reads/writes
                 blaunch!(self, "fp8_repack_e_b", (2048, 1, 1), (256, 1, 1), 0,
                     (wptr, *buf.device_ptr() as u64, outn as i32, inn as i32));
                 if trace { eprintln!("[pf8] repacked {outn}x{inn} -> k32 panels"); }
@@ -57,9 +58,11 @@ impl GpuModel {
         {
             let mut sc = self.fp8e_scratch.lock().unwrap();
             if sc.as_ref().map_or(true, |(b, s)| b.len() < bq_bytes || s.len() < xs_elems) {
-                *sc = None; // drop old on the blocking stream (ordered after in-flight use)
+                if sc.is_some() { self.sync_stream(); }
+                *sc = None; // free old after non-blocking self.stream finishes reading it
                 *sc = Some((dev.alloc_zeros::<u8>(bq_bytes).unwrap(),
                             dev.alloc_zeros::<f32>(xs_elems).unwrap()));
+                dev.synchronize().unwrap(); // NULL-stream alloc/memset must finish before self.stream uses it
             }
         }
         let (bq, xs) = self.fp8e_scratch.lock().unwrap().as_ref().map(|(b, s)| (*b.device_ptr() as u64, *s.device_ptr() as u64)).unwrap();
@@ -75,6 +78,325 @@ impl GpuModel {
         let blocks = ((outn / 128) * (tp64 / 64)) as u32;
         blaunch!(self, "gemm_fp8_prefill_e_b", (blocks, 1, 1), (256, 1, 1), 4 * 6144,
             (panels, bq, xs, d(blk_scale), d(out), outn as i32, tp64 as i32, inn as i32));
+    }
+
+    /// Phase P1: Per-row W8A8 FP8 E4M3 prefill GEMM (`gemm_fp8_row_prefill_e_b`) for `W::Fp8`.
+    /// Full 2x-rate SM121a `kind::mxf8f6f4` MMA, zero `deq_scratch` traffic, zero output padding!
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_fp8_row_prefill_e(&self, w: &W, x: &B, out: &mut B, inn: usize, outn: usize, batch: usize, trace: bool) {
+        let (data, row_scale, k32) = match w {
+            W::Fp8 { data, row_scale, k32, .. } => (data, row_scale, *k32),
+            _ => unreachable!(),
+        };
+        let dev = &self.dev;
+
+        let panels = if k32 {
+            *data.device_ptr() as u64
+        } else {
+            let wptr = *data.device_ptr() as u64;
+            {
+                let mut map = self.fp8e_map.lock().unwrap();
+                if !map.contains_key(&wptr) {
+                    let buf = dev.alloc_zeros::<u8>(outn * inn).unwrap();
+                    dev.synchronize().unwrap(); // NULL-stream alloc/memset must complete before non-blocking self.stream writes
+                    blaunch!(self, "fp8_repack_e_b", (2048, 1, 1), (256, 1, 1), 0,
+                        (wptr, *buf.device_ptr() as u64, outn as i32, inn as i32));
+                    if trace { crate::reprintln!("[pf8-row] repacked {outn}x{inn} -> k32 panels"); }
+                    map.insert(wptr, buf);
+                }
+            }
+            *self.fp8e_map.lock().unwrap()[&wptr].device_ptr() as u64
+        };
+
+        let use_mx8 = true;
+
+        let tp = if use_mx8 && batch >= 128 { batch.div_ceil(128) * 128 } else { batch.div_ceil(64) * 64 };
+        let bq_bytes = tp * inn;
+        let xs_elems = tp * (inn / 128); // f32 elems == exact byte capacity for u8[tp * inn / 32]!
+        {
+            let mut sc = self.fp8e_scratch.lock().unwrap();
+            if sc.as_ref().map_or(true, |(b, s)| b.len() < bq_bytes || s.len() < xs_elems) {
+                if sc.is_some() { self.sync_stream(); }
+                *sc = None;
+                *sc = Some((dev.alloc_zeros::<u8>(bq_bytes).unwrap(),
+                            dev.alloc_zeros::<f32>(xs_elems).unwrap()));
+                dev.synchronize().unwrap(); // NULL-stream alloc/memset must finish before self.stream uses it
+            }
+        }
+        let (bq, xs) = self.fp8e_scratch.lock().unwrap().as_ref().map(|(b, s)| (*b.device_ptr() as u64, *s.device_ptr() as u64)).unwrap();
+
+        let kspans = (inn / 128) as i32;
+        let jobs = (tp / 8) * (inn / 128) * 32;
+        if use_mx8 && batch >= 128 {
+            blaunch!(self, "fp8_quant_pack_mx8_b", ((jobs as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
+                (d(x), bq, xs, batch as i32, inn as i32, kspans));
+            let blocks = (outn.div_ceil(128) * (tp / 128)) as u32;
+            blaunch!(self, "gemm_fp8_row_mx8_b", (blocks, 1, 1), (256, 1, 1), 4 * 8320,
+                (panels, bq, xs, d(row_scale), d(out), outn as i32, tp as i32, batch as i32, inn as i32));
+        } else {
+            blaunch!(self, "fp8_quant_pack_b", ((jobs as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
+                (d(x), bq, xs, batch as i32, inn as i32, kspans));
+            let blocks = (outn.div_ceil(128) * (tp / 64)) as u32;
+            blaunch!(self, "gemm_fp8_row_prefill_e_b", (blocks, 1, 1), (256, 1, 1), 4 * 6144,
+                (panels, bq, xs, d(row_scale), d(out), outn as i32, tp as i32, batch as i32, inn as i32));
+        }
+    }
+
+    /// Phase P2: Fused prefill `hc.up` W8A8 FP8 E4M3 SM121a GEMM + `hc_mix_b` stream reduction.
+    /// Returns `true` if handled via the zero-`uu` fused path, `false` to fall back to `gemm_act` + `hc_mix_b`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn gemm_fp8_hc_up_mix_prefill(
+        &self,
+        w: &W,
+        dd: &B,
+        hn_ptr: u64,
+        out_ptr: u64,
+        lr: usize,
+        h: usize,
+        hc: usize,
+        batch: usize,
+    ) -> bool {
+        static PF8_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *PF8_ON.get_or_init(|| crate::opts::var(crate::opt!("fp8-prefill")).map_or(true, |v| v != "0"));
+        if !enabled || batch < 64 || h % 64 != 0 || lr % 128 != 0 || lr > 256 || self.is_rotated(w) {
+            return false;
+        }
+        let (data, row_scale, k32) = match w {
+            W::Fp8 { data, row_scale, k32, .. } => (data, row_scale, *k32),
+            _ => return false,
+        };
+        let rw = h * hc;
+        let dev = &self.dev;
+        let panels = if k32 {
+            *data.device_ptr() as u64
+        } else {
+            let wptr = *data.device_ptr() as u64;
+            {
+                let mut map = self.fp8e_map.lock().unwrap();
+                if !map.contains_key(&wptr) {
+                    let buf = dev.alloc_zeros::<u8>(rw * lr).unwrap();
+                    dev.synchronize().unwrap();
+                    blaunch!(self, "fp8_repack_e_b", (2048, 1, 1), (256, 1, 1), 0,
+                        (wptr, *buf.device_ptr() as u64, rw as i32, lr as i32));
+                    map.insert(wptr, buf);
+                }
+            }
+            *self.fp8e_map.lock().unwrap()[&wptr].device_ptr() as u64
+        };
+
+        let tp64 = batch.div_ceil(64) * 64;
+        let bq_bytes = tp64 * lr;
+        let xs_elems = tp64 * (lr / 128);
+        {
+            let mut sc = self.fp8e_scratch.lock().unwrap();
+            if sc.as_ref().map_or(true, |(b, s)| b.len() < bq_bytes || s.len() < xs_elems) {
+                if sc.is_some() { self.sync_stream(); }
+                *sc = None;
+                *sc = Some((dev.alloc_zeros::<u8>(bq_bytes).unwrap(),
+                            dev.alloc_zeros::<f32>(xs_elems).unwrap()));
+                dev.synchronize().unwrap();
+            }
+        }
+        let (bq, xs) = self.fp8e_scratch.lock().unwrap().as_ref().map(|(b, s)| (*b.device_ptr() as u64, *s.device_ptr() as u64)).unwrap();
+
+        let use_mx8 = true;
+        let kspans = (lr / 128) as i32;
+        let jobs = (tp64 / 8) * (lr / 128) * 32;
+        let blocks = ((h / 64) * (tp64 / 64)) as u32;
+        if use_mx8 {
+            blaunch!(self, "fp8_quant_pack_mx8_b", ((jobs as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
+                (d(dd), bq, xs, batch as i32, lr as i32, kspans));
+            let smem = ((lr / 32) * (2048 + 64) + 4096 + 64 * 72 * 2) as u32;
+            blaunch!(self, "hc_up_mix_mx8_b", (blocks, 1, 1), (256, 1, 1), smem,
+                (panels, bq, xs, d(row_scale), hn_ptr, out_ptr, h as i32, hc as i32, tp64 as i32, batch as i32, lr as i32));
+        } else {
+            blaunch!(self, "fp8_quant_pack_b", ((jobs as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
+                (d(dd), bq, xs, batch as i32, lr as i32, kspans));
+            let smem = ((lr / 32) * 2048 + 4096 + 64 * 72 * 2) as u32;
+            blaunch!(self, "hc_up_mix_prefill_fp8_b", (blocks, 1, 1), (256, 1, 1), smem,
+                (panels, bq, xs, d(row_scale), hn_ptr, out_ptr, h as i32, hc as i32, tp64 as i32, batch as i32, lr as i32));
+        }
+        true
+    }
+
+    /// Phase P2: High-occupancy BM=32 x BN=64 W8A8 FP8 E4M3 SM121a GEMM + fused `silu(x / hc)`
+    /// for `hc.down` (`M=256, K=8192`). Launches 96 CTAs at HC_L2_TILE=768 (exact 2.0 CTAs/SM
+    /// vs 16 CTAs in BM=128) and eliminates the separate `silu_div_b` launch.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn gemm_fp8_hc_down_silu_prefill(
+        &self,
+        w: &W,
+        hn: &B,
+        dd: &mut B,
+        rw: usize,
+        lr: usize,
+        hc: usize,
+        batch: usize,
+    ) -> bool {
+        static PF8_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *PF8_ON.get_or_init(|| crate::opts::var(crate::opt!("fp8-prefill")).map_or(true, |v| v != "0"));
+        if !enabled || batch < 64 || lr % 32 != 0 || rw % 128 != 0 || self.is_rotated(w) {
+            return false;
+        }
+        let (data, row_scale, k32) = match w {
+            W::Fp8 { data, row_scale, k32, .. } => (data, row_scale, *k32),
+            _ => return false,
+        };
+        let dev = &self.dev;
+        let panels = if k32 {
+            *data.device_ptr() as u64
+        } else {
+            let wptr = *data.device_ptr() as u64;
+            {
+                let mut map = self.fp8e_map.lock().unwrap();
+                if !map.contains_key(&wptr) {
+                    let buf = dev.alloc_zeros::<u8>(lr * rw).unwrap();
+                    dev.synchronize().unwrap();
+                    blaunch!(self, "fp8_repack_e_b", (2048, 1, 1), (256, 1, 1), 0,
+                        (wptr, *buf.device_ptr() as u64, lr as i32, rw as i32));
+                    map.insert(wptr, buf);
+                }
+            }
+            *self.fp8e_map.lock().unwrap()[&wptr].device_ptr() as u64
+        };
+
+        let tp64 = batch.div_ceil(64) * 64;
+        let bq_bytes = tp64 * rw;
+        let xs_elems = tp64 * (rw / 128);
+        {
+            let mut sc = self.fp8e_scratch.lock().unwrap();
+            if sc.as_ref().map_or(true, |(b, s)| b.len() < bq_bytes || s.len() < xs_elems) {
+                if sc.is_some() { self.sync_stream(); }
+                *sc = None;
+                *sc = Some((dev.alloc_zeros::<u8>(bq_bytes).unwrap(),
+                            dev.alloc_zeros::<f32>(xs_elems).unwrap()));
+                dev.synchronize().unwrap();
+            }
+        }
+        let (bq, xs) = self.fp8e_scratch.lock().unwrap().as_ref().map(|(b, s)| (*b.device_ptr() as u64, *s.device_ptr() as u64)).unwrap();
+
+        let use_mx8 = true;
+        let kspans = (rw / 128) as i32;
+        let jobs = (tp64 / 8) * (rw / 128) * 32;
+        let blocks = ((lr / 32) * (tp64 / 64)) as u32;
+        let inv_div = 1.0f32 / (hc as f32);
+        if use_mx8 {
+            blaunch!(self, "fp8_quant_pack_mx8_b", ((jobs as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
+                (d(hn), bq, xs, batch as i32, rw as i32, kspans));
+            blaunch!(self, "hc_down_silu_mx8_b", (blocks, 1, 1), (256, 1, 1), 4 * 3136,
+                (panels, bq, xs, d(row_scale), d(dd), lr as i32, tp64 as i32, batch as i32, rw as i32, inv_div));
+        } else {
+            blaunch!(self, "fp8_quant_pack_b", ((jobs as u32 + 255) / 256, 1, 1), (256, 1, 1), 0,
+                (d(hn), bq, xs, batch as i32, rw as i32, kspans));
+            blaunch!(self, "hc_down_silu_prefill_fp8_b", (blocks, 1, 1), (256, 1, 1), 4 * 3072,
+                (panels, bq, xs, d(row_scale), d(dd), lr as i32, tp64 as i32, batch as i32, rw as i32, inv_div));
+        }
+        true
+    }
+
+    /// Phase P5: 3-kernel zero-`fp8_quant_pack` fused MXFP8 HC-4 prefill tile (`hc_inj_norm_winj_mx8_b`
+    /// -> `hc_down_silu_mx8_out_b` -> `hc_up_mix_mx8_b`). Eliminates 1,782 `fp8_quant_pack_mx8_b`
+    /// launches, 10.7 GB of `hn` DRAM re-reads, and `dd` BF16 round-trip per 8K prefill (0-ULP exact).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn hc_pre_fused_mx8_tile(
+        &self,
+        pool: &mut Pool,
+        hc: &GpuHc,
+        hn_ptr: u64,
+        resid_ptr: u64,
+        y_ptr: u64,
+        inj_ptr: u64,
+        out_ptr: u64,
+        h: usize,
+        hcn: usize,
+        lr: usize,
+        batch: usize,
+    ) -> bool {
+        static PF8_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *PF8_ON.get_or_init(|| crate::opts::var(crate::opt!("fp8-prefill")).map_or(true, |v| v != "0"));
+        let use_mx8 = true;
+        if !enabled || !use_mx8 || batch < 64 || h > 2048 || h % 256 != 0 || hcn != 4
+            || lr % 128 != 0 || lr > 256 || self.is_rotated(&hc.down) || self.is_rotated(&hc.up)
+        {
+            return false;
+        }
+        let (dw, ds, dk32) = match &hc.down {
+            W::Fp8 { data, row_scale, k32, .. } => (data, row_scale, *k32),
+            _ => return false,
+        };
+        let (uw, us, uk32) = match &hc.up {
+            W::Fp8 { data, row_scale, k32, .. } => (data, row_scale, *k32),
+            _ => return false,
+        };
+        let rw = h * hcn;
+        let dev = &self.dev;
+        let get_panels = |data: &cudarc::driver::CudaSlice<u8>, k32: bool, m: usize, k: usize| -> u64 {
+            if k32 {
+                *data.device_ptr() as u64
+            } else {
+                let wptr = *data.device_ptr() as u64;
+                {
+                    let mut map = self.fp8e_map.lock().unwrap();
+                    if !map.contains_key(&wptr) {
+                        let buf = dev.alloc_zeros::<u8>(m * k).unwrap();
+                        dev.synchronize().unwrap();
+                        blaunch!(self, "fp8_repack_e_b", (2048, 1, 1), (256, 1, 1), 0,
+                            (wptr, *buf.device_ptr() as u64, m as i32, k as i32));
+                        map.insert(wptr, buf);
+                    }
+                }
+                *self.fp8e_map.lock().unwrap()[&wptr].device_ptr() as u64
+            }
+        };
+        let down_panels = get_panels(dw, dk32, lr, rw);
+        let up_panels = get_panels(uw, uk32, rw, lr);
+
+        let tp64 = batch.div_ceil(64) * 64;
+        let bq_bytes = tp64 * rw;
+        let xs_elems = tp64 * (rw / 128);
+        {
+            let mut sc = self.fp8e_scratch.lock().unwrap();
+            if sc.as_ref().map_or(true, |(b, s)| b.len() < bq_bytes || s.len() < xs_elems) {
+                if sc.is_some() { self.sync_stream(); }
+                *sc = None;
+                *sc = Some((dev.alloc_zeros::<u8>(bq_bytes).unwrap(),
+                            dev.alloc_zeros::<f32>(xs_elems).unwrap()));
+                dev.synchronize().unwrap();
+            }
+        }
+        let (bq_hn, xs_hn) = self.fp8e_scratch.lock().unwrap().as_ref()
+            .map(|(b, s)| (*b.device_ptr() as u64, *s.device_ptr() as u64)).unwrap();
+
+        // Tiny pool-backed MXFP8 scratch for `dd` (`tp64 * lr` bytes <= 192 KiB + `tp64 * lr / 32` B scales).
+        let bq_dd_bf16 = (tp64 * lr) / 2;
+        let xs_dd_f32 = tp64 * (lr / 128);
+        let bq_dd = pool.get_bf16(bq_dd_bf16);
+        let xs_dd = pool.get(xs_dd_f32);
+        let winj_ptr = hc.inject.as_ref().map(d).unwrap_or(0);
+
+        // 1. Fused resid-inject + grouped RMSNorm + winj + MXFP8 quant/pack of `hn` (1 pass!).
+        let h_hc = (h as i32) | ((hcn as i32) << 16);
+        blaunch!(self, "hc_inj_norm_winj_mx8_b", (tp64 as u32, 1, 1), (256, 1, 1), 0,
+            (hn_ptr, resid_ptr, y_ptr, inj_ptr, d(&hc.norm), winj_ptr, bq_hn, xs_hn,
+             h_hc, batch as i32, tp64 as i32, fbits(self.cfg.rms_eps)));
+
+        // 2. Fused `hc.down` MXFP8 GEMM + SiLU/hc + MXFP8 quant/pack of `dd` (zero `dd` BF16 buffer!).
+        let blocks_dn = ((lr / 32) * (tp64 / 64)) as u32;
+        let inv_div = 1.0f32 / (hcn as f32);
+        blaunch!(self, "hc_down_silu_mx8_out_b", (blocks_dn, 1, 1), (256, 1, 1), 4 * 3136,
+            (down_panels, bq_hn, xs_hn, d(ds), d(&bq_dd), d(&xs_dd),
+             lr as i32, tp64 as i32, batch as i32, rw as i32, inv_div));
+
+        // 3. Fused `hc.up` MXFP8 GEMM + stream mix directly from L2-hot `hn`!
+        let blocks_up = ((h / 64) * (tp64 / 64)) as u32;
+        let smem_up = ((lr / 32) * (2048 + 64) + 4096 + 64 * 72 * 2) as u32;
+        blaunch!(self, "hc_up_mix_mx8_b", (blocks_up, 1, 1), (256, 1, 1), smem_up,
+            (up_panels, d(&bq_dd), d(&xs_dd), d(us), hn_ptr, out_ptr,
+             h as i32, hcn as i32, tp64 as i32, batch as i32, lr as i32));
+
+        pool.release_bf16(bq_dd, bq_dd_bf16);
+        pool.release(xs_dd, xs_dd_f32);
+        true
     }
 
     pub(super) fn gemm_quant_prefill(&self, w: &W, x: &B, out: &mut B, inn: usize, outn: usize, batch: usize) {
@@ -166,6 +488,22 @@ impl GpuModel {
                 return;
             }
             self.gemm_fp8_prefill_e(w, x, out, inn, outn, batch, trace);
+            return;
+        }
+        // Phase P1: Native SM121a 2x-rate W8A8 FP8 E4M3 prefill for per-row `W::Fp8` dense
+        // projections (GDN, QSA, HC-4, shared experts, PLE, lm_head) — zero `deq_scratch`!
+        let pf8_row_on = allow_pf4
+            && *PF8_ON.get_or_init(|| crate::opts::var(crate::opt!("fp8-prefill")).map_or(true, |v| v != "0"))
+            && matches!(w, W::Fp8 { .. })
+            && inn % 128 == 0
+            && outn % 16 == 0
+            && batch >= 64
+            && out.len() >= batch * outn;
+        if pf8_row_on {
+            static ROW_MARK: std::sync::Once = std::sync::Once::new();
+            ROW_MARK.call_once(|| crate::reprintln!("[pf8-row] W8A8 per-row FP8 E4M3 SM121a prefill GEMM ENGAGED (zero dequant)"));
+            let trace = *PF8_TRACE.get_or_init(|| crate::opts::var(crate::opt!("pf8-trace")).is_ok());
+            self.gemm_fp8_row_prefill_e(w, x, out, inn, outn, batch, trace);
             return;
         }
         // NVFP4 W4A4 prefill (src/w4a4.rs): enabled tensors above the verify width run the
@@ -537,8 +875,9 @@ impl GpuModel {
                          d(gs), outn as i32, inn as i32));
                 }
             }
-            W::Fp8 { data, row_scale, .. } => {
-                blaunch!(self, "dequant_fp8_tiled_b", (grid,1,1), (256,1,1), 0,
+            W::Fp8 { data, row_scale, k32, .. } => {
+                let kname = if *k32 { "dequant_fp8_k32_b" } else { "dequant_fp8_tiled_b" };
+                blaunch!(self, kname, (grid,1,1), (256,1,1), 0,
                     (ptr, *data.device_ptr() as u64, d(row_scale), outn as i32, inn as i32));
             }
             W::Fp8Blk { data, blk_scale, nb_k, .. } => {
@@ -580,5 +919,132 @@ impl GpuModel {
             ldb: inn as i32, beta: half::bf16::from_f32(0.0), ldc: outn as i32,
         };
         unsafe { self.blas.gemm(cfg, &*buf, x, out).expect("gemm dequant prefill"); }
+    }
+
+    /// Phase P3: Convert all layer/MTP/PLE per-row `W::Fp8` weights in-place from legacy `k16`
+    /// tiles to unified `k32` A-frag panels (`fp8_repack_e_b`), freeing each old `k16` buffer
+    /// immediately. Both MXFP8 prefill (`gemm_fp8_row_mx8_b`, `hc_up_mix_mx8_b`,
+    /// `hc_down_silu_mx8_b`) and decode/verify (`gemm_mma_fp8_k32_b`, `hc_down_sk_fp8_k32_b`,
+    /// `hc_up_mix_fp8_k32_b`) read the single buffer directly, eliminating the ~3.1 GiB lazy
+    /// `fp8e_map` side-buffer and first-prefill repack pause with 0 B duplication.
+    ///
+    /// Leaves `embed`, `lm_head`, `df2_full_head`, and `draft_head` untouched (`k32=false`)
+    /// since they never enter `fp8e_map` and may be borrowed by `Df2Round` / `DsparkRound`.
+    /// Idempotent (skips already-unified tensors). Escape hatch: `GB10_FP8_UNIFIED_K32=0`.
+    pub fn unify_fp8_k32_inplace(&mut self) {
+        let t0 = std::time::Instant::now();
+        let dev = self.dev.clone();
+        let stream = &self.stream;
+        let repack_fn = match self.bk.get("fp8_repack_e_b").cloned() {
+            Some(f) => f,
+            None => return,
+        };
+        let rotated = &self.rotated;
+        let mut count = 0usize;
+        let mut total_bytes = 0usize;
+
+        let mut unify_one = |w: &mut W| {
+            if let W::Fp8 { data, m, k, k32, .. } = w {
+                if *k32 || *m == 0 || *k == 0 || *m % 16 != 0 || *k % 32 != 0 {
+                    return;
+                }
+                let old_ptr = *data.device_ptr() as u64;
+                if rotated.contains(&old_ptr) {
+                    return;
+                }
+                let nbytes = (*m) * (*k);
+                let buf = dev.alloc_zeros::<u8>(nbytes).expect("fp8 k32 unify alloc");
+                dev.synchronize().expect("fp8 k32 unify pre-sync");
+                let new_ptr = *buf.device_ptr() as u64;
+                unsafe {
+                    repack_fn.clone().launch_on_stream(
+                        stream,
+                        LaunchConfig { grid_dim: (2048, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                        (old_ptr, new_ptr, *m as i32, *k as i32),
+                    ).expect("fp8_repack_e_b unify launch");
+                }
+                unsafe {
+                    let r = cudarc::driver::sys::cuStreamSynchronize(stream.stream);
+                    assert!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "fp8 k32 unify post-sync: {r:?}");
+                }
+                *data = buf; // drops old k16 buffer immediately -> peak overhead = 1 tensor
+                *k32 = true;
+                count += 1;
+                total_bytes += nbytes;
+            }
+        };
+
+        for layer in &mut self.layers {
+            if let Some(fa) = &mut layer.fa {
+                match &mut fa.qkv {
+                    AttnIn::Fused(w) => unify_one(w),
+                    AttnIn::Split { q, k, v } => { unify_one(q); unify_one(k); unify_one(v); }
+                }
+                unify_one(&mut fa.o_proj);
+                if let Some(idx) = &mut fa.indexer {
+                    unify_one(&mut idx.qk_proj);
+                }
+            }
+            if let Some(la) = &mut layer.la {
+                match &mut la.in_proj {
+                    GdnIn::Fused(w) => unify_one(w),
+                    GdnIn::Split { qkv, z, b, a } => {
+                        unify_one(qkv); unify_one(z); unify_one(b); unify_one(a);
+                    }
+                }
+                unify_one(&mut la.out_proj);
+            }
+            match &mut layer.mlp {
+                Ffn::Dense(d) => { unify_one(&mut d.gate); unify_one(&mut d.up); unify_one(&mut d.down); }
+                Ffn::Moe(m) => {
+                    unify_one(&mut m.gate_up);
+                    unify_one(&mut m.down);
+                    if let Some(w) = &mut m.shared_gate_up { unify_one(w); }
+                    unify_one(&mut m.shared.gate);
+                    unify_one(&mut m.shared.up);
+                    unify_one(&mut m.shared.down);
+                }
+            }
+            if let Some((hc0, hc1)) = &mut layer.hc {
+                unify_one(&mut hc0.down);
+                unify_one(&mut hc0.up);
+                unify_one(&mut hc1.down);
+                unify_one(&mut hc1.up);
+            }
+            if let Some(ple) = &mut layer.ple {
+                unify_one(&mut ple.key_proj);
+                unify_one(&mut ple.value_proj);
+            }
+        }
+        if let Some(mtp) = &mut self.mtp {
+            unify_one(&mut mtp.fc);
+            match &mut mtp.fa.qkv {
+                AttnIn::Fused(w) => unify_one(w),
+                AttnIn::Split { q, k, v } => { unify_one(q); unify_one(k); unify_one(v); }
+            }
+            unify_one(&mut mtp.fa.o_proj);
+            if let Some(idx) = &mut mtp.fa.indexer {
+                unify_one(&mut idx.qk_proj);
+            }
+            match &mut mtp.mlp {
+                Ffn::Dense(d) => { unify_one(&mut d.gate); unify_one(&mut d.up); unify_one(&mut d.down); }
+                Ffn::Moe(m) => {
+                    unify_one(&mut m.gate_up);
+                    unify_one(&mut m.down);
+                    if let Some(w) = &mut m.shared_gate_up { unify_one(w); }
+                    unify_one(&mut m.shared.gate);
+                    unify_one(&mut m.shared.up);
+                    unify_one(&mut m.shared.down);
+                }
+            }
+        }
+        if count > 0 {
+            self.fp8e_map.lock().unwrap().clear();
+            crate::reprintln!(
+                "[fp8-k32] unified {count} per-row FP8 weights ({:.2} GiB) in-place in {:.0} ms (0 B duplication; eliminates lazy fp8e_map)",
+                total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                t0.elapsed().as_secs_f64() * 1e3,
+            );
+        }
     }
 }

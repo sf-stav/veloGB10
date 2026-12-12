@@ -64,6 +64,7 @@ fn wp24_gate_arm(sched: &mut Exl3Scheduler, arm: GateArm, prompt: &[u32], t: f32
                 schema: None,
                 thinking_budget: None,
                 logprobs: None,
+                prompt_logprobs: false,
             });
             if let Some(f) = sched.fatal.as_ref() { anyhow::bail!("WP24 gate: engine fatal at admit: {f}"); }
             rxs.push((rx, bl));
@@ -88,6 +89,7 @@ fn wp24_gate_arm(sched: &mut Exl3Scheduler, arm: GateArm, prompt: &[u32], t: f32
                     TokEvent::Admitted { .. } => {}
                     TokEvent::StopInfo { .. } => {}
                     TokEvent::Logprob { .. } => {} // not requested by this drain
+                    TokEvent::PromptLogprobs(_) => {}
                 }
             }
             anyhow::ensure!(reason.as_deref() == Some("length") && toks.len() == positions,

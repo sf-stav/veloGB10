@@ -35,6 +35,9 @@ impl GpuModel {
             if self.tp_shard_mtp_on() {
                 self.tp_shard_mtp_weights(rank as usize, world as usize);
             }
+            // Phase P3: Unify sharded per-row `W::Fp8` weights in-place to single `k32` panels
+            // (0 B duplication, eliminates lazy ~3.1 GiB/world `fp8e_map` side-buffer).
+            self.unify_fp8_k32_inplace();
             // The DEFAULT payload is the batch=1 (or probe-batch) hidden vector — what decode/barrier
             // benches ship; chunked prefill barriers pass a per-call length that nearly fills a slot.
             // Set it BEFORE the proxy starts — both the proxy and K1/K2 read it, and I8 forbids mutating
@@ -194,17 +197,45 @@ impl GpuModel {
                     moe.mi_local = self.cfg.moe_intermediate_size;
                 }
                 let e8_on = crate::opts::var(crate::opt!("e8-no-shard")).map_or(true, |v| v != "1");
-                if e8_on && moe.experts_sharded && self.shared_expert_shard_factor() > 1
-                    && matches!(moe.shared_gate_up, Some(W::Nvfp4 { .. }) | Some(W::Fp8 { .. }))
-                    && matches!(moe.shared.down, W::Nvfp4 { .. } | W::Fp8 { .. })
-                {
+                let blk_ok = shared_expert_blk_aligned(&self.cfg, world, self.tp_shard_mixers());
+                let nv4_ok = shared_expert_nvfp4_aligned(&self.cfg, world, self.tp_shard_mixers());
+                let s_can = |w: &W| match w {
+                    W::Nvfp4 { .. } => nv4_ok,
+                    W::Fp8 { .. } | W::Bf16(_) => true,
+                    W::Fp8Blk { .. } => blk_ok,
+                    _ => false,
+                };
+                if e8_on && moe.experts_sharded && self.shared_expert_shard_factor() > 1 && s_can(&moe.shared.down) {
                     let si = self.cfg.shared_expert_intermediate_size;
                     let (s0, scnt) = shared_expert_span_for(&self.cfg, rank, world, self.tp_shard_mixers());
-                    let sgu = moe.shared_gate_up.take().unwrap();
-                    moe.shared_gate_up = Some(self.shard_mxfp4_col_slices(&sgu, &[(s0, scnt), (si + s0, scnt)]));
-                    moe.shared.down = self.shard_mxfp4_row_slice(&moe.shared.down, s0, scnt);
-                    moe.shared_sharded = true;
-                    moe.si_local = scnt;
+                    if moe.shared_gate_up.as_ref().map_or(false, s_can) {
+                        let sgu = moe.shared_gate_up.take().unwrap();
+                        let rg = self.take_rotation_marker(&sgu);
+                        let sh = self.shard_any_col_slices(&sgu, h, &[(s0, scnt), (si + s0, scnt)]);
+                        self.restore_rotation_marker(rg, &sh);
+                        moe.shared_gate_up = Some(sh);
+                        let rd = self.take_rotation_marker(&moe.shared.down);
+                        let dn = self.shard_any_row_slice(&moe.shared.down, si, s0, scnt);
+                        self.restore_rotation_marker(rd, &dn);
+                        moe.shared.down = dn;
+                        moe.shared_sharded = true;
+                        moe.si_local = scnt;
+                    } else if moe.shared_gate_up.is_none() && s_can(&moe.shared.gate) && s_can(&moe.shared.up) {
+                        let rg = self.take_rotation_marker(&moe.shared.gate);
+                        let sg = self.shard_any_col_slices(&moe.shared.gate, h, &[(s0, scnt)]);
+                        self.restore_rotation_marker(rg, &sg);
+                        moe.shared.gate = sg;
+                        let ru = self.take_rotation_marker(&moe.shared.up);
+                        let su = self.shard_any_col_slices(&moe.shared.up, h, &[(s0, scnt)]);
+                        self.restore_rotation_marker(ru, &su);
+                        moe.shared.up = su;
+                        let rd = self.take_rotation_marker(&moe.shared.down);
+                        let dn = self.shard_any_row_slice(&moe.shared.down, si, s0, scnt);
+                        self.restore_rotation_marker(rd, &dn);
+                        moe.shared.down = dn;
+                        moe.shared_sharded = true;
+                        moe.si_local = scnt;
+                    }
                 }
             }
             // Attention: supports equal head split, KV-head replication (TP=8 on 27B: 3Q/1KV), and uneven KV-groups (TP=3).
@@ -288,8 +319,8 @@ impl GpuModel {
                         W::Nvfp4 { qweight, scales, gs, m, k } => W::Nvfp4 {
                             qweight: qweight.clone(), scales: scales.clone(), gs: gs.clone(),
                             m: *m, k: *k },
-                        W::Fp8 { data, row_scale, m, k } => W::Fp8 {
-                            data: data.clone(), row_scale: row_scale.clone(), m: *m, k: *k },
+                        W::Fp8 { data, row_scale, m, k, k32 } => W::Fp8 {
+                            data: data.clone(), row_scale: row_scale.clone(), m: *m, k: *k, k32: *k32 },
                         other => panic!("df2 full-head capture: lm_head must be quantized (got a non-quantized weight)"),
                     };
                     crate::deprintln!("[tp] rank {rank} — DFlash2 full lm_head kept for the round ({} x {} rows)",
@@ -405,17 +436,30 @@ impl GpuModel {
                     moe.e_span = (e1 - e0) as i32;
                     moe.mi_local = ni1 - ni0;
                     let e8_on = crate::opts::var(crate::opt!("e8-no-shard")).map_or(true, |v| v != "1");
-                    if e8_on && self.shared_expert_shard_factor() > 1
-                        && matches!(moe.shared_gate_up, Some(W::Nvfp4 { .. }) | Some(W::Fp8 { .. }))
-                        && matches!(moe.shared.down, W::Nvfp4 { .. } | W::Fp8 { .. })
-                    {
+                    let blk_ok = shared_expert_blk_aligned(&self.cfg, world, self.tp_shard_mixers());
+                    let nv4_ok = shared_expert_nvfp4_aligned(&self.cfg, world, self.tp_shard_mixers());
+                    let s_can = |w: &W| match w {
+                        W::Nvfp4 { .. } => nv4_ok,
+                        W::Fp8 { .. } | W::Bf16(_) => true,
+                        W::Fp8Blk { .. } => blk_ok,
+                        _ => false,
+                    };
+                    if e8_on && self.shared_expert_shard_factor() > 1 && s_can(&moe.shared.down) {
                         let si = self.cfg.shared_expert_intermediate_size;
                         let (s0, scnt) = shared_expert_span_for(&self.cfg, rank, world, self.tp_shard_mixers());
-                        let sgu = moe.shared_gate_up.take().unwrap();
-                        moe.shared_gate_up = Some(self.shard_mxfp4_col_slices(&sgu, &[(s0, scnt), (si + s0, scnt)]));
-                        moe.shared.down = self.shard_mxfp4_row_slice(&moe.shared.down, s0, scnt);
-                        moe.shared_sharded = true;
-                        moe.si_local = scnt;
+                        if moe.shared_gate_up.as_ref().map_or(false, s_can) {
+                            let sgu = moe.shared_gate_up.take().unwrap();
+                            moe.shared_gate_up = Some(self.shard_any_col_slices(&sgu, h, &[(s0, scnt), (si + s0, scnt)]));
+                            moe.shared.down = self.shard_any_row_slice(&moe.shared.down, si, s0, scnt);
+                            moe.shared_sharded = true;
+                            moe.si_local = scnt;
+                        } else if moe.shared_gate_up.is_none() && s_can(&moe.shared.gate) && s_can(&moe.shared.up) {
+                            moe.shared.gate = self.shard_any_col_slices(&moe.shared.gate, h, &[(s0, scnt)]);
+                            moe.shared.up = self.shard_any_col_slices(&moe.shared.up, h, &[(s0, scnt)]);
+                            moe.shared.down = self.shard_any_row_slice(&moe.shared.down, si, s0, scnt);
+                            moe.shared_sharded = true;
+                            moe.si_local = scnt;
+                        }
                     }
                 }
             }
@@ -480,6 +524,7 @@ impl GpuModel {
             if self.tp_shard_mtp_on() {
                 self.tp_shard_mtp_weights(rank as usize, world as usize);
             }
+            self.unify_fp8_k32_inplace();
         }
     }
 
@@ -894,10 +939,11 @@ impl GpuModel {
         }
     }
     fn shard_fp8_col_slices(&self, w: &W, slices: &[(usize, usize)]) -> W {
-        let (qw, rs, _m, k) = match w {
-            W::Fp8 { data, row_scale, m, k } => (data, row_scale, *m, *k),
+        let (qw, rs, _m, k, k32) = match w {
+            W::Fp8 { data, row_scale, m, k, k32 } => (data, row_scale, *m, *k, *k32),
             _ => panic!("tp fp8 col-slice: expected FP8"),
         };
+        assert!(!k32, "tp fp8 col-slice must run before unify_fp8_k32_inplace");
         let nblk = k / 16;
         let qpt = nblk * 256;
         let qh = self.dev.dtoh_sync_copy(qw).unwrap();
@@ -915,14 +961,15 @@ impl GpuModel {
         W::Fp8 {
             data: self.dev.htod_sync_copy(&q_new).unwrap(),
             row_scale: self.dev.htod_sync_copy(&r_new).unwrap(),
-            m: m_local, k,
+            m: m_local, k, k32: false,
         }
     }
     fn shard_fp8_row_slice(&self, w: &W, k_off: usize, k_take: usize) -> W {
-        let (qw, rs, m, k) = match w {
-            W::Fp8 { data, row_scale, m, k } => (data, row_scale, *m, *k),
+        let (qw, rs, m, k, k32) = match w {
+            W::Fp8 { data, row_scale, m, k, k32 } => (data, row_scale, *m, *k, *k32),
             _ => panic!("tp fp8 row-slice: expected FP8"),
         };
+        assert!(!k32, "tp fp8 row-slice must run before unify_fp8_k32_inplace");
         assert!(k_off % 16 == 0 && k_take % 16 == 0 && k_off + k_take <= k, "tp fp8 row-slice ({k_off}, {k_take}) invalid for k={k}");
         let nblk_full = k / 16;
         let nblk_local = k_take / 16;
@@ -938,7 +985,7 @@ impl GpuModel {
         W::Fp8 {
             data: self.dev.htod_sync_copy(&q_new).unwrap(),
             row_scale: self.dev.htod_sync_copy(&rh).unwrap(),
-            m, k: k_take,
+            m, k: k_take, k32: false,
         }
     }
     fn shard_fp8blk_col_slices(&self, w: &W, slices: &[(usize, usize)]) -> W {
@@ -1273,10 +1320,11 @@ impl GpuModel {
     /// folded into the f32 accumulator at the epilogue) → sliced with the rows, where NVFP4's gs is
     /// sliced per tile.
     fn shard_fp8_col_segs(&self, w: &W, segs: &[(usize, usize, bool)], rank: usize, world: usize) -> W {
-        let (qw, rs, _m, k) = match w {
-            W::Fp8 { data, row_scale, m, k } => (data, row_scale, *m, *k),
+        let (qw, rs, _m, k, k32) = match w {
+            W::Fp8 { data, row_scale, m, k, k32 } => (data, row_scale, *m, *k, *k32),
             _ => panic!("tp col-shard: expected FP8, got another format"),
         };
+        assert!(!k32, "tp fp8 col-shard must run before unify_fp8_k32_inplace");
         let nblk = k / 16;
         let qpt = nblk * 256;            // fp8 bytes per output tile (nblk k-blocks × 16×16 B)
         let qh = self.dev.dtoh_sync_copy(qw).unwrap();
@@ -1298,7 +1346,7 @@ impl GpuModel {
         W::Fp8 {
             data: self.dev.htod_sync_copy(&q_new).unwrap(),
             row_scale: self.dev.htod_sync_copy(&r_new).unwrap(),
-            m: m_local, k,
+            m: m_local, k, k32: false,
         }
     }
 
@@ -1309,10 +1357,11 @@ impl GpuModel {
     /// on both, (v0·rs)+(v1·rs) = (v0+v1)·rs, so applying rs to each partial then all-reducing is
     /// exact under the accepted fp-reassociation class — the NVFP4 row shard's gs argument verbatim.
     fn shard_fp8_row(&self, w: &W, rank: usize, world: usize) -> W {
-        let (qw, rs, m, k) = match w {
-            W::Fp8 { data, row_scale, m, k } => (data, row_scale, *m, *k),
+        let (qw, rs, m, k, k32) = match w {
+            W::Fp8 { data, row_scale, m, k, k32 } => (data, row_scale, *m, *k, *k32),
             _ => panic!("tp row-shard: expected FP8, got another format"),
         };
+        assert!(!k32, "tp fp8 row-shard must run before unify_fp8_k32_inplace");
         assert!((k / 16) % world == 0, "tp fp8 row-shard: k={k} won't split into 16-aligned slices across world {world}");
         let k_local = k / world;
         let nblk_full = k / 16;
@@ -1329,7 +1378,7 @@ impl GpuModel {
         W::Fp8 {
             data: self.dev.htod_sync_copy(&q_new).unwrap(),
             row_scale: self.dev.htod_sync_copy(&rh).unwrap(),   // whole: per-row, K-independent
-            m, k: k_local,
+            m, k: k_local, k32: false,
         }
     }
 }
@@ -1375,12 +1424,39 @@ pub(super) fn shard_tfq5_moe_on_stream(
     let (up_rx2_host, up_word_offs_host, up_tot_w) = build_meta(&full.up_rx2_host);
     let (dn_rx2_host, dn_word_offs_host, dn_tot_w) = build_meta(&full.dn_rx2_host);
 
-    let slice_gu_w = |src: &cudarc::driver::CudaSlice<u32>,
-                      src_offs: &[u64],
-                      rx2_loc: &[u8],
-                      dst_offs: &[u64],
-                      tot_w: usize| -> cudarc::driver::CudaSlice<u32> {
-        let dst = dev.alloc_zeros::<u32>(tot_w).unwrap();
+    // Allocate all destination slices + metadata on `dev`'s default stream FIRST, then order
+    // `stream` after `dev`'s default stream via `stream.wait_for_default()` BEFORE enqueuing any
+    // `cuMemcpyDtoDAsync_v2` on `stream`. In cudarc 0.9 (`is_async = true`), `dev.alloc_zeros`
+    // enqueues `cuMemAllocAsync` + `cuMemsetD8Async(dst, 0)` onto the legacy NULL stream; without
+    // a cross-stream event dependency, a non-blocking `stream` can execute `cuMemcpyDtoDAsync_v2`
+    // BEFORE the NULL stream's `cuMemsetD8Async`, which then clobbers the copied slice back to 0.
+    let gt_rx2 = dev.htod_sync_copy(&gt_rx2_host).unwrap();
+    let up_rx2 = dev.htod_sync_copy(&up_rx2_host).unwrap();
+    let dn_rx2 = dev.htod_sync_copy(&dn_rx2_host).unwrap();
+    let gt_word_offs = dev.htod_sync_copy(&gt_word_offs_host).unwrap();
+    let up_word_offs = dev.htod_sync_copy(&up_word_offs_host).unwrap();
+    let dn_word_offs = dev.htod_sync_copy(&dn_word_offs_host).unwrap();
+
+    let gt_w = dev.alloc_zeros::<u32>(gt_tot_w).unwrap();
+    let up_w = dev.alloc_zeros::<u32>(up_tot_w).unwrap();
+    let dn_w = dev.alloc_zeros::<u32>(dn_tot_w).unwrap();
+    let gt_sc = dev.alloc_zeros::<u16>(e_local * n_sc_local).unwrap();
+    let up_sc = dev.alloc_zeros::<u16>(e_local * n_sc_local).unwrap();
+    let dn_sc = dev.alloc_zeros::<u16>(e_local * n_sc_local).unwrap();
+    let gt_su = dev.alloc_zeros::<u16>(e_local * full.hidden).unwrap();
+    let gt_sv = dev.alloc_zeros::<u16>(e_local * ni_local).unwrap();
+    let up_su = dev.alloc_zeros::<u16>(e_local * full.hidden).unwrap();
+    let up_sv = dev.alloc_zeros::<u16>(e_local * ni_local).unwrap();
+    let dn_su = dev.alloc_zeros::<u16>(e_local * ni_local).unwrap();
+    let dn_sv = dev.alloc_zeros::<u16>(e_local * full.hidden).unwrap();
+
+    stream.wait_for_default().expect("tfq5 2d shard wait_for_default");
+
+    let copy_gu_w = |dst: &cudarc::driver::CudaSlice<u32>,
+                     src: &cudarc::driver::CudaSlice<u32>,
+                     src_offs: &[u64],
+                     rx2_loc: &[u8],
+                     dst_offs: &[u64]| {
         let sp = *src.device_ptr() as u64;
         let dp = *dst.device_ptr() as u64;
         for le in 0..e_local {
@@ -1395,14 +1471,12 @@ pub(super) fn shard_tfq5_moe_on_stream(
                 local_words * 4,
             );
         }
-        dst
     };
-    let slice_dn_w = |src: &cudarc::driver::CudaSlice<u32>,
-                      src_offs: &[u64],
-                      rx2_loc: &[u8],
-                      dst_offs: &[u64],
-                      tot_w: usize| -> cudarc::driver::CudaSlice<u32> {
-        let dst = dev.alloc_zeros::<u32>(tot_w).unwrap();
+    let copy_dn_w = |dst: &cudarc::driver::CudaSlice<u32>,
+                     src: &cudarc::driver::CudaSlice<u32>,
+                     src_offs: &[u64],
+                     rx2_loc: &[u8],
+                     dst_offs: &[u64]| {
         let sp = *src.device_ptr() as u64;
         let dp = *dst.device_ptr() as u64;
         for le in 0..e_local {
@@ -1418,10 +1492,8 @@ pub(super) fn shard_tfq5_moe_on_stream(
                 );
             }
         }
-        dst
     };
-    let slice_gu_sc = |src: &cudarc::driver::CudaSlice<u16>| -> cudarc::driver::CudaSlice<u16> {
-        let dst = dev.alloc_zeros::<u16>(e_local * n_sc_local).unwrap();
+    let copy_gu_sc = |dst: &cudarc::driver::CudaSlice<u16>, src: &cudarc::driver::CudaSlice<u16>| {
         let sp = *src.device_ptr() as u64;
         let dp = *dst.device_ptr() as u64;
         for le in 0..e_local {
@@ -1431,10 +1503,8 @@ pub(super) fn shard_tfq5_moe_on_stream(
                 n_sc_local * 2,
             );
         }
-        dst
     };
-    let slice_dn_sc = |src: &cudarc::driver::CudaSlice<u16>| -> cudarc::driver::CudaSlice<u16> {
-        let dst = dev.alloc_zeros::<u16>(e_local * n_sc_local).unwrap();
+    let copy_dn_sc = |dst: &cudarc::driver::CudaSlice<u16>, src: &cudarc::driver::CudaSlice<u16>| {
         let sp = *src.device_ptr() as u64;
         let dp = *dst.device_ptr() as u64;
         for le in 0..e_local {
@@ -1448,10 +1518,12 @@ pub(super) fn shard_tfq5_moe_on_stream(
                 );
             }
         }
-        dst
     };
-    let slice_vec = |src: &cudarc::driver::CudaSlice<u16>, full_len: usize, off: usize, take: usize| -> cudarc::driver::CudaSlice<u16> {
-        let dst = dev.alloc_zeros::<u16>(e_local * take).unwrap();
+    let copy_vec = |dst: &cudarc::driver::CudaSlice<u16>,
+                    src: &cudarc::driver::CudaSlice<u16>,
+                    full_len: usize,
+                    off: usize,
+                    take: usize| {
         let sp = *src.device_ptr() as u64;
         let dp = *dst.device_ptr() as u64;
         for le in 0..e_local {
@@ -1461,21 +1533,31 @@ pub(super) fn shard_tfq5_moe_on_stream(
                 take * 2,
             );
         }
-        dst
     };
-    let gt_w = slice_gu_w(&full.gt_w, &full.gt_word_offs_host, &gt_rx2_host, &gt_word_offs_host, gt_tot_w);
-    let up_w = slice_gu_w(&full.up_w, &full.up_word_offs_host, &up_rx2_host, &up_word_offs_host, up_tot_w);
-    let dn_w = slice_dn_w(&full.dn_w, &full.dn_word_offs_host, &dn_rx2_host, &dn_word_offs_host, dn_tot_w);
+
+    copy_gu_w(&gt_w, &full.gt_w, &full.gt_word_offs_host, &gt_rx2_host, &gt_word_offs_host);
+    copy_gu_w(&up_w, &full.up_w, &full.up_word_offs_host, &up_rx2_host, &up_word_offs_host);
+    copy_dn_w(&dn_w, &full.dn_w, &full.dn_word_offs_host, &dn_rx2_host, &dn_word_offs_host);
+    copy_gu_sc(&gt_sc, &full.gt_sc);
+    copy_gu_sc(&up_sc, &full.up_sc);
+    copy_dn_sc(&dn_sc, &full.dn_sc);
+    copy_vec(&gt_su, &full.gt_su, full.hidden, 0, full.hidden);
+    copy_vec(&gt_sv, &full.gt_sv, full.moe_ni, ni0, ni_local);
+    copy_vec(&up_su, &full.up_su, full.hidden, 0, full.hidden);
+    copy_vec(&up_sv, &full.up_sv, full.moe_ni, ni0, ni_local);
+    copy_vec(&dn_su, &full.dn_su, full.moe_ni, ni0, ni_local);
+    copy_vec(&dn_sv, &full.dn_sv, full.hidden, 0, full.hidden);
+
     let out = GpuTfq5Moe {
         e_local,
         hidden: full.hidden,
         moe_ni: ni_local,
-        gt_rx2: dev.htod_sync_copy(&gt_rx2_host).unwrap(),
-        up_rx2: dev.htod_sync_copy(&up_rx2_host).unwrap(),
-        dn_rx2: dev.htod_sync_copy(&dn_rx2_host).unwrap(),
-        gt_word_offs: dev.htod_sync_copy(&gt_word_offs_host).unwrap(),
-        up_word_offs: dev.htod_sync_copy(&up_word_offs_host).unwrap(),
-        dn_word_offs: dev.htod_sync_copy(&dn_word_offs_host).unwrap(),
+        gt_rx2,
+        up_rx2,
+        dn_rx2,
+        gt_word_offs,
+        up_word_offs,
+        dn_word_offs,
         gt_rx2_host,
         up_rx2_host,
         dn_rx2_host,
@@ -1485,15 +1567,15 @@ pub(super) fn shard_tfq5_moe_on_stream(
         gt_w,
         up_w,
         dn_w,
-        gt_sc: slice_gu_sc(&full.gt_sc),
-        up_sc: slice_gu_sc(&full.up_sc),
-        dn_sc: slice_dn_sc(&full.dn_sc),
-        gt_su: slice_vec(&full.gt_su, full.hidden, 0, full.hidden),
-        gt_sv: slice_vec(&full.gt_sv, full.moe_ni, ni0, ni_local),
-        up_su: slice_vec(&full.up_su, full.hidden, 0, full.hidden),
-        up_sv: slice_vec(&full.up_sv, full.moe_ni, ni0, ni_local),
-        dn_su: slice_vec(&full.dn_su, full.moe_ni, ni0, ni_local),
-        dn_sv: slice_vec(&full.dn_sv, full.hidden, 0, full.hidden),
+        gt_sc,
+        up_sc,
+        dn_sc,
+        gt_su,
+        gt_sv,
+        up_su,
+        up_sv,
+        dn_su,
+        dn_sv,
     };
     unsafe {
         let r = cudarc::driver::sys::cuStreamSynchronize(stream.stream);

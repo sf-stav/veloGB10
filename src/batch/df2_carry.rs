@@ -145,3 +145,47 @@
         let mut free_off: Vec<usize> = (0..4).rev().collect();
         assert_eq!(pick_miss_slot(&mut free_off, &cache, false), Some(0));
     }
+
+    /// Phase P3: Zero-split in-chunk 512-grid snapshot planning must capture every multi-scale
+    /// anchor (512..131072) plus the rolling 7-slot 512-stride tail inside full 8K windows,
+    /// deduplicating rolling slots written multiple times within the same 8K chunk.
+    #[test]
+    fn plan_in_chunk_snaps_covers_anchors_and_tail_in_8k_chunks() {
+        use super::admission::{pick_ring_slot_idx, plan_in_chunk_ring_snaps};
+        use super::{RING_CKPT_K, RING_CKPT_STRIDE};
+
+        // 1. Single 2,222-token chunk must capture every 512-grid point (anchors 512, 1024, 2048
+        //    plus rolling tail 1536) inside the chunk with zero chunk splitting!
+        let lens0 = vec![0usize; RING_CKPT_K];
+        let (snaps_2k, lens_2k, _) = plan_in_chunk_ring_snaps(0, 2222, 100, &lens0, 0);
+        let rels: Vec<usize> = snaps_2k.iter().map(|&(rl, _)| rl).collect();
+        assert_eq!(rels, vec![512, 1024, 1536, 2048]);
+        assert!(lens_2k.contains(&512) && lens_2k.contains(&1024) && lens_2k.contains(&1536) && lens_2k.contains(&2048));
+
+        // 2. Full 209,336-token document processed in pure 8,192-token chunks.
+        let mut lens = vec![0usize; RING_CKPT_K];
+        let mut cursor = 0usize;
+        let plen = 209_336usize;
+        let mut w0 = 0usize;
+        while w0 < plen {
+            let w1 = (w0 + 8192).min(plen);
+            let (snaps, nl, nc) = plan_in_chunk_ring_snaps(w0, w1, 200, &lens, cursor);
+            // Strictly sorted, strictly interior, 32-aligned, <= RING_CKPT_K slots per 8K chunk
+            assert!(snaps.len() <= RING_CKPT_K);
+            assert!(snaps.windows(2).all(|w| w[0].0 < w[1].0));
+            assert!(snaps.iter().all(|&(rl, _)| rl > 0 && rl < (w1 - w0) && rl % 32 == 0));
+            lens = nl;
+            cursor = nc;
+            if w1 % RING_CKPT_STRIDE == 0 {
+                let j = pick_ring_slot_idx(w1, &lens, &mut cursor);
+                lens[j] = w1;
+            }
+            w0 = w1;
+        }
+        for anchor in [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072] {
+            assert!(lens.contains(&anchor), "missing anchor {anchor} after 209K 8K-chunk sweep: {lens:?}");
+        }
+        // Rolling tail must include 208,896 (within 512 tokens of 209,336 -> FrontierReplay bridges!)
+        assert!(lens.contains(&208_896), "missing 208896 rolling tail in {lens:?}");
+        assert!(plen - 208_896 < RING_CKPT_STRIDE);
+    }

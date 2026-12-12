@@ -763,6 +763,18 @@ pub struct SealKvLayerSnap {
     pub nblk: usize,
 }
 
+/// Phase P3: Lightweight GDN + PLE recurrent-state snapshot at an intermediate 512-grid position
+/// (`pos_len < parent.pos_len`) archived alongside a `SlotPrefixSnap`, allowing any shorter prefix
+/// or slightly modified suffix to hit a long archived document in `PrefixPool` without re-prefilling!
+pub struct RingStateSnap {
+    pub pos_len: usize,
+    pub gdn_conv: Option<S>,
+    pub gdn_s: Option<S>,
+    pub ple_conv: Option<S>,
+    pub ple_ring: Option<cudarc::driver::CudaSlice<i32>>,
+    pub bytes: u64,
+}
+
 /// Wave 4C: Self-contained GPU snapshot of one conversation's prefix `[0..pos_len)` across all
 /// FullAttention KV caches (BF16/k8v4/k8v8/q4/tq/SealKV), QSA raw-key caches, GDN recurrent states,
 /// and Qwen4 PLE recurrent state — enabling `crate::prefix_pool::Pool` to restore any evicted
@@ -778,6 +790,7 @@ pub struct SlotPrefixSnap {
     pub gdn_s: Option<S>,
     pub ple_conv: Option<S>,
     pub ple_ring: Option<cudarc::driver::CudaSlice<i32>>,
+    pub ring_snaps: Vec<RingStateSnap>,
     pub bytes: u64,
 }
 
@@ -826,6 +839,40 @@ impl GpuModel {
         total.max(1)
     }
 
+    /// Per-rank GPU byte footprint of one archived GDN + PLE recurrent-state snapshot (`RingStateSnap`).
+    pub fn estimate_ring_state_snap_bytes(&self, state: &BatchGpuState) -> u64 {
+        let cfg = &self.cfg;
+        let mut total = 0u64;
+        for (li, lt) in cfg.layer_types.iter().enumerate() {
+            if matches!(lt, LayerType::LinearAttention) {
+                total += (self.eff_conv_dim() * cfg.conv_kernel * 4) as u64;
+                total += self.gdn_s_slot_bytes(li) as u64;
+            }
+        }
+        if state.ple_conv_state.is_some() {
+            total += (cfg.ple_conv_state_len() * cfg.resid_width() * 4) as u64;
+            total += (cfg.ple_ngram_size.saturating_sub(1) * 4) as u64;
+        }
+        total
+    }
+
+    /// Deterministic per-rank GPU byte footprint of archiving `[0..pos_len)` plus `n_rings`
+    /// multi-scale GDN/PLE ring checkpoints into `PrefixPool`.
+    pub fn estimate_prefix_snap_bytes_with_rings(
+        &self,
+        state: &BatchGpuState,
+        kv_slot: usize,
+        pos_len: usize,
+        n_rings: usize,
+    ) -> u64 {
+        let base = self.estimate_prefix_snap_bytes(state, kv_slot, pos_len);
+        if self.kv_sealkv || n_rings == 0 {
+            base
+        } else {
+            base.saturating_add(self.estimate_ring_state_snap_bytes(state).saturating_mul(n_rings as u64))
+        }
+    }
+
     /// Wave 4C: Capture a compact GPU prefix snapshot `[0..pos_len)` from `(kv_slot, state_slot)`.
     /// Syncs `self.stream` before returning so the caller may immediately reuse/overwrite the slot.
     pub fn capture_slot_prefix_snap(
@@ -835,6 +882,20 @@ impl GpuModel {
         state_slot: usize,
         kv_stride: usize,
         pos_len: usize,
+    ) -> anyhow::Result<SlotPrefixSnap> {
+        self.capture_slot_prefix_snap_with_rings(state, kv_slot, state_slot, kv_stride, pos_len, &[])
+    }
+
+    /// Phase P3: Capture `[0..pos_len)` plus optional multi-scale GDN/PLE ring checkpoints
+    /// (`ring_entries`: `(rlen, ring_state_slot)` with `0 < rlen < pos_len`, non-SealKV only).
+    pub fn capture_slot_prefix_snap_with_rings(
+        &self,
+        state: &BatchGpuState,
+        kv_slot: usize,
+        state_slot: usize,
+        kv_stride: usize,
+        pos_len: usize,
+        ring_entries: &[(usize, usize)],
     ) -> anyhow::Result<SlotPrefixSnap> {
         anyhow::ensure!(pos_len > 0 && pos_len <= kv_stride,
             "capture_slot_prefix_snap: pos_len {pos_len} out of 1..={kv_stride}");
@@ -979,10 +1040,72 @@ impl GpuModel {
             (None, None)
         };
 
+        let mut ring_snaps: Vec<RingStateSnap> = Vec::new();
+        if !self.kv_sealkv && !ring_entries.is_empty() {
+            for &(rlen, rslot) in ring_entries {
+                if rlen == 0 || rlen >= pos_len || rslot >= state.state_slots {
+                    continue;
+                }
+                let mut rbytes = 0u64;
+                let r_conv = if n_gdn > 0 {
+                    let b = self.dev.alloc_zeros::<f32>(n_gdn * conv_elems)?;
+                    rbytes += (n_gdn * conv_elems * 4) as u64;
+                    Some(b)
+                } else { None };
+                let r_s = if total_s_bytes > 0 {
+                    let b = self.dev.alloc_zeros::<f32>(total_s_bytes / 4)?;
+                    rbytes += total_s_bytes as u64;
+                    Some(b)
+                } else { None };
+                let (mut r_gdn_idx, mut r_s_off) = (0usize, 0u64);
+                for (li, lt) in cfg.layer_types.iter().enumerate() {
+                    if matches!(lt, LayerType::LinearAttention) {
+                        let cb = conv_elems * 4;
+                        let sb = self.gdn_s_slot_bytes(li);
+                        let cs_src = *state.conv_state[li].as_ref().unwrap().device_ptr() + (rslot * cb) as u64;
+                        let ss_src = *state.s_state[li].as_ref().unwrap().device_ptr() + (rslot * sb) as u64;
+                        unsafe {
+                            cudarc::driver::result::memcpy_dtod_async(
+                                *r_conv.as_ref().unwrap().device_ptr() + (r_gdn_idx * cb) as u64, cs_src, cb, stream)?;
+                            cudarc::driver::result::memcpy_dtod_async(
+                                *r_s.as_ref().unwrap().device_ptr() + r_s_off, ss_src, sb, stream)?;
+                        }
+                        r_gdn_idx += 1;
+                        r_s_off += sb as u64;
+                    }
+                }
+                let (r_ple_conv, r_ple_ring) = if let (Some(pcs), Some(pring)) = (&state.ple_conv_state, &state.ple_ring) {
+                    let sf = cfg.ple_conv_state_len() * cfg.resid_width();
+                    let ri = cfg.ple_ngram_size - 1;
+                    let pc = self.dev.alloc_zeros::<f32>(sf)?;
+                    let pr = self.dev.alloc_zeros::<i32>(ri)?;
+                    unsafe {
+                        cudarc::driver::result::memcpy_dtod_async(
+                            *pc.device_ptr(), *pcs.device_ptr() + (rslot * sf * 4) as u64, sf * 4, stream)?;
+                        cudarc::driver::result::memcpy_dtod_async(
+                            *pr.device_ptr(), *pring.device_ptr() + (rslot * ri * 4) as u64, ri * 4, stream)?;
+                    }
+                    rbytes += (sf * 4 + ri * 4) as u64;
+                    (Some(pc), Some(pr))
+                } else {
+                    (None, None)
+                };
+                bytes = bytes.saturating_add(rbytes);
+                ring_snaps.push(RingStateSnap {
+                    pos_len: rlen,
+                    gdn_conv: r_conv,
+                    gdn_s: r_s,
+                    ple_conv: r_ple_conv,
+                    ple_ring: r_ple_ring,
+                    bytes: rbytes,
+                });
+            }
+        }
+
         self.sync_stream();
         Ok(SlotPrefixSnap {
             pos_len, kv_k, kv_v, sealkv, sealkv_seal_end: seal_end, qsa_keys,
-            gdn_conv, gdn_s, ple_conv, ple_ring, bytes: bytes.max(1),
+            gdn_conv, gdn_s, ple_conv, ple_ring, ring_snaps, bytes: bytes.max(1),
         })
     }
 
@@ -996,9 +1119,36 @@ impl GpuModel {
         kv_stride: usize,
         snap: &SlotPrefixSnap,
     ) -> anyhow::Result<()> {
-        let pos_len = snap.pos_len;
-        anyhow::ensure!(pos_len > 0 && pos_len <= kv_stride,
-            "restore_slot_prefix_snap: pos_len {pos_len} out of 1..={kv_stride}");
+        self.restore_slot_prefix_snap_at(state, dst_kv_slot, dst_state_slot, kv_stride, snap, snap.pos_len, None)
+    }
+
+    /// Phase P3: Restore either the full snapshot (`ring_idx == None`, `target_len == snap.pos_len`)
+    /// or an archived multi-scale ring checkpoint (`ring_idx == Some(ri)`, `target_len <= snap.pos_len`),
+    /// copying only `[0..target_len)` of KV + QSA keys and restoring that ring entry's GDN/PLE state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_slot_prefix_snap_at(
+        &self,
+        state: &mut BatchGpuState,
+        dst_kv_slot: usize,
+        dst_state_slot: usize,
+        kv_stride: usize,
+        snap: &SlotPrefixSnap,
+        target_len: usize,
+        ring_idx: Option<usize>,
+    ) -> anyhow::Result<()> {
+        let full_len = snap.pos_len;
+        let pos_len = target_len;
+        anyhow::ensure!(pos_len > 0 && pos_len <= full_len && pos_len <= kv_stride,
+            "restore_slot_prefix_snap_at: target_len {pos_len} out of 1..={full_len} (kv_stride {kv_stride})");
+        let (src_gdn_conv, src_gdn_s, src_ple_conv, src_ple_ring) = if let Some(ri) = ring_idx {
+            anyhow::ensure!(!self.kv_sealkv, "restore_slot_prefix_snap_at: partial ring restore unsupported under SealKV");
+            let rs = snap.ring_snaps.get(ri).ok_or_else(|| anyhow::anyhow!("invalid ring_idx {ri}"))?;
+            anyhow::ensure!(rs.pos_len == pos_len, "ring_snap len {} != target_len {pos_len}", rs.pos_len);
+            (&rs.gdn_conv, &rs.gdn_s, &rs.ple_conv, &rs.ple_ring)
+        } else {
+            anyhow::ensure!(pos_len == full_len, "full restore requires target_len == snap.pos_len");
+            (&snap.gdn_conv, &snap.gdn_s, &snap.ple_conv, &snap.ple_ring)
+        };
         self.clamp_kv_mirrors(state, dst_kv_slot, 0);
         if let Some(Some(fr)) = state.frontier_replay.get_mut(dst_kv_slot) {
             fr.valid_start = 0;
@@ -1047,6 +1197,8 @@ impl GpuModel {
                         let vb = &snap.kv_v[fa_idx];
                         let kc_dst = *state.k_cache[li].as_ref().unwrap().device_ptr();
                         let vc_dst = *state.v_cache[li].as_ref().unwrap().device_ptr();
+                        let k_src_stride_b = full_len * kp * 2;
+                        let v_src_stride_b = full_len * vp * 2;
                         let k_copy_b = pos_len * kp * 2;
                         let v_copy_b = pos_len * vp * 2;
                         unsafe {
@@ -1054,9 +1206,9 @@ impl GpuModel {
                                 let kd_off = ((dst_kv_slot * nkv + h) * kv_stride * kp * 2) as u64;
                                 let vd_off = ((dst_kv_slot * nkv + h) * kv_stride * vp * 2) as u64;
                                 cudarc::driver::result::memcpy_dtod_async(
-                                    kc_dst + kd_off, *kb.device_ptr() + (h * k_copy_b) as u64, k_copy_b, stream)?;
+                                    kc_dst + kd_off, *kb.device_ptr() + (h * k_src_stride_b) as u64, k_copy_b, stream)?;
                                 cudarc::driver::result::memcpy_dtod_async(
-                                    vc_dst + vd_off, *vb.device_ptr() + (h * v_copy_b) as u64, v_copy_b, stream)?;
+                                    vc_dst + vd_off, *vb.device_ptr() + (h * v_src_stride_b) as u64, v_copy_b, stream)?;
                             }
                         }
                     }
@@ -1080,9 +1232,9 @@ impl GpuModel {
                     let ss_dst = *state.s_state[li].as_ref().unwrap().device_ptr() + (dst_state_slot * sb) as u64;
                     unsafe {
                         cudarc::driver::result::memcpy_dtod_async(
-                            cs_dst, *snap.gdn_conv.as_ref().unwrap().device_ptr() + (gdn_idx * cb) as u64, cb, stream)?;
+                            cs_dst, *src_gdn_conv.as_ref().unwrap().device_ptr() + (gdn_idx * cb) as u64, cb, stream)?;
                         cudarc::driver::result::memcpy_dtod_async(
-                            ss_dst, *snap.gdn_s.as_ref().unwrap().device_ptr() + s_snap_off, sb, stream)?;
+                            ss_dst, *src_gdn_s.as_ref().unwrap().device_ptr() + s_snap_off, sb, stream)?;
                     }
                     gdn_idx += 1;
                     s_snap_off += sb as u64;
@@ -1090,7 +1242,7 @@ impl GpuModel {
             }
         }
         if let (Some(pcs), Some(pring), Some(pc), Some(pr)) =
-            (&state.ple_conv_state, &state.ple_ring, &snap.ple_conv, &snap.ple_ring)
+            (&state.ple_conv_state, &state.ple_ring, src_ple_conv, src_ple_ring)
         {
             let sf = cfg.ple_conv_state_len() * cfg.resid_width();
             let ri = cfg.ple_ngram_size - 1;
@@ -1104,6 +1256,144 @@ impl GpuModel {
         if self.kv_sealkv {
             self.sealkv_set_seal_end(state, dst_kv_slot, snap.sealkv_seal_end);
             if snap.sealkv_seal_end > pos_len {
+                self.sealkv_rewind_slot(state, dst_kv_slot, pos_len);
+            }
+        }
+        Ok(())
+    }
+
+    /// Phase P3: Restore a single `RingStateSnap` into a target GPU GDN/PLE ring state slot.
+    pub fn restore_ring_state_snap_into(
+        &self,
+        state: &BatchGpuState,
+        dst_state_slot: usize,
+        rs: &RingStateSnap,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(dst_state_slot < state.state_slots, "restore_ring_state_snap_into: slot {dst_state_slot} oob");
+        let cfg = &self.cfg;
+        let stream = self.stream.stream;
+        let conv_elems = self.eff_conv_dim() * cfg.conv_kernel;
+        let (mut gdn_idx, mut s_off) = (0usize, 0u64);
+        for (li, lt) in cfg.layer_types.iter().enumerate() {
+            if matches!(lt, LayerType::LinearAttention) {
+                let cb = conv_elems * 4;
+                let sb = self.gdn_s_slot_bytes(li);
+                let cs_dst = *state.conv_state[li].as_ref().unwrap().device_ptr() + (dst_state_slot * cb) as u64;
+                let ss_dst = *state.s_state[li].as_ref().unwrap().device_ptr() + (dst_state_slot * sb) as u64;
+                unsafe {
+                    cudarc::driver::result::memcpy_dtod_async(
+                        cs_dst, *rs.gdn_conv.as_ref().unwrap().device_ptr() + (gdn_idx * cb) as u64, cb, stream)?;
+                    cudarc::driver::result::memcpy_dtod_async(
+                        ss_dst, *rs.gdn_s.as_ref().unwrap().device_ptr() + s_off, sb, stream)?;
+                }
+                gdn_idx += 1;
+                s_off += sb as u64;
+            }
+        }
+        if let (Some(pcs), Some(pring), Some(pc), Some(pr)) =
+            (&state.ple_conv_state, &state.ple_ring, &rs.ple_conv, &rs.ple_ring)
+        {
+            let sf = cfg.ple_conv_state_len() * cfg.resid_width();
+            let ri = cfg.ple_ngram_size - 1;
+            unsafe {
+                cudarc::driver::result::memcpy_dtod_async(
+                    *pcs.device_ptr() + (dst_state_slot * sf * 4) as u64, *pc.device_ptr(), sf * 4, stream)?;
+                cudarc::driver::result::memcpy_dtod_async(
+                    *pring.device_ptr() + (dst_state_slot * ri * 4) as u64, *pr.device_ptr(), ri * 4, stream)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Phase P3: Direct slot-to-slot D2D copy of positions `0..pos_len` KV + QSA caches (async on
+    /// `self.stream`). Used for zero-pool-overhead Copy-On-Short-Hit slot preservation when a short
+    /// query matches a ring anchor inside a much longer live slot (e.g. copying 2K toks = 10 MB in
+    /// < 0.1 ms so a 209K live slot stays completely intact in VRAM).
+    pub fn copy_prefix_slot_range(
+        &self,
+        state: &mut BatchGpuState,
+        src_kv_slot: usize,
+        dst_kv_slot: usize,
+        kv_stride: usize,
+        pos_len: usize,
+    ) -> anyhow::Result<()> {
+        if src_kv_slot == dst_kv_slot || pos_len == 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(pos_len <= kv_stride, "copy_prefix_slot_range: pos_len {pos_len} > kv_stride {kv_stride}");
+        let cfg = &self.cfg;
+        let nkv = self.eff_num_kv_heads();
+        let hd = cfg.head_dim;
+        let stream = self.stream.stream;
+        let seal_end = if self.kv_sealkv {
+            state.sealkv_seal_end_host.get(src_kv_slot).copied().unwrap_or(0).min(pos_len)
+        } else {
+            0
+        };
+        for (li, lt) in cfg.layer_types.iter().enumerate() {
+            if !matches!(lt, LayerType::FullAttention) {
+                continue;
+            }
+            if self.kv_sealkv {
+                let sl = state.sealkv_layers[li].as_ref().expect("sealkv layer");
+                let nsub = hd / 128;
+                let sink_b = nkv * SEALKV_SINK_CAP * hd * 2;
+                let tail_b = nkv * SEALKV_TAIL_CAP * hd * 2;
+                let nblk = seal_end.saturating_sub(SEALKV_SINK_CAP) / 16;
+                unsafe {
+                    cudarc::driver::result::memcpy_dtod_async(
+                        *sl.k_sink.device_ptr() + (dst_kv_slot * sink_b) as u64,
+                        *sl.k_sink.device_ptr() + (src_kv_slot * sink_b) as u64, sink_b, stream)?;
+                    cudarc::driver::result::memcpy_dtod_async(
+                        *sl.v_sink.device_ptr() + (dst_kv_slot * sink_b) as u64,
+                        *sl.v_sink.device_ptr() + (src_kv_slot * sink_b) as u64, sink_b, stream)?;
+                    cudarc::driver::result::memcpy_dtod_async(
+                        *sl.k_tail.device_ptr() + (dst_kv_slot * tail_b) as u64,
+                        *sl.k_tail.device_ptr() + (src_kv_slot * tail_b) as u64, tail_b, stream)?;
+                    cudarc::driver::result::memcpy_dtod_async(
+                        *sl.v_tail.device_ptr() + (dst_kv_slot * tail_b) as u64,
+                        *sl.v_tail.device_ptr() + (src_kv_slot * tail_b) as u64, tail_b, stream)?;
+                    if nblk > 0 {
+                        let head_stride_b = sl.max_blocks * nsub * sl.blk_bytes;
+                        let copy_b = nblk * nsub * sl.blk_bytes;
+                        for h in 0..nkv {
+                            let dst = *sl.sealed_buf.device_ptr() + ((dst_kv_slot * nkv + h) * head_stride_b) as u64;
+                            let src = *sl.sealed_buf.device_ptr() + ((src_kv_slot * nkv + h) * head_stride_b) as u64;
+                            cudarc::driver::result::memcpy_dtod_async(dst, src, copy_b, stream)?;
+                        }
+                    }
+                }
+            } else {
+                let kp = self.kv_k_elems_per_pos();
+                let vp = self.kv_v_elems_per_pos();
+                let kc = *state.k_cache[li].as_ref().unwrap().device_ptr();
+                let vc = *state.v_cache[li].as_ref().unwrap().device_ptr();
+                let k_copy_b = pos_len * kp * 2;
+                let v_copy_b = pos_len * vp * 2;
+                unsafe {
+                    for h in 0..nkv {
+                        let k_dst = kc + ((dst_kv_slot * nkv + h) * kv_stride * kp * 2) as u64;
+                        let k_src = kc + ((src_kv_slot * nkv + h) * kv_stride * kp * 2) as u64;
+                        let v_dst = vc + ((dst_kv_slot * nkv + h) * kv_stride * vp * 2) as u64;
+                        let v_src = vc + ((src_kv_slot * nkv + h) * kv_stride * vp * 2) as u64;
+                        cudarc::driver::result::memcpy_dtod_async(k_dst, k_src, k_copy_b, stream)?;
+                        cudarc::driver::result::memcpy_dtod_async(v_dst, v_src, v_copy_b, stream)?;
+                    }
+                }
+            }
+            if let Some(qk) = state.qsa_keys.get(li).and_then(|o| o.as_ref()) {
+                let hdx = cfg.indexer_head_dim;
+                let q_copy_b = pos_len * hdx * 2;
+                let q_dst = *qk.device_ptr() + (dst_kv_slot * kv_stride * hdx * 2) as u64;
+                let q_src = *qk.device_ptr() + (src_kv_slot * kv_stride * hdx * 2) as u64;
+                unsafe {
+                    cudarc::driver::result::memcpy_dtod_async(q_dst, q_src, q_copy_b, stream)?;
+                }
+            }
+        }
+        if self.kv_sealkv {
+            self.sealkv_set_seal_end(state, dst_kv_slot, seal_end);
+            if seal_end > pos_len {
                 self.sealkv_rewind_slot(state, dst_kv_slot, pos_len);
             }
         }
@@ -1154,6 +1444,8 @@ impl GpuModel {
             if avail_gb < 10.0 {
                 eprintln!("[frontier-replay] auto-off: only {avail_gb:.1} GiB available (< 10 GiB); use --frontier-replay on to force");
                 0
+            } else if avail_gb >= 16.0 {
+                max_slots.min(state.kv_slots)
             } else {
                 max_slots.min(4).min(state.kv_slots)
             }
@@ -1323,6 +1615,7 @@ impl GpuModel {
         pos_start: usize,
         n: usize,
         qkv_ptr: u64,
+        qkv_stride: usize,
         b_ptr: u64,
         a_ptr: u64,
         ba_stride: usize,
@@ -1330,9 +1623,10 @@ impl GpuModel {
         let Some(Some(fr)) = state.frontier_replay.get(slot) else { return; };
         let (Some(rq), Some(rb), Some(ra)) = (&fr.gdn_qkv[li], &fr.gdn_b[li], &fr.gdn_a[li]) else { return; };
         let conv_bytes = self.eff_conv_dim() * 2;
+        let qkv_pitch = qkv_stride * 2;
         let ba_bytes = self.eff_lin_v_heads() * 2;
         let ba_pitch = ba_stride * 2;
-        self.frontier_ring_write_async(*rq.device_ptr() as u64, qkv_ptr, conv_bytes, conv_bytes, pos_start, n);
+        self.frontier_ring_write_async(*rq.device_ptr() as u64, qkv_ptr, conv_bytes, qkv_pitch, pos_start, n);
         self.frontier_ring_write_async(*rb.device_ptr() as u64, b_ptr, ba_bytes, ba_pitch, pos_start, n);
         self.frontier_ring_write_async(*ra.device_ptr() as u64, a_ptr, ba_bytes, ba_pitch, pos_start, n);
     }

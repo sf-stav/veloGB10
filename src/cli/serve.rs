@@ -1064,6 +1064,10 @@ pub(crate) fn run_server(args: &[String]) {
         // `admit` re-checks per request (its clamp is authoritative).
         let decode_headroom = gb10_inference::batch::decode_headroom(mtp_active_at_start);
         gb10_inference::metrics::set_max_batch(max_batch);
+        // Phase P0: pin serving/scheduler host threads onto Cortex-X925 big cores (5-9,15-19) on GB10.
+        if let Err(e) = gb10_inference::cpu_affinity::apply_for_serve(args, &[5, 18, 19], "trunk") {
+            gb10_inference::reprintln!("[serve] cpu-affinity skipped: {e:#}");
+        }
         // FLASHNEXT-DF2-B (ISSUES work[113]): the pack's generation_config.json decides the
         // unsent-field sampler defaults (LEGACY 0.7/0.8/20 only when the pack has none).
         // LOOPFIX (2026-11-06): a pack WITHOUT generation_config.json falls back to its Qwen3.5 / 3.6 /

@@ -378,10 +378,17 @@ struct ChatCompletionRequest {
     /// need constrained decoding, and quietly pretending to honour it is worse than not claiming it.
     #[serde(default)]
     tool_choice: Option<serde_json::Value>,
-    /// hy_v3 optional reasoning: 'no_think'|'low'|'high', forwarded to the model's chat template.
-    /// Per-request override of the server's --reasoning-effort default (which is 'no_think').
+    /// Per-request reasoning effort: 'none'|'minimal'|'low'|'medium'|'high'|'xhigh'|'max' (or family
+    /// aliases 'no_think'|'off'), forwarded to the model's chat template after family normalization.
+    /// Overrides the server's --reasoning-effort default.
     #[serde(default)]
     reasoning_effort: Option<String>,
+    /// OpenAI / OpenRouter / OpenCode nested reasoning object (e.g. `{"effort": "low"}`,
+    /// `{"enabled": false}`, `{"effort": "low", "max_tokens": 2048}`), or string/bool shorthand.
+    /// Mapped onto `reasoning_effort` / `enable_thinking` / `thinking_token_budget` when the
+    /// corresponding top-level field is absent.
+    #[serde(default)]
+    reasoning: Option<serde_json::Value>,
     /// vLLM's `truncate_prompt_tokens`: keep the LAST n tokens of the prompt (left-truncation)
     /// instead of receiving the over-length 400. Same semantics as /v1/tokenize's field; integer >= 1.
     /// (2026-09-06: this field previously worked on /v1/tokenize ONLY — the chat path silently
@@ -694,6 +701,9 @@ struct CompletionRequest {
     /// OpenAI `/v1/completions` `echo`: prepend the prompt text to the returned completion text.
     #[serde(default)]
     echo: bool,
+    /// vLLM-compatible `prompt_logprobs` (0..=20): return teacher-forced prompt logprobs.
+    #[serde(default)]
+    prompt_logprobs: Option<u32>,
 }
 
 pub fn create_router(state: AppState) -> Router {
@@ -702,7 +712,9 @@ pub fn create_router(state: AppState) -> Router {
             .route("/v1/chat/completions", post(chat_completions))
             .route("/v1/completions", post(completions))
             .route("/v1/tokenize", post(tokenize))
+            .route("/tokenize", post(tokenize))
             .route("/v1/detokenize", post(detokenize))
+            .route("/detokenize", post(detokenize))
             .route("/v1/models", get(list_models))
             // S10 (REL_V0_7_3): the served id contains a slash (base_model, e.g.
             // Qwen/Qwen3.8-Flash-Next); a :id param matched only the %2F form. The wildcard

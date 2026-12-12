@@ -43,6 +43,7 @@ pub fn run_serve(args: &[String], model_path: &str) -> Result<()> {
     let opts = MiniCpm5Options::from_args(args)?;
     let _ = stage_cache::set_mode(&opts.stage_cache)?;
     let _ = crate::kelly_sched::set_from_args(args);
+    let _ = crate::thermal::start();
 
     let world = crate::opt_or_arg(args, "--tp")
         .and_then(|s| s.parse::<usize>().ok())
@@ -70,6 +71,8 @@ pub fn run_serve(args: &[String], model_path: &str) -> Result<()> {
 
     if world >= 2 {
         let head = boot_head(args, model_dir, world, &opts)?;
+        // Pin critical serving & HTTP threads to GB10 Cortex-X925 big cores after model load (ST-SERV-008)!
+        let _ = crate::cpu_affinity::apply_for_serve(args, &[], "minicpm5");
         log_startup_banner(
             &cfg, &opts, head.engine.model.pack_kind, head.dwarp_cfg.as_ref(), 0, world, Some(&bind_addr),
         );
@@ -84,6 +87,7 @@ pub fn run_serve(args: &[String], model_path: &str) -> Result<()> {
         )
     } else {
         let dev = cudarc::driver::CudaDevice::new(0).context("CUDA device 0")?;
+        let _ = crate::l2_pin::init_persisting_l2(&dev);
         let rank = MiniCpm5Rank::new(0, 1, &cfg, opts.moe_layout)?;
         let mut model = MiniCpm5ModelDev::load(&dev, model_dir, &cfg, &rank, &opts)?;
         let (dwarp_gpu, dwarp_cfg, tap_layers) = match opts.draft_path {
@@ -101,9 +105,11 @@ pub fn run_serve(args: &[String], model_path: &str) -> Result<()> {
         };
         model.lm_head_local_bf16.clear();
         model.lm_head_local_bf16.shrink_to_fit();
+        crate::uma_mem::trim(&dev);
         let xport = MiniCpm5Xport::solo(cfg.hidden_size);
         let engine = MiniCpm5GpuEngine::new(&dev, model, xport, opts.clone(), tap_layers)?;
         let spec = MiniCpm5SpecController::new(dwarp_gpu, opts.suffix_draft, opts.max_lanes);
+        let _ = crate::cpu_affinity::apply_for_serve(args, &[], "minicpm5");
         log_startup_banner(&cfg, &opts, engine.model.pack_kind, dwarp_cfg.as_ref(), 0, 1, Some(&bind_addr));
         let worker = MiniCpm5ServeWorker::spawn(engine, spec, Vec::new(), tok, model_name, max_waiting);
         serve_http(

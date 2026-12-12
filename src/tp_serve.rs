@@ -72,6 +72,9 @@ pub struct WireRequest {
     /// is kept out of packed rounds; only the head reads the rows back. Absent = None.
     #[serde(default)]
     pub logprobs: Option<u8>,
+    /// Phase P0: teacher-forced FP64 prompt logprobs (all TP ranks compute chunked VP-LSE in lockstep).
+    #[serde(default)]
+    pub prompt_logprobs: bool,
     /// W2 / GaaD TP: original OpenAI `response_format` JSON + optional `defer_until` token id.
     /// Shipped so every TP mirror compiles the exact same deterministic `SchemaMask` locally from
     /// its synced `tokenizer.json` — zero per-step network traffic, full SPMD schema enforcement
@@ -202,6 +205,7 @@ impl From<&BatchRequest> for WireRequest {
             reserve: None, // LANERES3: set by the head when the plan scoped the admit
             thinking_budget: r.thinking_budget,
             logprobs: r.logprobs,
+            prompt_logprobs: r.prompt_logprobs,
             schema_spec: r.schema.as_ref().and_then(|s| s.source_rf().cloned().map(|rf| (rf, s.defer_until()))),
         }
     }
@@ -259,6 +263,7 @@ impl WireRequest {
             thinking_budget: self.thinking_budget,
             // every rank runs the full-rows tail for it (Scratch::lp_live); only the head reads the rows
             logprobs: self.logprobs,
+            prompt_logprobs: self.prompt_logprobs,
         })
     }
 }
@@ -365,7 +370,7 @@ mod tests {
             tx, seed: Some(42), ckpt_at: None, domain: crate::batch::Domain::General,
             min_new: 0, ignore_eos: false, received_at: std::time::Instant::now(),
             image_embeds: None, image_spans: Vec::new(), schema: Some(head_sm.clone()),
-            thinking_budget: None, logprobs: None,
+            thinking_budget: None, logprobs: None, prompt_logprobs: false,
         };
         let wire: WireRequest = (&head_req).into();
         let encoded = serde_json::to_string(&wire).unwrap();

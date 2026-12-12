@@ -108,8 +108,39 @@ impl Df2Round {
         }
     }
 
-    /// Large-M GEMM (S3F's ctx-side kernel): out [outn, m] = w [outn, k] x x [k, m] col-major bf16.
+    /// Large-M GEMM (Phase P5: cuBLAS BF16 Tensor Core for `m >= 32`, `gemm_tiled_b` for tiny `m < 32`):
+    /// out [outn, m] col-major = w [outn, k] row-major x x [k, m] col-major (FP32 accumulate, BF16 out).
     fn gemm_tiled(&self, out: &CudaSlice<bf16>, w: &CudaSlice<bf16>, x_ptr: u64, outn: usize, k: usize, m: usize) {
+        if m >= 32 {
+            unsafe {
+                let alpha: f32 = 1.0;
+                let beta: f32 = 0.0;
+                let st = cudarc::cublas::sys::cublasGemmEx(
+                    *self.blas.handle(),
+                    cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_T,
+                    cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_N,
+                    outn as i32,
+                    m as i32,
+                    k as i32,
+                    &alpha as *const f32 as *const _,
+                    *w.device_ptr() as *const _,
+                    cudarc::cublas::sys::cudaDataType_t::CUDA_R_16BF,
+                    k as i32,
+                    x_ptr as *const _,
+                    cudarc::cublas::sys::cudaDataType_t::CUDA_R_16BF,
+                    k as i32,
+                    &beta as *const f32 as *const _,
+                    *out.device_ptr() as *mut _,
+                    cudarc::cublas::sys::cudaDataType_t::CUDA_R_16BF,
+                    outn as i32,
+                    cudarc::cublas::sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                    cudarc::cublas::sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                );
+                assert_eq!(st, cudarc::cublas::sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS,
+                    "df2 prime cublasGemmEx({outn}x{m}x{k}) failed: {st:?}");
+            }
+            return;
+        }
         let mx = ((m + 127) / 128) as u32;
         let nx = ((outn + 127) / 128) as u32;
         klaunch!(self, "gemm_tiled_b", (mx, nx, 1), (16, 16, 1), 0,
@@ -263,10 +294,18 @@ impl Df2Round {
     /// per-chunk probe asserts th/k bitwise; M only changes the GEMM tile count, not the math per
     /// element). Runs on the round's stream; the caller must have synced the capture D2Ds.
     pub fn prime_window(&mut self, taps: &CudaSlice<bf16>, n: usize, pos_start: usize) -> Result<()> {
+        self.prime_window_at(taps, 0, n, pos_start)
+    }
+
+    /// Offset-aware twin of `prime_window`: primes `n` columns starting at `col_off` inside `taps`
+    /// (`taps_ptr = d(taps) + col_off * tap_concat_dim() * 2`), used by packed multi-prompt short
+    /// prefill to prime each prompt's DWarp ring directly from the single shared `df2_prime.taps`.
+    pub fn prime_window_at(&mut self, taps: &CudaSlice<bf16>, col_off: usize, n: usize, pos_start: usize) -> Result<()> {
         assert!(n >= 1 && n <= 8192, "prime window {n} out of range (1..8192)");
         assert!(pos_start + n <= self.max_c, "prime {}..{} > max_c {}",
                 pos_start, pos_start + n - 1, self.max_c);
         let ring = ring();
+        let taps_ptr = d(taps) + (col_off * tap_concat_dim() * 2) as u64;
 
         let pos: Vec<i32> = (0..n).map(|j| (pos_start + j) as i32).collect();
         let wrow: Vec<i32> = (0..n).map(|j| ((pos_start + j) % ring) as i32).collect();
@@ -284,7 +323,7 @@ impl Df2Round {
         // fc + hidden_norm at M=n (one weight read for the whole window).
         let th_raw = self.dev.alloc_zeros::<bf16>(hidden() * n).context("prime th_raw")?;
         let th = self.dev.alloc_zeros::<bf16>(hidden() * n).context("prime th")?;
-        self.gemm_tiled(&th_raw, self.fc_prime(), d(taps), hidden(), tap_concat_dim(), n);
+        self.gemm_tiled(&th_raw, self.fc_prime(), taps_ptr, hidden(), tap_concat_dim(), n);
         self.rmsnorm(&th, &th_raw, &self.glob.hidden_norm, hidden(), n);
 
         // DWarp-v1: prime delta_ring for positions [pos_start .. pos_start + n).
@@ -293,7 +332,7 @@ impl Df2Round {
             let d_raw = self.dev.alloc_zeros::<bf16>(hidden() * n).context("prime dwarp delta_raw")?;
             let d_tmp = self.dev.alloc_zeros::<bf16>(dr * n).context("prime dwarp delta_tmp")?;
             klaunch!(self, "dwarp_tap_delta_norm_b", (n as u32, 1, 1), (256, 1, 1), 0,
-                (d(&d_raw), d(taps), hidden() as i32, tap_concat_dim() as i32,
+                (d(&d_raw), taps_ptr, hidden() as i32, tap_concat_dim() as i32,
                  tap_layers().len() as i32, n as i32, fbits(rms_eps())));
             self.gemm_tiled(&d_tmp, &dw.delta_down, d(&d_raw), dr, hidden(), n);
             klaunch!(self, "dwarp_delta_scatter_b", grid(n * dr), (256, 1, 1), 0,

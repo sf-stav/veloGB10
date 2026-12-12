@@ -82,11 +82,34 @@ pub(super) fn e11_raw_kernels() -> Option<&'static E11RawKernels> {
                      "tfq5_moe_build_tiles_b", "tfq5_moe_gu_part_b", "tfq5_moe_gu_epilogue_b",
                      "tfq5_moe_down_b", "tfq5_moe_combine_bf16_b",
                      "tfq5_moe_build_tiles_bm64_b", "tfq5_moe_gu_wide_fp8_b",
-                     "tfq5_moe_gu_epilogue_fp8_b", "tfq5_moe_down_wide_fp8_b"] {
+                     "tfq5_moe_gu_epilogue_fp8_b", "tfq5_moe_down_wide_fp8_b",
+                     "tfq5_moe_build_tiles_bm64_wt_b", "tfq5_moe_build_tiles_bm128_wt_b", "tfq5_moe_prep_gu_fp8_b",
+                     "tfq5_moe_gu_swiglu_wide_fp8_b", "tfq5_moe_gu_swiglu_wide_fp8_bm128_b",
+                     "tfq5_moe_down_wide_fp8_bf16_b", "tfq5_moe_down_wide_fp8_bf16_m_b", "tfq5_moe_down_wide_fp8_bm128_bf16_b",
+                     "gdn_chunk_tc_v2_b"] {
             let cname = std::ffi::CString::new(name).unwrap();
             let mut f: sys::CUfunction = std::ptr::null_mut();
             let r = unsafe { sys::cuModuleGetFunction(&mut f, module, cname.as_ptr()) };
-            if r == sys::CUresult::CUDA_SUCCESS { by_name.insert(name.to_string(), f); }
+            if r == sys::CUresult::CUDA_SUCCESS {
+                if name == "tfq5_moe_gu_swiglu_wide_fp8_bm128_b" {
+                    let _ = unsafe {
+                        sys::cuFuncSetAttribute(
+                            f,
+                            sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            54272,
+                        )
+                    };
+                } else if name == "tfq5_moe_down_wide_fp8_bf16_m_b" {
+                    let _ = unsafe {
+                        sys::cuFuncSetAttribute(
+                            f,
+                            sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            49152,
+                        )
+                    };
+                }
+                by_name.insert(name.to_string(), f);
+            }
         }
         Some(E11RawKernels { _module: module, by_name })
     }).as_ref()

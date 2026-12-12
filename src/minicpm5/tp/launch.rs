@@ -80,6 +80,7 @@ pub enum MiniCpm5TpOp {
     PrefixSave {
         lane_id: usize,
         key: u64,
+        alt_hash: u64,
         seq_len: usize,
     },
     PrefixRestore {
@@ -170,6 +171,7 @@ pub fn boot_head(
 
     let watch = crate::cluster::watch_nodes_during_bring_up(&streams)?;
     let dev = cudarc::driver::CudaDevice::new(0).context("CUDA device 0")?;
+    let _ = crate::l2_pin::init_persisting_l2(&dev);
 
     // Preload gpu_minicpm5 PTX BEFORE RDMA handshake so cold-JIT never stalls Velo-Fabric!
     let st_rdma = crate::boot_report::Stage::begin("velo-fabric");
@@ -200,6 +202,7 @@ pub fn boot_head(
     };
     model.lm_head_local_bf16.clear();
     model.lm_head_local_bf16.shrink_to_fit();
+    crate::uma_mem::trim(&dev);
 
     let engine = MiniCpm5GpuEngine::new(&dev, model, xport, opts.clone(), tap_layers)?;
     let spec = MiniCpm5SpecController::new(dwarp_gpu, opts.suffix_draft, opts.max_lanes);
@@ -238,6 +241,10 @@ pub fn run_node(
         Ok(d) => d,
         Err(e) => return Err(fail(&mut stream, e)),
     };
+    let _ = crate::thermal::start();
+    let _ = crate::l2_pin::init_persisting_l2(&dev);
+    crate::cpu_affinity::ensure_worker_mask(&[]);
+    crate::cpu_affinity::pin_worker();
     if let Err(e) = MiniCpm5Kernels::preload(&dev) {
         return Err(fail(&mut stream, e));
     }
@@ -266,6 +273,7 @@ pub fn run_node(
         };
         model.lm_head_local_bf16.clear();
         model.lm_head_local_bf16.shrink_to_fit();
+        crate::uma_mem::trim(&dev);
         let engine = MiniCpm5GpuEngine::new(&dev, model, xport, opts.clone(), tap_layers)?;
         let spec = MiniCpm5SpecController::new(dwarp_gpu, opts.suffix_draft, opts.max_lanes);
         Ok((engine, spec))
@@ -291,6 +299,7 @@ pub fn run_node(
             MiniCpm5TpOp::PrefillChunk {
                 tokens, start_pos, lane_id, capture_taps, want_last_logits, commit_dwarp,
             } => {
+                crate::thermal::pace();
                 let _ = engine.prefill_chunk(&tokens, start_pos, lane_id, capture_taps, want_last_logits)?;
                 if commit_dwarp {
                     if let Some(ref mut dw) = spec.dwarp {
@@ -303,6 +312,7 @@ pub fn run_node(
             MiniCpm5TpOp::DecodeVerifyVpTopS {
                 tokens, positions, lanes, capture_taps, row_inv_temps, penalties, tree_mask, kv_positions,
             } => {
+                crate::thermal::pace();
                 let _ = engine.decode_verify_vp_top_s(
                     &tokens, &positions, &lanes, capture_taps, &row_inv_temps, &penalties,
                     tree_mask.as_deref(), kv_positions.as_deref(),
@@ -328,9 +338,15 @@ pub fn run_node(
                 engine.kv.reset_lane(engine.kernels, lane_id)?;
                 engine.hist_reset_lane(lane_id, &prompt_toks)?;
                 spec.reset_lane(lane_id)?;
+                if let Some(ref dw) = spec.dwarp {
+                    dw.hist_reset_lane(lane_id, &prompt_toks)?;
+                }
             }
             MiniCpm5TpOp::HistBump { lane_id, toks } => {
                 engine.hist_bump_lane(lane_id, &toks)?;
+                if let Some(ref dw) = spec.dwarp {
+                    dw.hist_bump_lane(lane_id, &toks)?;
+                }
             }
             MiniCpm5TpOp::SealKv { lane_id, seq_len } => {
                 let _ = engine.kv.seal_pending(engine.kernels, lane_id, seq_len)?;
@@ -341,6 +357,9 @@ pub fn run_node(
                 }
                 for (lane_id, toks) in hist_bumps {
                     engine.hist_bump_lane(lane_id, &toks)?;
+                    if let Some(ref dw) = spec.dwarp {
+                        dw.hist_bump_lane(lane_id, &toks)?;
+                    }
                 }
                 for (lane_id, seq_len) in seal_kvs {
                     let _ = engine.kv.seal_pending(engine.kernels, lane_id, seq_len)?;
@@ -349,11 +368,15 @@ pub fn run_node(
             MiniCpm5TpOp::RelocateBranchB { lane_id, dst_pos0, src_pos0, count } => {
                 engine.kv.relocate_slots(engine.kernels, lane_id, dst_pos0, src_pos0, count)?;
             }
-            MiniCpm5TpOp::PrefixSave { lane_id, key, seq_len } => {
-                let _ = engine.prefix_cache.save_lane(engine.kernels, &engine.kv, lane_id, key, seq_len)?;
+            MiniCpm5TpOp::PrefixSave { lane_id, key, alt_hash, seq_len } => {
+                let _ = engine.prefix_cache.save_lane(
+                    &engine.dev, engine.kernels, &engine.kv, spec.dwarp.as_ref(), lane_id, key, alt_hash, seq_len,
+                )?;
             }
             MiniCpm5TpOp::PrefixRestore { lane_id, key } => {
-                let _ = engine.prefix_cache.restore_lane(engine.kernels, &mut engine.kv, lane_id, key)?;
+                let _ = engine.prefix_cache.restore_lane(
+                    engine.kernels, &mut engine.kv, spec.dwarp.as_mut(), lane_id, key,
+                )?;
             }
             MiniCpm5TpOp::IdleNop => {}
             MiniCpm5TpOp::Shutdown => break,

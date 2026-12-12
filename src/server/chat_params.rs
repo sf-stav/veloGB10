@@ -18,6 +18,114 @@ pub(super) fn bad_param(msg: String) -> Response {
     }}))).into_response()
 }
 
+pub(super) fn bad_effort(msg: String) -> Response {
+    (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": {
+        "message": msg, "type": "invalid_request_error", "code": "invalid_reasoning_effort",
+    }}))).into_response()
+}
+
+/// Parsed fields extracted from an OpenAI / OpenRouter / OpenCode nested `reasoning` payload
+/// (`{"effort": "low", "enabled": true, "max_tokens": 2048}`, string `"low"`, or bool `false`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct ParsedReasoning {
+    pub effort: Option<String>,
+    pub enable_thinking: Option<bool>,
+    pub budget: Option<usize>,
+}
+
+pub(super) fn is_valid_reasoning_effort(e: &str) -> bool {
+    matches!(e, "" | "none" | "off" | "minimal" | "no_think" | "low" | "medium" | "high" | "xhigh" | "max")
+}
+
+pub(super) fn is_off_reasoning_effort(e: &str) -> bool {
+    matches!(e, "" | "none" | "off" | "minimal" | "no_think")
+}
+
+pub(super) fn parse_budget_value(v: &serde_json::Value, field: &str) -> Result<Option<usize>, String> {
+    match v {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if i == -1 { return Ok(None); }
+                if i >= 0 { return Ok(Some(i as usize)); }
+            }
+            Err(format!("'{field}' must be a non-negative integer or -1 for unlimited"))
+        }
+        _ => Err(format!("'{field}' must be a non-negative integer or -1 for unlimited")),
+    }
+}
+
+/// Parse the OpenAI / OpenRouter / OpenCode `reasoning` parameter into normalized effort,
+/// thinking toggle, and optional token budget. Shared by `/v1/chat/completions` and `/v1/tokenize`.
+pub(super) fn parse_reasoning_field(val: Option<&serde_json::Value>) -> Result<ParsedReasoning, String> {
+    let Some(v) = val.filter(|v| !v.is_null()) else {
+        return Ok(ParsedReasoning::default());
+    };
+    match v {
+        serde_json::Value::Bool(true) => Ok(ParsedReasoning {
+            effort: None,
+            enable_thinking: Some(true),
+            budget: None,
+        }),
+        serde_json::Value::Bool(false) => Ok(ParsedReasoning {
+            effort: Some("off".to_string()),
+            enable_thinking: Some(false),
+            budget: None,
+        }),
+        serde_json::Value::String(s) => Ok(ParsedReasoning {
+            effort: Some(s.trim().to_ascii_lowercase()),
+            enable_thinking: None,
+            budget: None,
+        }),
+        serde_json::Value::Object(o) => {
+            let effort = match o.get("effort") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(s)) => Some(s.trim().to_ascii_lowercase()),
+                Some(_) => return Err("'reasoning.effort' must be a string".into()),
+            };
+            let enable_thinking = match o.get("enabled") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::Bool(b)) => Some(*b),
+                Some(_) => return Err("'reasoning.enabled' must be a boolean".into()),
+            };
+            if enable_thinking == Some(false) {
+                if let Some(ref e) = effort {
+                    if !is_off_reasoning_effort(e) {
+                        return Err(format!("conflicting 'reasoning': enabled=false with effort='{e}'"));
+                    }
+                }
+            }
+            let eff_final = match (effort, enable_thinking) {
+                (None, Some(false)) => Some("off".to_string()),
+                (e, _) => e,
+            };
+            let budget = if let Some(mv) = o.get("max_tokens").filter(|x| !x.is_null()) {
+                parse_budget_value(mv, "reasoning.max_tokens")?
+            } else if let Some(bv) = o.get("budget_tokens").filter(|x| !x.is_null()) {
+                parse_budget_value(bv, "reasoning.budget_tokens")?
+            } else {
+                None
+            };
+            Ok(ParsedReasoning { effort: eff_final, enable_thinking, budget })
+        }
+        _ => Err("'reasoning' must be an object (e.g. {\"effort\": \"low\"}), string, or boolean".into()),
+    }
+}
+
+/// Extract and remove `chat_template_kwargs.reasoning_effort` (if present) so it goes through
+/// the same validation and family normalization as top-level `reasoning_effort` and never leaves
+/// an unnormalized OpenAI value (like `"medium"` or `"none"`) in the Jinja context.
+pub(super) fn take_ctk_reasoning_effort(ctk: Option<&mut serde_json::Value>) -> Result<Option<String>, String> {
+    let Some(obj) = ctk.and_then(|v| v.as_object_mut()) else {
+        return Ok(None);
+    };
+    match obj.remove("reasoning_effort") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.trim().to_ascii_lowercase())),
+        Some(_) => Err("'chat_template_kwargs.reasoning_effort' must be a string".into()),
+    }
+}
+
 /// The chat-template reasoning effort for THIS request: the request's per-call override, else the
 /// server's `--reasoning-effort` default, normalized onto THIS model family's template vocabulary.
 ///
@@ -219,5 +327,48 @@ pub(super) fn tool_choice_decision<'a>(
         None => None,
     };
     (tools_for_template, force_line, !none_keeps_tools)
+}
+
+#[cfg(test)]
+mod reasoning_param_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_nested_reasoning_formats() {
+        assert_eq!(parse_reasoning_field(None).unwrap(), ParsedReasoning::default());
+        assert_eq!(parse_reasoning_field(Some(&json!(null))).unwrap(), ParsedReasoning::default());
+        assert_eq!(
+            parse_reasoning_field(Some(&json!({"effort": "low"}))).unwrap(),
+            ParsedReasoning { effort: Some("low".into()), enable_thinking: None, budget: None }
+        );
+        assert_eq!(
+            parse_reasoning_field(Some(&json!({"effort": "  MEDIUM ", "max_tokens": 1024}))).unwrap(),
+            ParsedReasoning { effort: Some("medium".into()), enable_thinking: None, budget: Some(1024) }
+        );
+        assert_eq!(
+            parse_reasoning_field(Some(&json!({"enabled": false}))).unwrap(),
+            ParsedReasoning { effort: Some("off".into()), enable_thinking: Some(false), budget: None }
+        );
+        assert_eq!(
+            parse_reasoning_field(Some(&json!(false))).unwrap(),
+            ParsedReasoning { effort: Some("off".into()), enable_thinking: Some(false), budget: None }
+        );
+        assert_eq!(
+            parse_reasoning_field(Some(&json!("low"))).unwrap(),
+            ParsedReasoning { effort: Some("low".into()), enable_thinking: None, budget: None }
+        );
+        assert!(parse_reasoning_field(Some(&json!({"enabled": false, "effort": "high"}))).is_err());
+        assert!(parse_reasoning_field(Some(&json!({"effort": 123}))).is_err());
+        assert!(parse_reasoning_field(Some(&json!(42))).is_err());
+    }
+
+    #[test]
+    fn take_ctk_effort_normalizes_and_removes() {
+        let mut ctk = json!({"reasoning_effort": " Low ", "enable_thinking": true});
+        assert_eq!(take_ctk_reasoning_effort(Some(&mut ctk)).unwrap().as_deref(), Some("low"));
+        assert!(ctk.get("reasoning_effort").is_none());
+        assert_eq!(ctk.get("enable_thinking"), Some(&json!(true)));
+    }
 }
 

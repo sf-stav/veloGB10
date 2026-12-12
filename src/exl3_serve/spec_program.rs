@@ -116,7 +116,7 @@ fn spec_arm(sched: &mut Exl3Scheduler, arm: SpecArm, prompt: &[u32], gen: usize)
         rep_penalty: 1.0, presence_penalty: 0.0, frequency_penalty: 0.0, min_p: 0.0, min_new: 0,
         ignore_eos: false, tx, seed: Some(0x7C0D_E5EE_D000_0001), ckpt_at: None,
         domain: crate::batch::Domain::General, received_at: std::time::Instant::now(),
-        image_embeds: None, image_spans: Vec::new(), schema: None, thinking_budget: None, logprobs: None,
+        image_embeds: None, image_spans: Vec::new(), schema: None, thinking_budget: None, logprobs: None, prompt_logprobs: false,
     });
     if let Some(f) = sched.fatal.as_ref() { anyhow::bail!("spec: engine fatal at admit: {f}"); }
     if arm == SpecArm::Plain {
@@ -139,6 +139,7 @@ fn spec_arm(sched: &mut Exl3Scheduler, arm: SpecArm, prompt: &[u32], gen: usize)
             TokEvent::Admitted { .. } => {}
             TokEvent::StopInfo { .. } => {}
             TokEvent::Logprob { .. } => {} // not requested by this drain
+            TokEvent::PromptLogprobs(_) => {}
         }
     }
     anyhow::ensure!(!reason.starts_with("error"), "spec: {} request failed: {reason}", arm.name());

@@ -391,10 +391,10 @@ impl Pool {
             Ok(b) => b,
             Err(_) => {
                 let freed = self.cached_bytes;
+                let _ = self.dev.synchronize();
                 self.free.clear();
                 self.free_bf16.clear();
                 self.cached_bytes = 0;
-                let _ = self.dev.synchronize();
                 eprintln!("[pool] OUT OF MEMORY allocating {} f32 — dropped {:.1} MB of cached buffers, retrying",
                           n, freed as f64 / 1e6);
                 self.dev.alloc_zeros::<f32>(n).expect("alloc f32 after dropping the pool cache")
@@ -407,10 +407,10 @@ impl Pool {
             Ok(b) => b,
             Err(_) => {
                 let freed = self.cached_bytes;
+                let _ = self.dev.synchronize();
                 self.free.clear();
                 self.free_bf16.clear();
                 self.cached_bytes = 0;
-                let _ = self.dev.synchronize();
                 eprintln!("[pool] OUT OF MEMORY allocating {} bf16 — dropped {:.1} MB of cached buffers, retrying",
                           n, freed as f64 / 1e6);
                 self.dev.alloc_zeros::<half::bf16>(n).expect("alloc bf16 after dropping the pool cache")

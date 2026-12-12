@@ -13,7 +13,7 @@ pub fn log_startup_banner(
 ) {
     let dw_str = match dwarp {
         Some(dc) => format!(
-            "{} ({}L, B={}, draft={}, head={}, edit={}, tree={}, tau={:.2})",
+            "{} ({}L, B={}, draft={}, head={}, edit={}, tree={}, verify={}, tau={:.2})",
             if dc.is_dwarp_v1() { "DWarp-v1" } else { "DSpark" },
             dc.num_hidden_layers,
             if opts.draft_block == 0 { dc.block_size } else { opts.draft_block },
@@ -21,9 +21,10 @@ pub fn log_startup_banner(
             opts.draft_head_dtype.as_str(),
             if opts.draft_edit { "on" } else { "off" },
             if opts.draft_tree { "on" } else { "off" },
+            if opts.block_verify { "block" } else { "token" },
             opts.draft_conf_tau,
         ),
-        None => "off (suffix_draft only)".to_string(),
+        None => format!("off (suffix_draft only, verify={})", if opts.block_verify { "block" } else { "token" }),
     };
     crate::rprintln!(
         "[minicpm5] rank={rank}/{world} pack={} L={} ({} dense + {} MoE E={}x{}k{}) H={} Q/KV={}/{} dense={} head={} kv={} moe_layout={} wire={} max_seq={} max_lanes={} drafter=[{}] bind={}",

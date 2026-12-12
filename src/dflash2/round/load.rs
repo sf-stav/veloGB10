@@ -149,6 +149,10 @@ impl Df2Round {
             "df2_sel_walk64_cpa_b", "df2_sel_walk64_cpa_sample_b",
             "dwarp_block_in_b", "dwarp_tap_delta_norm_b", "dwarp_delta_scatter_b",
             "dwarp_pair_gate_mod_b", "dwarp_conf_head_b", "dwarp_pack_sample_host_b",
+            "dwarp_block_in_packed_b", "conv2_dynamic_packed_b", "write_kv_packed_b",
+            "gqa_attn_band_ring_packed_b", "dwarp_pack_mask_cols_b",
+            "dwarp_delta_scatter_packed_b", "dwarp_pair_gate_mod_packed_b",
+            "dwarp_conf_head_packed_b", "df2_sel_walk64_packed_b",
             "bf16tof32", "conv2_dynamic_b",
             "f32tobf16", "kernel_build_id",
             // F8-CATCHUP two-stage draft head (coarse NVFP4 + exact bf16 re-rank)
@@ -584,6 +588,8 @@ impl Df2Round {
             crate::reprintln!("[df2] vocab-parallel head ENGAGED (world={}, rank={}, v_off={}, v_local={}) — 1-RTT {}B top-{} gather",
                       vt.world, vt.rank, vt.v_off, vt.v_local, levels() * sel_k * 8, sel_k);
         }
+        let blas = cudarc::cublas::CudaBlas::new(dev5.clone()).context("df2 cublas init")?;
+        unsafe { blas.set_stream(Some(&stream)).context("df2 cublas set_stream")?; }
         let mut me = Self {
             dev, stream, bk, layers, glob, hp_w, pred_cb, succ_cb, head, embed,
             cos_table, sin_table, k_ring, v_ring, nprev: 0, ring_slot: None, ring_len: 0,
@@ -657,6 +663,8 @@ impl Df2Round {
             narrow,
             dfly2_qsa_sel_ptr: 0,
             dfly2_qsa_pos_ptr: 0,
+            packed: None,
+            blas,
         };
         // DFLASH2-GEN (mask sub-item): measure the trunk's quantized mask row against the
         // artifact's shipped BF16 copy ONCE at boot; logs, never fails the load.

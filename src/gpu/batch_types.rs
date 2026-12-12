@@ -190,6 +190,22 @@ pub struct DecodeBuffers {
     pub pen_pbits_dev: cudarc::driver::CudaSlice<u32>,
     pub pen_add_slots_dev: cudarc::driver::CudaSlice<i32>,
     pub pen_add_toks_dev: cudarc::driver::CudaSlice<i32>,
+    /// Persistent host staging buffers for zero-spin stream-ordered `memcpy_htod_async` on
+    /// `GpuModel::stream` (eliminates NULL-stream `CU_CTX_SCHED_SPIN` stalls on every decode/penalty step).
+    pub pen_add_slots_host: Vec<i32>,
+    pub pen_add_toks_host: Vec<i32>,
+    pub tokens_host: Vec<i32>,
+    pub pos_host: Vec<i32>,
+    pub slot_ids_host: Vec<i32>,
+    pub rep_pen_host: Vec<f32>,
+    pub presence_host: Vec<f32>,
+    pub frequency_host: Vec<f32>,
+    pub temps_host: Vec<f32>,
+    pub topk_host: Vec<i32>,
+    pub topp_host: Vec<f32>,
+    pub minp_host: Vec<f32>,
+    pub seeds_host: Vec<u32>,
+    pub seeds_key_host: Vec<u64>,
     pub pen_slots: usize,
     /// Device-resident token-loop state (EXPERT_DEVICE_ARGMAX_LOOP_RESPONSE): the per-lane
     /// splitmix64 keys the sample graph's seed_advance_b advances. Uploaded on DIRTY steps only

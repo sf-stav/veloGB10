@@ -155,6 +155,9 @@ impl BatchScheduler {
                 _ => 1u8, // auto
             }
         });
+        let max_batched_p = self.df2.as_ref().map_or(0, |d| {
+            (2..=8).rev().find(|&k| d.packed_b_lane_for(k).is_some()).unwrap_or(0)
+        });
         let max_packed_lanes = match cadence_mode {
             0 => 4usize,
             m => {
@@ -163,6 +166,8 @@ impl BatchScheduler {
                     4usize
                 } else if m == 2 {
                     8usize
+                } else if max_batched_p >= 5 {
+                    max_batched_p
                 } else if crate::dflash2::hidden() <= 1024 {
                     6usize
                 } else {
@@ -444,9 +449,10 @@ impl BatchScheduler {
                                     &self.mtp.hazard_counts());
             self.mtp_stat_published = self.mtp_stat_steps;
         }
-        // Device-resident loop: any MTP step emits 2+ tokens and advances pos by >1, which the
-        // per-step ring push / pos increment cannot represent — the next batched step re-uploads.
-        if policy_active { self.resident_dirty = true; }
+        // Device-resident loop: only a Phase-A step (MTP/DWarp/DSpark/etc.) emits 2+ tokens and
+        // advances pos by >1 beyond what the device-resident graph advances; pure Phase-B batches
+        // (e.g. C=5..8 steady decode) stay device-resident with zero per-step H2D stalls!
+        if served.iter().any(|&s| s) { self.resident_dirty = true; }
 
         // Phase B: batched decode for the lanes Phase A did NOT serve (the served set is the
         // single source of truth — a source switch can never strand or double-serve a lane).
@@ -639,38 +645,75 @@ impl BatchScheduler {
         let cap = crate::gpu::MAX_VERIFY;
         debug_assert_eq!(slots.len(), cap);
         debug_assert_eq!(extra.len(), cap * crate::gpu::PEN_EXTRA);
-        self.gpu.dev().htod_sync_copy_into(slots, self.mtp_pen_slots.as_mut().unwrap()).unwrap();
-        self.gpu.dev().htod_sync_copy_into(extra, self.mtp_pen_extra.as_mut().unwrap()).unwrap();
+        self.mtp_pen_slots_host[..cap].copy_from_slice(slots);
+        self.mtp_pen_extra_host[..cap * crate::gpu::PEN_EXTRA].copy_from_slice(extra);
+        let stream = self.gpu.stream_raw();
+        let slots_ptr = *self.mtp_pen_slots.as_ref().unwrap().device_ptr();
+        let extra_ptr = *self.mtp_pen_extra.as_ref().unwrap().device_ptr();
+        let rep_pen_ptr = *self.mtp_pen_rep.as_ref().unwrap().device_ptr();
+        let presence_ptr = *self.mtp_pen_presence.as_ref().unwrap().device_ptr();
+        let freq_ptr = *self.mtp_pen_freq.as_ref().unwrap().device_ptr();
+        // Stream-ordered async H2D on `gpu.stream`: eliminates NULL-stream `CU_CTX_SCHED_SPIN`
+        // host blocking on every penalized speculative verify step while ordering strictly before
+        // the verify kernels that read these descriptors.
+        unsafe {
+            cudarc::driver::result::memcpy_htod_async(
+                slots_ptr as cudarc::driver::sys::CUdeviceptr, &self.mtp_pen_slots_host[..cap], stream
+            ).expect("htod_async mtp_pen_slots");
+            cudarc::driver::result::memcpy_htod_async(
+                extra_ptr as cudarc::driver::sys::CUdeviceptr, &self.mtp_pen_extra_host[..cap * crate::gpu::PEN_EXTRA], stream
+            ).expect("htod_async mtp_pen_extra");
+        }
         match (uniform, per_col) {
             (Some((rep_pen, presence_pen, freq_pen)), _) => {
                 // The VALUES are request-constant: upload them only when they (or the width) change.
                 let key = (rep_pen.to_bits(), presence_pen.to_bits(), freq_pen.to_bits(), cap);
                 if self.pen_const_key != Some(key) {
-                    self.gpu.dev().htod_sync_copy_into(&vec![rep_pen; cap], self.mtp_pen_rep.as_mut().unwrap()).unwrap();
-                    self.gpu.dev().htod_sync_copy_into(&vec![presence_pen; cap], self.mtp_pen_presence.as_mut().unwrap()).unwrap();
-                    self.gpu.dev().htod_sync_copy_into(&vec![freq_pen; cap], self.mtp_pen_freq.as_mut().unwrap()).unwrap();
+                    self.mtp_pen_rep_host[..cap].fill(rep_pen);
+                    self.mtp_pen_presence_host[..cap].fill(presence_pen);
+                    self.mtp_pen_freq_host[..cap].fill(freq_pen);
+                    unsafe {
+                        cudarc::driver::result::memcpy_htod_async(
+                            rep_pen_ptr as cudarc::driver::sys::CUdeviceptr, &self.mtp_pen_rep_host[..cap], stream
+                        ).expect("htod_async mtp_pen_rep");
+                        cudarc::driver::result::memcpy_htod_async(
+                            presence_ptr as cudarc::driver::sys::CUdeviceptr, &self.mtp_pen_presence_host[..cap], stream
+                        ).expect("htod_async mtp_pen_presence");
+                        cudarc::driver::result::memcpy_htod_async(
+                            freq_ptr as cudarc::driver::sys::CUdeviceptr, &self.mtp_pen_freq_host[..cap], stream
+                        ).expect("htod_async mtp_pen_freq");
+                    }
                     self.pen_const_key = Some(key);
                 }
             }
             (None, Some((rv, pv, fv))) => {
-                self.gpu.dev().htod_sync_copy_into(&rv, self.mtp_pen_rep.as_mut().unwrap()).unwrap();
-                self.gpu.dev().htod_sync_copy_into(&pv, self.mtp_pen_presence.as_mut().unwrap()).unwrap();
-                self.gpu.dev().htod_sync_copy_into(&fv, self.mtp_pen_freq.as_mut().unwrap()).unwrap();
+                self.mtp_pen_rep_host[..cap].copy_from_slice(&rv[..cap]);
+                self.mtp_pen_presence_host[..cap].copy_from_slice(&pv[..cap]);
+                self.mtp_pen_freq_host[..cap].copy_from_slice(&fv[..cap]);
+                unsafe {
+                    cudarc::driver::result::memcpy_htod_async(
+                        rep_pen_ptr as cudarc::driver::sys::CUdeviceptr, &self.mtp_pen_rep_host[..cap], stream
+                    ).expect("htod_async mtp_pen_rep");
+                    cudarc::driver::result::memcpy_htod_async(
+                        presence_ptr as cudarc::driver::sys::CUdeviceptr, &self.mtp_pen_presence_host[..cap], stream
+                    ).expect("htod_async mtp_pen_presence");
+                    cudarc::driver::result::memcpy_htod_async(
+                        freq_ptr as cudarc::driver::sys::CUdeviceptr, &self.mtp_pen_freq_host[..cap], stream
+                    ).expect("htod_async mtp_pen_freq");
+                }
                 // Per-column values overwrote the cached uniform ones: the next uniform caller re-uploads.
                 self.pen_const_key = None;
             }
             (None, None) => unreachable!("verify_pen_upload: no values"),
         }
-        // No dev().synchronize(): host-blocking NULL-stream copies + the blocking compute stream
-        // already order these before the verify kernels that read them (invariant I1).
         crate::gpu::VerifyPenalty {
-            slots_ptr: *self.mtp_pen_slots.as_ref().unwrap().device_ptr(),
-            extra_ptr: *self.mtp_pen_extra.as_ref().unwrap().device_ptr(),
+            slots_ptr,
+            extra_ptr,
             cnt_ptr: *self.bufs.pen_cnt_dev.device_ptr(),
             pbits_ptr: *self.bufs.pen_pbits_dev.device_ptr(),
-            rep_pen_ptr: *self.mtp_pen_rep.as_ref().unwrap().device_ptr(),
-            presence_ptr: *self.mtp_pen_presence.as_ref().unwrap().device_ptr(),
-            freq_ptr: *self.mtp_pen_freq.as_ref().unwrap().device_ptr(),
+            rep_pen_ptr,
+            presence_ptr,
+            freq_ptr,
         }
     }
 
@@ -822,33 +865,48 @@ impl BatchScheduler {
                     }
                     keys[k] = lane.seed;
                 }
-                self.gpu.dev().htod_sync_copy_into(&toks, &mut self.bufs.token_ids_dev).unwrap();
-                self.gpu.dev().htod_sync_copy_into(&pos, &mut self.bufs.pos_dev).unwrap();
-                self.gpu.dev().htod_sync_copy_into(&slot_ids, &mut self.bufs.slot_ids_dev).unwrap();
-                self.gpu.dev().htod_sync_copy_into(&rep_pen, &mut self.bufs.rep_pen_dev).unwrap();
-                self.gpu.dev().htod_sync_copy_into(&presence_pen, &mut self.bufs.presence_dev).unwrap();
-                self.gpu.dev().htod_sync_copy_into(&frequency_pen, &mut self.bufs.frequency_dev).unwrap();
+                self.bufs.tokens_host[..mb].copy_from_slice(&toks);
+                self.bufs.pos_host[..mb].copy_from_slice(&pos);
+                self.bufs.slot_ids_host[..mb].copy_from_slice(&slot_ids);
+                self.bufs.rep_pen_host[..mb].copy_from_slice(&rep_pen);
+                self.bufs.presence_host[..mb].copy_from_slice(&presence_pen);
+                self.bufs.frequency_host[..mb].copy_from_slice(&frequency_pen);
+                let gstream = self.gpu.stream_raw();
+                unsafe {
+                    use cudarc::driver::result::memcpy_htod_async;
+                    use cudarc::driver::sys::CUdeviceptr;
+                    memcpy_htod_async(*self.bufs.token_ids_dev.device_ptr() as CUdeviceptr, &self.bufs.tokens_host[..mb], gstream).unwrap();
+                    memcpy_htod_async(*self.bufs.pos_dev.device_ptr() as CUdeviceptr, &self.bufs.pos_host[..mb], gstream).unwrap();
+                    memcpy_htod_async(*self.bufs.slot_ids_dev.device_ptr() as CUdeviceptr, &self.bufs.slot_ids_host[..mb], gstream).unwrap();
+                    memcpy_htod_async(*self.bufs.rep_pen_dev.device_ptr() as CUdeviceptr, &self.bufs.rep_pen_host[..mb], gstream).unwrap();
+                    memcpy_htod_async(*self.bufs.presence_dev.device_ptr() as CUdeviceptr, &self.bufs.presence_host[..mb], gstream).unwrap();
+                    memcpy_htod_async(*self.bufs.frequency_dev.device_ptr() as CUdeviceptr, &self.bufs.frequency_host[..mb], gstream).unwrap();
+                }
                 if any_sampling {
                     // Sampling params are per-request constants; upload them with the keys (the
                     // draws themselves are produced on-device by seed_advance_b from the keys —
                     // seeds_dev is NEVER uploaded under the resident loop).
-                    let mut t: Vec<f32> = batch_idx.iter()
-                        .map(|&i| self.lanes[i].as_ref().unwrap().temperature).collect();
-                    t.resize(mb, 1.0);
-                    let mut ki: Vec<i32> = batch_idx.iter()
-                        .map(|&i| crate::sampler::gpu_top_k(self.lanes[i].as_ref().unwrap().top_k)).collect();
-                    ki.resize(mb, 1);
-                    let mut p: Vec<f32> = batch_idx.iter()
-                        .map(|&i| self.lanes[i].as_ref().unwrap().top_p).collect();
-                    p.resize(mb, 1.0);
-                    let mut mp: Vec<f32> = batch_idx.iter()
-                        .map(|&i| self.lanes[i].as_ref().unwrap().min_p).collect();
-                    mp.resize(mb, 0.0);
-                    self.gpu.dev().htod_sync_copy_into(&t, &mut self.bufs.temps_dev).unwrap();
-                    self.gpu.dev().htod_sync_copy_into(&ki, &mut self.bufs.topk_dev).unwrap();
-                    self.gpu.dev().htod_sync_copy_into(&p, &mut self.bufs.topp_dev).unwrap();
-                    self.gpu.dev().htod_sync_copy_into(&mp, &mut self.bufs.minp_dev).unwrap();
-                    self.gpu.dev().htod_sync_copy_into(&keys, &mut self.bufs.seeds_key_dev).unwrap();
+                    self.bufs.temps_host[..mb].fill(1.0);
+                    self.bufs.topk_host[..mb].fill(1);
+                    self.bufs.topp_host[..mb].fill(1.0);
+                    self.bufs.minp_host[..mb].fill(0.0);
+                    for (k, &i) in batch_idx.iter().enumerate() {
+                        let lane = self.lanes[i].as_ref().unwrap();
+                        self.bufs.temps_host[k] = lane.temperature;
+                        self.bufs.topk_host[k] = crate::sampler::gpu_top_k(lane.top_k);
+                        self.bufs.topp_host[k] = lane.top_p;
+                        self.bufs.minp_host[k] = lane.min_p;
+                    }
+                    self.bufs.seeds_key_host[..mb].copy_from_slice(&keys);
+                    unsafe {
+                        use cudarc::driver::result::memcpy_htod_async;
+                        use cudarc::driver::sys::CUdeviceptr;
+                        memcpy_htod_async(*self.bufs.temps_dev.device_ptr() as CUdeviceptr, &self.bufs.temps_host[..mb], gstream).unwrap();
+                        memcpy_htod_async(*self.bufs.topk_dev.device_ptr() as CUdeviceptr, &self.bufs.topk_host[..mb], gstream).unwrap();
+                        memcpy_htod_async(*self.bufs.topp_dev.device_ptr() as CUdeviceptr, &self.bufs.topp_host[..mb], gstream).unwrap();
+                        memcpy_htod_async(*self.bufs.minp_dev.device_ptr() as CUdeviceptr, &self.bufs.minp_host[..mb], gstream).unwrap();
+                        memcpy_htod_async(*self.bufs.seeds_key_dev.device_ptr() as CUdeviceptr, &self.bufs.seeds_key_host[..mb], gstream).unwrap();
+                    }
                 }
                 self.resident_dirty = false;
             }
@@ -917,42 +975,43 @@ impl BatchScheduler {
             }
             toks
         } else {
-            // ---- today's path, VERBATIM (uploads + dispatch) ----
-            let mut toks = vec![0i32; mb];
-            let mut pos = vec![0i32; mb];
-            let mut rep_pen = vec![1.0f32; mb];
-            let mut presence_pen = vec![0.0f32; mb];
-            let mut frequency_pen = vec![0.0f32; mb];
+            // ---- non-resident path (stream-ordered async H2D, zero NULL-stream spin) ----
+            self.bufs.tokens_host[..mb].fill(0);
+            self.bufs.pos_host[..mb].fill(0);
+            self.bufs.slot_ids_host[..mb].fill(0);
+            self.bufs.rep_pen_host[..mb].fill(1.0);
+            self.bufs.presence_host[..mb].fill(0.0);
+            self.bufs.frequency_host[..mb].fill(0.0);
             for (k, &i) in batch_idx.iter().enumerate() {
                 let lane = self.lanes[i].as_ref().unwrap();
-                toks[k] = lane.last_tok as i32;
-                pos[k] = lane.pos as i32;
-                // LOOPFIX: the penalty itself is the slot's whole-output state (pen_sync above);
-                // only a penalized lane gets non-neutral VALUES (its counts are maintained).
+                self.bufs.tokens_host[k] = lane.last_tok as i32;
+                self.bufs.pos_host[k] = lane.pos as i32;
+                self.bufs.slot_ids_host[k] = lane.phys as i32;
                 if lane.has_penalty() {
-                    rep_pen[k] = lane.rep_penalty;
-                    presence_pen[k] = lane.presence_penalty;
-                    frequency_pen[k] = lane.frequency_penalty;
+                    self.bufs.rep_pen_host[k] = lane.rep_penalty;
+                    self.bufs.presence_host[k] = lane.presence_penalty;
+                    self.bufs.frequency_host[k] = lane.frequency_penalty;
                 }
             }
-            let mut slot_ids: Vec<i32> = (0..s)
-                .map(|k| self.lanes[batch_idx[k]].as_ref().unwrap().phys as i32).collect();
-            slot_ids.resize(mb, 0);
-            self.gpu.dev().htod_sync_copy_into(&toks, &mut self.bufs.tokens_dev).unwrap();
-            self.gpu.dev().htod_sync_copy_into(&pos, &mut self.bufs.pos_dev).unwrap();
-            self.gpu.dev().htod_sync_copy_into(&slot_ids, &mut self.bufs.slot_ids_dev).unwrap();
-            // The three penalty VALUE arrays only need uploading when some lane is actually penalized,
-            // plus ONE clear when the last penalized lane departs (so its values cannot linger into an
-            // unpenalized successor — pen_apply_b returns at once on a neutral row).
+            let gstream = self.gpu.stream_raw();
+            unsafe {
+                use cudarc::driver::result::memcpy_htod_async;
+                use cudarc::driver::sys::CUdeviceptr;
+                memcpy_htod_async(*self.bufs.tokens_dev.device_ptr() as CUdeviceptr, &self.bufs.tokens_host[..mb], gstream).unwrap();
+                memcpy_htod_async(*self.bufs.pos_dev.device_ptr() as CUdeviceptr, &self.bufs.pos_host[..mb], gstream).unwrap();
+                memcpy_htod_async(*self.bufs.slot_ids_dev.device_ptr() as CUdeviceptr, &self.bufs.slot_ids_host[..mb], gstream).unwrap();
+            }
             let any_pen = batch_idx.iter().any(|&i| self.lanes[i].as_ref().unwrap().has_penalty());
             if any_pen || self.pen_had {
-                self.gpu.dev().htod_sync_copy_into(&rep_pen, &mut self.bufs.rep_pen_dev).unwrap();
-                self.gpu.dev().htod_sync_copy_into(&presence_pen, &mut self.bufs.presence_dev).unwrap();
-                self.gpu.dev().htod_sync_copy_into(&frequency_pen, &mut self.bufs.frequency_dev).unwrap();
+                unsafe {
+                    use cudarc::driver::result::memcpy_htod_async;
+                    use cudarc::driver::sys::CUdeviceptr;
+                    memcpy_htod_async(*self.bufs.rep_pen_dev.device_ptr() as CUdeviceptr, &self.bufs.rep_pen_host[..mb], gstream).unwrap();
+                    memcpy_htod_async(*self.bufs.presence_dev.device_ptr() as CUdeviceptr, &self.bufs.presence_host[..mb], gstream).unwrap();
+                    memcpy_htod_async(*self.bufs.frequency_dev.device_ptr() as CUdeviceptr, &self.bufs.frequency_host[..mb], gstream).unwrap();
+                }
                 self.pen_had = any_pen;
             }
-            // No dev().synchronize(): host-blocking NULL-stream copies + the blocking compute stream
-            // already order these before the kernels/graph replay that read them (invariant I1).
 
             let toks = if can_graph {
                 let graph = self.graphs.get(&s).unwrap();
@@ -963,29 +1022,29 @@ impl BatchScheduler {
                 let tps: Vec<f32> = batch_idx.iter().map(|&i| self.lanes[i].as_ref().unwrap().top_p).collect();
                 let mps: Vec<f32> = batch_idx.iter().map(|&i| self.lanes[i].as_ref().unwrap().min_p).collect();
                 if self.gpu_sample {
-                    // htod sampling params + fresh seeds into bufs (NULL stream), then dispatch to the
-                    // captured decode+sample graph when available, else the non-graph core.
-                    let mut t = temps.clone(); t.resize(mb, 1.0);
-                    let mut ki: Vec<i32> = tks.iter().map(|&x| crate::sampler::gpu_top_k(x)).collect(); ki.resize(mb, 1);
-                    let mut p = tps.clone(); p.resize(mb, 1.0);
-                    let mut mp = mps.clone(); mp.resize(mb, 0.0);
-                    // Seed sample_b from each lane's own PRNG, not rand::random(). The lane already
-                    // carries a seed (from the request's `seed` field), and the MTP path honours it —
-                    // drawing a fresh OS-random seed here meant an explicit `"seed": 42` was silently
-                    // ignored on the plain-sampler path, so identical requests were irreproducible.
-                    // Advance each lane's key once per decode step, exactly as the MTP path does.
-                    let mut sd: Vec<u32> = Vec::with_capacity(mb);
+                    self.bufs.temps_host[..mb].fill(1.0);
+                    self.bufs.topk_host[..mb].fill(1);
+                    self.bufs.topp_host[..mb].fill(1.0);
+                    self.bufs.minp_host[..mb].fill(0.0);
+                    self.bufs.seeds_host[..mb].fill(0);
                     for k in 0..s {
+                        self.bufs.temps_host[k] = temps[k];
+                        self.bufs.topk_host[k] = crate::sampler::gpu_top_k(tks[k]);
+                        self.bufs.topp_host[k] = tps[k];
+                        self.bufs.minp_host[k] = mps[k];
                         let lane = self.lanes[batch_idx[k]].as_mut().unwrap();
-                        sd.push(rng_u32(lane.seed, RNG_DOM_SAMPLE, 0));
+                        self.bufs.seeds_host[k] = rng_u32(lane.seed, RNG_DOM_SAMPLE, 0);
                         lane.seed = splitmix64(lane.seed);
                     }
-                    sd.resize(mb, 0);
-                    self.gpu.dev().htod_sync_copy_into(&t, &mut self.bufs.temps_dev).unwrap();
-                    self.gpu.dev().htod_sync_copy_into(&ki, &mut self.bufs.topk_dev).unwrap();
-                    self.gpu.dev().htod_sync_copy_into(&p, &mut self.bufs.topp_dev).unwrap();
-                    self.gpu.dev().htod_sync_copy_into(&mp, &mut self.bufs.minp_dev).unwrap();
-                    self.gpu.dev().htod_sync_copy_into(&sd, &mut self.bufs.seeds_dev).unwrap();
+                    unsafe {
+                        use cudarc::driver::result::memcpy_htod_async;
+                        use cudarc::driver::sys::CUdeviceptr;
+                        memcpy_htod_async(*self.bufs.temps_dev.device_ptr() as CUdeviceptr, &self.bufs.temps_host[..mb], gstream).unwrap();
+                        memcpy_htod_async(*self.bufs.topk_dev.device_ptr() as CUdeviceptr, &self.bufs.topk_host[..mb], gstream).unwrap();
+                        memcpy_htod_async(*self.bufs.topp_dev.device_ptr() as CUdeviceptr, &self.bufs.topp_host[..mb], gstream).unwrap();
+                        memcpy_htod_async(*self.bufs.minp_dev.device_ptr() as CUdeviceptr, &self.bufs.minp_host[..mb], gstream).unwrap();
+                        memcpy_htod_async(*self.bufs.seeds_dev.device_ptr() as CUdeviceptr, &self.bufs.seeds_host[..mb], gstream).unwrap();
+                    }
                     // No dev().synchronize(): host-blocking NULL-stream copies + the blocking compute
                     // stream already order these before the sample kernels/replay (invariant I1).
                     // W2: never replay a captured sample graph when a schema mask is armed — the

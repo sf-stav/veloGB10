@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub const MAX_DECODE_ROWS: usize = 64;
-pub const PREFILL_CHUNK: usize = 512;
+pub const PREFILL_CHUNK: usize = 2048;
 pub const MAX_ATTN_SPLITS: usize = 32;
 pub const MAX_DENSE_SK: usize = 8;
 
@@ -52,19 +52,19 @@ pub fn launch_dense_gemm(
         let mut ka = KArgs::new();
         let name = match w {
             Mc5DenseWeight::Fp8 { w8, sc, .. } => {
-                ka.ptr(*w8.device_ptr()).ptr(*sc.device_ptr());
+                ka.ptr(w8.device_ptr_u64()).ptr(*sc.device_ptr());
                 "mc5_fp8_b32_wide"
             }
             Mc5DenseWeight::Bf12 { w12, esc_off, esc_kv, eb, .. } => {
-                ka.ptr(*w12.device_ptr()).ptr(*esc_off.device_ptr()).ptr(*esc_kv.device_ptr()).u32(*eb);
+                ka.ptr(w12.device_ptr_u64()).ptr(*esc_off.device_ptr()).ptr(*esc_kv.device_ptr()).u32(*eb);
                 "mc5_bf12_wide"
             }
             Mc5DenseWeight::Bf16 { w16, .. } => {
-                ka.ptr(*w16.device_ptr());
+                ka.ptr(w16.device_ptr_u64());
                 "mc5_bf16_wide"
             }
             Mc5DenseWeight::Nvfp4 { w4, gs, .. } => {
-                ka.ptr(*w4.device_ptr()).ptr(*gs.device_ptr());
+                ka.ptr(w4.device_ptr_u64()).ptr(*gs.device_ptr());
                 "mc5_nvfp4_b32_wide"
             }
         };
@@ -81,19 +81,19 @@ pub fn launch_dense_gemm(
         let mut ka = KArgs::new();
         let name = match w {
             Mc5DenseWeight::Fp8 { w8, sc, .. } => {
-                ka.ptr(*w8.device_ptr()).ptr(*sc.device_ptr());
+                ka.ptr(w8.device_ptr_u64()).ptr(*sc.device_ptr());
                 "mc5_fp8_b32_dec_sk"
             }
             Mc5DenseWeight::Bf12 { w12, esc_off, esc_kv, eb, .. } => {
-                ka.ptr(*w12.device_ptr()).ptr(*esc_off.device_ptr()).ptr(*esc_kv.device_ptr()).u32(*eb);
+                ka.ptr(w12.device_ptr_u64()).ptr(*esc_off.device_ptr()).ptr(*esc_kv.device_ptr()).u32(*eb);
                 "mc5_bf12_dec_sk"
             }
             Mc5DenseWeight::Bf16 { w16, .. } => {
-                ka.ptr(*w16.device_ptr());
+                ka.ptr(w16.device_ptr_u64());
                 "mc5_bf16_dec_sk"
             }
             Mc5DenseWeight::Nvfp4 { w4, gs, .. } => {
-                ka.ptr(*w4.device_ptr()).ptr(*gs.device_ptr());
+                ka.ptr(w4.device_ptr_u64()).ptr(*gs.device_ptr());
                 "mc5_nvfp4_b32_dec_sk"
             }
         };
@@ -116,22 +116,22 @@ pub fn launch_dense_gemm(
     let gx = (ntiles as u32).div_ceil(tpb as u32);
     let mut ka = KArgs::new();
     let name = match (w, ks) {
-        (Mc5DenseWeight::Fp8 { w8, sc, .. }, 1) => { ka.ptr(*w8.device_ptr()).ptr(*sc.device_ptr()); "mc5_fp8_b32_dec_ks1" }
-        (Mc5DenseWeight::Fp8 { w8, sc, .. }, 2) => { ka.ptr(*w8.device_ptr()).ptr(*sc.device_ptr()); "mc5_fp8_b32_dec_ks2" }
-        (Mc5DenseWeight::Fp8 { w8, sc, .. }, 4) => { ka.ptr(*w8.device_ptr()).ptr(*sc.device_ptr()); "mc5_fp8_b32_dec_ks4" }
-        (Mc5DenseWeight::Fp8 { w8, sc, .. }, _) => { ka.ptr(*w8.device_ptr()).ptr(*sc.device_ptr()); "mc5_fp8_b32_dec_ks8" }
-        (Mc5DenseWeight::Bf12 { w12, esc_off, esc_kv, eb, .. }, 1) => { ka.ptr(*w12.device_ptr()).ptr(*esc_off.device_ptr()).ptr(*esc_kv.device_ptr()).u32(*eb); "mc5_bf12_dec_ks1" }
-        (Mc5DenseWeight::Bf12 { w12, esc_off, esc_kv, eb, .. }, 2) => { ka.ptr(*w12.device_ptr()).ptr(*esc_off.device_ptr()).ptr(*esc_kv.device_ptr()).u32(*eb); "mc5_bf12_dec_ks2" }
-        (Mc5DenseWeight::Bf12 { w12, esc_off, esc_kv, eb, .. }, 4) => { ka.ptr(*w12.device_ptr()).ptr(*esc_off.device_ptr()).ptr(*esc_kv.device_ptr()).u32(*eb); "mc5_bf12_dec_ks4" }
-        (Mc5DenseWeight::Bf12 { w12, esc_off, esc_kv, eb, .. }, _) => { ka.ptr(*w12.device_ptr()).ptr(*esc_off.device_ptr()).ptr(*esc_kv.device_ptr()).u32(*eb); "mc5_bf12_dec_ks8" }
-        (Mc5DenseWeight::Bf16 { w16, .. }, 1) => { ka.ptr(*w16.device_ptr()); "mc5_bf16_dec_ks1" }
-        (Mc5DenseWeight::Bf16 { w16, .. }, 2) => { ka.ptr(*w16.device_ptr()); "mc5_bf16_dec_ks2" }
-        (Mc5DenseWeight::Bf16 { w16, .. }, 4) => { ka.ptr(*w16.device_ptr()); "mc5_bf16_dec_ks4" }
-        (Mc5DenseWeight::Bf16 { w16, .. }, _) => { ka.ptr(*w16.device_ptr()); "mc5_bf16_dec_ks8" }
-        (Mc5DenseWeight::Nvfp4 { w4, gs, .. }, 1) => { ka.ptr(*w4.device_ptr()).ptr(*gs.device_ptr()); "mc5_nvfp4_b32_dec_ks1" }
-        (Mc5DenseWeight::Nvfp4 { w4, gs, .. }, 2) => { ka.ptr(*w4.device_ptr()).ptr(*gs.device_ptr()); "mc5_nvfp4_b32_dec_ks2" }
-        (Mc5DenseWeight::Nvfp4 { w4, gs, .. }, 4) => { ka.ptr(*w4.device_ptr()).ptr(*gs.device_ptr()); "mc5_nvfp4_b32_dec_ks4" }
-        (Mc5DenseWeight::Nvfp4 { w4, gs, .. }, _) => { ka.ptr(*w4.device_ptr()).ptr(*gs.device_ptr()); "mc5_nvfp4_b32_dec_ks8" }
+        (Mc5DenseWeight::Fp8 { w8, sc, .. }, 1) => { ka.ptr(w8.device_ptr_u64()).ptr(*sc.device_ptr()); "mc5_fp8_b32_dec_ks1" }
+        (Mc5DenseWeight::Fp8 { w8, sc, .. }, 2) => { ka.ptr(w8.device_ptr_u64()).ptr(*sc.device_ptr()); "mc5_fp8_b32_dec_ks2" }
+        (Mc5DenseWeight::Fp8 { w8, sc, .. }, 4) => { ka.ptr(w8.device_ptr_u64()).ptr(*sc.device_ptr()); "mc5_fp8_b32_dec_ks4" }
+        (Mc5DenseWeight::Fp8 { w8, sc, .. }, _) => { ka.ptr(w8.device_ptr_u64()).ptr(*sc.device_ptr()); "mc5_fp8_b32_dec_ks8" }
+        (Mc5DenseWeight::Bf12 { w12, esc_off, esc_kv, eb, .. }, 1) => { ka.ptr(w12.device_ptr_u64()).ptr(*esc_off.device_ptr()).ptr(*esc_kv.device_ptr()).u32(*eb); "mc5_bf12_dec_ks1" }
+        (Mc5DenseWeight::Bf12 { w12, esc_off, esc_kv, eb, .. }, 2) => { ka.ptr(w12.device_ptr_u64()).ptr(*esc_off.device_ptr()).ptr(*esc_kv.device_ptr()).u32(*eb); "mc5_bf12_dec_ks2" }
+        (Mc5DenseWeight::Bf12 { w12, esc_off, esc_kv, eb, .. }, 4) => { ka.ptr(w12.device_ptr_u64()).ptr(*esc_off.device_ptr()).ptr(*esc_kv.device_ptr()).u32(*eb); "mc5_bf12_dec_ks4" }
+        (Mc5DenseWeight::Bf12 { w12, esc_off, esc_kv, eb, .. }, _) => { ka.ptr(w12.device_ptr_u64()).ptr(*esc_off.device_ptr()).ptr(*esc_kv.device_ptr()).u32(*eb); "mc5_bf12_dec_ks8" }
+        (Mc5DenseWeight::Bf16 { w16, .. }, 1) => { ka.ptr(w16.device_ptr_u64()); "mc5_bf16_dec_ks1" }
+        (Mc5DenseWeight::Bf16 { w16, .. }, 2) => { ka.ptr(w16.device_ptr_u64()); "mc5_bf16_dec_ks2" }
+        (Mc5DenseWeight::Bf16 { w16, .. }, 4) => { ka.ptr(w16.device_ptr_u64()); "mc5_bf16_dec_ks4" }
+        (Mc5DenseWeight::Bf16 { w16, .. }, _) => { ka.ptr(w16.device_ptr_u64()); "mc5_bf16_dec_ks8" }
+        (Mc5DenseWeight::Nvfp4 { w4, gs, .. }, 1) => { ka.ptr(w4.device_ptr_u64()).ptr(*gs.device_ptr()); "mc5_nvfp4_b32_dec_ks1" }
+        (Mc5DenseWeight::Nvfp4 { w4, gs, .. }, 2) => { ka.ptr(w4.device_ptr_u64()).ptr(*gs.device_ptr()); "mc5_nvfp4_b32_dec_ks2" }
+        (Mc5DenseWeight::Nvfp4 { w4, gs, .. }, 4) => { ka.ptr(w4.device_ptr_u64()).ptr(*gs.device_ptr()); "mc5_nvfp4_b32_dec_ks4" }
+        (Mc5DenseWeight::Nvfp4 { w4, gs, .. }, _) => { ka.ptr(w4.device_ptr_u64()).ptr(*gs.device_ptr()); "mc5_nvfp4_b32_dec_ks8" }
     };
     ka.ptr(x_bf16).ptr(y_raw).i32(ldy as i32).i32(m as i32).i32(k as i32)
         .i32(ntiles as i32).i32(n as i32).i32(out_mode);
@@ -303,7 +303,7 @@ pub struct MiniCpm5GpuEngine {
     d_lane_freq: CudaSlice<f32>,
     d_lane_pres: CudaSlice<f32>,
 
-    d_res_f32: CudaSlice<f32>,
+    d_res_bf16: CudaSlice<u16>,
     d_norm_bf16: CudaSlice<u16>,
     d_qkv_f32: CudaSlice<f32>,
     d_q_f32: CudaSlice<f32>,
@@ -322,18 +322,34 @@ pub struct MiniCpm5GpuEngine {
     d_topk_idx: CudaSlice<i32>,
     d_topk_wt: CudaSlice<f32>,
     d_sorted_tok: CudaSlice<i32>,
+    d_sorted_wt: CudaSlice<f32>,
     d_tok_route_pos: CudaSlice<i32>,
     d_tiles: CudaSlice<u8>, // Mc5MoeTile[] (16 B each)
     d_total_tiles: CudaSlice<i32>,
+    d_delta_q1615: CudaSlice<i32>,
     d_tfq5_gu_part: CudaSlice<f32>,
     d_tfq5_act_rot: CudaSlice<u16>,
     d_tfq5_act_sc: CudaSlice<f32>,
+    d_tfq5_gt_fp8: CudaSlice<u32>,
+    d_tfq5_up_fp8: CudaSlice<u32>,
+    d_tfq5_gt_sc: CudaSlice<f32>,
+    d_tfq5_up_sc: CudaSlice<f32>,
+    d_tfq5_act_fp8: CudaSlice<u32>,
     d_bf16_moe_act: CudaSlice<u16>,
     d_moe_yf: CudaSlice<f32>,
 
-    // Dense Split-K scratch
+    // Dense W8A8 FP8 activation scratch + Split-K scratch
+    d_dense_x_e4m3: CudaSlice<u8>,
+    d_dense_x_sc: CudaSlice<f32>,
     d_sk_partial: CudaSlice<f32>,
     d_sk_done: CudaSlice<u32>,
+
+    // Lazily grown shared head-major rotated BF16 KV scratch for SealKV fast GQA FA2 prefill
+    // Layout: [nkv][pf_kv_stride][128] BF16 (only 64 MiB at 64K TP=1; 1 layer shared across all 28!)
+    d_pf_k_bf16: Option<CudaSlice<u16>>,
+    d_pf_v_bf16: Option<CudaSlice<u16>>,
+    pf_kv_stride: usize,
+    max_gqa_per_kvh: usize,
 
     // Captured 5-layer DWarp taps: [PREFILL_CHUNK, 5, H] BF16
     pub d_taps_bf16: CudaSlice<u16>,
@@ -362,7 +378,7 @@ impl MiniCpm5GpuEngine {
         let kv = MiniCpm5KvPool::new(
             dev, &model.cfg, &model.rank, opts.kv_dtype, opts.max_lanes, opts.max_seq_len,
         )?;
-        let prefix_budget = if opts.prefix_cache { 2usize << 30 } else { 0 };
+        let prefix_budget = if opts.prefix_cache { 4usize << 30 } else { 0 };
         let prefix_cache = MiniCpm5PrefixCache::new(prefix_budget);
 
         let h = model.cfg.hidden_size;
@@ -378,6 +394,21 @@ impl MiniCpm5GpuEngine {
         let max_routes = max_m * topk;
         let max_moe_tiles = e_cnt + max_routes / 16 + 16;
         let moe_ni_loc = model.rank.moe_ni_local();
+        let max_dense_k = h.max(nq * hd).max(max_inter);
+        let has_tfq5 = model.pw_lut_e4m3.is_some();
+        let gu_part_elems = if has_tfq5 {
+            MAX_DECODE_ROWS * topk * 2 * 4 * moe_ni_loc
+        } else {
+            1
+        };
+        let moe_yf_elems = if has_tfq5 {
+            MAX_DECODE_ROWS * topk * h
+        } else {
+            max_routes * h
+        };
+        let tfq5_fp8_x_elems = if has_tfq5 { max_routes * (h / 4) } else { 1 };
+        let tfq5_fp8_x_sc_elems = if has_tfq5 { max_routes * (h / 128).max(1) } else { 1 };
+        let tfq5_fp8_act_elems = if has_tfq5 { max_routes * (moe_ni_loc / 4).max(1) } else { 1 };
         let vn_pad = (model.rank.vn + 3) & !3;
         let hist_stride = vn_pad;
         let world = xport.world.max(1);
@@ -387,6 +418,13 @@ impl MiniCpm5GpuEngine {
         // 16B alignment for `all_gather_bytes_raw` (4 floats = 16 B)
         let tops_stride = ((6 + 2 * vp_k_loc) + 3) & !3;
         let vocab_pad = (model.cfg.vocab_size + 15) & !15;
+        let mut kvh_counts = vec![0usize; nkv.max(1)];
+        for &kh in &model.rank.q_to_kvh {
+            if (kh as usize) < kvh_counts.len() {
+                kvh_counts[kh as usize] += 1;
+            }
+        }
+        let max_gqa_per_kvh = kvh_counts.into_iter().max().unwrap_or(1).max(1);
 
         Ok(Self {
             dev: dev.clone(),
@@ -407,7 +445,7 @@ impl MiniCpm5GpuEngine {
             d_lane_rep: dev.htod_copy(vec![1.0f32; MINICPM5_MAX_LANES])?,
             d_lane_freq: dev.alloc_zeros(MINICPM5_MAX_LANES)?,
             d_lane_pres: dev.alloc_zeros(MINICPM5_MAX_LANES)?,
-            d_res_f32: dev.alloc_zeros(max_m * h)?,
+            d_res_bf16: dev.alloc_zeros(max_m * h)?,
             d_norm_bf16: dev.alloc_zeros(max_m * h)?,
             d_qkv_f32: dev.alloc_zeros(max_m * qkv_dim)?,
             d_q_f32: dev.alloc_zeros(max_m * nq * hd)?,
@@ -424,16 +462,29 @@ impl MiniCpm5GpuEngine {
             d_topk_idx: dev.alloc_zeros(max_routes)?,
             d_topk_wt: dev.alloc_zeros(max_routes)?,
             d_sorted_tok: dev.alloc_zeros(max_routes)?,
+            d_sorted_wt: dev.alloc_zeros(max_routes)?,
             d_tok_route_pos: dev.alloc_zeros(max_routes)?,
             d_tiles: dev.alloc_zeros(max_moe_tiles * std::mem::size_of::<Mc5MoeTile>())?,
             d_total_tiles: dev.alloc_zeros(1)?,
-            d_tfq5_gu_part: dev.alloc_zeros(max_routes * 2 * 2 * moe_ni_loc)?, // sk_n <= 2
+            d_delta_q1615: dev.alloc_zeros(max_m * h)?,
+            d_tfq5_gu_part: dev.alloc_zeros(gu_part_elems)?,
             d_tfq5_act_rot: dev.alloc_zeros(max_routes * moe_ni_loc)?,
             d_tfq5_act_sc: dev.alloc_zeros(max_routes * (moe_ni_loc / 128).max(1))?,
+            d_tfq5_gt_fp8: dev.alloc_zeros(tfq5_fp8_x_elems)?,
+            d_tfq5_up_fp8: dev.alloc_zeros(tfq5_fp8_x_elems)?,
+            d_tfq5_gt_sc: dev.alloc_zeros(tfq5_fp8_x_sc_elems)?,
+            d_tfq5_up_sc: dev.alloc_zeros(tfq5_fp8_x_sc_elems)?,
+            d_tfq5_act_fp8: dev.alloc_zeros(tfq5_fp8_act_elems)?,
             d_bf16_moe_act: dev.alloc_zeros(max_routes * moe_ni_loc)?,
-            d_moe_yf: dev.alloc_zeros(max_routes * h)?,
+            d_moe_yf: dev.alloc_zeros(moe_yf_elems)?,
+            d_dense_x_e4m3: dev.alloc_zeros(max_m * max_dense_k)?,
+            d_dense_x_sc: dev.alloc_zeros(max_m * max_dense_k.div_ceil(128))?,
             d_sk_partial: dev.alloc_zeros(128 * MAX_DENSE_SK * 256)?,
             d_sk_done: dev.alloc_zeros(128)?,
+            d_pf_k_bf16: None,
+            d_pf_v_bf16: None,
+            pf_kv_stride: 0,
+            max_gqa_per_kvh,
             d_taps_bf16: dev.alloc_zeros(max_m * 5 * h)?,
             d_logits: dev.alloc_zeros(MAX_DECODE_ROWS * vn_pad)?,
             d_tops_gather: dev.alloc_zeros(world * MAX_DECODE_ROWS * tops_stride)?,
@@ -474,6 +525,70 @@ impl MiniCpm5GpuEngine {
         Ok(())
     }
 
+    /// Lazily allocate/grow the 1-layer shared rotated BF16 KV scratch for SealKV GQA FA2 prefill.
+    fn ensure_pf_kv_scratch(&mut self, end_pos: usize) -> Result<()> {
+        if !self.kv.dtype.is_sealkv() || end_pos <= self.pf_kv_stride {
+            return Ok(());
+        }
+        // Round up to 4096-token multiples (capped at kv_cap) to avoid repeated reallocation on growing prompts.
+        let want = ((end_pos + 4095) & !4095).min(self.kv.kv_cap.max(end_pos));
+        let elems = self.model.rank.kv_hn * want * self.model.cfg.head_dim;
+        self.d_pf_k_bf16 = Some(self.dev.alloc_zeros(elems)?);
+        self.d_pf_v_bf16 = Some(self.dev.alloc_zeros(elems)?);
+        self.pf_kv_stride = want;
+        Ok(())
+    }
+
+    /// Dense GEMM launcher with automatic native W8A8 FP8 E4M3 TC (`m16n8k32.e4m3`) on `Fp8`
+    /// weights for prefill (`m >= 64`), falling back to `launch_dense_gemm` for decode / BF12 / BF16.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_dense_auto(
+        &self,
+        st: sys::CUstream,
+        w: &Mc5DenseWeight,
+        x_bf16: u64,
+        y_raw: u64,
+        sk_p: u64,
+        sk_d: u64,
+        ldy: usize,
+        m: usize,
+        out_mode: i32,
+    ) -> Result<()> {
+        if m >= 64 {
+            if let Mc5DenseWeight::Fp8 { w8, sc, n, k, ntiles } = w {
+                let nb = k.div_ceil(128);
+                {
+                    let mut ka = KArgs::new();
+                    ka.ptr(x_bf16)
+                        .ptr(*self.d_dense_x_e4m3.device_ptr())
+                        .ptr(*self.d_dense_x_sc.device_ptr())
+                        .i32(m as i32)
+                        .i32(*k as i32);
+                    self.kernels.launch_on(
+                        st, "mc5_quant_x_bf16_to_e4m3_b128",
+                        (nb as u32, m as u32, 1), (32, 1, 1), 0, &mut ka,
+                    )?;
+                }
+                let gx = (*ntiles as u32).div_ceil(8);
+                let gy = (m as u32).div_ceil(64);
+                let mut ka = KArgs::new();
+                ka.ptr(w8.device_ptr_u64())
+                    .ptr(*sc.device_ptr())
+                    .ptr(*self.d_dense_x_e4m3.device_ptr())
+                    .ptr(*self.d_dense_x_sc.device_ptr())
+                    .ptr(y_raw)
+                    .i32(ldy as i32)
+                    .i32(m as i32)
+                    .i32(*k as i32)
+                    .i32(*ntiles as i32)
+                    .i32(*n as i32)
+                    .i32(out_mode);
+                return self.kernels.launch_on(st, "mc5_fp8_b32_wide_w8a8", (gx, gy, 1), (256, 1, 1), 0, &mut ka);
+            }
+        }
+        launch_dense_gemm(self.kernels, st, w, x_bf16, y_raw, sk_p, sk_d, ldy, m, out_mode)
+    }
+
     /// Core 28-layer forward body (`rows <= PREFILL_CHUNK`, capturable inside CUDA Graph for decode/verify!).
     #[allow(clippy::too_many_arguments)]
     fn run_layers(
@@ -481,6 +596,8 @@ impl MiniCpm5GpuEngine {
         st: sys::CUstream,
         rows: usize,
         is_prefill: bool,
+        pf_pos0: usize,
+        pf_lane: usize,
         n_splits: usize,
         rows_per_cta: usize,
         capture_taps: bool,
@@ -500,13 +617,13 @@ impl MiniCpm5GpuEngine {
         let tree_ptr = if has_tree_mask { *self.d_tree_mask.device_ptr() } else { 0 };
         let kv_pos_ptr = if has_kv_pos { *self.d_kv_pos.device_ptr() } else { 0 };
 
-        // 1. Embedding lookup -> `d_res_f32`
+        // 1. Embedding lookup -> `d_res_bf16` (2x less residual BW & unlocks ST-TP-004 fused AR+ResNorm!)
         {
             let mut ka = KArgs::new();
-            ka.ptr(*self.model.embed_tokens.device_ptr())
+            ka.ptr(self.model.embed_ptr())
                 .ptr(*self.d_tok_ids.device_ptr())
-                .ptr(*self.d_res_f32.device_ptr())
                 .ptr(0)
+                .ptr(*self.d_res_bf16.device_ptr())
                 .i32(rows as i32)
                 .i32(h as i32)
                 .i32(0)
@@ -517,20 +634,19 @@ impl MiniCpm5GpuEngine {
         // Initial input_layernorm for L0
         {
             let mut ka = KArgs::new();
-            ka.ptr(*self.d_res_f32.device_ptr())
+            ka.ptr(*self.d_res_bf16.device_ptr())
                 .ptr(*self.model.layers[0].in_norm.device_ptr())
                 .ptr(*self.d_norm_bf16.device_ptr())
-                .ptr(0)
                 .i32(rows as i32)
                 .i32(h as i32)
                 .f32(eps);
-            self.kernels.launch_on(st, "mc5_rmsnorm_f32_to_bf16", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+            self.kernels.launch_on(st, "mc5_rmsnorm_bf16_to_bf16", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
         }
 
         for (l, layer) in self.model.layers.iter().enumerate() {
             // 2. QKV (+ Gate) projection
-            launch_dense_gemm(
-                self.kernels, st, &layer.wqkv,
+            self.launch_dense_auto(
+                st, &layer.wqkv,
                 *self.d_norm_bf16.device_ptr(), *self.d_qkv_f32.device_ptr(),
                 sk_p, sk_d, qkv_dim, rows, 0,
             )?;
@@ -578,11 +694,33 @@ impl MiniCpm5GpuEngine {
             // 4. Attention + Fused `sigmoid(Gate)`
             let gate_ptr = if self.model.cfg.use_gated_attention { *self.d_gate_bf16.device_ptr() } else { 0 };
             let direct_out = if n_splits == 1 { *self.d_attn_bf16.device_ptr() } else { 0 };
-            let use_gqa_tc = !is_prefill && self.model.rank.uniform_gqa_shift.is_some();
+            let use_fast_pf = is_prefill && rows >= 16 && n_splits == 1 && !has_tree_mask;
+            let use_gqa_tc = !use_fast_pf && self.model.rank.uniform_gqa_shift.is_some();
 
             match &self.kv.layers[l] {
                 Mc5LayerKv::Bf16 { k, v } => {
-                    if use_gqa_tc {
+                    if use_fast_pf {
+                        let min_br_t = (128 / self.max_gqa_per_kvh).max(1);
+                        let gx = (rows as u32).div_ceil(min_br_t as u32);
+                        let mut ka = KArgs::new();
+                        ka.ptr(*self.d_q_f32.device_ptr())
+                            .ptr(*k.device_ptr())
+                            .ptr(*v.device_ptr())
+                            .ptr(gate_ptr)
+                            .ptr(*self.model.q_to_kvh.device_ptr())
+                            .ptr(*self.d_attn_bf16.device_ptr())
+                            .i32(rows as i32)
+                            .i32(nq as i32)
+                            .i32(nkv as i32)
+                            .i32(self.kv.kv_cap as i32)
+                            .i32(pf_pos0 as i32)
+                            .i32(pf_lane as i32)
+                            .f32(scale);
+                        self.kernels.launch_on(
+                            st, "mc5_attn_prefill_gqa_tc_bf16",
+                            (gx, nkv as u32, 1), (256, 1, 1), 0, &mut ka,
+                        )?;
+                    } else if use_gqa_tc {
                         let gs = self.model.rank.uniform_gqa_shift.unwrap();
                         let rpc = rows_per_cta.min(16 >> gs).max(1);
                         let mut ka = KArgs::new();
@@ -630,7 +768,51 @@ impl MiniCpm5GpuEngine {
                 Mc5LayerKv::SealKv { k_sink, v_sink, k_tail, v_tail, sealed_buf } => {
                     let lut = *self.kv.seal_lut_f16.as_ref().unwrap().device_ptr();
                     let is_k4 = self.kv.dtype == MiniCpm5KvDtype::SealKvK4V2;
-                    if use_gqa_tc {
+                    if use_fast_pf && self.pf_kv_stride >= pf_pos0 + rows {
+                        let pf_k = *self.d_pf_k_bf16.as_ref().unwrap().device_ptr();
+                        let pf_v = *self.d_pf_v_bf16.as_ref().unwrap().device_ptr();
+                        let end_len = pf_pos0 + rows;
+                        // 4a. Dequantize [0..end_len) once into rotated-space BF16 scratch (zero unrotation!)
+                        let dq_name = if is_k4 { "mc5_sealkv_dequant_rot_k4v2" } else { "mc5_sealkv_dequant_rot_k2v2" };
+                        {
+                            let mut ka = KArgs::new();
+                            ka.ptr(pf_k).ptr(pf_v)
+                                .ptr(*k_sink.device_ptr()).ptr(*v_sink.device_ptr())
+                                .ptr(*k_tail.device_ptr()).ptr(*v_tail.device_ptr())
+                                .ptr(*sealed_buf.device_ptr()).ptr(*self.kv.seal_end_dev.device_ptr())
+                                .ptr(lut)
+                                .i32(pf_lane as i32)
+                                .i32(nkv as i32)
+                                .i32(self.kv.max_blocks as i32)
+                                .i32(end_len as i32)
+                                .i32(self.pf_kv_stride as i32);
+                            self.kernels.launch_on(
+                                st, dq_name,
+                                ((end_len as u32).div_ceil(4), nkv as u32, 1),
+                                (128, 1, 1), 0, &mut ka,
+                            )?;
+                        }
+                        // 4b. High-throughput GQA-grouped FA2 TC with fused RHT-128_inv + sigmoid(Gate) epilogue!
+                        let min_br_t = (128 / self.max_gqa_per_kvh).max(1);
+                        let gx = (rows as u32).div_ceil(min_br_t as u32);
+                        let mut ka = KArgs::new();
+                        ka.ptr(*self.d_q_f32.device_ptr())
+                            .ptr(pf_k).ptr(pf_v)
+                            .ptr(gate_ptr)
+                            .ptr(*self.model.q_to_kvh.device_ptr())
+                            .ptr(*self.d_attn_bf16.device_ptr())
+                            .i32(rows as i32)
+                            .i32(nq as i32)
+                            .i32(nkv as i32)
+                            .i32(self.pf_kv_stride as i32)
+                            .i32(pf_pos0 as i32)
+                            .i32(pf_lane as i32)
+                            .f32(scale);
+                        self.kernels.launch_on(
+                            st, "mc5_attn_prefill_gqa_tc_sealkv_rot",
+                            (gx, nkv as u32, 1), (256, 1, 1), 0, &mut ka,
+                        )?;
+                    } else if use_gqa_tc {
                         let gs = self.model.rank.uniform_gqa_shift.unwrap();
                         let rpc = rows_per_cta.min(16 >> gs).max(1);
                         let kname = if is_k4 { "mc5_attn_gqa_tc_sealkv_k4v2" } else { "mc5_attn_gqa_tc_sealkv_k2v2" };
@@ -683,52 +865,72 @@ impl MiniCpm5GpuEngine {
                 }
             }
 
-            // 5. O_proj + AllReduce (native dual-rail BF16-io wire when TP>1 & decode!) + post_attention_layernorm
-            if self.xport.world > 1 && self.opts.wire_bf16 && !is_prefill {
-                launch_dense_gemm(
-                    self.kernels, st, &layer.wo,
+            // 5. O_proj + AllReduce (ST-TP-004 fused 1-RTT K22 AR+ResNorm+L2Prefetch in decode,
+            //    Q8_128 Direct RS+AG in prefill!) + post_attention_layernorm
+            if self.xport.world > 1 && self.opts.wire_bf16 {
+                self.launch_dense_auto(
+                    st, &layer.wo,
                     *self.d_attn_bf16.device_ptr(), *self.d_delta_bf16.device_ptr(),
                     sk_p, sk_d, h, rows, 1,
                 )?;
-                if self.xport.try_all_reduce_bf16_io(&self.dev, st, *self.d_delta_bf16.device_ptr(), rows * h)? {
-                    let mut ka = KArgs::new();
-                    ka.ptr(*self.d_res_f32.device_ptr()).ptr(*self.d_delta_bf16.device_ptr())
-                        .ptr(*layer.post_norm.device_ptr()).ptr(*self.d_norm_bf16.device_ptr())
-                        .ptr(0).ptr(0).i32(rows as i32).i32(h as i32).f32(eps);
-                    self.kernels.launch_on(st, "mc5_res_add_bf16_rmsnorm", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
-                } else {
-                    launch_dense_gemm(
-                        self.kernels, st, &layer.wo,
-                        *self.d_attn_bf16.device_ptr(), *self.d_delta_f32.device_ptr(),
-                        sk_p, sk_d, h, rows, 0,
-                    )?;
-                    self.xport.all_reduce_f32(&self.dev, st, *self.d_delta_f32.device_ptr(), rows * h)?;
-                    let mut ka = KArgs::new();
-                    ka.ptr(*self.d_res_f32.device_ptr()).ptr(*self.d_delta_f32.device_ptr())
-                        .ptr(*layer.post_norm.device_ptr()).ptr(*self.d_norm_bf16.device_ptr())
-                        .ptr(0).ptr(0).i32(rows as i32).i32(h as i32).f32(eps);
-                    self.kernels.launch_on(st, "mc5_res_add_rmsnorm", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                let (pf_ptr, pf_bytes) = match &layer.mlp {
+                    Mc5LayerMlpDev::Dense { gate_up, .. } => gate_up.prefetch_span(),
+                    Mc5LayerMlpDev::Moe { shared_gu, .. } => shared_gu.prefetch_span(),
+                };
+                let fused = !is_prefill && self.xport.try_all_reduce_resnorm_bf16(
+                    &self.dev, st,
+                    *self.d_norm_bf16.device_ptr(),
+                    *self.d_res_bf16.device_ptr(),
+                    *self.d_delta_bf16.device_ptr(),
+                    *layer.post_norm.device_ptr(),
+                    h, rows, eps, pf_ptr, pf_bytes,
+                )?;
+                if !fused {
+                    let ar_ok = if is_prefill {
+                        self.xport.try_all_reduce_bf16_prefill(&self.dev, st, *self.d_delta_bf16.device_ptr(), rows * h)?
+                    } else {
+                        self.xport.try_all_reduce_bf16_io(&self.dev, st, *self.d_delta_bf16.device_ptr(), rows * h)?
+                    };
+                    if ar_ok {
+                        let mut ka = KArgs::new();
+                        ka.ptr(*self.d_res_bf16.device_ptr()).ptr(*self.d_delta_bf16.device_ptr())
+                            .ptr(*layer.post_norm.device_ptr()).ptr(*self.d_norm_bf16.device_ptr())
+                            .i32(rows as i32).i32(h as i32).f32(eps);
+                        self.kernels.launch_on(st, "mc5_res_add_bf16_to_bf16_rmsnorm", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                    } else {
+                        self.launch_dense_auto(
+                            st, &layer.wo,
+                            *self.d_attn_bf16.device_ptr(), *self.d_delta_f32.device_ptr(),
+                            sk_p, sk_d, h, rows, 0,
+                        )?;
+                        self.xport.all_reduce_f32(&self.dev, st, *self.d_delta_f32.device_ptr(), rows * h)?;
+                        let mut ka = KArgs::new();
+                        ka.ptr(*self.d_res_bf16.device_ptr()).ptr(*self.d_delta_f32.device_ptr())
+                            .ptr(*layer.post_norm.device_ptr()).ptr(*self.d_norm_bf16.device_ptr())
+                            .i32(rows as i32).i32(h as i32).f32(eps);
+                        self.kernels.launch_on(st, "mc5_res_add_f32_to_bf16_rmsnorm", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                    }
                 }
             } else {
-                launch_dense_gemm(
-                    self.kernels, st, &layer.wo,
+                self.launch_dense_auto(
+                    st, &layer.wo,
                     *self.d_attn_bf16.device_ptr(), *self.d_delta_f32.device_ptr(),
                     sk_p, sk_d, h, rows, 0,
                 )?;
                 self.xport.all_reduce_f32(&self.dev, st, *self.d_delta_f32.device_ptr(), rows * h)?;
                 let mut ka = KArgs::new();
-                ka.ptr(*self.d_res_f32.device_ptr()).ptr(*self.d_delta_f32.device_ptr())
+                ka.ptr(*self.d_res_bf16.device_ptr()).ptr(*self.d_delta_f32.device_ptr())
                     .ptr(*layer.post_norm.device_ptr()).ptr(*self.d_norm_bf16.device_ptr())
-                    .ptr(0).ptr(0).i32(rows as i32).i32(h as i32).f32(eps);
-                self.kernels.launch_on(st, "mc5_res_add_rmsnorm", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                    .i32(rows as i32).i32(h as i32).f32(eps);
+                self.kernels.launch_on(st, "mc5_res_add_f32_to_bf16_rmsnorm", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
             }
 
             // 6. MLP (L0 dense SwiGLU OR L1..27 Dyn-EP/StaticEp/InnerTp MoE + shared_experts)
             match &layer.mlp {
                 Mc5LayerMlpDev::Dense { gate_up, down } => {
                     let inter = self.model.rank.l0_in;
-                    launch_dense_gemm(
-                        self.kernels, st, gate_up,
+                    self.launch_dense_auto(
+                        st, gate_up,
                         *self.d_norm_bf16.device_ptr(), *self.d_mlp_gu_f32.device_ptr(),
                         sk_p, sk_d, 2 * inter, rows, 0,
                     )?;
@@ -737,8 +939,8 @@ impl MiniCpm5GpuEngine {
                         .ptr(*self.d_mlp_act_bf16.device_ptr())
                         .ptr(0).i32(rows as i32).i32(inter as i32);
                     self.kernels.launch_on(st, "mc5_swiglu_packed_f32_to_bf16", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
-                    launch_dense_gemm(
-                        self.kernels, st, down,
+                    self.launch_dense_auto(
+                        st, down,
                         *self.d_mlp_act_bf16.device_ptr(), *self.d_delta_f32.device_ptr(),
                         sk_p, sk_d, h, rows, 0,
                     )?;
@@ -748,6 +950,11 @@ impl MiniCpm5GpuEngine {
                 } => {
                     let e_cnt = self.model.cfg.n_routed_experts;
                     let topk = self.model.cfg.num_experts_per_tok;
+                    let use_tfq5_wide = is_prefill
+                        && rows >= 32
+                        && self.model.pw_lut_e4m3.is_some()
+                        && experts_tfq5.as_ref().is_some_and(|tf| tf.gt_rx2 <= 8 && tf.up_rx2 <= 8 && tf.dn_rx2 <= 8);
+                    let tile_m = if use_tfq5_wide { 64 } else { 16 };
 
                     // 6a. Exact FP32 router + sigmoid + bias + top-16 + Dyn-EP/StaticEp/InnerTp tile plan
                     {
@@ -756,7 +963,19 @@ impl MiniCpm5GpuEngine {
                             .ptr(*router_w_f32.device_ptr())
                             .ptr(*self.d_router_logits.device_ptr())
                             .i32(rows as i32).i32(h as i32).i32(e_cnt as i32);
-                        self.kernels.launch_on(st, "mc5_router_proj_f32", (e_cnt as u32, rows as u32, 1), (128, 1, 1), 0, &mut ka)?;
+                        if rows >= 32 {
+                            self.kernels.launch_on(
+                                st, "mc5_router_proj_f32_wide",
+                                ((e_cnt as u32).div_ceil(8), (rows as u32).div_ceil(32), 1),
+                                (256, 1, 1), 0, &mut ka,
+                            )?;
+                        } else {
+                            self.kernels.launch_on(
+                                st, "mc5_router_proj_f32_dec",
+                                (e_cnt as u32, 1, 1),
+                                (128, 1, 1), 0, &mut ka,
+                            )?;
+                        }
                     }
                     {
                         let mut ka = KArgs::new();
@@ -766,16 +985,22 @@ impl MiniCpm5GpuEngine {
                             .ptr(*self.d_topk_wt.device_ptr())
                             .i32(rows as i32).i32(e_cnt as i32).i32(topk as i32)
                             .f32(self.model.cfg.routed_scaling_factor);
-                        self.kernels.launch_on(st, "mc5_router_sigmoid_topk", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                        if e_cnt <= 160 && topk <= 32 {
+                            self.kernels.launch_on(st, "mc5_router_sigmoid_topk_warp32", (rows as u32, 1, 1), (32, 1, 1), 0, &mut ka)?;
+                        } else {
+                            self.kernels.launch_on(st, "mc5_router_sigmoid_topk", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                        }
                     }
                     {
                         let mut ka = KArgs::new();
                         ka.ptr(*self.d_topk_idx.device_ptr())
+                            .ptr(*self.d_topk_wt.device_ptr())
                             .ptr(*self.d_sorted_tok.device_ptr())
+                            .ptr(if use_tfq5_wide { *self.d_sorted_wt.device_ptr() } else { 0 })
                             .ptr(*self.d_tok_route_pos.device_ptr())
                             .ptr(*self.d_tiles.device_ptr())
                             .ptr(*self.d_total_tiles.device_ptr())
-                            .i32(rows as i32).i32(e_cnt as i32).i32(topk as i32).i32(16)
+                            .i32(rows as i32).i32(e_cnt as i32).i32(topk as i32).i32(tile_m)
                             .i32(self.model.rank.moe_layout.kernel_mode())
                             .i32(self.model.rank.rank as i32)
                             .i32(self.model.rank.world as i32)
@@ -788,8 +1013,8 @@ impl MiniCpm5GpuEngine {
                     // 6b. Shared expert (`sh_in` local TP slice -> `d_shared_out_f32`)
                     {
                         let sh_in = self.model.rank.sh_in;
-                        launch_dense_gemm(
-                            self.kernels, st, shared_gu,
+                        self.launch_dense_auto(
+                            st, shared_gu,
                             *self.d_norm_bf16.device_ptr(), *self.d_mlp_gu_f32.device_ptr(),
                             sk_p, sk_d, 2 * sh_in, rows, 0,
                         )?;
@@ -798,8 +1023,8 @@ impl MiniCpm5GpuEngine {
                             .ptr(*self.d_mlp_act_bf16.device_ptr())
                             .ptr(0).i32(rows as i32).i32(sh_in as i32);
                         self.kernels.launch_on(st, "mc5_swiglu_packed_f32_to_bf16", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
-                        launch_dense_gemm(
-                            self.kernels, st, shared_down,
+                        self.launch_dense_auto(
+                            st, shared_down,
                             *self.d_mlp_act_bf16.device_ptr(), *self.d_shared_out_f32.device_ptr(),
                             sk_p, sk_d, h, rows, 0,
                         )?;
@@ -807,66 +1032,114 @@ impl MiniCpm5GpuEngine {
 
                     // 6c. Routed Experts (Asym-TFQ5 OR Raw BF16)
                     let world = self.model.rank.world.max(1);
-                    let max_t = if world > 1 && self.model.rank.moe_layout == crate::minicpm5::config::MiniCpm5MoeLayout::DynEp {
-                        // LPT Dyn-EP guarantees balanced tiles across ranks; avoids launching (world-1)/world idle CTAs!
-                        ((rows * topk).div_ceil(world) + 24).min(rows * topk).min(self.max_moe_tiles) as u32
+                    let max_t = if use_tfq5_wide {
+                        (e_cnt + (rows * topk) / 64).min(self.max_moe_tiles) as u32
+                    } else if world > 1 && self.model.rank.moe_layout == crate::minicpm5::config::MiniCpm5MoeLayout::DynEp {
+                        // LPT Dyn-EP guarantees balanced tiles across ranks; tight +8 slack eliminates idle CTAs!
+                        ((rows * topk).div_ceil(world) + 8).min(rows * topk).min(self.max_moe_tiles) as u32
                     } else {
                         (rows * topk).min(self.max_moe_tiles) as u32
                     };
                     if let Some(tf) = experts_tfq5 {
-                        let lut = *self.model.pw_lut_fp16.as_ref().unwrap().device_ptr();
                         let ni_loc = tf.moe_ni_local;
-                        // Saturate all 48 GB10 SMs at small per-rank tile counts (`sk_n = 4` fits with 8x headroom when `rows <= 32`)!
-                        let est_rank_routes = (rows * topk) / world;
-                        let sk_n = if !is_prefill && rows <= 32 && est_rank_routes <= 24 {
-                            4usize
-                        } else if !is_prefill && rows <= 32 && est_rank_routes <= 96 {
-                            2usize
-                        } else {
-                            1usize
-                        };
                         let nbr_gu = (ni_loc / 128) as u32;
                         let nbr_dn = (h / 128) as u32;
-                        {
-                            let mut ka = KArgs::new();
-                            ka.ptr(*tf.gt_w.device_ptr()).ptr(*tf.gt_sc.device_ptr()).ptr(*tf.gt_su.device_ptr())
-                                .ptr(*tf.up_w.device_ptr()).ptr(*tf.up_sc.device_ptr()).ptr(*tf.up_su.device_ptr())
-                                .ptr(lut)
-                                .ptr(*self.d_norm_bf16.device_ptr())
-                                .ptr(*self.d_sorted_tok.device_ptr())
-                                .ptr(*self.d_tiles.device_ptr())
-                                .ptr(*self.d_total_tiles.device_ptr())
-                                .ptr(*self.d_tfq5_gu_part.device_ptr())
-                                .u64(tf.gt_w_stride).u64(tf.up_w_stride)
-                                .i32(h as i32).i32(ni_loc as i32)
-                                .i32(tf.gt_rx2).i32(tf.up_rx2).i32(sk_n as i32);
-                            self.kernels.launch_on(st, "mc5_tfq5_gu_part", (max_t, 2 * nbr_gu, sk_n as u32), (256, 1, 1), 0, &mut ka)?;
-                        }
-                        {
-                            let mut ka = KArgs::new();
-                            ka.ptr(*self.d_tfq5_gu_part.device_ptr())
-                                .ptr(*tf.gt_sv.device_ptr()).ptr(*tf.up_sv.device_ptr()).ptr(*tf.dn_su.device_ptr())
-                                .ptr(*self.d_tiles.device_ptr()).ptr(*self.d_total_tiles.device_ptr())
-                                .ptr(*self.d_tfq5_act_rot.device_ptr()).ptr(*self.d_tfq5_act_sc.device_ptr())
-                                .i32(ni_loc as i32).i32(sk_n as i32);
-                            self.kernels.launch_on(st, "mc5_tfq5_gu_epilogue", (max_t, nbr_gu, 1), (128, 1, 1), 0, &mut ka)?;
-                        }
-                        {
-                            let mut ka = KArgs::new();
-                            ka.ptr(*tf.dn_w.device_ptr()).ptr(*tf.dn_sc.device_ptr()).ptr(*tf.dn_sv.device_ptr())
-                                .ptr(lut)
-                                .ptr(*self.d_tfq5_act_rot.device_ptr()).ptr(*self.d_tfq5_act_sc.device_ptr())
-                                .ptr(*self.d_tiles.device_ptr()).ptr(*self.d_total_tiles.device_ptr())
-                                .ptr(*self.d_moe_yf.device_ptr())
-                                .u64(tf.dn_w_stride)
-                                .i32(h as i32).i32(ni_loc as i32).i32(tf.dn_rx2);
-                            self.kernels.launch_on(st, "mc5_tfq5_down", (max_t, nbr_dn, 1), (256, 1, 1), 0, &mut ka)?;
+                        if use_tfq5_wide {
+                            let lut8 = *self.model.pw_lut_e4m3.as_ref().unwrap().device_ptr();
+                            {
+                                let mut ka = KArgs::new();
+                                ka.ptr(*self.d_norm_bf16.device_ptr())
+                                    .ptr(*tf.gt_su.device_ptr())
+                                    .ptr(*tf.up_su.device_ptr())
+                                    .ptr(*self.d_sorted_tok.device_ptr())
+                                    .ptr(*self.d_tiles.device_ptr())
+                                    .ptr(*self.d_total_tiles.device_ptr())
+                                    .ptr(*self.d_tfq5_gt_fp8.device_ptr())
+                                    .ptr(*self.d_tfq5_gt_sc.device_ptr())
+                                    .ptr(*self.d_tfq5_up_fp8.device_ptr())
+                                    .ptr(*self.d_tfq5_up_sc.device_ptr())
+                                    .i32(h as i32);
+                                self.kernels.launch_on(st, "mc5_tfq5_prep_gu_fp8", ((h / 128) as u32, max_t, 1), (256, 1, 1), 0, &mut ka)?;
+                            }
+                            {
+                                let mut ka = KArgs::new();
+                                ka.ptr(tf.gt_w.device_ptr_u64()).ptr(*tf.gt_sc.device_ptr()).ptr(*tf.gt_sv.device_ptr())
+                                    .ptr(tf.up_w.device_ptr_u64()).ptr(*tf.up_sc.device_ptr()).ptr(*tf.up_sv.device_ptr())
+                                    .ptr(*tf.dn_su.device_ptr())
+                                    .ptr(lut8)
+                                    .ptr(*self.d_tfq5_gt_fp8.device_ptr()).ptr(*self.d_tfq5_gt_sc.device_ptr())
+                                    .ptr(*self.d_tfq5_up_fp8.device_ptr()).ptr(*self.d_tfq5_up_sc.device_ptr())
+                                    .ptr(*self.d_tiles.device_ptr()).ptr(*self.d_total_tiles.device_ptr())
+                                    .ptr(*self.d_tfq5_act_fp8.device_ptr()).ptr(*self.d_tfq5_act_sc.device_ptr())
+                                    .u64(tf.gt_w_stride).u64(tf.up_w_stride)
+                                    .i32(h as i32).i32(ni_loc as i32)
+                                    .i32(tf.gt_rx2).i32(tf.up_rx2);
+                                self.kernels.launch_on(st, "mc5_tfq5_gu_swiglu_wide_fp8", (max_t, nbr_gu, 1), (256, 1, 1), 0, &mut ka)?;
+                            }
+                            {
+                                let mut ka = KArgs::new();
+                                ka.ptr(tf.dn_w.device_ptr_u64()).ptr(*tf.dn_sc.device_ptr()).ptr(*tf.dn_sv.device_ptr())
+                                    .ptr(lut8)
+                                    .ptr(*self.d_tfq5_act_fp8.device_ptr()).ptr(*self.d_tfq5_act_sc.device_ptr())
+                                    .ptr(*self.d_sorted_tok.device_ptr()).ptr(*self.d_sorted_wt.device_ptr())
+                                    .ptr(*self.d_tiles.device_ptr()).ptr(*self.d_total_tiles.device_ptr())
+                                    .ptr(*self.d_delta_q1615.device_ptr())
+                                    .u64(tf.dn_w_stride)
+                                    .i32(h as i32).i32(ni_loc as i32).i32(tf.dn_rx2);
+                                self.kernels.launch_on(st, "mc5_tfq5_down_wide_fp8_q1615", (max_t, nbr_dn, 1), (256, 1, 1), 0, &mut ka)?;
+                            }
+                        } else {
+                            let lut = *self.model.pw_lut_fp16.as_ref().unwrap().device_ptr();
+                            // Saturate all 48 GB10 SMs at small per-rank tile counts (`sk_n = 4` fits with 8x headroom when `rows <= 32`)!
+                            let est_rank_routes = (rows * topk) / world;
+                            let sk_n = if !is_prefill && rows <= 32 && est_rank_routes <= 24 {
+                                4usize
+                            } else if !is_prefill && rows <= 32 && est_rank_routes <= 96 {
+                                2usize
+                            } else {
+                                1usize
+                            };
+                            {
+                                let mut ka = KArgs::new();
+                                ka.ptr(tf.gt_w.device_ptr_u64()).ptr(*tf.gt_sc.device_ptr()).ptr(*tf.gt_su.device_ptr())
+                                    .ptr(tf.up_w.device_ptr_u64()).ptr(*tf.up_sc.device_ptr()).ptr(*tf.up_su.device_ptr())
+                                    .ptr(lut)
+                                    .ptr(*self.d_norm_bf16.device_ptr())
+                                    .ptr(*self.d_sorted_tok.device_ptr())
+                                    .ptr(*self.d_tiles.device_ptr())
+                                    .ptr(*self.d_total_tiles.device_ptr())
+                                    .ptr(*self.d_tfq5_gu_part.device_ptr())
+                                    .u64(tf.gt_w_stride).u64(tf.up_w_stride)
+                                    .i32(h as i32).i32(ni_loc as i32)
+                                    .i32(tf.gt_rx2).i32(tf.up_rx2).i32(sk_n as i32);
+                                self.kernels.launch_on(st, "mc5_tfq5_gu_part", (max_t, 2 * nbr_gu, sk_n as u32), (256, 1, 1), 0, &mut ka)?;
+                            }
+                            {
+                                let mut ka = KArgs::new();
+                                ka.ptr(*self.d_tfq5_gu_part.device_ptr())
+                                    .ptr(*tf.gt_sv.device_ptr()).ptr(*tf.up_sv.device_ptr()).ptr(*tf.dn_su.device_ptr())
+                                    .ptr(*self.d_tiles.device_ptr()).ptr(*self.d_total_tiles.device_ptr())
+                                    .ptr(*self.d_tfq5_act_rot.device_ptr()).ptr(*self.d_tfq5_act_sc.device_ptr())
+                                    .i32(ni_loc as i32).i32(sk_n as i32);
+                                self.kernels.launch_on(st, "mc5_tfq5_gu_epilogue", (max_t, nbr_gu, 1), (128, 1, 1), 0, &mut ka)?;
+                            }
+                            {
+                                let mut ka = KArgs::new();
+                                ka.ptr(tf.dn_w.device_ptr_u64()).ptr(*tf.dn_sc.device_ptr()).ptr(*tf.dn_sv.device_ptr())
+                                    .ptr(lut)
+                                    .ptr(*self.d_tfq5_act_rot.device_ptr()).ptr(*self.d_tfq5_act_sc.device_ptr())
+                                    .ptr(*self.d_tiles.device_ptr()).ptr(*self.d_total_tiles.device_ptr())
+                                    .ptr(*self.d_moe_yf.device_ptr())
+                                    .u64(tf.dn_w_stride)
+                                    .i32(h as i32).i32(ni_loc as i32).i32(tf.dn_rx2);
+                                self.kernels.launch_on(st, "mc5_tfq5_down", (max_t, nbr_dn, 1), (256, 1, 1), 0, &mut ka)?;
+                            }
                         }
                     } else if let Some(bf) = experts_bf16 {
                         let ni_loc = bf.moe_ni_local;
                         {
                             let mut ka = KArgs::new();
-                            ka.ptr(*bf.gt_w.device_ptr()).ptr(*bf.up_w.device_ptr())
+                            ka.ptr(bf.gt_w.device_ptr_u64()).ptr(bf.up_w.device_ptr_u64())
                                 .ptr(*self.d_norm_bf16.device_ptr())
                                 .ptr(*self.d_sorted_tok.device_ptr())
                                 .ptr(*self.d_tiles.device_ptr()).ptr(*self.d_total_tiles.device_ptr())
@@ -876,7 +1149,7 @@ impl MiniCpm5GpuEngine {
                         }
                         {
                             let mut ka = KArgs::new();
-                            ka.ptr(*bf.dn_w.device_ptr()).ptr(*self.d_bf16_moe_act.device_ptr())
+                            ka.ptr(bf.dn_w.device_ptr_u64()).ptr(*self.d_bf16_moe_act.device_ptr())
                                 .ptr(*self.d_tiles.device_ptr()).ptr(*self.d_total_tiles.device_ptr())
                                 .ptr(*self.d_moe_yf.device_ptr())
                                 .i32(h as i32).i32(ni_loc as i32);
@@ -884,73 +1157,101 @@ impl MiniCpm5GpuEngine {
                         }
                     }
 
-                    // 6d. Fixed-order weighted combine + shared expert -> `d_delta_f32` (+ `d_delta_bf16`)
+                    // 6d. Fixed-order / Q16.15 deterministic combine + shared expert -> `d_delta_f32` (+ `d_delta_bf16`)
                     {
-                        let out_bf16 = if self.xport.world > 1 && self.opts.wire_bf16 && !is_prefill {
+                        let out_bf16 = if self.xport.world > 1 && self.opts.wire_bf16 {
                             *self.d_delta_bf16.device_ptr()
                         } else {
                             0
                         };
-                        let mut ka = KArgs::new();
-                        ka.ptr(*self.d_moe_yf.device_ptr())
-                            .ptr(*self.d_tok_route_pos.device_ptr())
-                            .ptr(*self.d_topk_wt.device_ptr())
-                            .ptr(*self.d_shared_out_f32.device_ptr())
-                            .ptr(*self.d_delta_f32.device_ptr())
-                            .ptr(out_bf16)
-                            .i32(rows as i32).i32(h as i32).i32(topk as i32);
-                        self.kernels.launch_on(st, "mc5_moe_weighted_combine_shared", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                        if use_tfq5_wide {
+                            let mut ka = KArgs::new();
+                            ka.ptr(*self.d_delta_q1615.device_ptr())
+                                .ptr(*self.d_shared_out_f32.device_ptr())
+                                .ptr(*self.d_delta_f32.device_ptr())
+                                .ptr(out_bf16)
+                                .i32(rows as i32).i32(h as i32);
+                            self.kernels.launch_on(st, "mc5_q1615_finalize_shared", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                        } else {
+                            let mut ka = KArgs::new();
+                            ka.ptr(*self.d_moe_yf.device_ptr())
+                                .ptr(*self.d_tok_route_pos.device_ptr())
+                                .ptr(*self.d_topk_wt.device_ptr())
+                                .ptr(*self.d_shared_out_f32.device_ptr())
+                                .ptr(*self.d_delta_f32.device_ptr())
+                                .ptr(out_bf16)
+                                .i32(rows as i32).i32(h as i32).i32(topk as i32);
+                            self.kernels.launch_on(st, "mc5_moe_weighted_combine_shared", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                        }
                     }
                 }
             }
 
-            // 7. MLP AllReduce + Residual Add + Next Layer `input_layernorm` (or final `norm`) + DWarp Tap Capture!
-            let next_norm_ptr = if l + 1 < self.model.layers.len() {
-                *self.model.layers[l + 1].in_norm.device_ptr()
+            // 7. MLP AllReduce (ST-TP-004 fused 1-RTT K22 AR+ResNorm+L2Prefetch in decode,
+            //    Q8_128 Direct RS+AG in prefill!) + Next Layer `input_layernorm` (or final `norm`) + DWarp Tap Capture!
+            let (next_norm_ptr, pf_ptr, pf_bytes) = if l + 1 < self.model.layers.len() {
+                let (pp, pb) = self.model.layers[l + 1].wqkv.prefetch_span();
+                (*self.model.layers[l + 1].in_norm.device_ptr(), pp, pb)
             } else {
-                *self.model.norm.device_ptr()
+                let (pp, pb) = self.model.lm_head.prefetch_span();
+                (*self.model.norm.device_ptr(), pp, pb)
             };
             let tap_idx = if capture_taps {
                 self.tap_layers.iter().position(|&tl| tl == l)
             } else {
                 None
             };
-            let tap_ptr = tap_idx.map(|ti| *self.d_taps_bf16.device_ptr() + (ti * h * 2) as u64);
 
-            // Use dual-rail BF16 AllReduce when eligible (no tap capture on this layer or separate tap capture)
-            let used_bf16_ar = if self.xport.world > 1 && self.opts.wire_bf16 && !is_prefill {
+            let mut done_resnorm = false;
+            if self.xport.world > 1 && self.opts.wire_bf16 {
                 if !self.model.cfg.is_moe_layer(l) {
                     let mut ka = KArgs::new();
                     ka.ptr(*self.d_delta_f32.device_ptr()).ptr(*self.d_delta_bf16.device_ptr())
                         .ptr(0).i32((rows * h) as i32);
                     self.kernels.launch_on(st, "mc5_f32_to_bf16", (((rows * h) as u32).div_ceil(256), 1, 1), (256, 1, 1), 0, &mut ka)?;
                 }
-                self.xport.try_all_reduce_bf16_io(&self.dev, st, *self.d_delta_bf16.device_ptr(), rows * h)?
-            } else {
-                false
-            };
-
-            if used_bf16_ar {
-                let mut ka = KArgs::new();
-                ka.ptr(*self.d_res_f32.device_ptr()).ptr(*self.d_delta_bf16.device_ptr())
-                    .ptr(next_norm_ptr).ptr(*self.d_norm_bf16.device_ptr())
-                    .ptr(0).ptr(0).i32(rows as i32).i32(h as i32).f32(eps);
-                self.kernels.launch_on(st, "mc5_res_add_bf16_rmsnorm", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
-            } else {
+                if !is_prefill
+                    && self.xport.try_all_reduce_resnorm_bf16(
+                        &self.dev, st,
+                        *self.d_norm_bf16.device_ptr(),
+                        *self.d_res_bf16.device_ptr(),
+                        *self.d_delta_bf16.device_ptr(),
+                        next_norm_ptr,
+                        h, rows, eps, pf_ptr, pf_bytes,
+                    )?
+                {
+                    done_resnorm = true;
+                } else {
+                    let ar_ok = if is_prefill {
+                        self.xport.try_all_reduce_bf16_prefill(&self.dev, st, *self.d_delta_bf16.device_ptr(), rows * h)?
+                    } else {
+                        self.xport.try_all_reduce_bf16_io(&self.dev, st, *self.d_delta_bf16.device_ptr(), rows * h)?
+                    };
+                    if ar_ok {
+                        let mut ka = KArgs::new();
+                        ka.ptr(*self.d_res_bf16.device_ptr()).ptr(*self.d_delta_bf16.device_ptr())
+                            .ptr(next_norm_ptr).ptr(*self.d_norm_bf16.device_ptr())
+                            .i32(rows as i32).i32(h as i32).f32(eps);
+                        self.kernels.launch_on(st, "mc5_res_add_bf16_to_bf16_rmsnorm", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                        done_resnorm = true;
+                    }
+                }
+            }
+            if !done_resnorm {
                 self.xport.all_reduce_f32(&self.dev, st, *self.d_delta_f32.device_ptr(), rows * h)?;
                 let mut ka = KArgs::new();
-                ka.ptr(*self.d_res_f32.device_ptr()).ptr(*self.d_delta_f32.device_ptr())
+                ka.ptr(*self.d_res_bf16.device_ptr()).ptr(*self.d_delta_f32.device_ptr())
                     .ptr(next_norm_ptr).ptr(*self.d_norm_bf16.device_ptr())
-                    .ptr(0).ptr(0).i32(rows as i32).i32(h as i32).f32(eps);
-                self.kernels.launch_on(st, "mc5_res_add_rmsnorm", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                    .i32(rows as i32).i32(h as i32).f32(eps);
+                self.kernels.launch_on(st, "mc5_res_add_f32_to_bf16_rmsnorm", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
             }
 
-            if let (Some(ti), Some(_)) = (tap_idx, tap_ptr) {
+            if let Some(ti) = tap_idx {
                 let mut ka = KArgs::new();
-                ka.ptr(*self.d_res_f32.device_ptr())
+                ka.ptr(*self.d_res_bf16.device_ptr())
                     .ptr(*self.d_taps_bf16.device_ptr())
                     .i32(rows as i32).i32(h as i32).i32(ti as i32);
-                self.kernels.launch_on(st, "mc5_capture_tap_bf16", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                self.kernels.launch_on(st, "mc5_capture_tap_bf16_direct", (rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
             }
         }
         Ok(())
@@ -974,8 +1275,25 @@ impl MiniCpm5GpuEngine {
         self.kernels.htod_async(&pos, *self.d_pos.device_ptr())?;
         self.kernels.htod_async(&lanes, *self.d_lane.device_ptr())?;
 
+        if rows >= 16 {
+            self.ensure_pf_kv_scratch(start_pos + rows)?;
+        }
+        let end_pos = start_pos + rows;
+        let pf_splits = if rows < 16 {
+            if end_pos >= 8192 { 16 } else if end_pos >= 2048 { 8 } else if end_pos >= 512 { 4 } else { 1 }
+        } else {
+            1
+        };
+        let pf_rpc = if rows < 16 {
+            if let Some(gs) = self.model.rank.uniform_gqa_shift { (16 >> gs).min(rows).max(1) } else { rows.min(16) }
+        } else {
+            16
+        };
+
         let st = self.kernels.stream;
-        self.run_layers(st, rows, true, 1, 16, capture_taps, false, false)?;
+        // ST-PTX-010: Keep full 24 MiB normal L2 during wide prefill GEMMs (avoids GB10 persisting-L2 cliff!)
+        crate::l2_pin::set_persisting_l2_phase(&self.dev, false);
+        self.run_layers(st, rows, true, start_pos, lane_id, pf_splits, pf_rpc, capture_taps, false, false)?;
         let _ = self.kv.seal_pending(self.kernels, lane_id, start_pos + rows)?;
 
         if !want_last_logits {
@@ -1046,6 +1364,8 @@ impl MiniCpm5GpuEngine {
         let has_tree = tree_mask.is_some();
         let has_kvp = kv_positions.is_some();
         let st = self.kernels.stream;
+        // ST-PTX-010: Re-arm persisting L2 partition (if `--l2-pin-mib > 0`) for decode/verify!
+        crate::l2_pin::set_persisting_l2_phase(&self.dev, true);
 
         let key = MiniCpm5GraphKey {
             kind: 0,
@@ -1058,7 +1378,7 @@ impl MiniCpm5GpuEngine {
         };
 
         let do_body = |eng: &Self| -> Result<()> {
-            eng.run_layers(st, rows, false, n_splits, rows_per_cta, capture_taps, has_tree, has_kvp)?;
+            eng.run_layers(st, rows, false, 0, 0, n_splits, rows_per_cta, capture_taps, has_tree, has_kvp)?;
             launch_dense_gemm(
                 eng.kernels, st, &eng.model.lm_head,
                 *eng.d_norm_bf16.device_ptr(), *eng.d_logits.device_ptr(),

@@ -83,7 +83,7 @@ impl GpuModel {
 
     /// index_qk_proj on `batch` columns → `[qk_dim, batch]` bf16 (heads*hd q | raw key), and the q
     /// heads normed (q_layernorm) + roped in place at the columns' positions (`cos`/`sin` [batch][rdim]).
-    fn qsa_qk(&self, pool: &mut Pool, idx: &GpuIndexer, hidden: &B, cos: &S, sin: &S, batch: usize) -> (B, usize) {
+    pub(super) fn qsa_qk(&self, pool: &mut Pool, idx: &GpuIndexer, hidden: &B, cos: &S, sin: &S, batch: usize) -> (B, usize) {
         let cfg = &self.cfg;
         let (hdx, heads) = (cfg.indexer_head_dim, cfg.indexer_n_heads);
         let qk_dim = (heads + 1) * hdx;
@@ -198,7 +198,7 @@ impl GpuModel {
                 && heads <= 4 && hdx <= 128 && k_budget <= 512
                 && match adindex_mode {
                     2 => nblk > k_budget,
-                    1 => nblk > 2048, // ctx > 8,192 where fused SMEM streaming beats cuBLAS + 5x DRAM passes
+                    1 => nblk > k_budget, // ctx > qsa_limit (4,096) where fused SMEM streaming beats cuBLAS + 5x DRAM passes
                     _ => false,
                 };
             if can_adindex {

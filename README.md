@@ -12,7 +12,7 @@ One binary serves a hand-selected set of large language models — dense, MoE, h
 
 ## Quickstart
 
-**Website & docs:** **[veloengine.ai](https://veloengine.ai)** — quickstart, guides, and live docs.
+**Website & docs:** **[veloengine.ai](https://veloengine.ai)** — quickstart, guides, live docs, and **[full performance benchmarks](https://veloengine.ai/bench/)**.
 
 **One-line binary installer** (aarch64 Linux, GB10 GPU; no build, no root):
 
@@ -50,7 +50,7 @@ All numbers are **directly measured** on GB10 clusters (DGX Spark, 128 GB unifie
 | **Qwen3.8-27B** | NVFP4-FULL + DFlash2/MTP | `69.4–72.2` / `52.3–66.6` tok/s | `2,053` / `40.0` (8K) | c=8: `228.0 / 214.0` | TP=1–8 |
 | **Kimi-K3.1-Pro** (2.8T) | VeloQ1-1.86bpw + DSpark-CHALICE | `32.2–45.6` / `80.3` c=8 (`T=1.0`) tok/s (TP=8) | `647–782` PF @ 64K, GPU MoonViT-V2 vision | c=8: `75.0–80.3` | TP=8 |
 | **Amazon Ergo** (1.1T / 56.9B) | Asym-TFQ5 3.0bpw + SealKV K4V2 + Ergo-DSpark | `51.1` / `35–40.8` tok/s (TP=8) | `634–726` (23.6K–41.4K) / `36.4` | warm prefix: `10,682 eff` (564 ms TTFT) | TP=4–8 |
-| **Qwen4-35B-A3B** | **VeloQ1-2.26bpw (25 GB, latest)** / Asym-TFQ5 ladder / FP8 / BF16 / RadixArk NVFP4 + DWarp-v2 | `107–149` (TP=1 VeloQ1) / `235–304` (TP=8 `T=1.0`) tok/s | `256K–1M` SealKV | c=8: `444–491` (TP=8) | TP=1–8 |
+| **Qwen4-35B-A3B** | **VeloQ1-2.26bpw (25 GB, latest)** / Asym-TFQ5 ladder / FP8 / BF16 / RadixArk NVFP4 + DWarp-v2 | **`107–149` (TP=1 VeloQ1) / `235–304` (TP=8 `T=1.0`) tok/s** | 250K prefill `97.7 s` (`2,522` tok/s, NIAH PASS) · 32K TTFT `12.35 s` · `256K–1M` SealKV | c=8: `444–491` (TP=8) · c=4: `165–192` (TP=1) | TP=1–8 |
 | **MiniCPM5-15B-A2.5B** | Asym-TFQ5-3.00bpw + DWarp-v1 | `612.3`–`682` / `368.7–621` tok/s (TP=8) | `2,093` (33K NIAH PASS) | c=32: `2,341.2` agg (DP4×TP2) | TP=1–8 + Pool |
 | **RecursiveSI Flint-v1.1** | NVFP4 / Asym-TFQ5-3.0bpw + Flint-DFlash2 | `116.1` / `165.1 med / 184.9 peak` tok/s | — | — | TP=1–8 |
 | **Qwen3.6-35B-A3B** | EXL3 3.5 bpw / NVFP4 + DFlash | `138.2` / `145.0` (EXL3) tok/s | `1,248` (2K NVFP4) | — | TP=1–8 |

@@ -141,7 +141,7 @@ impl GpuModel {
         // 2. Grouped expert MLP over the stacked fused weights → out [h, batch].
         // --gptq: per-expert Hessians of the bf16 experts' inputs (a no-op unless armed).
         if let (W::Bf16(gu), W::Bf16(_)) = (&moe.gate_up, &moe.down) { self.gptq_tap_moe(x, ids_ptr, batch, gu, h, mi, k); }
-        let mut out = pool.get_bf16(h * batch);
+        let mut out = pool.get_bf16(h * (batch + (batch & 1)));
         // AR landing 2: set by the arms whose final reduce stopped after K1 (the caller then
         // launches tp_reduce_resnorm_b instead of the full-rank norm kernel).
         let mut fused_out: Option<FusedPartial> = None;
@@ -1091,28 +1091,14 @@ impl GpuModel {
             pool.release_bf16(gu_buf, 2 * si_local * batch);
             a
         } else {
-            let mut sg = pool.get_bf16(si * batch);
-            let mut su = pool.get_bf16(si * batch);
-            self.gemm_act(&moe.shared.gate, x, &mut sg, h, si, batch);
-            self.gemm_act(&moe.shared.up,   x, &mut su, h, si, batch);
-            blaunch!(self, "silu_mul_b", grid(si*batch), (256,1,1), 0, (d(&sg), d(&sg), d(&su), (si*batch) as i32));
-            pool.release_bf16(su, si*batch);
-            if fold_shared {
-                // row-parallel down reads THIS rank's half of the full act: copy the half into a
-                // fresh buffer (local rows 0..si_local, the row-parallel convention) and reuse the
-                // normal gemm_act dispatch (every format and batch width). Offset in BYTES:
-                // rank·si_local·batch elements × 2.
-                let mut act_half = pool.get_bf16(si_local * batch);
-                let src = d(&sg) + (self.tp_rank.max(0) as u64) * (si_local as u64 * batch as u64 * 2);
-                unsafe {
-                    cudarc::driver::result::memcpy_dtod_async(*act_half.device_ptr() as cudarc::driver::sys::CUdeviceptr,
-                        src as cudarc::driver::sys::CUdeviceptr, si_local * batch * 2, self.stream.stream).unwrap();
-                }
-                pool.release_bf16(sg, si*batch);
-                act_half
-            } else {
-                sg
-            }
+            let mut sg = pool.get_bf16(si_local * batch);
+            let mut su = pool.get_bf16(si_local * batch);
+            self.gemm_act(&moe.shared.gate, x, &mut sg, h, si_local, batch);
+            self.gemm_act(&moe.shared.up,   x, &mut su, h, si_local, batch);
+            blaunch!(self, "silu_mul_b", grid(si_local * batch), (256, 1, 1), 0,
+                (d(&sg), d(&sg), d(&su), (si_local * batch) as i32));
+            pool.release_bf16(su, si_local * batch);
+            sg
         };
         // The shared contribution + its reduce placement. E8: the shared PARTIAL joins the routed
         // PARTIAL pre-reduce (the gate is a replicated per-token scalar; the combine is
@@ -1215,6 +1201,17 @@ impl GpuModel {
         block: (u32, u32, u32),
         params: &mut [*mut std::ffi::c_void],
     ) {
+        self.tfq5_launch_raw_smem(name, grid, block, 0, params);
+    }
+
+    pub(super) fn tfq5_launch_raw_smem(
+        &self,
+        name: &str,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        smem_bytes: u32,
+        params: &mut [*mut std::ffi::c_void],
+    ) {
         let raw = e11_raw_kernels().expect("e11_raw_kernels module load failed");
         let f = *raw.by_name.get(name).unwrap_or_else(|| panic!("missing raw kernel {name}"));
         let r = unsafe {
@@ -1222,7 +1219,7 @@ impl GpuModel {
                 f,
                 grid.0, grid.1, grid.2,
                 block.0, block.1, block.2,
-                0,
+                smem_bytes,
                 self.stream.stream,
                 params.as_mut_ptr(),
                 std::ptr::null_mut(),
@@ -1389,9 +1386,10 @@ impl GpuModel {
                     }
                 })
             });
-            let sk_default = if mi <= 128 {
+            let ep_sharded = (e_span as usize) < self.cfg.num_experts;
+            let sk_default = if mi <= 128 || (ep_sharded && mi <= 256) {
                 4usize
-            } else if mi <= 512 && nbc_h % 2 == 0 {
+            } else if (mi < 512 || ep_sharded) && nbc_h % 2 == 0 {
                 2usize
             } else {
                 1usize
@@ -1416,50 +1414,79 @@ impl GpuModel {
             // When `tfq5_lut_e4m3` is available and `batch >= 64` (unless `--tfq5-pf-fp16` is set),
             // runs Blackwell SM121a `BM=64` FP8 E4M3 `m16n8k32` wide prefill (4x fewer expert weight
             // DRAM reads + 2x Tensor-Core math rate vs legacy `BM=16` FP16).
-            const CHUNK_M: usize = 4096;
+            const CHUNK_M: usize = 8192;
             let use_wide_fp8 = self.tfq5_lut_e4m3.is_some()
                 && batch >= 64
                 && e_span <= 512
                 && crate::opts::var(crate::opt!("tfq5-pf-fp16")).is_err();
+            // Phase P4 determinism + precision fix: `tfq5_moe_down_wide_fp8_bf16_b` accumulates
+            // all K=8 active experts per token via `red.relaxed.gpu.global.add.noftz.bf16x2`
+            // (7-bit BF16 atomic add in nondeterministic CTA order), which injects per-layer
+            // cancellation noise across 40 layers and breaks run-to-run / packed-segment parity.
+            // For `ns <= det_max` (default 2048 — covering all short prompts and packed bursts,
+            // <=128 MiB `moe_yf`), keep full 2x-rate SM121a FP8 TC math via `tfq5_moe_down_wide_fp8_b`
+            // + deterministic fixed-order FP32 `tfq5_moe_combine_bf16_b` (`0.000000` exact!).
+            let det_max: usize = 2048;
             let cm = batch.min(CHUNK_M);
             let max_p = cm * k;
+            let det_yf_p = if use_wide_fp8 && cm <= det_max { max_p } else { (64 * k).min(max_p) };
             let tile_div = if use_wide_fp8 { 64 } else { 16 };
             let max_t = max_p.min(e_span as usize + max_p / tile_div).max(1);
             let mut pf_guard = self.tfq5_pf_scratch.lock().unwrap();
             let need_realloc = pf_guard.as_ref().map_or(true, |s| {
-                s.max_p < max_p || s.max_t < max_t || s.mi < mi || s.h < h
+                s.max_p < max_p
+                    || s.max_t < max_t
+                    || s.mi < mi
+                    || s.h < h
+                    || (use_wide_fp8 && (s.gt_fp8.len() < max_p * (h / 4) || s.gt_sc.len() < max_p * (h / 128) || s.act_rot.len() < max_p * (mi / 2) || s.moe_yf.len() < det_yf_p * h))
+                    || (!use_wide_fp8 && (s.gu_part.len() < max_p * 2 * mi || s.moe_yf.len() < max_p * h || s.act_rot.len() < max_p * mi))
             });
             if need_realloc {
                 if pf_guard.is_some() { self.sync_stream(); }
+                *pf_guard = None;
                 // Size up to at least `min(batch, CHUNK_M)` so short warmups don't over-alloc,
-                // while 4K-8K prefills allocate once and stay resident.
+                // while 8K prefills allocate once and stay resident (halves 13 GiB MoE weight reads).
                 let alloc_p = max_p.max(512 * k);
                 let alloc_t = max_t.max(alloc_p.min(e_span as usize + alloc_p / 16).max(1));
+                let legacy_p = if use_wide_fp8 { (64 * k).min(alloc_p) } else { alloc_p };
+                let yf_p = if use_wide_fp8 { det_yf_p.max(legacy_p) } else { alloc_p };
+                let act_rot_len = if use_wide_fp8 { (alloc_p * (mi / 2)).max(legacy_p * mi) } else { alloc_p * mi };
                 *pf_guard = Some(Tfq5PfScratch {
                     max_p: alloc_p,
                     max_t: alloc_t,
                     mi,
                     h,
                     sorted_tok: self.dev.alloc_zeros::<i32>(alloc_p).unwrap(),
+                    sorted_wt: self.dev.alloc_zeros::<f32>(alloc_p).unwrap(),
                     pair_pos: self.dev.alloc_zeros::<i32>(alloc_p).unwrap(),
                     tile_e: self.dev.alloc_zeros::<i32>(alloc_t).unwrap(),
                     tile_off: self.dev.alloc_zeros::<i32>(alloc_t).unwrap(),
                     tile_cnt: self.dev.alloc_zeros::<i32>(alloc_t).unwrap(),
                     total_tiles: self.dev.alloc_zeros::<i32>(1).unwrap(),
-                    gu_part: self.dev.alloc_zeros::<f32>(alloc_p * 2 * mi).unwrap(),
-                    act_rot: self.dev.alloc_zeros::<u16>(alloc_p * mi).unwrap(),
+                    gu_part: self.dev.alloc_zeros::<f32>(legacy_p * 2 * mi).unwrap(),
+                    gt_fp8: self.dev.alloc_zeros::<u32>(if use_wide_fp8 { alloc_p * (h / 4) } else { 1 }).unwrap(),
+                    gt_sc: self.dev.alloc_zeros::<f32>(if use_wide_fp8 { alloc_p * (h / 128) } else { 1 }).unwrap(),
+                    up_fp8: self.dev.alloc_zeros::<u32>(if use_wide_fp8 { alloc_p * (h / 4) } else { 1 }).unwrap(),
+                    up_sc: self.dev.alloc_zeros::<f32>(if use_wide_fp8 { alloc_p * (h / 128) } else { 1 }).unwrap(),
+                    act_rot: self.dev.alloc_zeros::<u16>(act_rot_len).unwrap(),
                     act_sc: self.dev.alloc_zeros::<f32>(alloc_p * (mi / 128)).unwrap(),
-                    moe_yf: self.dev.alloc_zeros::<f32>(alloc_p * h).unwrap(),
+                    moe_yf: self.dev.alloc_zeros::<f32>(yf_p * h).unwrap(),
                 });
+                self.dev.synchronize().unwrap(); // NULL-stream allocs/memsets must finish before non-blocking self.stream
             }
             let sc = pf_guard.as_ref().unwrap();
             let st_ptr = *sc.sorted_tok.device_ptr() as u64;
+            let sw_ptr = *sc.sorted_wt.device_ptr() as u64;
             let pp_ptr = *sc.pair_pos.device_ptr() as u64;
             let te_ptr = *sc.tile_e.device_ptr() as u64;
             let to_ptr = *sc.tile_off.device_ptr() as u64;
             let tc_ptr = *sc.tile_cnt.device_ptr() as u64;
             let tt_ptr = *sc.total_tiles.device_ptr() as u64;
             let gp_ptr = *sc.gu_part.device_ptr() as u64;
+            let gfp_ptr = *sc.gt_fp8.device_ptr() as u64;
+            let gsc_ptr = *sc.gt_sc.device_ptr() as u64;
+            let ufp_ptr = *sc.up_fp8.device_ptr() as u64;
+            let usc_ptr = *sc.up_sc.device_ptr() as u64;
             let ar_ptr = *sc.act_rot.device_ptr() as u64;
             let as_ptr = *sc.act_sc.device_ptr() as u64;
             let yf_ptr = *sc.moe_yf.device_ptr() as u64;
@@ -1476,11 +1503,25 @@ impl GpuModel {
                     let wts_c = wts_ptr + (t0 * k * 4) as u64;
                     let out_c = out_base + (t0 * h * 2) as u64;
                     let m_i = ns as i32;
-                    let max_tiles_64 = (ns * k).min(e_span as usize + (ns * k) / 64).max(1) as u32;
+                    let use_det_f32 = ns <= det_max && sc.moe_yf.len() >= ns * k * h;
+                    let use_bm128 = false;
+                    let max_tiles_w = if use_bm128 {
+                        (ns * k).min(e_span as usize + (ns * k) / 128).max(1) as u32
+                    } else {
+                        (ns * k).min(e_span as usize + (ns * k) / 64).max(1) as u32
+                    };
 
-                    let mut p0: [*mut std::ffi::c_void; 11] = [
+                    // Phase P2/P4: Fused BM=64/128 2x-rate SM121a FP8 TC MoE (with deterministic
+                    // FP32 combine for `ns <= det_max`, zero BF16 atomicAdd noise!).
+                    if !use_det_f32 {
+                        self.memset_compute_stream(out_c, ns * h * 2);
+                    }
+
+                    let mut p0: [*mut std::ffi::c_void; 13] = [
                         (&ids_c as *const u64) as *mut _,
+                        (&wts_c as *const u64) as *mut _,
                         (&st_ptr as *const u64) as *mut _,
+                        (&sw_ptr as *const u64) as *mut _,
                         (&pp_ptr as *const u64) as *mut _,
                         (&te_ptr as *const u64) as *mut _,
                         (&to_ptr as *const u64) as *mut _,
@@ -1491,23 +1532,47 @@ impl GpuModel {
                         (&e0 as *const i32) as *mut _,
                         (&e1 as *const i32) as *mut _,
                     ];
-                    self.tfq5_launch_raw("tfq5_moe_build_tiles_bm64_b", (1, 1, 1), (256, 1, 1), &mut p0);
+                    self.tfq5_launch_raw(
+                        if use_bm128 { "tfq5_moe_build_tiles_bm128_wt_b" } else { "tfq5_moe_build_tiles_bm64_wt_b" },
+                        (1, 1, 1), (256, 1, 1), &mut p0,
+                    );
 
-                    let mut p1: [*mut std::ffi::c_void; 20] = [
-                        (&gt_w_ptr as *const u64) as *mut _,
-                        (&gt_sc_ptr as *const u64) as *mut _,
-                        (&gt_su_ptr as *const u64) as *mut _,
-                        (&up_w_ptr as *const u64) as *mut _,
-                        (&up_sc_ptr as *const u64) as *mut _,
-                        (&up_su_ptr as *const u64) as *mut _,
-                        (&lut8_ptr as *const u64) as *mut _,
+                    let mut p_prep: [*mut std::ffi::c_void; 13] = [
                         (&x_c as *const u64) as *mut _,
+                        (&gt_su_ptr as *const u64) as *mut _,
+                        (&up_su_ptr as *const u64) as *mut _,
                         (&st_ptr as *const u64) as *mut _,
                         (&te_ptr as *const u64) as *mut _,
                         (&to_ptr as *const u64) as *mut _,
                         (&tc_ptr as *const u64) as *mut _,
                         (&tt_ptr as *const u64) as *mut _,
-                        (&gp_ptr as *const u64) as *mut _,
+                        (&gfp_ptr as *const u64) as *mut _,
+                        (&gsc_ptr as *const u64) as *mut _,
+                        (&ufp_ptr as *const u64) as *mut _,
+                        (&usc_ptr as *const u64) as *mut _,
+                        (&h_i as *const i32) as *mut _,
+                    ];
+                    self.tfq5_launch_raw("tfq5_moe_prep_gu_fp8_b", (max_tiles_w, nbc_h as u32, 1), (256, 1, 1), &mut p_prep);
+
+                    let mut p_gu: [*mut std::ffi::c_void; 24] = [
+                        (&gt_w_ptr as *const u64) as *mut _,
+                        (&gt_sc_ptr as *const u64) as *mut _,
+                        (&gt_sv_ptr as *const u64) as *mut _,
+                        (&up_w_ptr as *const u64) as *mut _,
+                        (&up_sc_ptr as *const u64) as *mut _,
+                        (&up_sv_ptr as *const u64) as *mut _,
+                        (&dn_su_ptr as *const u64) as *mut _,
+                        (&lut8_ptr as *const u64) as *mut _,
+                        (&gfp_ptr as *const u64) as *mut _,
+                        (&gsc_ptr as *const u64) as *mut _,
+                        (&ufp_ptr as *const u64) as *mut _,
+                        (&usc_ptr as *const u64) as *mut _,
+                        (&te_ptr as *const u64) as *mut _,
+                        (&to_ptr as *const u64) as *mut _,
+                        (&tc_ptr as *const u64) as *mut _,
+                        (&tt_ptr as *const u64) as *mut _,
+                        (&ar_ptr as *const u64) as *mut _,
+                        (&as_ptr as *const u64) as *mut _,
                         (&gt_wo_ptr as *const u64) as *mut _,
                         (&up_wo_ptr as *const u64) as *mut _,
                         (&h_i as *const i32) as *mut _,
@@ -1515,52 +1580,99 @@ impl GpuModel {
                         (&gt_rx_ptr as *const u64) as *mut _,
                         (&up_rx_ptr as *const u64) as *mut _,
                     ];
-                    self.tfq5_launch_raw("tfq5_moe_gu_wide_fp8_b", (max_tiles_64, 2 * nbr_mi, 1), (256, 1, 1), &mut p1);
+                    if use_bm128 {
+                        self.tfq5_launch_raw_smem("tfq5_moe_gu_swiglu_wide_fp8_bm128_b", (nbr_mi, max_tiles_w, 1), (256, 1, 1), 54272, &mut p_gu);
+                    } else {
+                        self.tfq5_launch_raw("tfq5_moe_gu_swiglu_wide_fp8_b", (nbr_mi, max_tiles_w, 1), (256, 1, 1), &mut p_gu);
+                    }
 
-                    let mut p2: [*mut std::ffi::c_void; 11] = [
-                        (&gp_ptr as *const u64) as *mut _,
-                        (&gt_sv_ptr as *const u64) as *mut _,
-                        (&up_sv_ptr as *const u64) as *mut _,
-                        (&dn_su_ptr as *const u64) as *mut _,
-                        (&te_ptr as *const u64) as *mut _,
-                        (&to_ptr as *const u64) as *mut _,
-                        (&tc_ptr as *const u64) as *mut _,
-                        (&tt_ptr as *const u64) as *mut _,
-                        (&ar_ptr as *const u64) as *mut _,
-                        (&as_ptr as *const u64) as *mut _,
-                        (&mi_i as *const i32) as *mut _,
-                    ];
-                    self.tfq5_launch_raw("tfq5_moe_gu_epilogue_fp8_b", (max_tiles_64, nbr_mi, 1), (128, 1, 1), &mut p2);
-
-                    let mut p3: [*mut std::ffi::c_void; 15] = [
-                        (&dn_w_ptr as *const u64) as *mut _,
-                        (&dn_sc_ptr as *const u64) as *mut _,
-                        (&dn_sv_ptr as *const u64) as *mut _,
-                        (&lut8_ptr as *const u64) as *mut _,
-                        (&ar_ptr as *const u64) as *mut _,
-                        (&as_ptr as *const u64) as *mut _,
-                        (&te_ptr as *const u64) as *mut _,
-                        (&to_ptr as *const u64) as *mut _,
-                        (&tc_ptr as *const u64) as *mut _,
-                        (&tt_ptr as *const u64) as *mut _,
-                        (&yf_ptr as *const u64) as *mut _,
-                        (&dn_wo_ptr as *const u64) as *mut _,
-                        (&h_i as *const i32) as *mut _,
-                        (&mi_i as *const i32) as *mut _,
-                        (&dn_rx_ptr as *const u64) as *mut _,
-                    ];
-                    self.tfq5_launch_raw("tfq5_moe_down_wide_fp8_b", (max_tiles_64, nbr_h, 1), (256, 1, 1), &mut p3);
-
-                    let mut p4: [*mut std::ffi::c_void; 7] = [
-                        (&yf_ptr as *const u64) as *mut _,
-                        (&pp_ptr as *const u64) as *mut _,
-                        (&wts_c as *const u64) as *mut _,
-                        (&out_c as *const u64) as *mut _,
-                        (&m_i as *const i32) as *mut _,
-                        (&h_i as *const i32) as *mut _,
-                        (&k_i as *const i32) as *mut _,
-                    ];
-                    self.tfq5_launch_raw("tfq5_moe_combine_bf16_b", (h.div_ceil(256) as u32, ns as u32, 1), (256, 1, 1), &mut p4);
+                    if use_det_f32 {
+                        let mut p_dn_f32: [*mut std::ffi::c_void; 15] = [
+                            (&dn_w_ptr as *const u64) as *mut _,
+                            (&dn_sc_ptr as *const u64) as *mut _,
+                            (&dn_sv_ptr as *const u64) as *mut _,
+                            (&lut8_ptr as *const u64) as *mut _,
+                            (&ar_ptr as *const u64) as *mut _,
+                            (&as_ptr as *const u64) as *mut _,
+                            (&te_ptr as *const u64) as *mut _,
+                            (&to_ptr as *const u64) as *mut _,
+                            (&tc_ptr as *const u64) as *mut _,
+                            (&tt_ptr as *const u64) as *mut _,
+                            (&yf_ptr as *const u64) as *mut _,
+                            (&dn_wo_ptr as *const u64) as *mut _,
+                            (&h_i as *const i32) as *mut _,
+                            (&mi_i as *const i32) as *mut _,
+                            (&dn_rx_ptr as *const u64) as *mut _,
+                        ];
+                        self.tfq5_launch_raw("tfq5_moe_down_wide_fp8_b", (max_tiles_w, nbr_h, 1), (256, 1, 1), &mut p_dn_f32);
+                        let mut p_comb: [*mut std::ffi::c_void; 7] = [
+                            (&yf_ptr as *const u64) as *mut _,
+                            (&pp_ptr as *const u64) as *mut _,
+                            (&wts_c as *const u64) as *mut _,
+                            (&out_c as *const u64) as *mut _,
+                            (&m_i as *const i32) as *mut _,
+                            (&h_i as *const i32) as *mut _,
+                            (&k_i as *const i32) as *mut _,
+                        ];
+                        self.tfq5_launch_raw("tfq5_moe_combine_bf16_b", (h.div_ceil(256) as u32, ns as u32, 1), (256, 1, 1), &mut p_comb);
+                    } else {
+                        let mut p_dn: [*mut std::ffi::c_void; 17] = [
+                            (&dn_w_ptr as *const u64) as *mut _,
+                            (&dn_sc_ptr as *const u64) as *mut _,
+                            (&dn_sv_ptr as *const u64) as *mut _,
+                            (&lut8_ptr as *const u64) as *mut _,
+                            (&ar_ptr as *const u64) as *mut _,
+                            (&as_ptr as *const u64) as *mut _,
+                            (&st_ptr as *const u64) as *mut _,
+                            (&sw_ptr as *const u64) as *mut _,
+                            (&te_ptr as *const u64) as *mut _,
+                            (&to_ptr as *const u64) as *mut _,
+                            (&tc_ptr as *const u64) as *mut _,
+                            (&tt_ptr as *const u64) as *mut _,
+                            (&out_c as *const u64) as *mut _,
+                            (&dn_wo_ptr as *const u64) as *mut _,
+                            (&h_i as *const i32) as *mut _,
+                            (&mi_i as *const i32) as *mut _,
+                            (&dn_rx_ptr as *const u64) as *mut _,
+                        ];
+                        if use_bm128 {
+                            self.tfq5_launch_raw("tfq5_moe_down_wide_fp8_bm128_bf16_b", (nbr_h, max_tiles_w, 1), (256, 1, 1), &mut p_dn);
+                        } else if mi <= 512 && mi % 128 == 0 && h % 128 == 0 && (nbr_h as usize) >= 4 {
+                            // Phase P5: Multi-`br` SMEM-cached `act_fp8` Down (`4x-8x` less act_fp8/lut8 traffic, 0 per-bc syncs!).
+                            let br_step: i32 = if ns >= 1024 && (nbr_h as usize) % 8 == 0 { 8 } else { 4 };
+                            let nbc_mi = mi / 128;
+                            let dyn_smem = (10752 + nbc_mi * 9472) as u32;
+                            let mut p_dnm: [*mut std::ffi::c_void; 18] = [
+                                (&dn_w_ptr as *const u64) as *mut _,
+                                (&dn_sc_ptr as *const u64) as *mut _,
+                                (&dn_sv_ptr as *const u64) as *mut _,
+                                (&lut8_ptr as *const u64) as *mut _,
+                                (&ar_ptr as *const u64) as *mut _,
+                                (&as_ptr as *const u64) as *mut _,
+                                (&st_ptr as *const u64) as *mut _,
+                                (&sw_ptr as *const u64) as *mut _,
+                                (&te_ptr as *const u64) as *mut _,
+                                (&to_ptr as *const u64) as *mut _,
+                                (&tc_ptr as *const u64) as *mut _,
+                                (&tt_ptr as *const u64) as *mut _,
+                                (&out_c as *const u64) as *mut _,
+                                (&dn_wo_ptr as *const u64) as *mut _,
+                                (&h_i as *const i32) as *mut _,
+                                (&mi_i as *const i32) as *mut _,
+                                (&dn_rx_ptr as *const u64) as *mut _,
+                                (&br_step as *const i32) as *mut _,
+                            ];
+                            self.tfq5_launch_raw_smem(
+                                "tfq5_moe_down_wide_fp8_bf16_m_b",
+                                ((nbr_h as usize).div_ceil(br_step as usize) as u32, max_tiles_w, 1),
+                                (256, 1, 1),
+                                dyn_smem,
+                                &mut p_dnm,
+                            );
+                        } else {
+                            self.tfq5_launch_raw("tfq5_moe_down_wide_fp8_bf16_b", (nbr_h, max_tiles_w, 1), (256, 1, 1), &mut p_dn);
+                        }
+                    }
                 } else {
                     run_chunk(
                         x_base + (t0 * h * 2) as u64,

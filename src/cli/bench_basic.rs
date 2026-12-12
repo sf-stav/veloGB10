@@ -56,10 +56,14 @@ pub(crate) fn run_bench_prefill(args: &[String]) {
     let mut state = gpu.new_batch_state(1, 1, max_seq_len);
     let kv_stride = max_seq_len;
     // warmup
-    gpu.prefill_batch(&mut pool, &prompt, &mut state, 0, kv_stride, 0);
+    let (_, hw0, _) = gpu.prefill_batch_ex(&mut pool, &prompt, &mut state, 0, kv_stride, 0, true, None);
+    pool.release_bf16(hw0, gpu.cfg().resid_width() * seq_len);
     gpu.sync_stream();
     let t0 = std::time::Instant::now();
-    for _ in 0..reps { gpu.prefill_batch(&mut pool, &prompt, &mut state, 0, kv_stride, 0); }
+    for _ in 0..reps {
+        let (_, hw, _) = gpu.prefill_batch_ex(&mut pool, &prompt, &mut state, 0, kv_stride, 0, true, None);
+        pool.release_bf16(hw, gpu.cfg().resid_width() * seq_len);
+    }
     gpu.sync_stream();
     let ms = t0.elapsed().as_secs_f32() * 1e3 / reps as f32;
     println!("prefill N={seq_len}  {ms:.1} ms  ({:.0} tok/s)", seq_len as f32 / ms * 1e3);

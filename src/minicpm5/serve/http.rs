@@ -82,7 +82,8 @@ pub fn serve_http(
     let addr = bind_addr.to_string();
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("bind {addr}"))?;
-        axum::serve(listener, app).await.context("minicpm5 axum serve")
+        // ST-SERV-006: TCP_NODELAY prevents 40ms Nagle stalls on streaming SSE deltas!
+        axum::serve(listener, app).tcp_nodelay(true).await.context("minicpm5 axum serve")
     })
 }
 
@@ -238,9 +239,19 @@ async fn handle_chat_completions(State(st): State<AppState>, Json(body): Json<Va
     let stream = body.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
 
     let prompt = render_chat_prompt(&messages, &tools, enable_thinking, true);
-    let prompt_ids = match st.worker.tokenizer.encode(&prompt, false) {
-        Ok(ids) => ids,
-        Err(e) => return api_err(StatusCode::BAD_REQUEST, format!("tokenize failed: {e:#}")),
+    // ST-SERV-006: Offload large prompts (>= 16 KiB) to spawn_blocking so tokio never stalls active SSE streams!
+    let prompt_ids = if prompt.len() >= 16_384 {
+        let tok_c = st.worker.tokenizer.clone();
+        match tokio::task::spawn_blocking(move || tok_c.encode(&prompt, false)).await {
+            Ok(Ok(ids)) => ids,
+            Ok(Err(e)) => return api_err(StatusCode::BAD_REQUEST, format!("tokenize failed: {e:#}")),
+            Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize task failed: {e}")),
+        }
+    } else {
+        match st.worker.tokenizer.encode(&prompt, false) {
+            Ok(ids) => ids,
+            Err(e) => return api_err(StatusCode::BAD_REQUEST, format!("tokenize failed: {e:#}")),
+        }
     };
 
     let (sampling, max_tokens, seed, stop_strings) = parse_sampling(&body, &st);
@@ -358,9 +369,19 @@ async fn handle_completions(State(st): State<AppState>, Json(body): Json<Value>)
     let prompt_str = body.get("prompt").and_then(|x| x.as_str()).unwrap_or("");
     let stream = body.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
     let echo = body.get("echo").and_then(|x| x.as_bool()).unwrap_or(false);
-    let prompt_ids = match st.worker.tokenizer.encode(prompt_str, true) {
-        Ok(ids) => ids,
-        Err(e) => return api_err(StatusCode::BAD_REQUEST, format!("tokenize failed: {e:#}")),
+    let prompt_ids = if prompt_str.len() >= 16_384 {
+        let tok_c = st.worker.tokenizer.clone();
+        let p_owned = prompt_str.to_string();
+        match tokio::task::spawn_blocking(move || tok_c.encode(&p_owned, true)).await {
+            Ok(Ok(ids)) => ids,
+            Ok(Err(e)) => return api_err(StatusCode::BAD_REQUEST, format!("tokenize failed: {e:#}")),
+            Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize task failed: {e}")),
+        }
+    } else {
+        match st.worker.tokenizer.encode(prompt_str, true) {
+            Ok(ids) => ids,
+            Err(e) => return api_err(StatusCode::BAD_REQUEST, format!("tokenize failed: {e:#}")),
+        }
     };
     let (sampling, max_tokens, seed, stop_strings) = parse_sampling(&body, &st);
     let req_id = format!("cmpl-mc5-{}", REQ_SEQ.fetch_add(1, Ordering::Relaxed));

@@ -219,6 +219,11 @@ impl GpuModel {
     /// suffix needs priming.
     pub fn mtp_prime_prompt(&self, pool: &mut Pool, hidden_cols: &B, tokens: &[u32],
                             mtp_kc_ptr: u64, mtp_vc_ptr: u64, kv_stride: usize, pos_start: usize) {
+        self.mtp_prime_prompt_at(pool, hidden_cols, 0, tokens, mtp_kc_ptr, mtp_vc_ptr, kv_stride, pos_start);
+    }
+
+    pub fn mtp_prime_prompt_at(&self, pool: &mut Pool, hidden_cols: &B, col_off: usize, tokens: &[u32],
+                               mtp_kc_ptr: u64, mtp_vc_ptr: u64, kv_stride: usize, pos_start: usize) {
         let n = tokens.len();
         if n == 0 { return; }
         assert!(pos_start + n <= kv_stride,
@@ -241,7 +246,7 @@ impl GpuModel {
             let hchunk = pool.get_bf16(h * cn);
             unsafe {
                 let dst = *hchunk.device_ptr() as u64;
-                let src = *hidden_cols.device_ptr() as u64 + (c0 as u64) * (h as u64) * 2;
+                let src = *hidden_cols.device_ptr() as u64 + ((col_off + c0) as u64) * (h as u64) * 2;
                 cudarc::driver::result::memcpy_dtod_async(dst, src, cn * h * 2, self.stream.stream)
                     .expect("mtp_prime: copy hidden chunk");
             }

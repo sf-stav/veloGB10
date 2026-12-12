@@ -590,6 +590,9 @@ pub struct GpuModel {
     /// Unified Velo-Fabric RDMA transport (TP2/3/4/6/8: dual-rail, zero-CPU-bounce GPU-validated PDL,
     /// 2-rail Pipe on pow2 worlds, 1-RTT/2-RTT direct collectives on TP3/TP6 — serves NVFP4/Dense Qwen + HY3).
     pub(super) tp_fabric: Option<Arc<crate::dsv41::tp::rdma::RdmaXport>>,
+    /// Phase P5: When non-zero (`n * h` during TP=2 Sequence-Parallel HC-4 prefill), `tp_all_reduce_bf16`
+    /// runs 0.5x-wire pipelined World-2 Reduce-Scatter on the caller's half instead of full All-Reduce.
+    pub(super) sp_hc_rs_elems: std::sync::atomic::AtomicUsize,
     /// Proof D per-head visit counters (--tp-head-proof only; None otherwise).
     head_visits: Option<cudarc::driver::CudaSlice<u64>>,
     /// E29-B3 DFlash tap staging (rank 0 only, --tp-dflash=1): `forward_batch_dev` and
@@ -679,12 +682,17 @@ pub(super) struct Tfq5PfScratch {
     pub mi: usize,
     pub h: usize,
     pub sorted_tok: cudarc::driver::CudaSlice<i32>,
+    pub sorted_wt: cudarc::driver::CudaSlice<f32>,
     pub pair_pos: cudarc::driver::CudaSlice<i32>,
     pub tile_e: cudarc::driver::CudaSlice<i32>,
     pub tile_off: cudarc::driver::CudaSlice<i32>,
     pub tile_cnt: cudarc::driver::CudaSlice<i32>,
     pub total_tiles: cudarc::driver::CudaSlice<i32>,
     pub gu_part: cudarc::driver::CudaSlice<f32>,
+    pub gt_fp8: cudarc::driver::CudaSlice<u32>,
+    pub gt_sc: cudarc::driver::CudaSlice<f32>,
+    pub up_fp8: cudarc::driver::CudaSlice<u32>,
+    pub up_sc: cudarc::driver::CudaSlice<f32>,
     pub act_rot: cudarc::driver::CudaSlice<u16>,
     pub act_sc: cudarc::driver::CudaSlice<f32>,
     pub moe_yf: cudarc::driver::CudaSlice<f32>,
@@ -944,7 +952,7 @@ unsafe impl Send for GpuModel {}
 /// everything else, including the LM head.
 pub enum W {
     Bf16(B),
-    Fp8 { data: cudarc::driver::CudaSlice<u8>, row_scale: S, m: usize, k: usize },
+    Fp8 { data: cudarc::driver::CudaSlice<u8>, row_scale: S, m: usize, k: usize, k32: bool },
     /// Qwen fine-grained FP8 (quant_method "fp8", weight_block_size [128,128]): E4M3 codes
     /// MMA-repacked like `Fp8`, but scales are per-128x128-block `weight_scale_inv` upcast to
     /// f32, stored flat [(m/128) * nb_k], nb_k = k/128. Decode runs `gemm_mma_fp8_blk_b`.

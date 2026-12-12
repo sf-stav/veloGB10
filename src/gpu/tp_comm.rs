@@ -63,9 +63,49 @@ impl GpuModel {
     pub(super) fn tp_all_reduce_bf16(&self, buf: &mut B, n: usize) {
         let buf_ptr = *buf.device_ptr();
         if let Some(fab) = &self.tp_fabric {
-            // Wide BF16 frames at world >= 3 (long prefill chunks >= 512 KiB, i.e. >= 128 tokens at h=2048):
-            // route through 2-RTT dual-rail BF16 Direct RS+AG (`1.75x` wire at W=8 vs `7x` all-to-all = 4x less wire!).
-            // Keep short prompts (< 512 KiB) on 1-RTT dual-rail `xcd` (~55 us vs 251 us 2-RTT latency!).
+            // Sequence-Parallel HC-4 Reduce-Scatter across ALL Velo-Fabric worlds {2, 3, 4, 6, 8}:
+            // each rank reduces only its contiguous token span in native BF16 (zero FP32 bounce,
+            // pipelined dual-rail, 0.5x wire at W=2 and 1/W slice at W>=3 before SP HC-4 + AG).
+            if self.tp_world >= 2 && n % self.cfg.hidden_size == 0
+                && self.sp_hc_rs_elems.load(std::sync::atomic::Ordering::Relaxed) == n
+            {
+                let h_dim = self.cfg.hidden_size;
+                let ntok = n / h_dim;
+                if self.tp_world == 2 {
+                    let half = ntok.div_ceil(2) * h_dim;
+                    if half % 8 == 0 {
+                        let (peer_send, own_dst) = if self.tp_rank == 0 {
+                            (buf_ptr + (half * 2) as u64, buf_ptr)
+                        } else {
+                            (buf_ptr, buf_ptr + (half * 2) as u64)
+                        };
+                        if fab.reduce_scatter_bf16_w2_raw(self.stream.stream, &self.stream, peer_send, own_dst, half)
+                            .expect("velo-fabric sp_hc w2 reduce-scatter")
+                        {
+                            return;
+                        }
+                    }
+                } else if h_dim % 8 == 0 {
+                    let w = self.tp_world as usize;
+                    let blocks: Vec<(usize, usize)> = (0..w).map(|r| crate::tp_xport::row_block(ntok, r, w)).collect();
+                    if fab.reduce_scatter_bf16_rows_wn_raw(self.stream.stream, &self.stream, buf_ptr, h_dim, &blocks)
+                        .expect("velo-fabric sp_hc wn reduce-scatter")
+                    {
+                        return;
+                    }
+                }
+            }
+            // Wide BF16 frames at world >= 3 (>= 256 KiB, outside CUDA graph capture):
+            // pipelined G=3 dual-rail native BF16-IO Direct RS + Direct AG (ZERO bf16<->f32 DRAM
+            // bounce, ZERO tp_f32_scratch, 1.33x..1.75x wire vs 2x..7x all-to-all across W={3,4,6,8}).
+            if self.tp_world >= 3 && n % 8 == 0 && n * 2 >= 256 * 1024
+                && fab.all_reduce_bf16_io_pipe_wn_raw(self.stream.stream, &self.stream, buf_ptr, n)
+                    .expect("velo-fabric pipe wn bf16_io all-reduce")
+            {
+                return;
+            }
+            // Fallback for wide frames inside CUDA graph capture or non-pipelined cases (>= 512 KiB):
+            // 2-RTT dual-rail BF16 Direct RS+AG (`1.75x` wire at W=8 vs `7x` all-to-all).
             if let Some(rsag_chunk) = (n * 2 >= 512 * 1024)
                 .then(|| fab.wide_bf16_direct_rsag_chunk(n, self.tp_f32_scratch.len()))
                 .flatten()
@@ -105,6 +145,14 @@ impl GpuModel {
                     }
                     off += c;
                 }
+                return;
+            }
+            // Pipelined G=4 lookahead dual-rail native BF16-IO wide all-reduce at world=2
+            // (`2.0 MiB/epoch` dual-rail = 2x slot fill + 4x overlap -> saturates dual 200GbE CX7).
+            if self.tp_world == 2 && n % 8 == 0
+                && fab.all_reduce_bf16_io_pipe_w2_raw(self.stream.stream, &self.stream, buf_ptr, n)
+                    .expect("velo-fabric pipe w2 bf16_io all-reduce")
+            {
                 return;
             }
             // Phase 1b: native BF16-direct stage/collect (no bf16<->f32 kernels or tp_f32_scratch DRAM bounce).
@@ -336,8 +384,9 @@ impl GpuModel {
             // The -mixed recipes hold the GDN out_proj in FP8: the row-parallel partial must be
             // FP32-preserving there too, or --tp-fp32-partials is silently a no-op on exactly
             // the layers that dominate a hybrid model. Same epilogue Cf path as fp4.
-            W::Fp8 { data, row_scale, .. } if batch <= MAX_VERIFY => {
-                blaunch!(self, "gemm_mma_fp8_b", ((outn / 16) as u32,1,1), (256,1,1), 0,
+            W::Fp8 { data, row_scale, k32, .. } if batch <= MAX_VERIFY => {
+                let kname = if *k32 { "gemm_mma_fp8_k32_b" } else { "gemm_mma_fp8_b" };
+                blaunch!(self, kname, ((outn / 16) as u32,1,1), (256,1,1), 0,
                     (0u64, *data.device_ptr() as u64, d(row_scale),
                      d(x), outn as i32, inn as i32, batch as i32, d(out)));
             }

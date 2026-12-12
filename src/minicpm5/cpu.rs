@@ -3,7 +3,7 @@
 //!      attention, NeoX RoPE `theta=5e6`, NO `qk_norm`, exact FP32 bias-corrected sigmoid
 //!      top-16 router * `3.66`, ungated `shared_experts`, L0 dense SwiGLU, 5 DWarp taps).
 //!   2. `MiniCpm5DwarpCpuModel` (`MiniCPM5-15B-A2.5B-DotH-DWarp-v1` + stock `DSpark`, exact
-//!      1:1 match to `minicpm5_dwarp_prep/work/minicpm5_dwarp_model.py` including
+//!      1:1 match to `/mnt/models/minicpm5_dwarp_prep/work/minicpm5_dwarp_model.py` including
 //!      `slot_pos_embed`, Carry-Over Edit, Pivot-Tree `commit_embed`, `encode_sampling`,
 //!      CP Trilinear `delta_down`/`pair_gate`, and `confidence_head([h_fin; w1[prev]])`).
 //!   3. First-class **`temperature > 0`** OpenAI sampling (`temperature`, `top_p`, `top_k`,
@@ -412,7 +412,7 @@ impl MiniCpm5CpuModel {
 
 // =============================================================================
 // 2. `MiniCPM5-15B-A2.5B-DotH-DWarp-v1` Exact CPU Reference Oracle
-//    Matches `minicpm5_dwarp_prep/work/minicpm5_dwarp_model.py`!
+//    Matches `/mnt/models/minicpm5_dwarp_prep/work/minicpm5_dwarp_model.py`!
 // =============================================================================
 
 pub struct CpuDwarpLayer {
@@ -1045,4 +1045,115 @@ where
     };
     emitted.push(bonus);
     Ok((drafts.len(), emitted))
+}
+
+/// Exact lossless **Optimal Block Verification** (Sun et al., arXiv 2403.10444, Algorithm 2)!
+/// Strictly dominates token-by-token Leviathan verification at `T > 0` by recovering late-horizon
+/// probability mass across the entire draft block while preserving the **EXACT** joint target
+/// distribution `(t_0, ..., t_B)`! Reduces identically to exact argmax match when `greedy == true`.
+/// Lazily caches `get_target_probs(k)` so each target verify row is evaluated at most once, and
+/// stops early as soon as the joint acceptance ratio reaches `0.0`!
+pub fn optimal_block_verify_chain_lazy<F>(
+    drafts: &[u32],
+    draft_dists: &[Vec<(u32, f64)>],
+    greedy: bool,
+    rng_seed: u64,
+    mut get_target_probs: F,
+) -> Result<(usize, Vec<u32>)>
+where
+    F: FnMut(usize) -> Result<Vec<(u32, f64)>>,
+{
+    let extent = drafts.len();
+    if extent == 0 || greedy {
+        return leviathan_verify_chain_lazy(drafts, draft_dists, greedy, rng_seed, get_target_probs);
+    }
+
+    let mut cache: Vec<Option<Vec<(u32, f64)>>> = vec![None; extent + 1];
+
+    let mut tau = 0usize;
+    let mut p_tau = 1.0f64;
+    let mut p = 1.0f64;
+
+    for i in 1..=extent {
+        let k = i - 1;
+        if cache[k].is_none() {
+            cache[k] = Some(get_target_probs(k)?);
+        }
+        let d = drafts[k];
+        let pd = lookup_prob(cache[k].as_ref().unwrap(), d);
+        let qd = lookup_prob(&draft_dists[k], d);
+        p = if qd > 0.0 { (p * pd / qd).min(1.0) } else { 0.0 };
+        if p <= 0.0 {
+            break;
+        }
+
+        let threshold = if i < extent {
+            if cache[i].is_none() {
+                cache[i] = Some(get_target_probs(i)?);
+            }
+            let next_p = cache[i].as_ref().unwrap();
+            let next_q = &draft_dists[i];
+            let mut ex = 0.0f64;
+            for &(tok, pv) in next_p {
+                let qv = lookup_prob(next_q, tok);
+                let diff = p * pv - qv;
+                if diff > 0.0 {
+                    ex += diff;
+                }
+            }
+            let denom = ex + (1.0 - p);
+            if denom > 0.0 { ex / denom } else { 1.0 }
+        } else {
+            p
+        };
+
+        let eta = mc5_u01(rng_seed ^ 0xB10C_0001, i) as f64;
+        if threshold > 0.0 && eta < threshold {
+            tau = i;
+            p_tau = p;
+        }
+    }
+
+    let mut emitted = Vec::with_capacity(tau + 1);
+    emitted.extend_from_slice(&drafts[..tau]);
+
+    if cache[tau].is_none() {
+        cache[tau] = Some(get_target_probs(tau)?);
+    }
+    let t_row = cache[tau].as_ref().unwrap();
+    let u_term = mc5_u01(rng_seed ^ 0xB10C_0002, tau) as f64;
+    let term = if tau == extent {
+        sample_from_sparse(t_row, u_term)
+    } else {
+        let q_row = &draft_dists[tau];
+        let mut res: Vec<(u32, f64)> = Vec::with_capacity(t_row.len());
+        let mut sum_r = 0.0f64;
+        for &(tok, pv) in t_row {
+            let r = (p_tau * pv - lookup_prob(q_row, tok)).max(0.0);
+            if r > 0.0 {
+                res.push((tok, r));
+                sum_r += r;
+            }
+        }
+        if sum_r > 1e-15 {
+            let inv = 1.0 / sum_r;
+            for x in res.iter_mut() { x.1 *= inv; }
+            sample_from_sparse(&res, u_term)
+        } else {
+            sample_from_sparse(t_row, u_term)
+        }
+    };
+    emitted.push(term);
+    Ok((tau, emitted))
+}
+
+pub fn optimal_block_verify_chain(
+    target_probs_rows: &[Vec<(u32, f64)>],
+    drafts: &[u32],
+    draft_dists: &[Vec<(u32, f64)>],
+    greedy: bool,
+    rng_seed: u64,
+) -> Result<(usize, Vec<u32>)> {
+    ensure!(target_probs_rows.len() == drafts.len() + 1, "target rows {} != drafts+1", target_probs_rows.len());
+    optimal_block_verify_chain_lazy(drafts, draft_dists, greedy, rng_seed, |k| Ok(target_probs_rows[k].clone()))
 }

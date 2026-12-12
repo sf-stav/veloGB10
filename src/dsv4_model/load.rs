@@ -334,7 +334,7 @@ impl Dsv4GpuModel {
         self.rt.tp_ctx_dptr = link.ctx_device_ptr();
         let ctx_addr = link.ctx_addr();
         std::mem::forget(link);
-        crate::net::spawn_proxy(ctx_addr, 19);
+        crate::net::spawn_proxy(ctx_addr, 4);
         eprintln!("[dsv4-tp] rank {rank}/{world} — RDMA proxy up (doorbell all-reduce on the routed partial, {nbytes} B/decode-ring)");
     }
 

@@ -273,6 +273,7 @@ where
                 }
                 TokEvent::StopInfo { p, rank, sampled } => { stop_info = Some((p, rank, sampled)); }
                 TokEvent::Logprob { .. } => {} // refused with stream=true (chat_logprobs_param)
+                TokEvent::PromptLogprobs(_) => {}
                 TokEvent::Finish { reason } => { sched_reason = Some(reason.clone()); finish = reason; break; }
             }
         }

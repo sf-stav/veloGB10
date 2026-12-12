@@ -296,7 +296,7 @@
 	// begin inline asm
 	griddepcontrol.wait;
 	// end inline asm
-	mov.b64 	%rd3, -6633906395787881040;
+	mov.b64 	%rd3, 2885879419083071231;
 	st.global.u64 	[%rd2], %rd3;
 	ret;
 

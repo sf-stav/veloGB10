@@ -502,6 +502,78 @@ mod tests {
     }
 
     #[test]
+    fn optimal_block_verify_200k_joint_chi2_losslessness_and_dominance() {
+        // ST-SPEC-033: Verify Sun et al. (arXiv 2403.10444 Algorithm 2) preserves EXACT joint
+        // target distribution `(t0, t1)` across a 2-step chain AND achieves strictly higher
+        // expected accepted length than token-by-token Leviathan!
+        // 3-symbol alphabet {0, 1, 2} -> 9 joint outcomes (t0, t1), df = 8 (p=0.001 crit = 26.12)
+        let p0: Vec<(u32, f64)> = vec![(0, 0.45), (1, 0.35), (2, 0.20)];
+        let q0: Vec<(u32, f64)> = vec![(0, 0.25), (1, 0.55), (2, 0.20)];
+        // Position 1 target & draft depend on t0 (Markov chain!)
+        let p1_of = |t0: u32| -> Vec<(u32, f64)> {
+            match t0 {
+                0 => vec![(0, 0.60), (1, 0.25), (2, 0.15)],
+                1 => vec![(0, 0.20), (1, 0.50), (2, 0.30)],
+                _ => vec![(0, 0.30), (1, 0.30), (2, 0.40)],
+            }
+        };
+        let q1_of = |t0: u32| -> Vec<(u32, f64)> {
+            match t0 {
+                0 => vec![(0, 0.35), (1, 0.45), (2, 0.20)],
+                1 => vec![(0, 0.45), (1, 0.30), (2, 0.25)],
+                _ => vec![(0, 0.20), (1, 0.50), (2, 0.30)],
+            }
+        };
+        let p_bonus: Vec<(u32, f64)> = vec![(0, 0.5), (1, 0.3), (2, 0.2)];
+
+        let n_trials = 200_000usize;
+        let mut joint_block = [0usize; 9];
+        let mut acc_sum_block = 0usize;
+        let mut acc_sum_lev = 0usize;
+
+        for i in 0..n_trials {
+            let d0 = super::cpu::sample_from_sparse(&q0, mc5_u01(0x1001_0001, i) as f64);
+            let q1 = q1_of(d0);
+            let d1 = super::cpu::sample_from_sparse(&q1, mc5_u01(0x1001_0002, i) as f64);
+            let p1 = p1_of(d0);
+            let drafts = [d0, d1];
+            let ddists = [q0.clone(), q1];
+            let trows = [p0.clone(), p1, p_bonus.clone()];
+
+            let (ab, eb) = super::cpu::optimal_block_verify_chain(&trows, &drafts, &ddists, false, 0xCAFE_0000 ^ (i as u64)).unwrap();
+            let (al, _) = leviathan_verify_chain(&trows, &drafts, &ddists, false, 0xCAFE_0000 ^ (i as u64)).unwrap();
+            acc_sum_block += ab;
+            acc_sum_lev += al;
+
+            let t0 = eb[0];
+            let t1 = if eb.len() >= 2 {
+                eb[1]
+            } else {
+                // Only 1 token emitted -> draw exact t1 ~ P1(· | t0) to verify the full joint `(t0, t1)`!
+                super::cpu::sample_from_sparse(&p1_of(t0), mc5_u01(0x2002_0003, i) as f64)
+            };
+            joint_block[(t0 * 3 + t1) as usize] += 1;
+        }
+
+        // Exact joint chi-square test over all 9 pairs `(t0, t1)` (df = 8, crit p=0.001 is 26.12)
+        let mut chi2 = 0.0f64;
+        for t0 in 0..3u32 {
+            let pt0 = p0[t0 as usize].1;
+            let p1 = p1_of(t0);
+            for t1 in 0..3u32 {
+                let exp = pt0 * p1[t1 as usize].1 * (n_trials as f64);
+                let d = (joint_block[(t0 * 3 + t1) as usize] as f64) - exp;
+                chi2 += d * d / exp;
+            }
+        }
+        assert!(chi2 < 26.12, "Optimal Block Verification joint chi2={chi2:.2} failed losslessness!");
+        assert!(
+            acc_sum_block > acc_sum_lev,
+            "Optimal Block Verify ({acc_sum_block}) must strictly dominate token Leviathan ({acc_sum_lev})!"
+        );
+    }
+
+    #[test]
     fn vp_top_s_merge_matches_full_vocab_exact_probs() {
         let logits: Vec<f32> = (0..128).map(|i| -((i as f32) * 0.25) + if i == 73 { 8.0 } else { 0.0 }).collect();
         let sp = SamplingParams { temperature: 0.8, top_p: 0.9, top_k: 0, min_p: 0.0, ..SamplingParams::default() };
@@ -614,8 +686,8 @@ mod tests {
 
     #[test]
     fn real_checkpoints_metadata_xxh64_and_tokenizer_cpu_check() {
-        let tgt = Path::new("MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw");
-        let drf = Path::new("MiniCPM5-15B-A2.5B-DotH-DWarp-v1");
+        let tgt = Path::new("/models/MiniCPM5-15B-A2.5B-Asym-TFQ5-3.00bpw");
+        let drf = Path::new("/models/MiniCPM5-15B-A2.5B-DotH-DWarp-v1");
         if !tgt.is_dir() || !drf.is_dir() {
             return; // Skip cleanly on machines without local model weights
         }

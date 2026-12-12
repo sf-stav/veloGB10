@@ -231,14 +231,15 @@ impl GpuModel {
                 drop(tmp);
                 h
             }
-            W::Fp8 { data, row_scale, m: fm, k: fk } => {
+            W::Fp8 { data, row_scale, m: fm, k: fk, k32 } => {
                 if *fm != m || *fk != k {
                     return None;
                 }
                 crate::reprintln!("[df2] dequanting borrowed fp8 head -> NVFP4-mma in memory ({m} x {k}) — one-time");
                 let tmp = self.dev.alloc_zeros::<half::bf16>(m * k).ok()?;
                 let grid = ((m * k).div_ceil(256) as u32, 1, 1);
-                blaunch!(self, "dequant_fp8_tiled_b", grid, (256, 1, 1), 0,
+                let dk = if *k32 { "dequant_fp8_k32_b" } else { "dequant_fp8_tiled_b" };
+                blaunch!(self, dk, grid, (256, 1, 1), 0,
                     (*tmp.device_ptr() as u64, *data.device_ptr() as u64, d(row_scale), m as i32, k as i32));
                 self.sync_stream();
                 let h = self.dev.dtoh_sync_copy(&tmp).ok()?;

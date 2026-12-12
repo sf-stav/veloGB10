@@ -12,9 +12,23 @@ pub(super) async fn completions(
                                          req.frequency_penalty, req.min_p) {
         return bad_param(msg);
     }
-    let logprobs_n = match completion_logprobs_param(req.logprobs) {
-        Ok(n) => logprobs_gate(n, &state, req.stream),
+    let logprobs_req = match completion_logprobs_param(req.logprobs) {
+        Ok(n) => n,
         Err(msg) => return bad_param(msg),
+    };
+    if let Some(pn) = req.prompt_logprobs {
+        if pn > MAX_TOP_LOGPROBS {
+            return bad_param(format!("prompt_logprobs must be between 0 and {MAX_TOP_LOGPROBS} (got {pn})"));
+        }
+    }
+    let scrub_on = crate::tool_scrub::Mode::from_opt() != crate::tool_scrub::Mode::Off;
+    let want_prompt_lp = !req.stream && !scrub_on
+        && ((req.echo && logprobs_req.is_some()) || req.prompt_logprobs.is_some());
+    let logprobs_n = if want_prompt_lp {
+        crate::metrics::logprobs_request("served");
+        logprobs_req
+    } else {
+        logprobs_gate(logprobs_req, &state, req.stream)
     };
     let (prompt_tokens, echo_text): (Vec<u32>, Option<String>) = match req.prompt.as_ref() {
         Some(serde_json::Value::String(t)) => match encode_off_thread(&state.tokenizer, t, true).await {
@@ -65,6 +79,7 @@ pub(super) async fn completions(
         schema: None,
         thinking_budget: req.thinking_token_budget,
         logprobs: logprobs_n,
+        prompt_logprobs: want_prompt_lp,
     };
     if admit_gate_busy() { return server_busy(); } // LR-4: --max-waiting
     let (_mn, _ie) = (request.min_new, request.ignore_eos);
@@ -101,6 +116,7 @@ pub(super) async fn completions(
                     }
                     TokEvent::StopInfo { .. } => {} // [gen]-line data; this path prints no [gen] line
                     TokEvent::Logprob { .. } => {} // refused with stream=true (completion_logprobs_param)
+                    TokEvent::PromptLogprobs(_) => {}
                     TokEvent::Tok(t) => {
                         if first_tok.is_none() { first_tok = Some(std::time::Instant::now()); }
                         if let Some(ep) = echo_pending.take() {
@@ -168,6 +184,7 @@ pub(super) async fn completions(
     let mut toks: Vec<u32> = Vec::with_capacity(req_max);
     let mut lps: Vec<TokLp> = Vec::new();
     let mut pending_lp: TokLp = None;
+    let mut prompt_lps: Option<Vec<f32>> = None;
     // WP02: an engine error (or a channel closed without a Finish) is an HTTP error, not 200 "stop"
     let mut finish = "error: engine stopped".to_string();
     let mut stop_reason: Option<String> = None;
@@ -180,6 +197,7 @@ pub(super) async fn completions(
             }
             TokEvent::StopInfo { .. } => {} // [gen]-line data; this path prints no [gen] line
             TokEvent::Logprob { logprob, top } => { pending_lp = Some((logprob, top)); }
+            TokEvent::PromptLogprobs(v) => { prompt_lps = Some(v); }
             TokEvent::Tok(t) => { toks.push(t); lps.push(pending_lp.take()); mt.tok(); }
             TokEvent::Finish { reason } => {
                 stop_reason = stop_reason_of(&reason); // WP08
@@ -214,7 +232,77 @@ pub(super) async fn completions(
     if let Some(r) = stop_reason {
         json["choices"][0]["stop_reason"] = serde_json::json!(r); // WP08
     }
-    if logprobs_n.is_some() {
+    if want_prompt_lp {
+        if let Some(plps) = prompt_lps.as_ref() {
+            // OpenAI echoed `/v1/completions` logprobs: index 0 is null, indices 1..prompt_len are
+            // teacher-forced FP64 log P(prompt[i] | prompt[..i]), followed by generated token logprobs.
+            if req.echo && logprobs_n.is_some() {
+                let mut ts: Vec<String> = Vec::with_capacity(prompt_len + toks.len());
+                let mut tl: Vec<Option<f32>> = Vec::with_capacity(prompt_len + toks.len());
+                let mut tt: Vec<serde_json::Value> = Vec::with_capacity(prompt_len + toks.len());
+                let mut to: Vec<usize> = Vec::with_capacity(prompt_len + toks.len());
+                let mut char_pos = 0usize;
+                for (i, &tid) in prompt_tokens.iter().enumerate() {
+                    let s = String::from_utf8_lossy(&state.tokenizer.token_bytes(tid, false)).into_owned();
+                    to.push(char_pos);
+                    char_pos += s.chars().count();
+                    if i == 0 {
+                        tl.push(None);
+                        tt.push(serde_json::Value::Null);
+                    } else {
+                        let lp = plps.get(i - 1).copied();
+                        tl.push(lp);
+                        let mut m = serde_json::Map::new();
+                        if let Some(v) = lp { m.insert(s.clone(), serde_json::json!(v)); }
+                        tt.push(serde_json::Value::Object(m));
+                    }
+                    ts.push(s);
+                }
+                for (i, &tid) in toks.iter().enumerate() {
+                    let s = String::from_utf8_lossy(&state.tokenizer.token_bytes(tid, false)).into_owned();
+                    to.push(char_pos);
+                    char_pos += s.chars().count();
+                    let lp_opt = lps.get(i).and_then(|o| o.as_ref());
+                    tl.push(lp_opt.map(|x| x.0));
+                    let mut m = serde_json::Map::new();
+                    if let Some((v, top)) = lp_opt {
+                        if top.is_empty() {
+                            m.insert(s.clone(), serde_json::json!(v));
+                        } else {
+                            for &(alt_id, alt_lp) in top {
+                                let k = String::from_utf8_lossy(&state.tokenizer.token_bytes(alt_id, false)).into_owned();
+                                m.entry(k).or_insert(serde_json::json!(alt_lp));
+                            }
+                        }
+                    }
+                    tt.push(serde_json::Value::Object(m));
+                    ts.push(s);
+                }
+                json["choices"][0]["logprobs"] = serde_json::json!({
+                    "tokens": ts, "token_logprobs": tl, "top_logprobs": tt, "text_offset": to,
+                });
+            }
+            // vLLM-compatible `prompt_logprobs` array when requested directly.
+            if req.prompt_logprobs.is_some() {
+                let mut plp_arr: Vec<serde_json::Value> = Vec::with_capacity(prompt_len);
+                plp_arr.push(serde_json::Value::Null);
+                for i in 1..prompt_len {
+                    if let Some(&lp) = plps.get(i - 1) {
+                        let tid = prompt_tokens[i];
+                        let decoded = String::from_utf8_lossy(&state.tokenizer.token_bytes(tid, false)).into_owned();
+                        let mut m = serde_json::Map::new();
+                        m.insert(tid.to_string(), serde_json::json!({
+                            "logprob": lp, "decoded_token": decoded,
+                        }));
+                        plp_arr.push(serde_json::Value::Object(m));
+                    } else {
+                        plp_arr.push(serde_json::Value::Null);
+                    }
+                }
+                json["choices"][0]["prompt_logprobs"] = serde_json::Value::Array(plp_arr);
+            }
+        }
+    } else if logprobs_n.is_some() {
         let mut lp_json = completion_logprobs_json(&state.tokenizer, &state.stop_ids, &toks, &lps, &gen_text)
             .unwrap_or_else(|| {
                 crate::reprintln!("[req] logprobs: the engine sent no entry for some output token(s); returning null");

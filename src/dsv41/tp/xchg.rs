@@ -73,6 +73,8 @@ pub const RSN_COLLECT: &str = "d41x_rsn_collect";
 pub const RSND_COLLECT: &str = "d41x_rsnd_collect";
 pub const RSN_COLLECT_B16: &str = "d41x_rsn_collect_b16";
 pub const RSND_COLLECT_B16: &str = "d41x_rsnd_collect_b16";
+pub const RSN_COLLECT_BF16_IO: &str = "d41x_rsn_collect_bf16_io";
+pub const RSND_COLLECT_BF16_IO: &str = "d41x_rsnd_collect_bf16_io";
 pub const RSN_COLLECT_Q8: &str = "d41x_rsn_collect_q8";
 pub const RSND_COLLECT_Q8: &str = "d41x_rsnd_collect_q8";
 pub const A2A_VAR_STAGE: &str = "d41x_a2a_var_stage";
@@ -91,6 +93,10 @@ pub const LAGA_UNPACK_B16: &str = "d41x_laga_unpack_b16";
 /// Phase 1b: Native BF16-direct collect, consumer-fused Collect+ResNorm, and EXL3 FP16+L2-prefetch collect
 pub const COLLECT_BF16_IO: &str = "d41x_xc_collect_bf16_io";
 pub const COLLECTD_BF16_IO: &str = "d41x_xcd_collect_bf16_io";
+pub const COLLECT_BF16_IO_LAG: &str = "d41x_xc_collect_bf16_io_lag";
+pub const COLLECTD_BF16_IO_LAG: &str = "d41x_xcd_collect_bf16_io_lag";
+pub const A2A2_COLLECT_LAG: &str = "d41x_a2a2_collect_lag";
+pub const A2A2D_COLLECT_LAG: &str = "d41x_a2a2d_collect_lag";
 pub const COLLECT_RESNORM: &str = "d41x_xc_collect_resnorm";
 pub const COLLECT_F16_PF: &str = "d41x_xc_collect_f16_pf";
 pub const COLLECTD_F16_PF: &str = "d41x_xcd_collect_f16_pf";
@@ -703,6 +709,280 @@ impl Xchg {
             .context("velo-fabric dual bf16_io collect")?;
         BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         DUAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Phase P5: Pipelined G=4 lookahead World-2 native BF16-IO All-Reduce (`src_base == dst_base`)
+    /// or Reduce-Scatter (`src_base = peer_half`, `dst_base = own_half`).
+    /// Uses full `TP_SLOT_BYTES - 64` PER RAIL (`2.0 MiB/epoch` dual-rail, `8 MiB` in flight at G=4!),
+    /// zero CPU bounce (`gpu_recv`), zero bf16<->f32 conversions, canonical `p0 + p1` bit-exact.
+    #[allow(clippy::too_many_arguments)]
+    pub fn exchange_bf16_io_pipe_w2(
+        &self,
+        stream: u64,
+        ctx1: u64,
+        ctx2: Option<u64>,
+        src_base: u64,
+        dst_base: u64,
+        n: usize,
+        dual_min_bytes: usize,
+    ) -> Result<()> {
+        ensure!(self.world == 2, "exchange_bf16_io_pipe_w2: world {}", self.world);
+        ensure!(n > 0 && n % 8 == 0, "exchange_bf16_io_pipe_w2: {n} bf16 elems not 16 B aligned");
+        let per_rail = ((crate::tp::TP_SLOT_BYTES.saturating_sub(64)) / 2) & !7;
+        ensure!(per_rail >= 8, "exchange_bf16_io_pipe_w2: slot too small");
+        let lookahead: usize = 4;
+        let arr = *self.arrive.device_ptr();
+        let rel_base = *self.rel.device_ptr();
+        let tr_ptr = self.trace.as_ref().map_or(0u64, |t| t.dev_ptr());
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+
+        let use_dual = ctx2.is_some() && n * 2 >= dual_min_bytes && n >= 16;
+        if use_dual {
+            let c2 = ctx2.unwrap();
+            let dual_cap = per_rail * 2;
+            // Keep any un-splittable 8-elem (16 B) final remainder for single-rail after draining.
+            let n_pipe = if n % dual_cap == 8 { n - 8 } else { n };
+            let mut chunks: Vec<(usize, usize, usize)> = Vec::with_capacity(n_pipe.div_ceil(dual_cap));
+            let mut off = 0usize;
+            while off < n_pipe {
+                let c = (n_pipe - off).min(dual_cap);
+                let (ha, hb) = dual_split_b16(c)
+                    .with_context(|| format!("exchange_bf16_io_pipe_w2: dual_split_b16({c})"))?;
+                ensure!(ha <= per_rail && hb <= per_rail, "exchange_bf16_io_pipe_w2: ha={ha} hb={hb} > {per_rail}");
+                chunks.push((off, ha, hb));
+                off += c;
+            }
+            let launch_stage = |(o, ha, hb): (usize, usize, usize)| -> Result<()> {
+                let s1_off = src_base + (o * 2) as u64;
+                let s2_off = src_base + ((o + ha) * 2) as u64;
+                let (mut ca, mut cb, mut s1, mut s2) = (ctx1, c2, s1_off, s2_off);
+                let (mut nb1, mut nb2, mut a, mut tr) = ((ha * 2) as u32, (hb * 2) as u32, arr, 0u64);
+                let mut p = [ptr(&mut ca), ptr(&mut cb), ptr(&mut s1), ptr(&mut s2),
+                             &mut nb1 as *mut u32 as *mut _, &mut nb2 as *mut u32 as *mut _, ptr(&mut a), ptr(&mut tr)];
+                // pdl=false: `arrive2` is shared across back-to-back stages on the same stream.
+                crate::dsv41::gpu::launch_raw(STAGE2D, (stage_blocks(hb.max(ha) / 2), 2, 1), (256, 1, 1), 0, stream, false, &mut p)
+                    .context("velo-fabric pipe w2 dual bf16_io stage")
+            };
+            let launch_collect = |(o, ha, hb): (usize, usize, usize), lag: i32| -> Result<()> {
+                let d1_off = dst_base + (o * 2) as u64;
+                let d2_off = dst_base + ((o + ha) * 2) as u64;
+                let (mut ca, mut cb, mut b1, mut b2) = (ctx1, c2, d1_off, d2_off);
+                let (mut n1, mut n2, mut lg, mut gr, mut tr, mut rl) =
+                    (ha as i32, hb as i32, lag, i32::from(self.gpu_recv), 0u64, rel_base);
+                let mut q = [ptr(&mut ca), ptr(&mut cb), ptr(&mut b1), ptr(&mut b2),
+                             &mut n1 as *mut i32 as *mut _, &mut n2 as *mut i32 as *mut _,
+                             &mut lg as *mut i32 as *mut _, &mut gr as *mut i32 as *mut _,
+                             ptr(&mut tr), ptr(&mut rl)];
+                crate::dsv41::gpu::launch_raw(COLLECTD_BF16_IO_LAG, (collect_blocks(hb.max(ha)), 2, 1), (C_THREADS as u32, 1, 1), 0, stream, false, &mut q)
+                    .context("velo-fabric pipe w2 dual bf16_io collect")
+            };
+            let g = lookahead.min(chunks.len());
+            let mut staged = 0usize;
+            let mut collected = 0usize;
+            while staged < g {
+                launch_stage(chunks[staged])?;
+                staged += 1;
+            }
+            while collected < chunks.len() {
+                let lag = (staged - 1 - collected) as i32;
+                launch_collect(chunks[collected], lag)?;
+                collected += 1;
+                if staged < chunks.len() {
+                    launch_stage(chunks[staged])?;
+                    staged += 1;
+                }
+            }
+            BUILT.fetch_add(chunks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            DUAL.fetch_add(chunks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            if n_pipe < n {
+                let rem = n - n_pipe;
+                let (mut ca, mut s1, mut nb1, mut a, mut tr) =
+                    (ctx1, src_base + (n_pipe * 2) as u64, (rem * 2) as u32, arr, tr_ptr);
+                let mut p = [ptr(&mut ca), ptr(&mut s1), &mut nb1 as *mut u32 as *mut _, ptr(&mut a), ptr(&mut tr)];
+                crate::dsv41::gpu::launch_raw(STAGE, (stage_blocks(rem / 2), 1, 1), (256, 1, 1), 0, stream, false, &mut p)
+                    .context("velo-fabric pipe w2 tail bf16_io stage")?;
+                let (mut ca2, mut b1, mut nn, mut lg, mut gr, mut tr2, mut rl) =
+                    (ctx1, dst_base + (n_pipe * 2) as u64, rem as i32, 0i32, i32::from(self.gpu_recv), tr_ptr, rel_base);
+                let mut q = [ptr(&mut ca2), ptr(&mut b1), &mut nn as *mut i32 as *mut _,
+                             &mut lg as *mut i32 as *mut _, &mut gr as *mut i32 as *mut _,
+                             ptr(&mut tr2), ptr(&mut rl)];
+                crate::dsv41::gpu::launch_raw(COLLECT_BF16_IO_LAG, (collect_blocks(rem), 1, 1), (C_THREADS as u32, 1, 1), 0, stream, false, &mut q)
+                    .context("velo-fabric pipe w2 tail bf16_io collect")?;
+                BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Ok(());
+        }
+
+        // Single-rail pipelined world-2 path (1.0 MiB/epoch, G=4 lookahead).
+        let mut chunks: Vec<(usize, usize)> = Vec::with_capacity(n.div_ceil(per_rail));
+        let mut off = 0usize;
+        while off < n {
+            let c = (n - off).min(per_rail);
+            chunks.push((off, c));
+            off += c;
+        }
+        let launch_stage = |(o, c): (usize, usize)| -> Result<()> {
+            let (mut ca, mut s1, mut nb1, mut a, mut tr) =
+                (ctx1, src_base + (o * 2) as u64, (c * 2) as u32, arr, tr_ptr);
+            let mut p = [ptr(&mut ca), ptr(&mut s1), &mut nb1 as *mut u32 as *mut _, ptr(&mut a), ptr(&mut tr)];
+            crate::dsv41::gpu::launch_raw(STAGE, (stage_blocks(c / 2), 1, 1), (256, 1, 1), 0, stream, false, &mut p)
+                .context("velo-fabric pipe w2 bf16_io stage")
+        };
+        let launch_collect = |(o, c): (usize, usize), lag: i32| -> Result<()> {
+            let (mut ca, mut b1, mut nn, mut lg, mut gr, mut tr, mut rl) =
+                (ctx1, dst_base + (o * 2) as u64, c as i32, lag, i32::from(self.gpu_recv), tr_ptr, rel_base);
+            let mut q = [ptr(&mut ca), ptr(&mut b1), &mut nn as *mut i32 as *mut _,
+                         &mut lg as *mut i32 as *mut _, &mut gr as *mut i32 as *mut _,
+                         ptr(&mut tr), ptr(&mut rl)];
+            crate::dsv41::gpu::launch_raw(COLLECT_BF16_IO_LAG, (collect_blocks(c), 1, 1), (C_THREADS as u32, 1, 1), 0, stream, false, &mut q)
+                .context("velo-fabric pipe w2 bf16_io collect")
+        };
+        let g = lookahead.min(chunks.len());
+        let mut staged = 0usize;
+        let mut collected = 0usize;
+        while staged < g {
+            launch_stage(chunks[staged])?;
+            staged += 1;
+        }
+        while collected < chunks.len() {
+            let lag = (staged - 1 - collected) as i32;
+            launch_collect(chunks[collected], lag)?;
+            collected += 1;
+            if staged < chunks.len() {
+                launch_stage(chunks[staged])?;
+                staged += 1;
+            }
+        }
+        BUILT.fetch_add(chunks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Phase P5: Pipelined G=4 lookahead World-2 All-Gather (`2.0 MiB/epoch` dual-rail).
+    /// Each rank sends `src_own[0..total_bytes)` and receives the peer's slice into `dst_peer[0..total_bytes)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn all_gather_bytes_pipe_w2(
+        &self,
+        stream: u64,
+        ctx1: u64,
+        ctx2: Option<u64>,
+        src_own: u64,
+        dst_peer: u64,
+        total_bytes: usize,
+        dual_min_bytes: usize,
+    ) -> Result<()> {
+        ensure!(self.world == 2, "all_gather_bytes_pipe_w2: world {}", self.world);
+        ensure!(total_bytes > 0 && total_bytes % 16 == 0, "all_gather_bytes_pipe_w2: {total_bytes} B not 16 B aligned");
+        let per_rail_b = (crate::tp::TP_SLOT_BYTES.saturating_sub(64)) & !15;
+        let lookahead: usize = 4;
+        let arr = *self.arrive.device_ptr();
+        let rel_base = *self.rel.device_ptr();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+
+        let use_dual = ctx2.is_some() && total_bytes >= dual_min_bytes && total_bytes >= 32;
+        if use_dual {
+            let c2 = ctx2.unwrap();
+            let dual_cap = per_rail_b * 2;
+            let b_pipe = if total_bytes % dual_cap == 16 { total_bytes - 16 } else { total_bytes };
+            let mut chunks: Vec<(usize, usize, usize)> = Vec::with_capacity(b_pipe.div_ceil(dual_cap));
+            let mut off = 0usize;
+            while off < b_pipe {
+                let ch = (b_pipe - off).min(dual_cap);
+                let ha = ((ch / 2) & !15).max(16);
+                let hb = ch - ha;
+                ensure!(ha <= per_rail_b && hb <= per_rail_b && hb >= 16 && hb % 16 == 0,
+                    "all_gather_bytes_pipe_w2: bad split ch={ch} ha={ha} hb={hb}");
+                chunks.push((off, ha, hb));
+                off += ch;
+            }
+            let launch_stage = |(o, ha, hb): (usize, usize, usize)| -> Result<()> {
+                let (mut ca, mut cb, mut s1, mut s2) = (ctx1, c2, src_own + o as u64, src_own + (o + ha) as u64);
+                let (mut nb1, mut nb2, mut a, mut tr) = (ha as u32, hb as u32, arr, 0u64);
+                let mut p = [ptr(&mut ca), ptr(&mut cb), ptr(&mut s1), ptr(&mut s2),
+                             &mut nb1 as *mut u32 as *mut _, &mut nb2 as *mut u32 as *mut _, ptr(&mut a), ptr(&mut tr)];
+                crate::dsv41::gpu::launch_raw(STAGE2D, (stage_blocks(hb.max(ha) / 4), 2, 1), (256, 1, 1), 0, stream, false, &mut p)
+                    .context("velo-fabric pipe w2 dual ag stage")
+            };
+            let launch_collect = |(o, ha, hb): (usize, usize, usize), lag: i32| -> Result<()> {
+                let (mut ca, mut cb, mut d1, mut d2) = (ctx1, c2, dst_peer + o as u64, dst_peer + (o + ha) as u64);
+                let (mut nb1, mut nb2, mut lg, mut gr, mut rl) = (ha as u32, hb as u32, lag, i32::from(self.gpu_recv), rel_base);
+                let mut q = [ptr(&mut ca), ptr(&mut cb), ptr(&mut d1), ptr(&mut d2),
+                             &mut nb1 as *mut u32 as *mut _, &mut nb2 as *mut u32 as *mut _,
+                             &mut lg as *mut i32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut rl)];
+                crate::dsv41::gpu::launch_raw(A2A2D_COLLECT_LAG, (collect_blocks(hb.max(ha) / 4), 2, 1), (C_THREADS as u32, 1, 1), 0, stream, false, &mut q)
+                    .context("velo-fabric pipe w2 dual ag collect")
+            };
+            let g = lookahead.min(chunks.len());
+            let mut staged = 0usize;
+            let mut collected = 0usize;
+            while staged < g {
+                launch_stage(chunks[staged])?;
+                staged += 1;
+            }
+            while collected < chunks.len() {
+                let lag = (staged - 1 - collected) as i32;
+                launch_collect(chunks[collected], lag)?;
+                collected += 1;
+                if staged < chunks.len() {
+                    launch_stage(chunks[staged])?;
+                    staged += 1;
+                }
+            }
+            BUILT.fetch_add(chunks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            DUAL.fetch_add(chunks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            if b_pipe < total_bytes {
+                let rem = total_bytes - b_pipe;
+                let (mut ca, mut s1, mut nb1, mut a, mut tr) = (ctx1, src_own + b_pipe as u64, rem as u32, arr, 0u64);
+                let mut p = [ptr(&mut ca), ptr(&mut s1), &mut nb1 as *mut u32 as *mut _, ptr(&mut a), ptr(&mut tr)];
+                crate::dsv41::gpu::launch_raw(STAGE, (stage_blocks(rem / 4), 1, 1), (256, 1, 1), 0, stream, false, &mut p)
+                    .context("velo-fabric pipe w2 ag tail stage")?;
+                let (mut ca2, mut d1, mut nb2, mut lg, mut gr, mut rl) = (ctx1, dst_peer + b_pipe as u64, rem as u32, 0i32, i32::from(self.gpu_recv), rel_base);
+                let mut q = [ptr(&mut ca2), ptr(&mut d1), &mut nb2 as *mut u32 as *mut _,
+                             &mut lg as *mut i32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut rl)];
+                crate::dsv41::gpu::launch_raw(A2A2_COLLECT_LAG, (collect_blocks(rem / 4), 1, 1), (C_THREADS as u32, 1, 1), 0, stream, false, &mut q)
+                    .context("velo-fabric pipe w2 ag tail collect")?;
+                BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Ok(());
+        }
+
+        let mut chunks: Vec<(usize, usize)> = Vec::with_capacity(total_bytes.div_ceil(per_rail_b));
+        let mut off = 0usize;
+        while off < total_bytes {
+            let ch = (total_bytes - off).min(per_rail_b);
+            chunks.push((off, ch));
+            off += ch;
+        }
+        let launch_stage = |(o, ch): (usize, usize)| -> Result<()> {
+            let (mut ca, mut s1, mut nb1, mut a, mut tr) = (ctx1, src_own + o as u64, ch as u32, arr, 0u64);
+            let mut p = [ptr(&mut ca), ptr(&mut s1), &mut nb1 as *mut u32 as *mut _, ptr(&mut a), ptr(&mut tr)];
+            crate::dsv41::gpu::launch_raw(STAGE, (stage_blocks(ch / 4), 1, 1), (256, 1, 1), 0, stream, false, &mut p)
+                .context("velo-fabric pipe w2 ag stage")
+        };
+        let launch_collect = |(o, ch): (usize, usize), lag: i32| -> Result<()> {
+            let (mut ca, mut d1, mut nb1, mut lg, mut gr, mut rl) = (ctx1, dst_peer + o as u64, ch as u32, lag, i32::from(self.gpu_recv), rel_base);
+            let mut q = [ptr(&mut ca), ptr(&mut d1), &mut nb1 as *mut u32 as *mut _,
+                         &mut lg as *mut i32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut rl)];
+            crate::dsv41::gpu::launch_raw(A2A2_COLLECT_LAG, (collect_blocks(ch / 4), 1, 1), (C_THREADS as u32, 1, 1), 0, stream, false, &mut q)
+                .context("velo-fabric pipe w2 ag collect")
+        };
+        let g = lookahead.min(chunks.len());
+        let mut staged = 0usize;
+        let mut collected = 0usize;
+        while staged < g {
+            launch_stage(chunks[staged])?;
+            staged += 1;
+        }
+        while collected < chunks.len() {
+            let lag = (staged - 1 - collected) as i32;
+            launch_collect(chunks[collected], lag)?;
+            collected += 1;
+            if staged < chunks.len() {
+                launch_stage(chunks[staged])?;
+                staged += 1;
+            }
+        }
+        BUILT.fetch_add(chunks.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -1739,6 +2019,120 @@ impl Xchg {
         Ok((self.world - 1) * max_bytes)
     }
 
+    /// 1-RTT Direct Native BF16-IO Reduce-Scatter for ANY `world in {3,4,6,8}`:
+    /// reads BF16 directly from `base`, stages raw bytes via `A2A[D]_VAR_STAGE` (0 FP32 conversion),
+    /// and collects in canonical FP32 order directly back into BF16 `base + blocks[rank]` (pipelined G=3 dual-rail!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn direct_rs_rows_bf16_io(
+        &self,
+        stream: u64,
+        ctx1: u64,
+        ctx2: Option<u64>,
+        base: u64,
+        row_len: usize,
+        blocks: &[(usize, usize)],
+        slot_cap: usize,
+        dual_min_bytes: usize,
+    ) -> Result<usize> {
+        ensure!(blocks.len() == self.world && self.world >= 3 && self.world <= 8, "direct_rs_rows_bf16_io: bad world {}", self.world);
+        let row_bytes = row_len * 2;
+        ensure!(row_bytes % 16 == 0, "direct_rs_rows_bf16_io: row_bytes {row_bytes} must be 16 B aligned");
+        let mut spn = TpSpan8::default();
+        let mut max_bytes = 0usize;
+        for (p, &(r0, r1)) in blocks.iter().enumerate() {
+            let b = (r1 - r0) * row_bytes;
+            spn.off[p] = (r0 * row_bytes) as u64;
+            spn.len[p] = b as u32;
+            if b > max_bytes { max_bytes = b; }
+        }
+        if max_bytes == 0 { return Ok(0); }
+        let arr = *self.arrive.device_ptr();
+        let rel_base = *self.rel.device_ptr();
+        let ptr = |v: &mut u64| v as *mut u64 as *mut std::ffi::c_void;
+        let max_ch = ((slot_cap / self.world).saturating_sub(64)) & !15;
+        let my_off = spn.off[self.rank];
+        let my_len = spn.len[self.rank] as usize;
+
+        struct Chunk { sub: usize, ha: usize, hb: usize, dual: bool }
+        let mut chunks = Vec::new();
+        let mut sub = 0usize;
+        while sub < max_bytes {
+            let rem = max_bytes - sub;
+            let use_dual = ctx2.is_some() && rem * self.world >= dual_min_bytes && rem >= 32;
+            if use_dual {
+                let ch = rem.min(max_ch * 2);
+                let ha = ((ch / 16) / 2) * 16;
+                let hb = ch - ha;
+                chunks.push(Chunk { sub, ha, hb, dual: true });
+                sub += ch;
+            } else {
+                let ch = rem.min(max_ch);
+                chunks.push(Chunk { sub, ha: ch, hb: 0, dual: false });
+                sub += ch;
+            }
+        }
+
+        let dual_end = chunks.iter().take_while(|c| c.dual).count();
+        let run_range = |slice: &[Chunk]| -> Result<()> {
+            let n = slice.len();
+            if n == 0 { return Ok(()); }
+            let g: usize = if n > 1 { 3 } else { 1 };
+            let pdl = if g > 1 { false } else { crate::dsv41::gpu::pdl_on() };
+            let launch_stage = |c: &Chunk| -> Result<()> {
+                if c.dual {
+                    let c2 = ctx2.unwrap();
+                    let (mut ca, mut cb, mut sbuf, mut ds1, mut ds2) = (ctx1, c2, base, 0u64, 0u64);
+                    let (mut sp_arg, mut sub1, mut sub2, mut ch1, mut ch2, mut a) =
+                        (spn, c.sub as u32, (c.sub + c.ha) as u32, c.ha as u32, c.hb as u32, arr);
+                    let mut p = [ptr(&mut ca), ptr(&mut cb), ptr(&mut sbuf), ptr(&mut ds1), ptr(&mut ds2), &mut sp_arg as *mut TpSpan8 as *mut _, &mut sub1 as *mut u32 as *mut _, &mut sub2 as *mut u32 as *mut _, &mut ch1 as *mut u32 as *mut _, &mut ch2 as *mut u32 as *mut _, ptr(&mut a)];
+                    crate::dsv41::gpu::launch_raw(A2AD_VAR_STAGE, (stage_blocks((c.hb.max(c.ha) * self.world) / 4), 2, 1), (256, 1, 1), 0, stream, pdl, &mut p).context("direct_rs_bf16_io dual stage")
+                } else {
+                    let (mut ca, mut sbuf, mut ds, mut sp_arg, mut sub1, mut ch1, mut a) = (ctx1, base, 0u64, spn, c.sub as u32, c.ha as u32, arr);
+                    let mut p = [ptr(&mut ca), ptr(&mut sbuf), ptr(&mut ds), &mut sp_arg as *mut TpSpan8 as *mut _, &mut sub1 as *mut u32 as *mut _, &mut ch1 as *mut u32 as *mut _, ptr(&mut a)];
+                    crate::dsv41::gpu::launch_raw(A2A_VAR_STAGE, (stage_blocks((c.ha * self.world) / 4), 1, 1), (256, 1, 1), 0, stream, pdl, &mut p).context("direct_rs_bf16_io stage")
+                }
+            };
+            let launch_collect = |c: &Chunk, lag: u32| -> Result<()> {
+                if c.dual {
+                    let c2 = ctx2.unwrap();
+                    let n1 = (my_len.saturating_sub(c.sub).min(c.ha)) / 2;
+                    let n2 = (my_len.saturating_sub(c.sub + c.ha).min(c.hb)) / 2;
+                    let (mut ca2, mut cb2, mut d1, mut d2) = (ctx1, c2, base + my_off + c.sub as u64, base + my_off + (c.sub + c.ha) as u64);
+                    let (mut nn1, mut nn2, mut w1, mut w2, mut gr, mut rel2, mut lg) = (n1 as i32, n2 as i32, ((c.ha + 7) & !7) as u32, ((c.hb + 7) & !7) as u32, i32::from(self.gpu_recv), rel_base, lag);
+                    let mut q = [ptr(&mut ca2), ptr(&mut cb2), ptr(&mut d1), ptr(&mut d2), &mut nn1 as *mut i32 as *mut _, &mut nn2 as *mut i32 as *mut _, &mut w1 as *mut u32 as *mut _, &mut w2 as *mut u32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut rel2), &mut lg as *mut u32 as *mut _];
+                    crate::dsv41::gpu::launch_raw(RSND_COLLECT_BF16_IO, (collect8_blocks(n1.max(n2).max(8)), 2, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q).context("direct_rs_bf16_io dual collect")
+                } else {
+                    let n1 = (my_len.saturating_sub(c.sub).min(c.ha)) / 2;
+                    let (mut ca2, mut d1, mut nn1, mut w1, mut gr, mut relp, mut lg) = (ctx1, base + my_off + c.sub as u64, n1 as i32, ((c.ha + 7) & !7) as u32, i32::from(self.gpu_recv), rel_base, lag);
+                    let mut q = [ptr(&mut ca2), ptr(&mut d1), &mut nn1 as *mut i32 as *mut _, &mut w1 as *mut u32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut relp), &mut lg as *mut u32 as *mut _];
+                    crate::dsv41::gpu::launch_raw(RSN_COLLECT_BF16_IO, (collect8_blocks(n1.max(8)), 1, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q).context("direct_rs_bf16_io collect")
+                }
+            };
+            if g == 1 {
+                for c in slice { launch_stage(c)?; launch_collect(c, 0)?; }
+            } else {
+                let mut staged = 0usize;
+                for t in 0..n + g {
+                    if t >= g {
+                        let j = t - g;
+                        let lag = (staged - 1 - j) as u32;
+                        launch_collect(&slice[j], lag)?;
+                    }
+                    if t < n {
+                        launch_stage(&slice[t])?;
+                        staged += 1;
+                    }
+                }
+            }
+            Ok(())
+        };
+        run_range(&chunks[..dual_end])?;
+        run_range(&chunks[dual_end..])?;
+        BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if dual_end > 0 { DUAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+        Ok((self.world - 1) * max_bytes)
+    }
+
     /// 1-RTT Direct Q8_64 Block-Scaled INT8 Reduce-Scatter (`272 B / 256 floats` = **1.88x smaller wire than BF16**,
     /// full 7-bit mantissa = BF16 precision!) for ANY `world in 3..=8`, pipelined G=3 across BOTH 200 Gbps rails + GPU-recv!
     #[allow(clippy::too_many_arguments)]
@@ -1912,60 +2306,68 @@ impl Xchg {
         }
         if ops.is_empty() { return Ok(0); }
 
-        let n_ops = ops.len();
-        let all_dual = ops.iter().all(|o| o.dual);
-        let all_single = ops.iter().all(|o| !o.dual);
-        let lookahead: usize = if n_ops > 1 && (all_dual || all_single) { 3 } else { 1 };
-        let pdl = if lookahead > 1 { false } else { crate::dsv41::gpu::pdl_on() };
-
-        let launch_stage = |o: &AgOp| -> Result<()> {
-            if o.dual {
-                let c2 = ctx2.unwrap();
-                let av1 = o.my_len.saturating_sub(o.sub).min(o.ha);
-                let av2 = o.my_len.saturating_sub(o.sub + o.ha).min(o.hb);
-                let (mut ca, mut cb, mut s1, mut s2) = (ctx1, c2, o.base + o.my_off + o.sub as u64, o.base + o.my_off + (o.sub + o.ha) as u64);
-                let (mut a1, mut a2, mut ch1, mut ch2, mut ar) = (av1 as u32, av2 as u32, o.ha as u32, o.hb as u32, arr);
-                let mut p = [ptr(&mut ca), ptr(&mut cb), ptr(&mut s1), ptr(&mut s2), &mut a1 as *mut u32 as *mut _, &mut a2 as *mut u32 as *mut _, &mut ch1 as *mut u32 as *mut _, &mut ch2 as *mut u32 as *mut _, ptr(&mut ar)];
-                crate::dsv41::gpu::launch_raw(AGD_VAR_STAGE, (stage_blocks(o.hb.max(o.ha) / 4), 2, 1), (256, 1, 1), 0, stream, pdl, &mut p).context("direct_ag dual stage")
-            } else {
-                let av1 = o.my_len.saturating_sub(o.sub).min(o.ha);
-                let (mut ca, mut s1, mut a1, mut ch1, mut ar) = (ctx1, o.base + o.my_off + o.sub as u64, av1 as u32, o.ha as u32, arr);
-                let mut p = [ptr(&mut ca), ptr(&mut s1), &mut a1 as *mut u32 as *mut _, &mut ch1 as *mut u32 as *mut _, ptr(&mut ar)];
-                crate::dsv41::gpu::launch_raw(AG_VAR_STAGE, (stage_blocks(o.ha / 4), 1, 1), (256, 1, 1), 0, stream, pdl, &mut p).context("direct_ag stage")
-            }
-        };
-        let launch_collect = |o: &AgOp, lag: u32| -> Result<()> {
-            if o.dual {
-                let c2 = ctx2.unwrap();
-                let (mut ca2, mut cb2, mut dbuf, mut sp_arg) = (ctx1, c2, o.base, o.spn);
-                let (mut sub1, mut sub2, mut cch1, mut cch2, mut gr, mut rel2, mut lg) = (o.sub as u32, (o.sub + o.ha) as u32, o.ha as u32, o.hb as u32, i32::from(self.gpu_recv), rel_base, lag);
-                let mut q = [ptr(&mut ca2), ptr(&mut cb2), ptr(&mut dbuf), &mut sp_arg as *mut TpSpan8 as *mut _, &mut sub1 as *mut u32 as *mut _, &mut sub2 as *mut u32 as *mut _, &mut cch1 as *mut u32 as *mut _, &mut cch2 as *mut u32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut rel2), &mut lg as *mut u32 as *mut _];
-                crate::dsv41::gpu::launch_raw(AGD_VAR_COLLECT, (collect8_blocks((o.hb.max(o.ha) * self.world) / 4), 2, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q).context("direct_ag dual collect")
-            } else {
-                let (mut ca2, mut dbuf, mut sp_arg, mut sub1, mut cch1, mut gr, mut relp, mut lg) = (ctx1, o.base, o.spn, o.sub as u32, o.ha as u32, i32::from(self.gpu_recv), rel_base, lag);
-                let mut q = [ptr(&mut ca2), ptr(&mut dbuf), &mut sp_arg as *mut TpSpan8 as *mut _, &mut sub1 as *mut u32 as *mut _, &mut cch1 as *mut u32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut relp), &mut lg as *mut u32 as *mut _];
-                crate::dsv41::gpu::launch_raw(AG_VAR_COLLECT, (collect8_blocks((o.ha * self.world) / 4), 1, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q).context("direct_ag collect")
-            }
-        };
-
-        if lookahead == 1 {
-            for o in &ops {
-                launch_stage(o)?;
-                launch_collect(o, 0)?;
-            }
-        } else {
-            let mut staged = 0usize;
-            for t in 0..n_ops + lookahead {
-                if t >= lookahead {
-                    let j = t - lookahead;
-                    let lag = (staged - 1 - j) as u32;
-                    launch_collect(&ops[j], lag)?;
+        let run_range = |slice: &[AgOp]| -> Result<()> {
+            let n_ops = slice.len();
+            if n_ops == 0 { return Ok(()); }
+            let lookahead: usize = if n_ops > 1 { 3 } else { 1 };
+            let pdl = if lookahead > 1 { false } else { crate::dsv41::gpu::pdl_on() };
+            let launch_stage = |o: &AgOp| -> Result<()> {
+                if o.dual {
+                    let c2 = ctx2.unwrap();
+                    let av1 = o.my_len.saturating_sub(o.sub).min(o.ha);
+                    let av2 = o.my_len.saturating_sub(o.sub + o.ha).min(o.hb);
+                    let (mut ca, mut cb, mut s1, mut s2) = (ctx1, c2, o.base + o.my_off + o.sub as u64, o.base + o.my_off + (o.sub + o.ha) as u64);
+                    let (mut a1, mut a2, mut ch1, mut ch2, mut ar) = (av1 as u32, av2 as u32, o.ha as u32, o.hb as u32, arr);
+                    let mut p = [ptr(&mut ca), ptr(&mut cb), ptr(&mut s1), ptr(&mut s2), &mut a1 as *mut u32 as *mut _, &mut a2 as *mut u32 as *mut _, &mut ch1 as *mut u32 as *mut _, &mut ch2 as *mut u32 as *mut _, ptr(&mut ar)];
+                    crate::dsv41::gpu::launch_raw(AGD_VAR_STAGE, (stage_blocks(o.hb.max(o.ha) / 4), 2, 1), (256, 1, 1), 0, stream, pdl, &mut p).context("direct_ag dual stage")
+                } else {
+                    let av1 = o.my_len.saturating_sub(o.sub).min(o.ha);
+                    let (mut ca, mut s1, mut a1, mut ch1, mut ar) = (ctx1, o.base + o.my_off + o.sub as u64, av1 as u32, o.ha as u32, arr);
+                    let mut p = [ptr(&mut ca), ptr(&mut s1), &mut a1 as *mut u32 as *mut _, &mut ch1 as *mut u32 as *mut _, ptr(&mut ar)];
+                    crate::dsv41::gpu::launch_raw(AG_VAR_STAGE, (stage_blocks(o.ha / 4), 1, 1), (256, 1, 1), 0, stream, pdl, &mut p).context("direct_ag stage")
                 }
-                if t < n_ops {
-                    launch_stage(&ops[t])?;
-                    staged += 1;
+            };
+            let launch_collect = |o: &AgOp, lag: u32| -> Result<()> {
+                if o.dual {
+                    let c2 = ctx2.unwrap();
+                    let (mut ca2, mut cb2, mut dbuf, mut sp_arg) = (ctx1, c2, o.base, o.spn);
+                    let (mut sub1, mut sub2, mut cch1, mut cch2, mut gr, mut rel2, mut lg) = (o.sub as u32, (o.sub + o.ha) as u32, o.ha as u32, o.hb as u32, i32::from(self.gpu_recv), rel_base, lag);
+                    let mut q = [ptr(&mut ca2), ptr(&mut cb2), ptr(&mut dbuf), &mut sp_arg as *mut TpSpan8 as *mut _, &mut sub1 as *mut u32 as *mut _, &mut sub2 as *mut u32 as *mut _, &mut cch1 as *mut u32 as *mut _, &mut cch2 as *mut u32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut rel2), &mut lg as *mut u32 as *mut _];
+                    crate::dsv41::gpu::launch_raw(AGD_VAR_COLLECT, (collect8_blocks((o.hb.max(o.ha) * self.world) / 4), 2, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q).context("direct_ag dual collect")
+                } else {
+                    let (mut ca2, mut dbuf, mut sp_arg, mut sub1, mut cch1, mut gr, mut relp, mut lg) = (ctx1, o.base, o.spn, o.sub as u32, o.ha as u32, i32::from(self.gpu_recv), rel_base, lag);
+                    let mut q = [ptr(&mut ca2), ptr(&mut dbuf), &mut sp_arg as *mut TpSpan8 as *mut _, &mut sub1 as *mut u32 as *mut _, &mut cch1 as *mut u32 as *mut _, &mut gr as *mut i32 as *mut _, ptr(&mut relp), &mut lg as *mut u32 as *mut _];
+                    crate::dsv41::gpu::launch_raw(AG_VAR_COLLECT, (collect8_blocks((o.ha * self.world) / 4), 1, 1), (C_THREADS as u32, 1, 1), 0, stream, pdl, &mut q).context("direct_ag collect")
+                }
+            };
+            if lookahead == 1 {
+                for o in slice {
+                    launch_stage(o)?;
+                    launch_collect(o, 0)?;
+                }
+            } else {
+                let mut staged = 0usize;
+                for t in 0..n_ops + lookahead {
+                    if t >= lookahead {
+                        let j = t - lookahead;
+                        let lag = (staged - 1 - j) as u32;
+                        launch_collect(&slice[j], lag)?;
+                    }
+                    if t < n_ops {
+                        launch_stage(&slice[t])?;
+                        staged += 1;
+                    }
                 }
             }
+            Ok(())
+        };
+        let mut i = 0usize;
+        while i < ops.len() {
+            let d = ops[i].dual;
+            let mut j = i + 1;
+            while j < ops.len() && ops[j].dual == d { j += 1; }
+            run_range(&ops[i..j])?;
+            i = j;
         }
         BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(total_wire)
@@ -2047,6 +2449,27 @@ impl Xchg {
         let n4 = n / 4; // units of 16 bytes (float4)
         let blocks: Vec<(usize, usize)> = (0..self.world).map(|r| crate::tp_xport::row_block(n4, r, self.world)).collect();
         self.direct_rs_rows(stream, ctx1, ctx2, base, 4, &blocks, slot_cap, dual_min_bytes)?;
+        self.direct_ag_rows_multi(stream, ctx1, ctx2, &[(base, 16)], &blocks, slot_cap, dual_min_bytes)?;
+        Ok(())
+    }
+
+    /// Pipelined G=3 Dual-Rail Native BF16-IO Wide All-Reduce (Direct RS + Direct AG) for ALL `world in {3,4,6,8}`.
+    /// Zero `bf16<->f32` conversion, zero `tp_f32_scratch` bounce, canonical FP32 reduction order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn direct_wide_allreduce_bf16_io(
+        &self,
+        stream: u64,
+        ctx1: u64,
+        ctx2: Option<u64>,
+        base: u64,
+        n: usize,
+        slot_cap: usize,
+        dual_min_bytes: usize,
+    ) -> Result<()> {
+        ensure!(n % 8 == 0 && n > 0, "direct_wide_allreduce_bf16_io: {n} bf16 elems must be 16 B aligned");
+        let n8 = n / 8; // units of 16 bytes (8 BF16 elements)
+        let blocks: Vec<(usize, usize)> = (0..self.world).map(|r| crate::tp_xport::row_block(n8, r, self.world)).collect();
+        self.direct_rs_rows_bf16_io(stream, ctx1, ctx2, base, 8, &blocks, slot_cap, dual_min_bytes)?;
         self.direct_ag_rows_multi(stream, ctx1, ctx2, &[(base, 16)], &blocks, slot_cap, dual_min_bytes)?;
         Ok(())
     }

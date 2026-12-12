@@ -127,7 +127,7 @@ pub struct MiniCpm5DwarpGpu {
     d_lane_seed: CudaSlice<u64>,
     d_samp_h: CudaSlice<f32>,
 
-    d_h_f32: CudaSlice<f32>,
+    d_h_bf16: CudaSlice<u16>,
     d_xn_bf16: CudaSlice<u16>,
     d_qkv_f32: CudaSlice<f32>,
     d_q_f32: CudaSlice<f32>,
@@ -152,6 +152,10 @@ pub struct MiniCpm5DwarpGpu {
     d_out_confs: CudaSlice<f32>,
     d_out_sparse: CudaSlice<u64>,
     d_out_sparse_cnt: CudaSlice<i32>,
+    /// Full-vocab per-lane penalty histograms `[max_lanes, vocab_size]` so DWarp-v1 respects
+    /// OpenAI `repetition_penalty` / `frequency_penalty` / `presence_penalty` on ALL TP=1..8!
+    d_full_hist: CudaSlice<i32>,
+    d_hist_toks: CudaSlice<i32>,
     vn_pad: usize,
     /// Online SPMD confidence calibration offset (updated identically on all ranks!).
     pub conf_bias_offset: f32,
@@ -172,6 +176,7 @@ impl MiniCpm5DwarpGpu {
         let nkv = weights.rank.kv_hn;
         let inter = weights.rank.inter_n;
         let rank_m = weights.cfg.markov_rank;
+        let vocab_size = weights.cfg.vocab_size;
         let max_commit = 512usize;
         let vn_pad = (weights.rank.vn + 3) & !3;
         let world = world.max(1);
@@ -228,7 +233,7 @@ impl MiniCpm5DwarpGpu {
             d_lane_pres: dev.alloc_zeros(MINICPM5_MAX_LANES)?,
             d_lane_seed: dev.alloc_zeros(MINICPM5_MAX_LANES)?,
             d_samp_h: dev.alloc_zeros(MINICPM5_MAX_LANES * h)?,
-            d_h_f32: dev.alloc_zeros(DWARP_MAX_BATCH_ROWS * h)?,
+            d_h_bf16: dev.alloc_zeros(DWARP_MAX_BATCH_ROWS * h)?,
             d_xn_bf16: dev.alloc_zeros(DWARP_MAX_BATCH_ROWS * h)?,
             d_qkv_f32: dev.alloc_zeros(DWARP_MAX_BATCH_ROWS * (nq + 2 * nkv) * hd)?,
             d_q_f32: dev.alloc_zeros(DWARP_MAX_BATCH_ROWS * nq * hd)?,
@@ -251,6 +256,8 @@ impl MiniCpm5DwarpGpu {
             d_out_confs: dev.alloc_zeros(MINICPM5_MAX_LANES * 16)?,
             d_out_sparse: dev.alloc_zeros(MINICPM5_MAX_LANES * 16 * 64)?,
             d_out_sparse_cnt: dev.alloc_zeros(MINICPM5_MAX_LANES * 16)?,
+            d_full_hist: dev.alloc_zeros(max_lanes * vocab_size)?,
+            d_hist_toks: dev.alloc_zeros(2048)?,
             vn_pad,
             conf_bias_offset: 0.0,
         })
@@ -264,17 +271,55 @@ impl MiniCpm5DwarpGpu {
         Ok(())
     }
 
+    /// Expose `(nkv, ctx_len, Vec<(k_lane_ptr, v_lane_ptr)>)` for GPU DtoD prefix snapshots.
+    pub fn lane_ring_ptrs(&self, lane_id: usize) -> (usize, i32, Vec<(u64, u64)>) {
+        let nkv = self.weights.rank.kv_hn;
+        let hd = self.weights.cfg.head_dim;
+        let lane_bytes = (DWARP_RING_CAP * nkv * hd * 2) as u64;
+        let off = (lane_id as u64) * lane_bytes;
+        let ctx_len = self.lane_ctx_len_host.get(lane_id).copied().unwrap_or(0);
+        let ptrs = self.ctx_k.iter().zip(self.ctx_v.iter())
+            .map(|(k, v)| (*k.device_ptr() + off, *v.device_ptr() + off))
+            .collect();
+        (nkv, ctx_len, ptrs)
+    }
+
+    /// Update a lane's DWarp context ring length after restoring a GPU prefix snapshot.
+    pub fn set_lane_ctx_len(&mut self, lane_id: usize, ctx_len: i32) -> Result<()> {
+        if lane_id < self.max_lanes {
+            self.lane_ctx_len_host[lane_id] = ctx_len;
+            self.kernels.htod_async(&self.lane_ctx_len_host, *self.d_lane_ctx_len.device_ptr())?;
+        }
+        Ok(())
+    }
+
     /// Commit `count` new target 5-layer taps (`taps5_bf16[count, 5, H]`) into per-lane DWarp KV rings!
+    /// Automatically sub-chunks `count > 512` (e.g. `PREFILL_CHUNK = 2048`) with zero extra VRAM.
     pub fn commit_taps(
         &mut self,
         taps5_bf16_ptr: u64,
         positions: &[i32],
         lanes: &[i32],
     ) -> Result<()> {
-        let count = positions.len();
-        if count == 0 { return Ok(()); }
-        ensure!(lanes.len() == count && count <= 512, "bad commit_taps count={count}");
+        let total = positions.len();
+        if total == 0 { return Ok(()); }
+        ensure!(lanes.len() == total, "bad commit_taps lanes={} != positions={total}", lanes.len());
         let h = self.weights.cfg.hidden_size;
+        let row_bytes = (5 * h * 2) as u64;
+        if total > 512 {
+            let mut off = 0usize;
+            while off < total {
+                let n = (total - off).min(512);
+                self.commit_taps(
+                    taps5_bf16_ptr + (off as u64) * row_bytes,
+                    &positions[off..off + n],
+                    &lanes[off..off + n],
+                )?;
+                off += n;
+            }
+            return Ok(());
+        }
+        let count = total;
         let hd = self.weights.cfg.head_dim;
         let nkv = self.weights.rank.kv_hn;
         let eps = self.weights.cfg.rms_norm_eps;
@@ -396,7 +441,7 @@ impl MiniCpm5DwarpGpu {
 
         let mut phys_blk_r0 = vec![0i32; self.max_lanes];
         let mut phys_blk_len = vec![0i32; self.max_lanes];
-        let mut phys_temp = vec![0.0f32; self.max_lanes];
+        let mut phys_temp = vec![-1.0f32; self.max_lanes];
         let mut phys_top_p = vec![1.0f32; self.max_lanes];
         let mut blk_r0 = vec![0i32; num_lanes];
         let mut blk_len = vec![0i32; num_lanes];
@@ -537,7 +582,7 @@ impl MiniCpm5DwarpGpu {
                     .ptr(*me.weights.samp_to_h_w.device_ptr())
                     .ptr(*me.d_samp_h.device_ptr())
                     .i32(me.max_lanes as i32).i32(h as i32).i32(me.weights.cfg.samp_dim as i32);
-                me.kernels.launch_on(st, "mc5_dwarp_encode_sampling", (me.max_lanes as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                me.kernels.launch_on(st, "mc5_dwarp_encode_sampling", (me.max_lanes as u32, (h as u32).div_ceil(256), 1), (256, 1, 1), 0, &mut ka)?;
             }
 
             // Optional Carry-Over Edit projection
@@ -569,7 +614,7 @@ impl MiniCpm5DwarpGpu {
                     .ptr(*me.weights.commit_embed.device_ptr())
                     .ptr(*me.weights.slot_pos_embed.device_ptr())
                     .ptr(*me.d_samp_h.device_ptr())
-                    .ptr(*me.d_h_f32.device_ptr())
+                    .ptr(*me.d_h_bf16.device_ptr())
                     .i32(total_rows as i32).i32(h as i32).i32(0).i32(vocab as i32);
                 me.kernels.launch_on(st, "mc5_dwarp_block_in", (total_rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
             }
@@ -577,10 +622,10 @@ impl MiniCpm5DwarpGpu {
             // Initial layer 0 RMSNorm
             {
                 let mut ka = KArgs::new();
-                ka.ptr(*me.d_h_f32.device_ptr()).ptr(*me.weights.layers[0].in_norm.device_ptr())
-                    .ptr(*me.d_xn_bf16.device_ptr()).ptr(0)
+                ka.ptr(*me.d_h_bf16.device_ptr()).ptr(*me.weights.layers[0].in_norm.device_ptr())
+                    .ptr(*me.d_xn_bf16.device_ptr())
                     .i32(total_rows as i32).i32(h as i32).f32(eps);
-                me.kernels.launch_on(st, "mc5_rmsnorm_f32_to_bf16", (total_rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                me.kernels.launch_on(st, "mc5_rmsnorm_bf16_to_bf16", (total_rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
             }
 
             // 3. 5 Bidirectional-Block Qwen3 GQA Layers (4/6-MSE NVFP4)
@@ -638,31 +683,42 @@ impl MiniCpm5DwarpGpu {
                     me.kernels.launch_on(st, "mc5_dwarp_attn_general", (nq as u32, total_rows as u32, 1), (32, 1, 1), 0, &mut ka)?;
                 }
 
-                // O_proj + AllReduce (native dual-rail BF16-io when TP>1) + post_attention_layernorm
+                // O_proj + ST-TP-004 fused 1-RTT K22 AR+ResNorm+L2Prefetch + post_attention_layernorm
                 if xport.world > 1 && opts.wire_bf16 {
                     launch_dense_gemm(
                         me.kernels, st, &layer.wo,
                         *me.d_attn_bf16.device_ptr(), *me.d_delta_bf16.device_ptr(),
                         *me.d_sk_partial.device_ptr(), *me.d_sk_done.device_ptr(), h, total_rows, 1,
                     )?;
-                    if xport.try_all_reduce_bf16_io(&me.dev, st, *me.d_delta_bf16.device_ptr(), total_rows * h)? {
-                        let mut ka = KArgs::new();
-                        ka.ptr(*me.d_h_f32.device_ptr()).ptr(*me.d_delta_bf16.device_ptr())
-                            .ptr(*layer.post_norm.device_ptr()).ptr(*me.d_xn_bf16.device_ptr())
-                            .ptr(0).ptr(0).i32(total_rows as i32).i32(h as i32).f32(eps);
-                        me.kernels.launch_on(st, "mc5_res_add_bf16_rmsnorm", (total_rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
-                    } else {
-                        launch_dense_gemm(
-                            me.kernels, st, &layer.wo,
-                            *me.d_attn_bf16.device_ptr(), *me.d_delta_f32.device_ptr(),
-                            *me.d_sk_partial.device_ptr(), *me.d_sk_done.device_ptr(), h, total_rows, 0,
-                        )?;
-                        xport.all_reduce_f32(&me.dev, st, *me.d_delta_f32.device_ptr(), total_rows * h)?;
-                        let mut ka = KArgs::new();
-                        ka.ptr(*me.d_h_f32.device_ptr()).ptr(*me.d_delta_f32.device_ptr())
-                            .ptr(*layer.post_norm.device_ptr()).ptr(*me.d_xn_bf16.device_ptr())
-                            .ptr(0).ptr(0).i32(total_rows as i32).i32(h as i32).f32(eps);
-                        me.kernels.launch_on(st, "mc5_res_add_rmsnorm", (total_rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                    let (pf_ptr, pf_bytes) = layer.gate_up.prefetch_span();
+                    let fused = xport.try_all_reduce_resnorm_bf16(
+                        &me.dev, st,
+                        *me.d_xn_bf16.device_ptr(),
+                        *me.d_h_bf16.device_ptr(),
+                        *me.d_delta_bf16.device_ptr(),
+                        *layer.post_norm.device_ptr(),
+                        h, total_rows, eps, pf_ptr, pf_bytes,
+                    )?;
+                    if !fused {
+                        if xport.try_all_reduce_bf16_io(&me.dev, st, *me.d_delta_bf16.device_ptr(), total_rows * h)? {
+                            let mut ka = KArgs::new();
+                            ka.ptr(*me.d_h_bf16.device_ptr()).ptr(*me.d_delta_bf16.device_ptr())
+                                .ptr(*layer.post_norm.device_ptr()).ptr(*me.d_xn_bf16.device_ptr())
+                                .i32(total_rows as i32).i32(h as i32).f32(eps);
+                            me.kernels.launch_on(st, "mc5_res_add_bf16_to_bf16_rmsnorm", (total_rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                        } else {
+                            launch_dense_gemm(
+                                me.kernels, st, &layer.wo,
+                                *me.d_attn_bf16.device_ptr(), *me.d_delta_f32.device_ptr(),
+                                *me.d_sk_partial.device_ptr(), *me.d_sk_done.device_ptr(), h, total_rows, 0,
+                            )?;
+                            xport.all_reduce_f32(&me.dev, st, *me.d_delta_f32.device_ptr(), total_rows * h)?;
+                            let mut ka = KArgs::new();
+                            ka.ptr(*me.d_h_bf16.device_ptr()).ptr(*me.d_delta_f32.device_ptr())
+                                .ptr(*layer.post_norm.device_ptr()).ptr(*me.d_xn_bf16.device_ptr())
+                                .i32(total_rows as i32).i32(h as i32).f32(eps);
+                            me.kernels.launch_on(st, "mc5_res_add_f32_to_bf16_rmsnorm", (total_rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                        }
                     }
                 } else {
                     launch_dense_gemm(
@@ -672,13 +728,13 @@ impl MiniCpm5DwarpGpu {
                     )?;
                     xport.all_reduce_f32(&me.dev, st, *me.d_delta_f32.device_ptr(), total_rows * h)?;
                     let mut ka = KArgs::new();
-                    ka.ptr(*me.d_h_f32.device_ptr()).ptr(*me.d_delta_f32.device_ptr())
+                    ka.ptr(*me.d_h_bf16.device_ptr()).ptr(*me.d_delta_f32.device_ptr())
                         .ptr(*layer.post_norm.device_ptr()).ptr(*me.d_xn_bf16.device_ptr())
-                        .ptr(0).ptr(0).i32(total_rows as i32).i32(h as i32).f32(eps);
-                    me.kernels.launch_on(st, "mc5_res_add_rmsnorm", (total_rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                        .i32(total_rows as i32).i32(h as i32).f32(eps);
+                    me.kernels.launch_on(st, "mc5_res_add_f32_to_bf16_rmsnorm", (total_rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
                 }
 
-                // SwiGLU MLP + AllReduce + next layer norm (or final `norm`)
+                // SwiGLU MLP + ST-TP-004 fused 1-RTT K22 AR+ResNorm+L2Prefetch + next layer norm (or final `norm`)
                 launch_dense_gemm(
                     me.kernels, st, &layer.gate_up,
                     *me.d_xn_bf16.device_ptr(), *me.d_mlp_gu_f32.device_ptr(),
@@ -690,10 +746,12 @@ impl MiniCpm5DwarpGpu {
                         .ptr(0).i32(total_rows as i32).i32(inter as i32);
                     me.kernels.launch_on(st, "mc5_swiglu_packed_f32_to_bf16", (total_rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
                 }
-                let next_w = if l + 1 < me.weights.layers.len() {
-                    *me.weights.layers[l + 1].in_norm.device_ptr()
+                let (next_w, pf_ptr, pf_bytes) = if l + 1 < me.weights.layers.len() {
+                    let (pp, pb) = me.weights.layers[l + 1].wqkv.prefetch_span();
+                    (*me.weights.layers[l + 1].in_norm.device_ptr(), pp, pb)
                 } else {
-                    *me.weights.norm.device_ptr()
+                    let (pp, pb) = me.weights.draft_lm_head.prefetch_span();
+                    (*me.weights.norm.device_ptr(), pp, pb)
                 };
                 if xport.world > 1 && opts.wire_bf16 {
                     launch_dense_gemm(
@@ -701,24 +759,34 @@ impl MiniCpm5DwarpGpu {
                         *me.d_mlp_act_bf16.device_ptr(), *me.d_delta_bf16.device_ptr(),
                         *me.d_sk_partial.device_ptr(), *me.d_sk_done.device_ptr(), h, total_rows, 1,
                     )?;
-                    if xport.try_all_reduce_bf16_io(&me.dev, st, *me.d_delta_bf16.device_ptr(), total_rows * h)? {
-                        let mut ka = KArgs::new();
-                        ka.ptr(*me.d_h_f32.device_ptr()).ptr(*me.d_delta_bf16.device_ptr())
-                            .ptr(next_w).ptr(*me.d_xn_bf16.device_ptr())
-                            .ptr(0).ptr(0).i32(total_rows as i32).i32(h as i32).f32(eps);
-                        me.kernels.launch_on(st, "mc5_res_add_bf16_rmsnorm", (total_rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
-                    } else {
-                        launch_dense_gemm(
-                            me.kernels, st, &layer.down,
-                            *me.d_mlp_act_bf16.device_ptr(), *me.d_delta_f32.device_ptr(),
-                            *me.d_sk_partial.device_ptr(), *me.d_sk_done.device_ptr(), h, total_rows, 0,
-                        )?;
-                        xport.all_reduce_f32(&me.dev, st, *me.d_delta_f32.device_ptr(), total_rows * h)?;
-                        let mut ka = KArgs::new();
-                        ka.ptr(*me.d_h_f32.device_ptr()).ptr(*me.d_delta_f32.device_ptr())
-                            .ptr(next_w).ptr(*me.d_xn_bf16.device_ptr())
-                            .ptr(0).ptr(0).i32(total_rows as i32).i32(h as i32).f32(eps);
-                        me.kernels.launch_on(st, "mc5_res_add_rmsnorm", (total_rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                    let fused = xport.try_all_reduce_resnorm_bf16(
+                        &me.dev, st,
+                        *me.d_xn_bf16.device_ptr(),
+                        *me.d_h_bf16.device_ptr(),
+                        *me.d_delta_bf16.device_ptr(),
+                        next_w,
+                        h, total_rows, eps, pf_ptr, pf_bytes,
+                    )?;
+                    if !fused {
+                        if xport.try_all_reduce_bf16_io(&me.dev, st, *me.d_delta_bf16.device_ptr(), total_rows * h)? {
+                            let mut ka = KArgs::new();
+                            ka.ptr(*me.d_h_bf16.device_ptr()).ptr(*me.d_delta_bf16.device_ptr())
+                                .ptr(next_w).ptr(*me.d_xn_bf16.device_ptr())
+                                .i32(total_rows as i32).i32(h as i32).f32(eps);
+                            me.kernels.launch_on(st, "mc5_res_add_bf16_to_bf16_rmsnorm", (total_rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                        } else {
+                            launch_dense_gemm(
+                                me.kernels, st, &layer.down,
+                                *me.d_mlp_act_bf16.device_ptr(), *me.d_delta_f32.device_ptr(),
+                                *me.d_sk_partial.device_ptr(), *me.d_sk_done.device_ptr(), h, total_rows, 0,
+                            )?;
+                            xport.all_reduce_f32(&me.dev, st, *me.d_delta_f32.device_ptr(), total_rows * h)?;
+                            let mut ka = KArgs::new();
+                            ka.ptr(*me.d_h_bf16.device_ptr()).ptr(*me.d_delta_f32.device_ptr())
+                                .ptr(next_w).ptr(*me.d_xn_bf16.device_ptr())
+                                .i32(total_rows as i32).i32(h as i32).f32(eps);
+                            me.kernels.launch_on(st, "mc5_res_add_f32_to_bf16_rmsnorm", (total_rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                        }
                     }
                 } else {
                     launch_dense_gemm(
@@ -728,10 +796,10 @@ impl MiniCpm5DwarpGpu {
                     )?;
                     xport.all_reduce_f32(&me.dev, st, *me.d_delta_f32.device_ptr(), total_rows * h)?;
                     let mut ka = KArgs::new();
-                    ka.ptr(*me.d_h_f32.device_ptr()).ptr(*me.d_delta_f32.device_ptr())
+                    ka.ptr(*me.d_h_bf16.device_ptr()).ptr(*me.d_delta_f32.device_ptr())
                         .ptr(next_w).ptr(*me.d_xn_bf16.device_ptr())
-                        .ptr(0).ptr(0).i32(total_rows as i32).i32(h as i32).f32(eps);
-                    me.kernels.launch_on(st, "mc5_res_add_rmsnorm", (total_rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                        .i32(total_rows as i32).i32(h as i32).f32(eps);
+                    me.kernels.launch_on(st, "mc5_res_add_f32_to_bf16_rmsnorm", (total_rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
                 }
             }
 
@@ -773,13 +841,14 @@ impl MiniCpm5DwarpGpu {
                     .ptr(*me.d_pg.device_ptr())
                     .ptr(*me.d_conf_h.device_ptr())
                     .i32(total_rows as i32).i32(h as i32).i32(me.weights.cfg.markov_rank as i32);
-                me.kernels.launch_on(st, "mc5_dwarp_trilinear_prep", (total_rows as u32, 1, 1), (256, 1, 1), 0, &mut ka)?;
+                let tp_grid = (total_rows as u32) + (me.weights.cfg.markov_rank as u32).div_ceil(8);
+                me.kernels.launch_on(st, "mc5_dwarp_trilinear_prep", (tp_grid, 1, 1), (256, 1, 1), 0, &mut ka)?;
             }
             {
                 let mut ka = KArgs::new();
                 ka.ptr(*me.d_cand_gather.device_ptr())
-                    .ptr(*me.weights.markov_w1.device_ptr())
-                    .ptr(*me.weights.markov_w2.device_ptr())
+                    .ptr(me.weights.markov_w1.device_ptr_u64())
+                    .ptr(me.weights.markov_w2.device_ptr_u64())
                     .ptr(*me.weights.conf_w_m.device_ptr())
                     .ptr(*me.d_dd.device_ptr())
                     .ptr(*me.d_pg.device_ptr())
@@ -795,7 +864,8 @@ impl MiniCpm5DwarpGpu {
                     .ptr(*me.d_lane_freq.device_ptr())
                     .ptr(*me.d_lane_pres.device_ptr())
                     .ptr(*me.d_lane_seed.device_ptr())
-                    .ptr(0) // per-lane full hist optional
+                    .ptr(*me.d_row_lane.device_ptr())
+                    .ptr(*me.d_full_hist.device_ptr())
                     .ptr(*me.d_out_drafts.device_ptr())
                     .ptr(*me.d_out_lens.device_ptr())
                     .ptr(*me.d_out_confs.device_ptr())
@@ -873,6 +943,34 @@ impl MiniCpm5DwarpGpu {
         Ok(results)
     }
 
+    pub fn hist_reset_lane(&self, lane_id: usize, prompt_toks: &[u32]) -> Result<()> {
+        if lane_id >= self.max_lanes { return Ok(()); }
+        let vocab = self.weights.cfg.vocab_size;
+        let ptr = *self.d_full_hist.device_ptr() + (lane_id * vocab * 4) as u64;
+        let mut ka = KArgs::new();
+        ka.ptr(ptr).i32(vocab as i32);
+        self.kernels.launch("mc5_hist_clear", ((vocab as u32).div_ceil(256), 1, 1), (256, 1, 1), 0, &mut ka)?;
+        self.hist_bump_lane(lane_id, prompt_toks)
+    }
+
+    pub fn hist_bump_lane(&self, lane_id: usize, toks: &[u32]) -> Result<()> {
+        if toks.is_empty() || lane_id >= self.max_lanes { return Ok(()); }
+        let vocab = self.weights.cfg.vocab_size;
+        let ptr = *self.d_full_hist.device_ptr() + (lane_id * vocab * 4) as u64;
+        for ch in toks.chunks(2048) {
+            let i32s: Vec<i32> = ch.iter().map(|&t| t as i32).collect();
+            self.kernels.htod_async(&i32s, *self.d_hist_toks.device_ptr())?;
+            let mut ka = KArgs::new();
+            ka.ptr(ptr)
+                .ptr(*self.d_hist_toks.device_ptr())
+                .i32(ch.len() as i32)
+                .i32(0)
+                .i32(vocab as i32);
+            self.kernels.launch("mc5_hist_bump", ((ch.len() as u32).div_ceil(256), 1, 1), (256, 1, 1), 0, &mut ka)?;
+        }
+        Ok(())
+    }
+
     /// Online SPMD confidence bias calibration (mild clamp: DWarp-v1 is already ECE=0.022 calibrated!).
     pub fn observe_acceptance(&mut self, predicted_confs: &[f32], accepted: usize) {
         if predicted_confs.is_empty() { return; }
@@ -898,7 +996,7 @@ impl MiniCpm5SpecController {
             dwarp,
             suffix_enabled,
             carry_edit: vec![Vec::new(); max_lanes],
-            ema_accept: vec![5.0; max_lanes],
+            ema_accept: vec![3.5; max_lanes],
         }
     }
 
@@ -909,7 +1007,7 @@ impl MiniCpm5SpecController {
     pub fn reset_lane(&mut self, lane_id: usize) -> Result<()> {
         if lane_id < self.carry_edit.len() {
             self.carry_edit[lane_id].clear();
-            self.ema_accept[lane_id] = 5.0;
+            self.ema_accept[lane_id] = 3.5;
         }
         if let Some(ref mut d) = self.dwarp {
             d.reset_lane(lane_id)?;
@@ -917,8 +1015,10 @@ impl MiniCpm5SpecController {
         Ok(())
     }
 
-    /// Adaptive single-lane dual-block policy (`B=8` for prose/code, `B=15` -> `rows=16` exact 1-tile
-    /// `m16n8k16` verify for high-acceptance math/templates!) OR batched multi-lane width `min(15, 64/c)`!
+    /// Adaptive single-lane dual-block policy (TP-aware for E=160, k=16 coupon-collector physics!):
+    ///   - TP=1: starts cleanly at `B=8` (<= 9 rows, avoids 130-expert penalty & cold B=15 graph thrash),
+    ///     expands to `B=12` when `ema >= 6.0`.
+    ///   - TP>=2: 1/TP MoE expert cost makes `B=15` (`rows=16` exact 1-tile) very cheap when `ema >= 4.5`!
     pub fn choose_block_len(&self, lane_id: usize, active_lanes: usize, opts: &MiniCpm5Options) -> usize {
         let model_max = self.dwarp.as_ref().map(|d| d.weights.cfg.block_size).unwrap_or(8);
         if active_lanes > 1 {
@@ -927,9 +1027,15 @@ impl MiniCpm5SpecController {
         if opts.draft_block > 0 {
             return opts.draft_block.clamp(1, model_max);
         }
-        let ema = self.ema_accept.get(lane_id).copied().unwrap_or(5.0);
-        // `B = 15` yields `1 + 15 = 16` verify rows = exact single `m16n8k16` tile (1x dense & lm_head read)!
-        if ema >= 4.5 && model_max >= 15 { 15 } else { 8.min(model_max) }
+        let world = self.dwarp.as_ref().map(|d| d.weights.rank.world).unwrap_or(1);
+        let ema = self.ema_accept.get(lane_id).copied().unwrap_or(3.5);
+        if world >= 2 {
+            if ema >= 4.5 && model_max >= 15 { 15 } else { 8.min(model_max) }
+        } else if ema >= 6.0 && model_max >= 12 {
+            12
+        } else {
+            8.min(model_max)
+        }
     }
 
     pub fn record_outcome(&mut self, lane_id: usize, drafts: &[u32], confs: &[f32], accepted: usize) {

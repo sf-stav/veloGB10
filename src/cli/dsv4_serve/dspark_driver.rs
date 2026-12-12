@@ -383,7 +383,7 @@ pub(crate) fn dsv4_tp_serve_node_loop(
     mm.rt.tp_ctx_dptr = ctx.link.ctx_device_ptr();
     mm.tp_rank = 1; // R3.2: enables the vocab-parallel maxloc head (rank 1 = second vocab half)
     let ctx_addr = ctx.link.ctx_addr();
-    gb10_inference::net::spawn_proxy(ctx_addr, 19);
+    gb10_inference::net::spawn_proxy(ctx_addr, 4);
     eprintln!("[dsv4-tp] rank 1/2 — RDMA proxy up");
 
     // R2.3 prefix-cache (+ item 2.3 LRU): same snapshot/restore logic as the head. Both ranks

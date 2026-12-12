@@ -2,6 +2,7 @@
 //!   - Target `MiniCPM5-15B-A2.5B` (`Asym-TFQ5` & `RawBf16`, `FP8`/`BF16`/`BF12` dense, `BF16`/`BF12` `lm_head`)
 //!   - Drafter `MiniCPM5-15B-A2.5B-DotH-DWarp-v1` (`4/6-MSE NVFP4` / `BF12` / `BF16` + `NVFP4` draft `lm_head`!)
 
+use crate::kimi31::gpu::vmm::{VmmArena, WeightBuf};
 use crate::minicpm5::config::{
     bf16_to_f32, MiniCpm5Config, MiniCpm5DenseDtype, MiniCpm5DraftDtype, MiniCpm5DwarpConfig,
     MiniCpm5HeadDtype, MiniCpm5Index, MiniCpm5Options, MiniCpm5PackKind,
@@ -10,21 +11,22 @@ use crate::minicpm5::pack::{b32_pack_bf16, quantize_fp8_b32, quantize_nvfp4_b32}
 use crate::minicpm5::tfq5::{PwV5Tables, Tfp5LayerReader};
 use crate::minicpm5::tp::shard::{MiniCpm5DwarpRank, MiniCpm5Rank};
 use anyhow::{ensure, Result};
-use cudarc::driver::{CudaDevice, CudaSlice, DevicePtr};
+use cudarc::driver::{CudaDevice, CudaSlice};
 use std::path::Path;
 use std::sync::Arc;
 
 /// Unified GPU dense weight matrix (FP8 E4M3 B32, lossless BF12 B32, exact BF16 B32, or 4/6-MSE NVFP4 B32).
+/// Static slabs `>= 2 MiB` are backed by 2 MiB-granularity CUDA VMM huge pages (`ST-PTX-001`)!
 pub enum Mc5DenseWeight {
     Fp8 {
-        w8: CudaSlice<u8>,
+        w8: WeightBuf<u8>,
         sc: CudaSlice<f32>,
         n: usize,
         k: usize,
         ntiles: usize,
     },
     Bf12 {
-        w12: CudaSlice<u8>,
+        w12: WeightBuf<u8>,
         esc_off: CudaSlice<i32>,
         esc_kv: CudaSlice<u64>,
         eb: u32,
@@ -33,13 +35,13 @@ pub enum Mc5DenseWeight {
         ntiles: usize,
     },
     Bf16 {
-        w16: CudaSlice<u16>,
+        w16: WeightBuf<u16>,
         n: usize,
         k: usize,
         ntiles: usize,
     },
     Nvfp4 {
-        w4: CudaSlice<u8>,
+        w4: WeightBuf<u8>,
         gs: CudaSlice<f32>,
         n: usize,
         k: usize,
@@ -57,17 +59,39 @@ impl Mc5DenseWeight {
         }
     }
 
-    pub fn from_bf16_target(dev: &Arc<CudaDevice>, bits: &[u16], n: usize, k: usize, dt: MiniCpm5DenseDtype) -> Result<Self> {
+    /// Base device pointer and byte length (clamped to `<= 2 MiB` for K22 RDMA-wait L2 prefetch).
+    pub fn prefetch_span(&self) -> (u64, u32) {
+        const MAX_PF: usize = 2 << 20;
+        match self {
+            Self::Fp8 { w8, .. } => (w8.device_ptr_u64(), w8.len().min(MAX_PF) as u32),
+            Self::Bf12 { w12, .. } => (w12.device_ptr_u64(), w12.len().min(MAX_PF) as u32),
+            Self::Bf16 { w16, .. } => (w16.device_ptr_u64(), (w16.len() * 2).min(MAX_PF) as u32),
+            Self::Nvfp4 { w4, .. } => (w4.device_ptr_u64(), w4.len().min(MAX_PF) as u32),
+        }
+    }
+
+    pub fn from_bf16_target(
+        dev: &Arc<CudaDevice>,
+        arena: Option<&Arc<VmmArena>>,
+        bits: &[u16],
+        n: usize,
+        k: usize,
+        dt: MiniCpm5DenseDtype,
+    ) -> Result<Self> {
         match dt {
             MiniCpm5DenseDtype::Fp8 => {
                 let (w8, sc, ntiles) = quantize_fp8_b32(bits, n, k);
-                Ok(Self::Fp8 { w8: dev.htod_copy(w8)?, sc: dev.htod_copy(sc)?, n, k, ntiles })
+                Ok(Self::Fp8 {
+                    w8: WeightBuf::upload(dev, arena, &w8)?,
+                    sc: dev.htod_copy(sc)?,
+                    n, k, ntiles,
+                })
             }
             MiniCpm5DenseDtype::Bf12 => {
                 let p = crate::bf12::b32_pack_bf12(bits, n, k);
                 let esc_kv = if p.esc_kv.is_empty() { vec![0u64] } else { p.esc_kv };
                 Ok(Self::Bf12 {
-                    w12: dev.htod_copy(p.buf)?,
+                    w12: WeightBuf::upload(dev, arena, &p.buf)?,
                     esc_off: dev.htod_copy(p.esc_off)?,
                     esc_kv: dev.htod_copy(esc_kv)?,
                     eb: p.e_base,
@@ -76,40 +100,61 @@ impl Mc5DenseWeight {
             }
             MiniCpm5DenseDtype::Bf16 => {
                 let (w16, ntiles) = b32_pack_bf16(bits, n, k);
-                Ok(Self::Bf16 { w16: dev.htod_copy(w16)?, n, k, ntiles })
+                Ok(Self::Bf16 {
+                    w16: WeightBuf::upload(dev, arena, &w16)?,
+                    n, k, ntiles,
+                })
             }
         }
     }
 
-    pub fn from_bf16_head(dev: &Arc<CudaDevice>, bits: &[u16], n: usize, k: usize, dt: MiniCpm5HeadDtype) -> Result<Self> {
+    pub fn from_bf16_head(
+        dev: &Arc<CudaDevice>,
+        arena: Option<&Arc<VmmArena>>,
+        bits: &[u16],
+        n: usize,
+        k: usize,
+        dt: MiniCpm5HeadDtype,
+    ) -> Result<Self> {
         match dt {
-            MiniCpm5HeadDtype::Bf16 => Self::from_bf16_target(dev, bits, n, k, MiniCpm5DenseDtype::Bf16),
-            MiniCpm5HeadDtype::Bf12 => Self::from_bf16_target(dev, bits, n, k, MiniCpm5DenseDtype::Bf12),
+            MiniCpm5HeadDtype::Bf16 => Self::from_bf16_target(dev, arena, bits, n, k, MiniCpm5DenseDtype::Bf16),
+            MiniCpm5HeadDtype::Bf12 => Self::from_bf16_target(dev, arena, bits, n, k, MiniCpm5DenseDtype::Bf12),
         }
     }
 
-    pub fn from_bf16_draft(dev: &Arc<CudaDevice>, bits: &[u16], n: usize, k: usize, dt: MiniCpm5DraftDtype) -> Result<Self> {
+    pub fn from_bf16_draft(
+        dev: &Arc<CudaDevice>,
+        arena: Option<&Arc<VmmArena>>,
+        bits: &[u16],
+        n: usize,
+        k: usize,
+        dt: MiniCpm5DraftDtype,
+    ) -> Result<Self> {
         match dt {
             MiniCpm5DraftDtype::Nvfp4 => {
                 let (w4, gs, ntiles) = quantize_nvfp4_b32(bits, n, k, 16);
-                Ok(Self::Nvfp4 { w4: dev.htod_copy(w4)?, gs: dev.htod_copy(gs)?, n, k, ntiles })
+                Ok(Self::Nvfp4 {
+                    w4: WeightBuf::upload(dev, arena, &w4)?,
+                    gs: dev.htod_copy(gs)?,
+                    n, k, ntiles,
+                })
             }
-            MiniCpm5DraftDtype::Bf12 => Self::from_bf16_target(dev, bits, n, k, MiniCpm5DenseDtype::Bf12),
-            MiniCpm5DraftDtype::Bf16 => Self::from_bf16_target(dev, bits, n, k, MiniCpm5DenseDtype::Bf16),
+            MiniCpm5DraftDtype::Bf12 => Self::from_bf16_target(dev, arena, bits, n, k, MiniCpm5DenseDtype::Bf12),
+            MiniCpm5DraftDtype::Bf16 => Self::from_bf16_target(dev, arena, bits, n, k, MiniCpm5DenseDtype::Bf16),
         }
     }
 }
 
 pub struct Mc5Tfq5LayerDev {
-    pub gt_w: CudaSlice<u32>,
+    pub gt_w: WeightBuf<u32>,
     pub gt_sc: CudaSlice<u16>,
     pub gt_su: CudaSlice<u16>,
     pub gt_sv: CudaSlice<u16>,
-    pub up_w: CudaSlice<u32>,
+    pub up_w: WeightBuf<u32>,
     pub up_sc: CudaSlice<u16>,
     pub up_su: CudaSlice<u16>,
     pub up_sv: CudaSlice<u16>,
-    pub dn_w: CudaSlice<u32>,
+    pub dn_w: WeightBuf<u32>,
     pub dn_sc: CudaSlice<u16>,
     pub dn_su: CudaSlice<u16>,
     pub dn_sv: CudaSlice<u16>,
@@ -123,9 +168,9 @@ pub struct Mc5Tfq5LayerDev {
 }
 
 pub struct Mc5Bf16MoeLayerDev {
-    pub gt_w: CudaSlice<u16>,
-    pub up_w: CudaSlice<u16>,
-    pub dn_w: CudaSlice<u16>,
+    pub gt_w: WeightBuf<u16>,
+    pub up_w: WeightBuf<u16>,
+    pub dn_w: WeightBuf<u16>,
     pub moe_ni_local: usize,
 }
 
@@ -157,12 +202,13 @@ pub struct MiniCpm5ModelDev {
     pub rank: MiniCpm5Rank,
     pub pack_kind: MiniCpm5PackKind,
     pub pw_lut_fp16: Option<CudaSlice<u16>>,
+    pub pw_lut_e4m3: Option<CudaSlice<u8>>,
     pub inv_freq: CudaSlice<f32>,
     pub q_to_kvh: CudaSlice<i32>,
-    pub embed_tokens: CudaSlice<u16>, // [V, H] BF16 (replicated; 534 MB -> fast local target + DWarp lookup!)
+    pub embed_tokens: WeightBuf<u16>, // [V, H] BF16 (2 MiB VMM huge pages!)
     pub norm: CudaSlice<u16>,         // [H] BF16
     pub lm_head: Mc5DenseWeight,      // [vn, H]
-    pub lm_head_local_bf16: Vec<u16>, // kept briefly or reloaded on demand? Better: empty after optional draft head build!
+    pub lm_head_local_bf16: Vec<u16>, // cleared after optional draft head build
     pub layers: Vec<Mc5TargetLayerDev>,
 }
 
@@ -184,11 +230,13 @@ impl MiniCpm5ModelDev {
     ) -> Result<Self> {
         let pack_kind = cfg.pack_kind(dir);
         let idx = MiniCpm5Index::open(dir)?;
-        let pw_lut_fp16 = if pack_kind == MiniCpm5PackKind::AsymTfq5 {
+        let vmm = VmmArena::new(dev).ok();
+        let arena = vmm.as_ref();
+        let (pw_lut_fp16, pw_lut_e4m3) = if pack_kind == MiniCpm5PackKind::AsymTfq5 {
             let pw = PwV5Tables::load(&dir.join("pw_v5_tables.bin"))?;
-            Some(dev.htod_copy(pw.lut_fp16)?)
+            (Some(dev.htod_copy(pw.lut_fp16)?), Some(dev.htod_copy(pw.lut_e4m3)?))
         } else {
-            None
+            (None, None)
         };
 
         let h = cfg.hidden_size;
@@ -206,7 +254,7 @@ impl MiniCpm5ModelDev {
         } else {
             idx.read_bf16_rows("lm_head.weight", rank.v0, rank.vn)?
         };
-        let lm_head = Mc5DenseWeight::from_bf16_head(dev, &lm_raw, rank.vn, h, opts.head_dtype)?;
+        let lm_head = Mc5DenseWeight::from_bf16_head(dev, arena, &lm_raw, rank.vn, h, opts.head_dtype)?;
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
@@ -236,7 +284,7 @@ impl MiniCpm5ModelDev {
             qkv_b.extend_from_slice(&q_b);
             qkv_b.extend_from_slice(&k_b);
             qkv_b.extend_from_slice(&v_b);
-            let wqkv = Mc5DenseWeight::from_bf16_target(dev, &qkv_b, q_rows + 2 * kv_rows, h, opts.dense_dtype)?;
+            let wqkv = Mc5DenseWeight::from_bf16_target(dev, arena, &qkv_b, q_rows + 2 * kv_rows, h, opts.dense_dtype)?;
 
             // O_proj column-sliced
             let (o_full, o_sh) = idx.read_bf16(&format!("{p}.self_attn.o_proj.weight"))?;
@@ -245,7 +293,7 @@ impl MiniCpm5ModelDev {
             } else {
                 slice_cols_bf16(&o_full, h, o_sh[1], rank.q_h0 * hd, rank.q_hn * hd)
             };
-            let wo = Mc5DenseWeight::from_bf16_target(dev, &o_b, h, rank.q_hn * hd, opts.dense_dtype)?;
+            let wo = Mc5DenseWeight::from_bf16_target(dev, arena, &o_b, h, rank.q_hn * hd, opts.dense_dtype)?;
 
             let mlp = if !cfg.is_moe_layer(l) {
                 let g_b = if pre_sliced {
@@ -261,7 +309,7 @@ impl MiniCpm5ModelDev {
                 let mut gu_b = Vec::with_capacity(2 * rank.l0_in * h);
                 gu_b.extend_from_slice(&g_b);
                 gu_b.extend_from_slice(&u_b);
-                let gate_up = Mc5DenseWeight::from_bf16_target(dev, &gu_b, 2 * rank.l0_in, h, opts.dense_dtype)?;
+                let gate_up = Mc5DenseWeight::from_bf16_target(dev, arena, &gu_b, 2 * rank.l0_in, h, opts.dense_dtype)?;
 
                 let (d_full, d_sh) = idx.read_bf16(&format!("{p}.mlp.down_proj.weight"))?;
                 let d_b = if d_sh[1] == rank.l0_in {
@@ -269,7 +317,7 @@ impl MiniCpm5ModelDev {
                 } else {
                     slice_cols_bf16(&d_full, h, d_sh[1], rank.l0_i0, rank.l0_in)
                 };
-                let down = Mc5DenseWeight::from_bf16_target(dev, &d_b, h, rank.l0_in, opts.dense_dtype)?;
+                let down = Mc5DenseWeight::from_bf16_target(dev, arena, &d_b, h, rank.l0_in, opts.dense_dtype)?;
                 Mc5LayerMlpDev::Dense { gate_up, down }
             } else {
                 let (rw_b, _) = idx.read_bf16(&format!("{p}.mlp.gate.weight"))?;
@@ -289,7 +337,7 @@ impl MiniCpm5ModelDev {
                 let mut sgu = Vec::with_capacity(2 * rank.sh_in * h);
                 sgu.extend_from_slice(&sg);
                 sgu.extend_from_slice(&su);
-                let shared_gu = Mc5DenseWeight::from_bf16_target(dev, &sgu, 2 * rank.sh_in, h, opts.dense_dtype)?;
+                let shared_gu = Mc5DenseWeight::from_bf16_target(dev, arena, &sgu, 2 * rank.sh_in, h, opts.dense_dtype)?;
 
                 let (sd_full, sd_sh) = idx.read_bf16(&format!("{p}.mlp.shared_experts.down_proj.weight"))?;
                 let sd_b = if sd_sh[1] == rank.sh_in {
@@ -297,7 +345,7 @@ impl MiniCpm5ModelDev {
                 } else {
                     slice_cols_bf16(&sd_full, h, sd_sh[1], rank.sh_i0, rank.sh_in)
                 };
-                let shared_down = Mc5DenseWeight::from_bf16_target(dev, &sd_b, h, rank.sh_in, opts.dense_dtype)?;
+                let shared_down = Mc5DenseWeight::from_bf16_target(dev, arena, &sd_b, h, rank.sh_in, opts.dense_dtype)?;
 
                 let (experts_tfq5, experts_bf16) = match pack_kind {
                     MiniCpm5PackKind::AsymTfq5 => {
@@ -307,15 +355,15 @@ impl MiniCpm5ModelDev {
                         )?;
                         (
                             Some(Mc5Tfq5LayerDev {
-                                gt_w: dev.htod_copy(pk.gt_w)?,
+                                gt_w: WeightBuf::upload(dev, arena, &pk.gt_w)?,
                                 gt_sc: dev.htod_copy(pk.gt_sc)?,
                                 gt_su: dev.htod_copy(pk.gt_su)?,
                                 gt_sv: dev.htod_copy(pk.gt_sv)?,
-                                up_w: dev.htod_copy(pk.up_w)?,
+                                up_w: WeightBuf::upload(dev, arena, &pk.up_w)?,
                                 up_sc: dev.htod_copy(pk.up_sc)?,
                                 up_su: dev.htod_copy(pk.up_su)?,
                                 up_sv: dev.htod_copy(pk.up_sv)?,
-                                dn_w: dev.htod_copy(pk.dn_w)?,
+                                dn_w: WeightBuf::upload(dev, arena, &pk.dn_w)?,
                                 dn_sc: dev.htod_copy(pk.dn_sc)?,
                                 dn_su: dev.htod_copy(pk.dn_su)?,
                                 dn_sv: dev.htod_copy(pk.dn_sv)?,
@@ -348,9 +396,9 @@ impl MiniCpm5ModelDev {
                         (
                             None,
                             Some(Mc5Bf16MoeLayerDev {
-                                gt_w: dev.htod_copy(g_all)?,
-                                up_w: dev.htod_copy(u_all)?,
-                                dn_w: dev.htod_copy(d_all)?,
+                                gt_w: WeightBuf::upload(dev, arena, &g_all)?,
+                                up_w: WeightBuf::upload(dev, arena, &u_all)?,
+                                dn_w: WeightBuf::upload(dev, arena, &d_all)?,
                                 moe_ni_local: ni_loc,
                             }),
                         )
@@ -370,14 +418,26 @@ impl MiniCpm5ModelDev {
 
         let inv_freq = dev.htod_copy(cfg.rope_inv_freq())?;
         let q_to_kvh = dev.htod_copy(rank.q_to_kvh.clone())?;
+        let embed_tokens = WeightBuf::upload(dev, arena, &embed_raw)?;
+        if let Some(a) = arena {
+            let (used, alloc) = a.stats_bytes();
+            if used > 0 {
+                crate::reprintln!(
+                    "[minicpm5-vmm] 2 MiB huge-page weight arena: {:.2} GiB used / {:.2} GiB mapped",
+                    used as f64 / (1u64 << 30) as f64,
+                    alloc as f64 / (1u64 << 30) as f64
+                );
+            }
+        }
         Ok(Self {
             cfg: cfg.clone(),
             rank: rank.clone(),
             pack_kind,
             pw_lut_fp16,
+            pw_lut_e4m3,
             inv_freq,
             q_to_kvh,
-            embed_tokens: dev.htod_copy(embed_raw)?,
+            embed_tokens,
             norm: dev.htod_copy(norm_raw)?,
             lm_head,
             lm_head_local_bf16: lm_raw,
@@ -386,7 +446,7 @@ impl MiniCpm5ModelDev {
     }
 
     pub fn embed_ptr(&self) -> u64 {
-        *self.embed_tokens.device_ptr()
+        self.embed_tokens.device_ptr_u64()
     }
 }
 
@@ -411,8 +471,8 @@ pub struct MiniCpm5DwarpDev {
     pub hidden_norm: CudaSlice<u16>,
     pub norm: CudaSlice<u16>,
     pub draft_lm_head: Mc5DenseWeight, // [vn, H] in NVFP4 / BF12 / BF16!
-    pub markov_w1: CudaSlice<u16>,    // [V, R]
-    pub markov_w2: CudaSlice<u16>,    // [V, R]
+    pub markov_w1: WeightBuf<u16>,    // [V, R] (2 MiB VMM huge pages!)
+    pub markov_w2: WeightBuf<u16>,    // [V, R] (2 MiB VMM huge pages!)
     pub conf_w_h: CudaSlice<u16>,     // [H]
     pub conf_w_m: CudaSlice<u16>,     // [R]
     pub conf_b: f32,
@@ -442,6 +502,8 @@ impl MiniCpm5DwarpDev {
     ) -> Result<Self> {
         let cfg = MiniCpm5DwarpConfig::from_dir(dir)?;
         let idx = MiniCpm5Index::open(dir)?;
+        let vmm = VmmArena::new(dev).ok();
+        let arena = vmm.as_ref();
         let h = cfg.hidden_size;
         let hd = cfg.head_dim;
         let r = cfg.markov_rank;
@@ -453,9 +515,9 @@ impl MiniCpm5DwarpDev {
             if idx.entries.contains_key(name) { Ok(idx.read_bf16(name)?.0) } else { Ok(vec![0u16; len]) }
         };
 
-        let fc = Mc5DenseWeight::from_bf16_draft(dev, &req("fc.weight")?, h, 5 * h, draft_dtype)?;
-        let draft_lm_head = Mc5DenseWeight::from_bf16_draft(dev, target_lm_head_local_bf16, rank.vn, h, draft_head_dtype)?;
-        let edit_proj = Mc5DenseWeight::from_bf16_draft(dev, &opt("edit_proj.weight", h * h)?, h, h, draft_dtype)?;
+        let fc = Mc5DenseWeight::from_bf16_draft(dev, arena, &req("fc.weight")?, h, 5 * h, draft_dtype)?;
+        let draft_lm_head = Mc5DenseWeight::from_bf16_draft(dev, arena, target_lm_head_local_bf16, rank.vn, h, draft_head_dtype)?;
+        let edit_proj = Mc5DenseWeight::from_bf16_draft(dev, arena, &opt("edit_proj.weight", h * h)?, h, h, draft_dtype)?;
 
         let conf_w_all = req("confidence_head.proj.weight")?;
         ensure!(conf_w_all.len() == h + r, "confidence_head.proj.weight len {} != {}", conf_w_all.len(), h + r);
@@ -476,32 +538,34 @@ impl MiniCpm5DwarpDev {
             let mut kv_b = Vec::with_capacity(2 * rank.kv_hn * hd * h);
             kv_b.extend_from_slice(&k_b);
             kv_b.extend_from_slice(&v_b);
-            let wkv_ctx = Mc5DenseWeight::from_bf16_draft(dev, &kv_b, 2 * rank.kv_hn * hd, h, draft_dtype)?;
+            let wkv_ctx = Mc5DenseWeight::from_bf16_draft(dev, arena, &kv_b, 2 * rank.kv_hn * hd, h, draft_dtype)?;
             let mut qkv_b = Vec::with_capacity((rank.q_hn + 2 * rank.kv_hn) * hd * h);
             qkv_b.extend_from_slice(&q_b);
             qkv_b.extend_from_slice(&k_b);
             qkv_b.extend_from_slice(&v_b);
-            let wqkv = Mc5DenseWeight::from_bf16_draft(dev, &qkv_b, (rank.q_hn + 2 * rank.kv_hn) * hd, h, draft_dtype)?;
+            let wqkv = Mc5DenseWeight::from_bf16_draft(dev, arena, &qkv_b, (rank.q_hn + 2 * rank.kv_hn) * hd, h, draft_dtype)?;
 
             let (o_full, o_sh) = idx.read_bf16(&format!("{p}.self_attn.o_proj.weight"))?;
             let o_b = slice_cols_bf16(&o_full, h, o_sh[1], rank.q_h0 * hd, rank.q_hn * hd);
-            let wo = Mc5DenseWeight::from_bf16_draft(dev, &o_b, h, rank.q_hn * hd, draft_dtype)?;
+            let wo = Mc5DenseWeight::from_bf16_draft(dev, arena, &o_b, h, rank.q_hn * hd, draft_dtype)?;
 
             let g_b = idx.read_bf16_rows(&format!("{p}.mlp.gate_proj.weight"), rank.inter0, rank.inter_n)?;
             let u_b = idx.read_bf16_rows(&format!("{p}.mlp.up_proj.weight"), rank.inter0, rank.inter_n)?;
             let mut gu_b = Vec::with_capacity(2 * rank.inter_n * h);
             gu_b.extend_from_slice(&g_b);
             gu_b.extend_from_slice(&u_b);
-            let gate_up = Mc5DenseWeight::from_bf16_draft(dev, &gu_b, 2 * rank.inter_n, h, draft_dtype)?;
+            let gate_up = Mc5DenseWeight::from_bf16_draft(dev, arena, &gu_b, 2 * rank.inter_n, h, draft_dtype)?;
 
             let (d_full, d_sh) = idx.read_bf16(&format!("{p}.mlp.down_proj.weight"))?;
             let d_b = slice_cols_bf16(&d_full, h, d_sh[1], rank.inter0, rank.inter_n);
-            let down = Mc5DenseWeight::from_bf16_draft(dev, &d_b, h, rank.inter_n, draft_dtype)?;
+            let down = Mc5DenseWeight::from_bf16_draft(dev, arena, &d_b, h, rank.inter_n, draft_dtype)?;
             layers.push(Mc5DwarpLayerDev {
                 in_norm, post_norm, q_norm, k_norm, wkv_ctx, wqkv, wo, gate_up, down,
             });
         }
 
+        let markov_w1 = WeightBuf::upload(dev, arena, &req("markov_head.markov_w1.weight")?)?;
+        let markov_w2 = WeightBuf::upload(dev, arena, &req("markov_head.markov_w2.weight")?)?;
         Ok(Self {
             inv_freq: dev.htod_copy(cfg.rope_inv_freq())?,
             q_to_kvh: dev.htod_copy(rank.q_to_kvh.clone())?,
@@ -511,8 +575,8 @@ impl MiniCpm5DwarpDev {
             hidden_norm: dev.htod_copy(req("hidden_norm.weight")?)?,
             norm: dev.htod_copy(req("norm.weight")?)?,
             draft_lm_head,
-            markov_w1: dev.htod_copy(req("markov_head.markov_w1.weight")?)?,
-            markov_w2: dev.htod_copy(req("markov_head.markov_w2.weight")?)?,
+            markov_w1,
+            markov_w2,
             conf_w_h: dev.htod_copy(conf_w_all[..h].to_vec())?,
             conf_w_m: dev.htod_copy(conf_w_all[h..h + r].to_vec())?,
             conf_b,

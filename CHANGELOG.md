@@ -1,5 +1,44 @@
 # Changelog
 
+## v0.8.5 — Qwen4-35B-A3B huge speed upgrade, VeloQ1 SM121a, TP=1..8 SP-HC4, public benches on veloengine.ai
+
+**Qwen4-35B-A3B: the biggest speed upgrade in a veloGB10 release**, VeloQ1 SM121a kernels, TP=1..8 SP-HC4, and extensive public performance numbers on [veloengine.ai/bench](https://veloengine.ai/bench/).
+
+## Qwen4-35B-A3B — huge speed upgrade
+
+**Single DGX Spark (TP=1), 100% lossless `--spec-profile exact` default posture:**
+
+- **250K cold prefill: `97.72 s` (`2,522 tok/s`, NIAH PASS, 0 crashes)** — v0.8.3 OOM-crashed 3/3 at `192.9 s`
+- **Mixed 32K prefill + decode: `52.2 tok/s` = 4.24× faster** (v0.8.3: `12.3`)
+- **Cold prefill TTFT:** 32K `12.35 s` (2,619 tok/s) · 64K `24.10 s` · 126K `48.05 s`
+- **c=1 decode:** `95.9` (T=1.0) / `88.7` (T=0) on 3.00bpw; `78.3`/`86.4` on 4.00bpw (118.2 @ 32K ctx)
+- **Concurrent:** c=2 `124.7` · c=4 `140.9–144.9` aggregate (T=1.0)
+- **Opt-in `--spec-profile fast`:** `122.1` (T=1.0) / `144.2` (T=0) c=1 on 3.00bpw
+- **KL = 0.0727** (4.00bpw, `presence_penalty=0.0` + `--dense-dtype fp8-attn`)
+
+**TP scaling (SP-HC4 & BF16-IO collectives across TP=2..8):**
+
+- Sharded unfused mixed-dtype shared_expert layers + SP-HC4 enabled across TP=2..8
+- **Qwen4-35B-A3B TP=8: `235–304` tok/s (T=1.0)**, c=8 `444–491` aggregate
+- BF16-IO TP collectives; per-rank MoE expert shards `12.5 → 1.88 GB`
+
+**VeloQ1-2.26bpw (25 GB, recommended pack):**
+
+- `4.5×` smaller than BF16 (25 GB vs 113.7 GB); `165–192 tok/s` c=4 on a single DGX Spark
+- **92.1% mean quality retained across 8 benchmarks** (98.9% on agentic tool calling, 100.7% on MATH-500) — paired against Gold Stock BF16 and Official Alibaba Cloud, `1,655` paired samples
+- Full report: [Qwen4-35B-A3B-VeloQ1-2.26bpw quality benchmark](https://veloengine.ai/bench/) — VeloQ and Qwen4-35B-A3B benches with results are on the [benchmarks page](https://veloengine.ai/bench/)
+
+## Benchmarks & results
+
+- **Extensive performance numbers:** **[veloengine.ai/bench](https://veloengine.ai/bench/)** — 130+ measured configurations, leaderboards, per-model comparisons, methodology
+- **13 new verified Qwen4 VeloQ1 & TP=1..8 speedups** catalogued (SPEED-TECH total: 393 → **406**)
+
+## Other
+
+- Automatic zero-config local-NVMe staging for NAS/HDD PLE streaming (`--ple-local-cache auto|on|off`)
+- DFlash2 DWarp support; logq print-line baselines updated
+
+
 ## v0.8.4 — VeloQ1 variable-rate quantization, community PR ports, Kimi-K3.1 VeloQ1 + vision
 
 **VeloQ1** (variable-rate Asymmetric TFQ5, `TFP5 v5`) lands across three families:

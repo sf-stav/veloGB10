@@ -497,6 +497,12 @@ pub struct Df2Round {
     /// Milestone 5 (Item #8): Optional `DFly2` QSA selected-KV sharing pointers from trunk's last FA layer.
     dfly2_qsa_sel_ptr: u64,
     dfly2_qsa_pos_ptr: u64,
+    /// Phase P3: Lazily allocated persistent scratch (~250 KiB) for batched multi-lane DWarp-v2
+    /// draft + zero-copy packed inject (`p = 2..=8`, 0 B ring-swap copies).
+    packed: Option<packed::PackedBatchScratch>,
+    /// Phase P5: cuBLAS handle bound to `self.stream` for BF16 Tensor-Core `prime_window` GEMMs
+    /// (`fc_prime` + `k/v_proj` + `delta_down`, replacing scalar `gemm_tiled_b`: 46.8 ms -> ~3 ms!).
+    blas: cudarc::cublas::CudaBlas,
 }
 
 pub(super) struct NarrowSpecDev {
@@ -577,6 +583,48 @@ pub(super) struct DwarpDev {
 }
 
 impl DwarpDev {
+    /// Pure `&self` twin of `encode_sampler_host` writing into caller-provided `s16_out[16]` and
+    /// `samp_h_out[hidden]` without mutating the single-lane cache (used by batched multi-lane draft).
+    pub(super) fn encode_sampler_into(&self, temp: f32, top_p: f32, s16_out: &mut [bf16], samp_h_out: &mut [bf16]) {
+        let t = temp.clamp(0.0, 2.0);
+        let p = top_p.clamp(0.0, 1.0);
+        let is_g = if t <= 1e-4 { 1.0f32 } else { 0.0f32 };
+        let feat = [
+            bf16::from_f32(t).to_f32(),
+            bf16::from_f32((1.0f32 + t).ln()).to_f32(),
+            bf16::from_f32(p).to_f32(),
+            bf16::from_f32(is_g).to_f32(),
+        ];
+        let mut h1 = [0.0f32; 32];
+        for i in 0..32 {
+            let mut s = self.samp_fc1_b[i];
+            for j in 0..4 {
+                s += self.samp_fc1_w[i * 4 + j] * feat[j];
+            }
+            let x = bf16::from_f32(s).to_f32();
+            let silu = x / (1.0f32 + (-x).exp());
+            h1[i] = bf16::from_f32(silu).to_f32();
+        }
+        let mut s16_f = [0.0f32; 16];
+        for i in 0..16 {
+            let mut s = self.samp_fc2_b[i];
+            for j in 0..32 {
+                s += self.samp_fc2_w[i * 32 + j] * h1[j];
+            }
+            let b = bf16::from_f32(s);
+            s16_out[i] = b;
+            s16_f[i] = b.to_f32();
+        }
+        let h_dim = self.samp_to_h.len() / 16;
+        for d_i in 0..h_dim {
+            let mut s = 0.0f32;
+            for j in 0..16 {
+                s += self.samp_to_h[d_i * 16 + j] * s16_f[j];
+            }
+            samp_h_out[d_i] = bf16::from_f32(s);
+        }
+    }
+
     /// Exact BF16 port of `Qwen4DWarpV1.encode_sampler` + `samp_to_h` (`qwen4_dwarp_model.py:325-362`).
     /// Returns true if `(temp, top_p)` changed and device `s16`/`samp_h` need upload.
     pub(super) fn encode_sampler_host(&mut self, temp: f32, top_p: f32) -> bool {
@@ -661,7 +709,10 @@ mod load;
 mod state;
 mod inject;
 mod draft;
+mod packed;
 mod dumps;
+
+pub use packed::{PackedDraftLaneIn, PackedDraftLaneOut, PackedInjectLane};
 
 #[cfg(test)]
 mod shard_span_tests {

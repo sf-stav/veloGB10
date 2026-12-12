@@ -2355,3 +2355,467 @@ extern "C" __global__ void __launch_bounds__(256) df2_sel_walk64_cpa_sample_b(
         __syncthreads();
     }
 }
+
+// =========================================================================
+// Phase P3: Batched Multi-Lane DWarp-v2 Draft & Zero-Copy Packed Inject
+//   Batches p in 2..=8 concurrent lanes (eff_b = p * b_lane <= 16) into ONE
+//   5-layer drafter forward + ONE lm_head + ONE top-64 + ONE walk + ONE D2H,
+//   and reads/writes each lane's SavedSlotRing directly via pointer tables
+//   (0 B ring-swap copies; 4x-8x less drafter/lm_head BW; 100% lossless T>=0).
+// =========================================================================
+
+extern "C" __global__ void __launch_bounds__(256) dwarp_block_in_packed_b(
+    __nv_bfloat16* __restrict__ h,
+    const __nv_bfloat16* __restrict__ carry_emb,
+    const __nv_bfloat16* __restrict__ edit_proj_out,
+    const __nv_bfloat16* __restrict__ edit_gate_tanh,
+    const __nv_bfloat16* __restrict__ slot_pos_embed,
+    const __nv_bfloat16* __restrict__ samp_h_lanes,
+    const __nv_bfloat16* __restrict__ mask_ovr,
+    const int* __restrict__ is_carry,
+    int hidden, int eff_block, int b_lane) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= hidden * eff_block) return;
+    const int b = idx / hidden;
+    const int d = idx - b * hidden;
+    const int lane = b / b_lane;
+    const int sub = b - lane * b_lane;
+    __nv_bfloat16 hv = (sub >= 1 && mask_ovr) ? mask_ovr[d] : h[idx];
+    const int ic = is_carry ? is_carry[b] : 0;
+    if (ic == 1) {
+        const float hvf = __bfloat162float(hv);
+        const float cef = __bfloat162float(carry_emb[idx]);
+        const float gf  = __bfloat162float(edit_gate_tanh[d]);
+        const float epf = __bfloat162float(edit_proj_out[idx]);
+        const float diff = __bfloat162float(__float2bfloat16(cef - hvf));
+        const float term = __bfloat162float(__float2bfloat16(gf * diff));
+        const float b1   = __bfloat162float(__float2bfloat16(hvf + term));
+        hv = __float2bfloat16(b1 + epf);
+    }
+    hv = __float2bfloat16(__bfloat162float(hv) + __bfloat162float(slot_pos_embed[(long long)sub * hidden + d]));
+    hv = __float2bfloat16(__bfloat162float(hv) + __bfloat162float(samp_h_lanes[(long long)lane * hidden + d]));
+    h[idx] = hv;
+}
+
+extern "C" __global__ void __launch_bounds__(256) conv2_dynamic_packed_b(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ dyn_all,
+    const __nv_bfloat16* __restrict__ base,
+    int hidden, int n, int groups, int gs,
+    int dyn_side, int dyn_stride, int b_lane) {
+    const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long total = (long long)n * hidden;
+    if (idx >= total) return;
+    const int r = (int)(idx / hidden);
+    const int c = (int)(idx % hidden);
+    const int g = c / gs;
+    const float b0 = __bfloat162float(base[c]);
+    const float b1 = __bfloat162float(base[hidden + c]);
+    const float d0 = __bfloat162float(dyn_all[(long long)r * dyn_stride + dyn_side + g]);
+    const float d1 = __bfloat162float(dyn_all[(long long)r * dyn_stride + dyn_side + groups + g]);
+    float acc = (b0 + d0) * __bfloat162float(x[(long long)r * hidden + c]);
+    if ((r % b_lane) >= 1) acc += (b1 + d1) * __bfloat162float(x[(long long)(r - 1) * hidden + c]);
+    out[(long long)r * hidden + c] = __float2bfloat16(acc);
+}
+
+extern "C" __global__ void __launch_bounds__(256) write_kv_packed_b(
+    const unsigned long long* __restrict__ k_ptrs,
+    const unsigned long long* __restrict__ v_ptrs,
+    const __nv_bfloat16* __restrict__ k_new,
+    const __nv_bfloat16* __restrict__ v_new,
+    const int* __restrict__ col_lane,
+    const int* __restrict__ col_wrow,
+    int stride, int nkv, int hd, int B) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = B * nkv * hd;
+    if (idx >= total) return;
+    const int b = idx / (nkv * hd);
+    const int rem = idx - b * (nkv * hd);
+    const int h = rem / hd;
+    const int d = rem - h * hd;
+    const int lane = col_lane[b];
+    const int wrow = col_wrow[b];
+    __nv_bfloat16* kc = reinterpret_cast<__nv_bfloat16*>(k_ptrs[lane]);
+    __nv_bfloat16* vc = reinterpret_cast<__nv_bfloat16*>(v_ptrs[lane]);
+    const long long coff = (long long)h * stride + wrow;
+    kc[coff * hd + d] = k_new[(long long)b * nkv * hd + h * hd + d];
+    vc[coff * hd + d] = v_new[(long long)b * nkv * hd + h * hd + d];
+}
+
+extern "C" __global__ void __launch_bounds__(128) gqa_attn_band_ring_packed_b(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ q,
+    const unsigned long long* __restrict__ k_ptrs,
+    const unsigned long long* __restrict__ v_ptrs,
+    const int* __restrict__ pos,
+    const int* __restrict__ lane_nprev,
+    unsigned long long ring_stride_pack,
+    int nh_packed, int window_B, int b_lane, float scale) {
+    const int nh  = nh_packed >> 20;
+    const int hd  = (nh_packed >> 10) & 0x3FF;
+    const int nkv = nh_packed & 0x3FF;
+    const int C_ring = (int)((ring_stride_pack >> 16) & 0xFFFF);
+    const int stride = (int)(ring_stride_pack & 0xFFFF);
+    const int causal = (window_B >> 30) & 1;
+    const int window = (window_B & DF2_WB_WMASK) >> DF2_WB_SHIFT;
+
+    // VOLATILE smem is LOAD-BEARING (SM121 ptxas race guard — mirrors gqa_attn_band_ring_b).
+    extern __shared__ volatile float sm[];
+    const int b  = blockIdx.x / nh;
+    const int qh = blockIdx.x % nh;
+    const int kvh = qh / (nh / nkv);
+    const int d = threadIdx.x;
+    const int lane = b / b_lane;
+    const int sub  = b - lane * b_lane;
+    const int C    = lane_nprev[lane];
+    const int ntot = C + b_lane;
+    const int qp   = pos[b];
+    int lo = qp - (window - 1);
+    if (lo < 0) lo = 0;
+    const int j_end = causal ? (C + sub + 1) : ntot;
+
+    volatile float* qs = sm;
+    const int scores_len = (window + b_lane < ntot) ? (window + b_lane) : ntot;
+    volatile float* scores = qs + hd;
+    volatile float* red = scores + scores_len;
+    qs[d] = __bfloat162float(q[(long long)b * (nh * hd) + (long long)qh * hd + d]);
+    __syncthreads();
+
+    const __nv_bfloat16* k_cache = reinterpret_cast<const __nv_bfloat16*>(k_ptrs[lane]);
+    const __nv_bfloat16* v_cache = reinterpret_cast<const __nv_bfloat16*>(v_ptrs[lane]);
+    const __nv_bfloat16* kbase = k_cache + (long long)kvh * (long long)stride * hd;
+    const __nv_bfloat16* vbase = v_cache + (long long)kvh * (long long)stride * hd;
+
+    float mx = -1e30f;
+    for (int j = lo + d; j < j_end; j += hd) {
+        const int rj = (j < C) ? (j % C_ring) : (C_ring + (j - C));
+        const __nv_bfloat16* kr = kbase + (long long)rj * hd;
+        float s = 0.f;
+        for (int dd = 0; dd < hd; ++dd) s = fmaf(qs[dd], __bfloat162float(kr[dd]), s);
+        s *= scale;
+        scores[j - lo] = s;
+        mx = fmaxf(mx, s);
+    }
+    for (int off = 16; off; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+    if ((d & 31) == 0) red[d >> 5] = mx;
+    __syncthreads();
+    if (d == 0) {
+        float v = red[0];
+        for (int w = 1; w < hd / 32; ++w) v = fmaxf(v, red[w]);
+        red[0] = v;
+    }
+    __syncthreads();
+    mx = red[0];
+
+    float l = 0.f;
+    for (int j = lo + d; j < j_end; j += hd) { const float e = expf(scores[j - lo] - mx); scores[j - lo] = e; l += e; }
+    for (int off = 16; off; off >>= 1) l += __shfl_xor_sync(0xffffffffu, l, off);
+    if ((d & 31) == 0) red[d >> 5] = l;
+    __syncthreads();
+    if (d == 0) {
+        float v = red[0];
+        for (int w = 1; w < hd / 32; ++w) v += red[w];
+        red[0] = v;
+    }
+    __syncthreads();
+    const float inv = 1.0f / red[0];
+
+    float acc = 0.f;
+    for (int j = lo; j < j_end; ++j) {
+        const int rj = (j < C) ? (j % C_ring) : (C_ring + (j - C));
+        acc = fmaf(scores[j - lo] * inv, __bfloat162float(vbase[(long long)rj * hd + d]), acc);
+    }
+    out[(long long)b * (nh * hd) + (long long)qh * hd + d] = __float2bfloat16(acc);
+}
+
+extern "C" __global__ void __launch_bounds__(256) dwarp_pack_mask_cols_b(
+    __nv_bfloat16* __restrict__ dst,
+    const __nv_bfloat16* __restrict__ src,
+    int hidden, int p_lanes, int b_lane) {
+    const int ell = b_lane - 1;
+    const int total_m = p_lanes * ell;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_m * hidden) return;
+    const int m = idx / hidden;
+    const int d = idx - m * hidden;
+    const int lane = m / ell;
+    const int sub  = (m - lane * ell) + 1;
+    const int src_col = lane * b_lane + sub;
+    dst[idx] = src[(long long)src_col * hidden + d];
+}
+
+extern "C" __global__ void __launch_bounds__(256) dwarp_delta_scatter_packed_b(
+    const unsigned long long* __restrict__ d_ptrs,
+    const __nv_bfloat16* __restrict__ src,
+    const int* __restrict__ col_lane,
+    const int* __restrict__ col_wrow,
+    int delta_rank, int m) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= m * delta_rank) return;
+    const int c = idx / delta_rank;
+    const int r = idx - c * delta_rank;
+    __nv_bfloat16* dr = reinterpret_cast<__nv_bfloat16*>(d_ptrs[col_lane[c]]);
+    dr[(long long)col_wrow[c] * delta_rank + r] = src[(long long)c * delta_rank + r];
+}
+
+extern "C" __global__ void __launch_bounds__(32) dwarp_pair_gate_mod_packed_b(
+    float* __restrict__ hp_f32,
+    const __nv_bfloat16* __restrict__ hp_bf16,
+    const __nv_bfloat16* __restrict__ pg_h,
+    const __nv_bfloat16* __restrict__ pg_w_d,
+    const __nv_bfloat16* __restrict__ pg_w_s,
+    const __nv_bfloat16* __restrict__ pg_bias,
+    const unsigned long long* __restrict__ d_ptrs,
+    const __nv_bfloat16* __restrict__ s16_lanes,
+    const int* __restrict__ lane_nprev,
+    int c_ring, int rank_dr, int ell) {
+    const int R  = rank_dr >> 16;
+    const int DR = rank_dr & 0xFFFF;
+    const int r  = blockIdx.x;
+    const int l_id = blockIdx.y;
+    if (r >= R) return;
+    const int lane = threadIdx.x;
+
+    int anchor_prev = lane_nprev[l_id] - 1;
+    if (anchor_prev < 0) anchor_prev = 0;
+    const int drow = anchor_prev % c_ring;
+    const __nv_bfloat16* dvec = reinterpret_cast<const __nv_bfloat16*>(d_ptrs[l_id]) + (long long)drow * DR;
+    const __nv_bfloat16* s16  = s16_lanes + (long long)l_id * 16;
+    const __nv_bfloat16* wd   = pg_w_d + (long long)r * DR;
+    const __nv_bfloat16* ws   = pg_w_s + (long long)r * 16;
+
+    float acc = 0.0f;
+    for (int j = lane; j < DR; j += 32) {
+        acc += __bfloat162float(wd[j]) * __bfloat162float(dvec[j]);
+    }
+    if (lane < 16) {
+        acc += __bfloat162float(ws[lane]) * __bfloat162float(s16[lane]);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    const float ds_bias = __shfl_sync(0xFFFFFFFFu, acc + __bfloat162float(pg_bias[r]), 0);
+
+    if (lane < ell) {
+        const long long off = (long long)(l_id * ell + lane) * R + r;
+        const float pre  = __bfloat162float(__float2bfloat16(__bfloat162float(pg_h[off]) + ds_bias));
+        const float gate = __bfloat162float(__float2bfloat16(tanhf(pre)));
+        const float hpv  = __bfloat162float(hp_bf16[off]);
+        const float hpm  = __bfloat162float(__float2bfloat16(hpv * __bfloat162float(__float2bfloat16(1.0f + gate))));
+        hp_f32[off] = hpm;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) dwarp_conf_head_packed_b(
+    float* __restrict__ conf_probs,
+    const __nv_bfloat16* __restrict__ fin_pred,
+    const float* __restrict__ hp_f32,
+    const __nv_bfloat16* __restrict__ pred_cb,
+    const unsigned long long* __restrict__ d_ptrs,
+    const __nv_bfloat16* __restrict__ s16_lanes,
+    const __nv_bfloat16* __restrict__ fc1_w,
+    const __nv_bfloat16* __restrict__ conf_meta,
+    const unsigned int* __restrict__ draft_toks,
+    const unsigned int* __restrict__ anchors,
+    const int* __restrict__ lane_nprev,
+    int ell) {
+    const int m = blockIdx.x;
+    const int l_id = m / ell;
+    const int j = m - l_id * ell;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int* hdr = reinterpret_cast<const int*>(conf_meta + 130);
+    const int hidden = hdr[0];
+    const int R      = hdr[1];
+    const int DR     = hdr[2];
+    const int C_ring = hdr[3];
+
+    const unsigned int prev_tok = (j == 0) ? anchors[l_id] : draft_toks[m - 1];
+    int anchor_prev = lane_nprev[l_id] - 1;
+    if (anchor_prev < 0) anchor_prev = 0;
+    const int drow = anchor_prev % C_ring;
+    const __nv_bfloat16* delta_ring = reinterpret_cast<const __nv_bfloat16*>(d_ptrs[l_id]);
+    const __nv_bfloat16* s16 = s16_lanes + (long long)l_id * 16;
+
+    __shared__ float sh_a[256];
+    __shared__ float sh_d[256];
+    __shared__ float sh_s[16];
+    __shared__ float sh_out[64];
+
+    if (tid < R) {
+        const float pv = __bfloat162float(pred_cb[(long long)prev_tok * R + tid]);
+        const float hv = hp_f32[(long long)m * R + tid];
+        sh_a[tid] = __bfloat162float(__float2bfloat16(pv * hv));
+    }
+    if (tid < DR) {
+        sh_d[tid] = __bfloat162float(delta_ring[(long long)drow * DR + tid]);
+    }
+    if (tid < 16) {
+        sh_s[tid] = __bfloat162float(s16[tid]);
+    }
+    __syncthreads();
+
+    const int in_dim = hidden + R + DR + 16;
+    const __nv_bfloat16* fp = fin_pred + (long long)m * hidden;
+    for (int r = warp; r < 64; r += 8) {
+        const __nv_bfloat16* wrow = fc1_w + (long long)r * in_dim;
+        float acc = 0.0f;
+        for (int d = lane; d < hidden; d += 32) {
+            acc += __bfloat162float(wrow[d]) * __bfloat162float(fp[d]);
+        }
+        const __nv_bfloat16* wa = wrow + hidden;
+        for (int d = lane; d < R; d += 32) {
+            acc += __bfloat162float(wa[d]) * sh_a[d];
+        }
+        const __nv_bfloat16* wd = wa + R;
+        for (int d = lane; d < DR; d += 32) {
+            acc += __bfloat162float(wd[d]) * sh_d[d];
+        }
+        if (lane < 16) {
+            acc += __bfloat162float(wd[DR + lane]) * sh_s[lane];
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+        if (lane == 0) {
+            const float pre = __bfloat162float(__float2bfloat16(acc + __bfloat162float(conf_meta[r])));
+            const float act = __bfloat162float(__float2bfloat16(pre / (1.0f + expf(-pre))));
+            sh_out[r] = act * __bfloat162float(conf_meta[64 + r]);
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float v = sh_out[lane] + sh_out[lane + 32];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0) {
+            const float logit = v + __bfloat162float(conf_meta[128]);
+            conf_probs[m] = 1.0f / (1.0f + expf(-logit));
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) df2_sel_walk64_packed_b(
+    unsigned* __restrict__ out_tok, float* __restrict__ out_q,
+    const float* __restrict__ hp, const unsigned* __restrict__ cand,
+    const float* __restrict__ unary,
+    const __nv_bfloat16* __restrict__ pred_codebook, const __nv_bfloat16* __restrict__ succ_codebook,
+    const unsigned* __restrict__ anchors,
+    const unsigned int* __restrict__ lane_seeds,
+    int rank_ell_stride, int total_m) {
+    const int R           = rank_ell_stride >> 16;
+    const int ell         = (rank_ell_stride >> 8) & 0xFF;
+    const int seed_stride = rank_ell_stride & 0xFF;
+    const int l_id        = blockIdx.x;
+    const int m_base      = l_id * ell;
+    const unsigned int* seeds = lane_seeds + (long long)l_id * seed_stride;
+
+    __shared__ float sh_a[256];
+    __shared__ float sh_sc[TOP64_K];
+    __shared__ unsigned long long sh_ord[TOP64_K];
+    __shared__ float sh_probs[TOP64_K];
+    __shared__ unsigned sh_prev;
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    unsigned prev = anchors[l_id];
+
+    const float temp_val = __uint_as_float(seeds[ell]);
+    const float inv_t    = (temp_val > 1e-6f) ? (1.0f / temp_val) : 1.0f;
+    int top_k_use        = (int)seeds[ell + 1];
+    if (top_k_use <= 0 || top_k_use > TOP64_K) top_k_use = TOP64_K;
+    const float top_p    = __uint_as_float(seeds[ell + 2]);
+    const float min_p    = __uint_as_float(seeds[ell + 3]);
+
+    for (int p = 0; p < ell; ++p) {
+        const int mp = m_base + p;
+        const float af = __bfloat162float(pred_codebook[(long long)prev * R + tid]) * hp[mp * R + tid];
+        sh_a[tid] = __bfloat162float(__float2bfloat16(af));
+        __syncthreads();
+
+        for (int k = warp; k < TOP64_K; k += 8) {
+            const unsigned cid = cand[mp * TOP64_K + k];
+            const __nv_bfloat16* srow = succ_codebook + (long long)cid * R;
+            float acc = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int d = lane + i * 32;
+                acc += sh_a[d] * __bfloat162float(srow[d]);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+            if (lane == 0) sh_sc[k] = unary[mp * TOP64_K + k] + acc;
+        }
+        __syncthreads();
+
+        if (tid < TOP64_K) {
+            sh_ord[tid] = ((unsigned long long)df2_f32_to_okey32(sh_sc[tid]) << 32)
+                        | (unsigned long long)(0xFFFFFFFFu - (unsigned)tid);
+        }
+        __syncthreads();
+        df2_bitonic_desc_u64<TOP64_K>(sh_ord);
+
+        if (tid == 0) {
+            const int k0 = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[0] & 0xFFFFFFFFu));
+            if (temp_val < 1e-6f) {
+                const unsigned tok0 = cand[mp * TOP64_K + k0];
+                out_tok[mp] = tok0;
+                out_q[mp] = 1.0f;
+                for (int s = 0; s < TOP64_K; ++s) {
+                    const int ks = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[s] & 0xFFFFFFFFu));
+                    out_tok[total_m + mp * TOP64_K + s] = cand[mp * TOP64_K + ks];
+                    out_q[total_m + mp * TOP64_K + s] = (s == 0) ? 1.0f : 0.0f;
+                }
+                sh_prev = tok0;
+            } else {
+                const float mx = sh_sc[k0] * inv_t;
+                for (int s = 0; s < top_k_use; ++s) {
+                    const int ks = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[s] & 0xFFFFFFFFu));
+                    sh_probs[s] = __expf(sh_sc[ks] * inv_t - mx);
+                }
+                int eff_k = top_k_use;
+                if (min_p > 0.0f) {
+                    eff_k = 1;
+                    while (eff_k < top_k_use && sh_probs[eff_k] >= min_p) eff_k++;
+                }
+                float sum = 0.0f;
+                for (int s = 0; s < eff_k; ++s) sum += sh_probs[s];
+                float cum = 0.0f;
+                int nc = eff_k - 1;
+                if (top_p > 0.0f && top_p < 1.0f) {
+                    for (int s = 0; s < eff_k; ++s) {
+                        cum += sh_probs[s];
+                        if (cum >= top_p * sum) { nc = s; break; }
+                    }
+                } else {
+                    cum = sum;
+                }
+                const float inv_cum = 1.0f / (cum > 1e-30f ? cum : 1.0f);
+                for (int s = 0; s < TOP64_K; ++s) {
+                    const int ks = (int)(0xFFFFFFFFu - (unsigned)(sh_ord[s] & 0xFFFFFFFFu));
+                    out_tok[total_m + mp * TOP64_K + s] = cand[mp * TOP64_K + ks];
+                    const float qv = (s <= nc) ? (sh_probs[s] * inv_cum) : 0.0f;
+                    out_q[total_m + mp * TOP64_K + s] = qv;
+                    sh_probs[s] = qv;
+                }
+                unsigned int sr = seeds[p];
+                sr = sr * 1664525u + 1013904223u;
+                const float ru = (sr >> 8) * (1.0f / 16777216.0f);
+                float acc = 0.0f;
+                int chosen_s = nc;
+                for (int s = 0; s <= nc; ++s) {
+                    acc += sh_probs[s];
+                    if (ru < acc) { chosen_s = s; break; }
+                }
+                const unsigned tok = out_tok[total_m + mp * TOP64_K + chosen_s];
+                out_tok[mp] = tok;
+                out_q[mp] = sh_probs[chosen_s];
+                sh_prev = tok;
+            }
+        }
+        __syncthreads();
+        prev = sh_prev;
+        __syncthreads();
+    }
+}

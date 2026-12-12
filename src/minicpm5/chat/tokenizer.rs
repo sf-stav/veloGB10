@@ -40,6 +40,8 @@ pub struct MiniCpm5Tokenizer {
     backend: Backend,
     pub special: MiniCpm5SpecialIds,
     pub vocab_size: usize,
+    /// ST-SERV-020: Load-time pre-decoded single-token table for O(1) lock-free SSE decode!
+    tok_cache: Vec<String>,
 }
 
 fn load_hf_tokenizer(path: &Path) -> Result<tokenizers::Tokenizer> {
@@ -94,6 +96,15 @@ impl MiniCpm5Tokenizer {
         if !stop_ids.contains(&im_end) {
             stop_ids.push(im_end);
         }
+        let mut tok_cache = Vec::with_capacity(vocab_size);
+        for id in 0..vocab_size {
+            let tid = id as u32;
+            if stop_ids.contains(&tid) {
+                tok_cache.push(String::new());
+            } else {
+                tok_cache.push(tok.decode(&[tid], false).unwrap_or_default());
+            }
+        }
         Ok(Self {
             backend: Backend::Hf(Box::new(tok)),
             special: MiniCpm5SpecialIds {
@@ -106,6 +117,7 @@ impl MiniCpm5Tokenizer {
                 stop_ids,
             },
             vocab_size,
+            tok_cache,
         })
     }
 
@@ -113,7 +125,7 @@ impl MiniCpm5Tokenizer {
         let mut special = MiniCpm5SpecialIds::default();
         special.im_end = 2;
         special.stop_ids = vec![1, 2];
-        Self { backend: Backend::SyntheticByte, special, vocab_size }
+        Self { backend: Backend::SyntheticByte, special, vocab_size, tok_cache: Vec::new() }
     }
 
     pub fn is_stop(&self, id: u32) -> bool {
@@ -165,6 +177,9 @@ impl MiniCpm5Tokenizer {
     pub fn decode_single_token(&self, id: u32) -> String {
         if self.is_stop(id) {
             return String::new();
+        }
+        if let Some(cached) = self.tok_cache.get(id as usize) {
+            return cached.clone();
         }
         self.decode(&[id], false).unwrap_or_default()
     }

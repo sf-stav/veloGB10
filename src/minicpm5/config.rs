@@ -121,8 +121,8 @@ pub enum MiniCpm5HeadDtype {
 impl MiniCpm5HeadDtype {
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "" | "auto" | "bf16" => Ok(Self::Bf16),
-            "bf12" => Ok(Self::Bf12),
+            "" | "auto" | "bf12" => Ok(Self::Bf12),
+            "bf16" => Ok(Self::Bf16),
             other => bail!("--minicpm5-head-dtype {other}: expected auto|bf16|bf12"),
         }
     }
@@ -615,6 +615,7 @@ pub struct MiniCpm5Options {
     pub stage_cache: String,
     pub cuda_graphs: bool,
     pub suffix_draft: bool,
+    pub block_verify: bool,
     pub prefix_cache: bool,
     pub max_seq_len: usize,
     pub max_lanes: usize,
@@ -624,7 +625,7 @@ impl Default for MiniCpm5Options {
     fn default() -> Self {
         Self {
             dense_dtype: MiniCpm5DenseDtype::Fp8,
-            head_dtype: MiniCpm5HeadDtype::Bf16,
+            head_dtype: MiniCpm5HeadDtype::Bf12,
             kv_dtype: MiniCpm5KvDtype::SealKvK4V2,
             moe_layout: MiniCpm5MoeLayout::DynEp,
             draft_dtype: MiniCpm5DraftDtype::Nvfp4,
@@ -641,6 +642,7 @@ impl Default for MiniCpm5Options {
             stage_cache: "auto".into(),
             cuda_graphs: true,
             suffix_draft: true,
+            block_verify: true,
             prefix_cache: true,
             max_seq_len: 32_768,
             max_lanes: 32,
@@ -716,6 +718,18 @@ impl MiniCpm5Options {
         }
         if let Some(v) = get("--minicpm5-stage-cache") {
             o.stage_cache = v.trim().to_ascii_lowercase();
+        }
+        if let Some(v) = get("--minicpm5-block-verify") {
+            o.block_verify = parse_bool_flag("--minicpm5-block-verify", &v)?;
+        } else if let Some(v) = get("--spec-verify") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "block" | "optimal" => o.block_verify = true,
+                "token" | "leviathan" => o.block_verify = false,
+                other => bail!("--spec-verify {other}: expected block|token"),
+            }
+        }
+        if let Some(v) = get("--suffix-drafter") {
+            o.suffix_draft = parse_bool_flag("--suffix-drafter", &v)?;
         }
         if has_flag("--no-decode-graphs") {
             o.cuda_graphs = false;

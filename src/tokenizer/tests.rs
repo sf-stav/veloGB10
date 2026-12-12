@@ -607,7 +607,7 @@
 
     #[test]
     fn qwen4_35b_a3b_tokenizer_compat_and_template() {
-        let model_dir = std::path::PathBuf::from("Qwen4-35B-A3B");
+        let model_dir = Path::new("/mnt/models/Qwen4-35B-A3B");
         if !model_dir.join("tokenizer-compat/tokenizer.json").is_file() {
             return;
         }

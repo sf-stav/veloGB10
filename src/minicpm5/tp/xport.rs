@@ -138,6 +138,8 @@ impl MiniCpm5Xport {
             &crate::tp::TpBranch::MiniCpm5,
         )?;
         let stream = crate::gpu::fork_blocking_stream(dev);
+        // ST-PTX-016: Isolate RDMA transport stream to REMOTE memory sync domain on Blackwell!
+        let _ = crate::l2_pin::set_stream_mem_sync_domain(stream.stream, true);
         let ev_in = Mc5Event::new()?;
         let ev_out = Mc5Event::new()?;
         let (rank, world) = (rdma.rank, rdma.world);
@@ -189,34 +191,136 @@ impl MiniCpm5Xport {
         }
     }
 
-    /// Fused 1-RTT AllReduce + Residual Add + RMSNorm (`h_inout` F32, `local` F32, `w_norm` BF16 -> `y_bf16`).
-    /// Returns `Ok(true)` if handled by Velo-Fabric fused kernel, `Ok(false)` to run unfused fallback.
-    #[allow(clippy::too_many_arguments, dead_code)]
-    pub fn try_all_reduce_resnorm(
+    /// ST-TP-018: High-bandwidth Prefill BF16-in/BF16-out AllReduce using pipelined `Q8_128` Direct RS+AG
+    /// (`world >= 3`, `n * 2 >= 256 KiB` -> ~4-8x less wire on TP=4..8, zero f32<->bf16 staging!),
+    /// with chunked BF16-IO Direct RS+AG / 1-RTT fallback for `world == 2` or small tails.
+    pub fn try_all_reduce_bf16_prefill(
         &self,
         dev: &Arc<CudaDevice>,
         raw_stream: sys::CUstream,
-        h_inout: u64,
-        local: u64,
+        bf16_ptr: u64,
+        n: usize,
+    ) -> Result<bool> {
+        if !self.wire_bf16 || n == 0 || self.world <= 1 {
+            return Ok(self.world <= 1);
+        }
+        match &self.kind {
+            Kind::Solo => Ok(true),
+            Kind::Rdma { rdma, stream, .. } => {
+                unsafe { result::ctx::set_current(*dev.cu_primary_ctx()) }
+                    .map_err(|e| anyhow!("mc5 ctx bind: {e}"))?;
+                // 1. Pipelined RHT32+Q8_128 Direct RS+AG for large wide frames (`world >= 3`, `>= 256 KiB`)
+                if self.world >= 3 && n * 2 >= 262_144 {
+                    if let Some(q8_chunk) = rdma.wide_bf16_direct_rsag_q8_chunk(n) {
+                        let align = 256 * self.world;
+                        let min_b = rdma.direct_rsag_min_bytes();
+                        let mut off = 0usize;
+                        let mut batch: Vec<(u64, usize)> = Vec::with_capacity(8);
+                        while off < n {
+                            let rem = n - off;
+                            if rem >= align && rem * 2 >= min_b {
+                                let c = if rem > q8_chunk {
+                                    q8_chunk
+                                } else {
+                                    (rem / align) * align
+                                };
+                                batch.push((bf16_ptr + (off * 2) as u64, c));
+                                off += c;
+                            } else {
+                                break;
+                            }
+                        }
+                        if !batch.is_empty()
+                            && rdma.all_reduce_bf16_rsag_q8_batch_raw(raw_stream, stream, &batch, 0)?
+                        {
+                            MC5_REDUCES.fetch_add(1, Ordering::Relaxed);
+                            MC5_BYTES.fetch_add((off) as u64, Ordering::Relaxed);
+                            if off == n {
+                                return Ok(true);
+                            }
+                            let rem = n - off;
+                            if rem % 8 == 0
+                                && rdma.all_reduce_bf16_io_raw(raw_stream, stream, bf16_ptr + (off * 2) as u64, rem)?
+                            {
+                                MC5_BYTES.fetch_add((rem * 2) as u64, Ordering::Relaxed);
+                                return Ok(true);
+                            }
+                            // Should never happen when `H = 2048`, since `rem % 8 == 0` and `rem < align`!
+                            return Ok(false);
+                        }
+                    }
+                }
+                // 2. Chunked native BF16-IO (handles TP=2 and medium prefill chunks with 0 f32<->bf16 bounce!)
+                if n % 8 == 0 {
+                    let slot_cap = if self.world == 2 {
+                        crate::tp_xport::EPOCH_FLOATS * 4
+                    } else {
+                        SINGLE_CAP_BYTES
+                    };
+                    let max_elems = ((slot_cap / 2) / 8).max(1) * 8;
+                    let mut off = 0usize;
+                    while off < n {
+                        let c = (n - off).min(max_elems);
+                        if !rdma.all_reduce_bf16_io_raw(raw_stream, stream, bf16_ptr + (off * 2) as u64, c)? {
+                            // Only safe to fall back if nothing was reduced yet
+                            if off == 0 {
+                                return Ok(false);
+                            }
+                            bail!("mc5 try_all_reduce_bf16_prefill partial failure at off={off}/{n}");
+                        }
+                        off += c;
+                    }
+                    MC5_REDUCES.fetch_add(1, Ordering::Relaxed);
+                    MC5_BYTES.fetch_add((n * 2) as u64, Ordering::Relaxed);
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            Kind::CpuLoop { .. } => Ok(false),
+        }
+    }
+
+    /// ST-TP-004 + ST-TP-011: Consumer-fused 1-RTT BF16 AllReduce + ResidualAdd + exact BF16-rounded RMSNorm
+    /// + K22 parallel dual-rail CertiSum + interruptible RDMA-wait L2 weight prefetch (`pf_ptr, pf_bytes`)!
+    /// Eliminates 66 kernel launches & 66 DRAM round-trips per decode step on TP=2..8!
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_all_reduce_resnorm_bf16(
+        &self,
+        dev: &Arc<CudaDevice>,
+        raw_stream: sys::CUstream,
+        normed_bf16: u64,
+        residual_bf16: u64,
+        local_bf16: u64,
         w_norm_bf16: u64,
-        y_bf16: u64,
         dim: usize,
         batch: usize,
         eps: f32,
+        pf_ptr: u64,
+        pf_bytes: u32,
     ) -> Result<bool> {
-        if self.world <= 1 || batch == 0 {
+        if !self.wire_bf16 || self.world <= 1 || batch == 0 {
             return Ok(false);
         }
         match &self.kind {
             Kind::Rdma { rdma, .. } => {
                 unsafe { result::ctx::set_current(*dev.cu_primary_ctx()) }
                     .map_err(|e| anyhow!("mc5 ctx bind: {e}"))?;
-                let ok = rdma.all_reduce_ling32_resnorm_raw(
-                    raw_stream, h_inout, local, w_norm_bf16, y_bf16, 0, dim, batch, eps,
+                let ok = rdma.all_reduce_k31_resnorm_raw(
+                    raw_stream,
+                    normed_bf16,
+                    residual_bf16,
+                    local_bf16,
+                    w_norm_bf16,
+                    dim,
+                    batch,
+                    eps,
+                    true, // exact MiniCPM5MoeRMSNorm: bf16(x * inv) * w
+                    pf_ptr,
+                    pf_bytes,
                 )?;
                 if ok {
                     MC5_REDUCES.fetch_add(1, Ordering::Relaxed);
-                    MC5_BYTES.fetch_add((dim * batch * if self.wire_bf16 { 2 } else { 4 }) as u64, Ordering::Relaxed);
+                    MC5_BYTES.fetch_add((dim * batch * 2) as u64, Ordering::Relaxed);
                 }
                 Ok(ok)
             }

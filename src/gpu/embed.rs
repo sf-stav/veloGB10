@@ -50,8 +50,9 @@ impl GpuModel {
                          d(gs), toks_ptr, h as i32, batch as i32));
                 }
             }
-            W::Fp8 { data, row_scale, .. } => {
-                blaunch!(self, "embed_gather_fp8_tiled_b", grid(h*batch), (256,1,1), 0,
+            W::Fp8 { data, row_scale, k32, .. } => {
+                let kname = if *k32 { "embed_gather_fp8_k32_b" } else { "embed_gather_fp8_tiled_b" };
+                blaunch!(self, kname, grid(h*batch), (256,1,1), 0,
                     (out_ptr, *data.device_ptr() as u64, d(row_scale),
                      toks_ptr, h as i32, batch as i32));
             }
@@ -141,5 +142,30 @@ impl GpuModel {
         // variant (PP-prefill, PLAN/14 §5.2) — identical code path, full range.
         self.prefill_batch_range(pool, prompt, state, slot, kv_stride, pos_start,
                                  0, self.layers.len(), None)
+    }
+
+    /// Extended prefill (Phase P0): supports skipping non-final `lm_head` + host sync on intermediate
+    /// chunks (`need_logits = false`) AND OOM-free chunked FP64 teacher-forced prompt logprobs
+    /// (`prompt_lp_targets = Some(&targets)` of length `prompt.len()`, where `-1` scores argmax).
+    pub fn prefill_batch_ex(&self, pool: &mut Pool, prompt: &[u32],
+                            state: &mut BatchGpuState, slot: usize, kv_stride: usize,
+                            pos_start: usize, need_logits: bool,
+                            prompt_lp_targets: Option<&[i32]>) -> (u32, B, Option<Vec<f32>>) {
+        self.prefill_batch_range_ex_snaps(pool, prompt, state, slot, kv_stride, pos_start,
+                                          0, self.layers.len(), None, need_logits, prompt_lp_targets, &[], false)
+    }
+
+    /// Extended prefill with in-chunk multi-scale GDN/conv1d/PLE ring checkpoint capture
+    /// (`in_chunk_snaps`: sorted `(rel_len, dst_state_slot)` pairs strictly inside `(0..prompt.len())`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_batch_ex_snaps(&self, pool: &mut Pool, prompt: &[u32],
+                                  state: &mut BatchGpuState, slot: usize, kv_stride: usize,
+                                  pos_start: usize, need_logits: bool,
+                                  prompt_lp_targets: Option<&[i32]>,
+                                  in_chunk_snaps: &[(usize, usize)],
+                                  need_residual: bool) -> (u32, B, Option<Vec<f32>>) {
+        self.prefill_batch_range_ex_snaps(pool, prompt, state, slot, kv_stride, pos_start,
+                                          0, self.layers.len(), None, need_logits, prompt_lp_targets, in_chunk_snaps,
+                                          need_residual)
     }
 }

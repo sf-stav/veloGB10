@@ -338,8 +338,21 @@ impl Df2Round {
     pub fn set_dwarp_cond(&mut self, temp: f32, top_p: f32, carry_tail: &[u32]) {
         let Some(dw) = self.dwarp.as_mut() else { return };
         if dw.encode_sampler_host(temp, top_p) {
-            self.dev.htod_sync_copy_into(&dw.host_s16, &mut dw.s16).expect("dwarp htod s16");
-            self.dev.htod_sync_copy_into(&dw.host_samp_h, &mut dw.samp_h).expect("dwarp htod samp_h");
+            // Stream-ordered async H2D on `self.stream`: avoids NULL-stream host-spin blocking
+            // under CU_CTX_SCHED_SPIN when mixed-temperature batches change sampler conditioning.
+            // `dw.host_s16` and `dw.host_samp_h` are persistent fields on `DwarpDev`.
+            unsafe {
+                cudarc::driver::result::memcpy_htod_async(
+                    *dw.s16.device_ptr() as cudarc::driver::sys::CUdeviceptr,
+                    &dw.host_s16,
+                    self.stream.stream,
+                ).expect("dwarp htod_async s16");
+                cudarc::driver::result::memcpy_htod_async(
+                    *dw.samp_h.device_ptr() as cudarc::driver::sys::CUdeviceptr,
+                    &dw.host_samp_h,
+                    self.stream.stream,
+                ).expect("dwarp htod_async samp_h");
+            }
         }
         dw.host_carry_toks.fill(0);
         dw.host_is_carry.fill(0);
@@ -374,8 +387,12 @@ impl Df2Round {
     /// On `NarrowSpec` (`DWarp-v3`), uses the load-time folded BF16 head (`W_lm_head @ head_proj`,
     /// `K = hidden()` = 4x less bandwidth!) when available, otherwise up-projects `h_final` via `head_proj`.
     pub(super) fn head_logits_at(&self, col_start: usize, eff_levels: usize) {
-        let v_rows = self.vocab_tp.as_ref().map_or(vocab(), |vt| vt.v_local);
         let h_raw_ptr = d(&self.blk.h_final) + (col_start * hidden() * 2) as u64;
+        self.head_logits_from(h_raw_ptr, eff_levels);
+    }
+
+    pub(super) fn head_logits_from(&self, h_raw_ptr: u64, eff_levels: usize) {
+        let v_rows = self.vocab_tp.as_ref().map_or(vocab(), |vt| vt.v_local);
         if let Some(ns) = &self.narrow {
             if let Some(fh) = &ns.folded_head {
                 let d_draft = hidden();
@@ -456,7 +473,12 @@ impl Df2Round {
     /// Wave 2: Run borrowed `lm_head` + top-K (16 for stock DFlash2, 64 for DWarp-v1) on
     /// `h_final[col_start .. col_start + eff_levels]` into `(self.out_vals, self.out_ids)`.
     pub(super) fn head_and_top16_at(&self, col_start: usize, eff_levels: usize) {
-        self.head_logits_at(col_start, eff_levels);
+        let h_raw_ptr = d(&self.blk.h_final) + (col_start * hidden() * 2) as u64;
+        self.head_and_top16_from(h_raw_ptr, eff_levels);
+    }
+
+    pub(super) fn head_and_top16_from(&self, h_raw_ptr: u64, eff_levels: usize) {
+        self.head_logits_from(h_raw_ptr, eff_levels);
         let sel_k = selector_top_k();
         if let Some(vt) = &self.vocab_tp {
             let stage = self.tp_top16_stage.as_ref().expect("tp_top16_stage");
@@ -704,6 +726,16 @@ impl Df2Round {
         self.reset();
     }
 
+    /// Phase P3: Prepare `phys` to refill the entire modulo ring from `start_pos` when a prefix
+    /// hit's uncached suffix `plen - start_pos >= ring()` (guaranteed to overwrite 100% of ring
+    /// rows before decode starts, so DWarp stays active even on pool/ring-anchor hits without carry).
+    pub fn prepare_suffix_refill_slot(&mut self, phys: usize, start_pos: usize) {
+        self.prepare_cold_slot(phys);
+        self.ring_slot = Some(phys);
+        self.ring_len = start_pos;
+        self.nprev = start_pos;
+    }
+
     /// DF2_CARRY: invalidate `phys`'s ring claim(s) whose prefix no longer matches `live_at_admit`
     /// without touching any other slot's banked rings. Pass `live_at_admit = 0` to drop both.
     pub fn invalidate_slot_ring_if_diverged(&mut self, phys: usize, live_at_admit: usize, plen: usize) {
@@ -817,11 +849,8 @@ impl Df2Round {
         pt.len += 1;
         let full = pt.len >= PENDING_TAP_CAP;
         if full {
-            unsafe {
-                let r = cudarc::driver::sys::cuStreamSynchronize(copy_stream);
-                anyhow::ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS,
-                    "cuStreamSynchronize(copy_stream) before pending tap flush: {r:?}");
-            }
+            crate::host_wait::stream_wait(copy_stream)
+                .context("stream_wait(copy_stream) before pending tap flush")?;
             self.flush_pending_slot(phys)?;
         }
         Ok(true)

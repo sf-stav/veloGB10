@@ -189,6 +189,18 @@ impl MiniCpm5KvPool {
         } else {
             "mc5_sealkv_seal_blocks_k2v2"
         };
+        let blocks_total = num_new * self.nkv;
+        let z_ctas: u32 = if blocks_total >= 48 {
+            1
+        } else if blocks_total >= 24 {
+            2
+        } else if blocks_total >= 12 {
+            4
+        } else if blocks_total >= 6 {
+            8
+        } else {
+            16
+        };
         for layer in &self.layers {
             if let Mc5LayerKv::SealKv { k_tail, v_tail, sealed_buf, .. } = layer {
                 let mut ka = KArgs::new();
@@ -201,7 +213,7 @@ impl MiniCpm5KvPool {
                     .i32(self.max_blocks as i32)
                     .i32(first_blk as i32)
                     .i32(num_new as i32);
-                kernels.launch(kname, (num_new as u32, self.nkv as u32, 32), (64, 1, 1), 0, &mut ka)?;
+                kernels.launch(kname, (num_new as u32, self.nkv as u32, z_ctas), (128, 1, 1), 0, &mut ka)?;
             }
         }
         self.seal_end_host[lane_id] = target as i32;

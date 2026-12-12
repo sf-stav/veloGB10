@@ -712,7 +712,7 @@ impl Df2Round {
     /// hp -> walk); per-replay inputs (anchor, nprev) are device ints written before each replay.
     /// The attention smem is allocated at the MAX ntot (max_c + BLOCK) so every replay fits.
     /// Returns None when capture is unsupported (the eager path stays).
-    fn capture_stream_graph(&mut self, label: &str, f: impl FnOnce(&mut Self) -> Result<()>)
+    pub(super) fn capture_stream_graph(&mut self, label: &str, f: impl FnOnce(&mut Self) -> Result<()>)
         -> Option<crate::gpu::CudaGraph> {
         use cudarc::driver::sys;
         let stream = self.stream.stream;

@@ -194,15 +194,13 @@ pub(super) fn vision_boot(model_dir: &str, fail_first_gemm: bool) -> (Option<Arc
 }
 
 /// TP-D: the host-thread mask at TP — the big cores minus the launch core (9, the pinned scheduler
-/// thread) and the RDMA proxy core (19). TP=1: the resolved mask unchanged.
-pub(super) fn tp_worker_mask(m: &Option<Vec<usize>>, tp: bool, world: i32) -> Option<Vec<usize>> {
+/// thread) and Velo-Fabric's split Cortex-A725 RDMA proxy cores (3, 4, 13, 14) so proxies never
+/// contend with host workers while big X925 cores 17-19 remain available for HTTP/PLE threads.
+/// TP=1: the resolved mask unchanged.
+pub(super) fn tp_worker_mask(m: &Option<Vec<usize>>, tp: bool, _world: i32) -> Option<Vec<usize>> {
     let m = m.clone()?;
     if !tp { return Some(m); }
-    // TP-F: the dual-rail prefill transport pins its second proxy on TP_AUX_PROXY_CORE (18).
-    let aux = if crate::exl3_forward::xtp::prefill_xport_mode() == 2 { crate::exl3_forward::xtp::TP_AUX_PROXY_CORE as usize } else { usize::MAX };
-    // TP-4F2: `--tp-reduce single` pins a third proxy (the single-stage reduce ctx) on TP_SINGLE_PROXY_CORE (17).
-    let single = if crate::exl3_forward::xtp::tp_reduce_single_for(world) { crate::exl3_forward::xtp::TP_SINGLE_PROXY_CORE as usize } else { usize::MAX };
-    let f: Vec<usize> = m.into_iter().filter(|&c| c != 9 && c != 19 && c != aux && c != single).collect();
+    let f: Vec<usize> = m.into_iter().filter(|&c| !matches!(c, 9 | 3 | 4 | 13 | 14)).collect();
     if f.is_empty() { None } else { Some(f) }
 }
 

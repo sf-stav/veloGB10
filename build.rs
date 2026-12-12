@@ -53,7 +53,7 @@ fn main() {
     // plain sm_121 REJECTS, so it gets its own arch per file (the serving manifest stays sm_121
     // and byte-identical — the non-destruction contract).
     let kernels = [
-        ("gpu_batch.cu", "gpu_batch.ptx", "sm_121"),
+        ("gpu_batch.cu", "gpu_batch.ptx", "sm_121a"),
         ("gpu_kernels.cu", "gpu_kernels.ptx", "sm_121"),
         ("gpu_dsv4.cu", "gpu_dsv4.ptx", "sm_121"),
         ("gpu_dsv4_attn.cu", "gpu_dsv4_attn.ptx", "sm_121"),
@@ -521,7 +521,7 @@ fn main() {
         push_job(src_name, dst_name, arch, &[]);
     }
     // TurboQuant b=3 K variant (GB10_KV_TQ=3): `gpu_batch.cu -DTQ_B3`
-    push_job("gpu_batch.cu", "gpu_batch_b3.ptx", "sm_121", &["-DTQ_B3"]);
+    push_job("gpu_batch.cu", "gpu_batch_b3.ptx", "sm_121a", &["-DTQ_B3"]);
 
     // Largest source trees first so heavy modules (`exl3_bench.cu`, `gpu_dsv41.cu`, `gpu_inkling2.cu`) start immediately.
     jobs.sort_by(|a, b| b.weight.cmp(&a.weight));

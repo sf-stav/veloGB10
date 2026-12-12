@@ -266,8 +266,9 @@ impl GpuModel {
                     crate::dispatch_assert::ARM_MMA, MAX_VERIFY, "gemm_act/nvfp4");
                 return;
             }
-            W::Fp8 { data, row_scale, .. } if batch <= MAX_VERIFY => {
-                blaunch!(self, "gemm_mma_fp8_b", ((outn / 16) as u32,1,1), (256,1,1), 0,
+            W::Fp8 { data, row_scale, k32, .. } if batch <= MAX_VERIFY => {
+                let kname = if *k32 { "gemm_mma_fp8_k32_b" } else { "gemm_mma_fp8_b" };
+                blaunch!(self, kname, ((outn / 16) as u32,1,1), (256,1,1), 0,
                     (d(out), *data.device_ptr() as u64, d(row_scale),
                      d(x), outn as i32, inn as i32, batch as i32, 0u64));
                 crate::dispatch_assert::record(crate::dispatch_assert::FMT_FP8, batch,
@@ -349,7 +350,9 @@ impl GpuModel {
         // (`gemm_bf16_mma_det_b`, 1 launch for arbitrary batch) or per-16-col `gemm_binv_b`
         // fallback when K % 16 != 0. Address-invariant, rank-invariant across TP=1..8, and
         // 0.000000e0 batch-invariant with decode/verify. --prefill-bf16-binv=0 restores cuBLASLt.
-        if crate::opts::var(crate::opt!("prefill-bf16-binv")).map_or(true, |v| v != "0") {
+        // Phase P0: default wide bf16 GEMMs (`batch > BINV_BATCH`) to cuBLASLt Tensor Cores
+        // (10-15x faster than the 16x16 deterministic MMA kernel); `--prefill-bf16-binv=1` opts in.
+        if crate::opts::var(crate::opt!("prefill-bf16-binv")).map_or(false, |v| v != "0") {
             static SLICE_MARK: std::sync::Once = std::sync::Once::new();
             SLICE_MARK.call_once(|| eprintln!("[bf16-slice] deterministic BF16 MMA (gemm_bf16_mma_det_b) ENGAGED for wide bf16 GEMMs (batch>{BINV_BATCH})"));
             if inn % 16 == 0 {

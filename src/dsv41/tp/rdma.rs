@@ -317,6 +317,12 @@ impl RdmaXport {
         // (prevents 10-25s cold-JIT skew from tripping `K1_GATE_WAIT_NS` = 5s on first boot after a deploy).
         let _ = crate::dsv41::gpu::raw_fn(super::xchg::STAGE);
         for kname in [super::xchg::COLLECT_BF16_IO, super::xchg::COLLECTD_BF16_IO,
+                      super::xchg::COLLECT_BF16_IO_LAG, super::xchg::COLLECTD_BF16_IO_LAG,
+                      super::xchg::A2A2_COLLECT_LAG, super::xchg::A2A2D_COLLECT_LAG,
+                      super::xchg::RSN_COLLECT_BF16_IO, super::xchg::RSND_COLLECT_BF16_IO,
+                      super::xchg::A2A_VAR_STAGE, super::xchg::A2AD_VAR_STAGE,
+                      super::xchg::AG_VAR_STAGE, super::xchg::AGD_VAR_STAGE,
+                      super::xchg::AG_VAR_COLLECT, super::xchg::AGD_VAR_COLLECT,
                       super::xchg::COLLECT_RESNORM, super::xchg::COLLECT_F16_PF, super::xchg::COLLECTD_F16_PF,
                       super::xchg::HIER8_STAGE, super::xchg::HIER8D_STAGE,
                       super::xchg::HIER8_COLLECT, super::xchg::HIER8D_COLLECT,
@@ -768,6 +774,140 @@ impl RdmaXport {
             }
         }
         Ok(false)
+    }
+
+    /// Phase P5: Pipelined G=4 lookahead World-2 native BF16-IO All-Reduce (`2.0 MiB/epoch` dual-rail).
+    /// Returns `Ok(true)` when handled; `Ok(false)` when world != 2, capturing a CUDA graph, or frame fits single slot.
+    pub fn all_reduce_bf16_io_pipe_w2_raw(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        fallback_stream: &CudaStream,
+        bf16_ptr: u64,
+        n: usize,
+    ) -> Result<bool> {
+        if self.world != 2 || n == 0 || n % 8 != 0 { return Ok(false); }
+        // Only engage pipelining for wide frames (> 1 single-rail slot) outside CUDA graph capture.
+        if n * 2 + 64 <= crate::tp::TP_SLOT_BYTES { return Ok(false); }
+        if !raw_stream.is_null() {
+            let mut st = cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+            if unsafe { cudarc::driver::sys::cuStreamIsCapturing(raw_stream, &mut st) } == cudarc::driver::sys::CUresult::CUDA_SUCCESS
+                && st == cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE
+            {
+                return Ok(false);
+            }
+        }
+        let Some(x) = self.xchg.as_ref().filter(|x| x.pair) else { return Ok(false); };
+        let st_u64 = if !raw_stream.is_null() { raw_stream as u64 } else { fallback_stream.stream as u64 };
+        let (ctx2, dual_min) = self.dual.as_ref().map_or((None, usize::MAX), |d| (Some(d.ctx), d.min_bytes));
+        x.exchange_bf16_io_pipe_w2(st_u64, self.ctx, ctx2, bf16_ptr, bf16_ptr, n, dual_min)?;
+        Ok(true)
+    }
+
+    /// Phase P5: Pipelined G=4 World-2 BF16 Reduce-Scatter (`own_ptr += peer's half`, sends `peer_send_ptr`).
+    /// `n_half` is the BF16 element count of EACH rank's half (`n_half % 8 == 0`).
+    pub fn reduce_scatter_bf16_w2_raw(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        fallback_stream: &CudaStream,
+        peer_send_ptr: u64,
+        own_dst_ptr: u64,
+        n_half: usize,
+    ) -> Result<bool> {
+        if self.world != 2 || n_half == 0 || n_half % 8 != 0 { return Ok(false); }
+        let Some(x) = self.xchg.as_ref().filter(|x| x.pair) else { return Ok(false); };
+        let st_u64 = if !raw_stream.is_null() { raw_stream as u64 } else { fallback_stream.stream as u64 };
+        let (ctx2, dual_min) = self.dual.as_ref().map_or((None, usize::MAX), |d| (Some(d.ctx), d.min_bytes));
+        x.exchange_bf16_io_pipe_w2(st_u64, self.ctx, ctx2, peer_send_ptr, own_dst_ptr, n_half, dual_min)?;
+        Ok(true)
+    }
+
+    /// Pipelined G=4 World-2 BF16 All-Gather (sends `own_src_ptr`, receives into `peer_dst_ptr`).
+    pub fn all_gather_bf16_w2_raw(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        fallback_stream: &CudaStream,
+        own_src_ptr: u64,
+        peer_dst_ptr: u64,
+        n_half: usize,
+    ) -> Result<bool> {
+        if self.world != 2 || n_half == 0 || n_half % 8 != 0 { return Ok(false); }
+        let Some(x) = self.xchg.as_ref().filter(|x| x.pair) else { return Ok(false); };
+        let st_u64 = if !raw_stream.is_null() { raw_stream as u64 } else { fallback_stream.stream as u64 };
+        let (ctx2, dual_min) = self.dual.as_ref().map_or((None, usize::MAX), |d| (Some(d.ctx), d.min_bytes));
+        x.all_gather_bytes_pipe_w2(st_u64, self.ctx, ctx2, own_src_ptr, peer_dst_ptr, n_half * 2, dual_min)?;
+        Ok(true)
+    }
+
+    /// Pipelined G=3 Dual-Rail Native BF16-IO Direct Reduce-Scatter for ALL `world in {3,4,6,8}`.
+    /// `base` holds BF16 rows of `row_len` elements (`row_len % 8 == 0`); reduces each rank's
+    /// `blocks[rank]` span in-place with canonical FP32 summation order and zero FP32 scratch bounce.
+    pub fn reduce_scatter_bf16_rows_wn_raw(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        fallback_stream: &CudaStream,
+        base: u64,
+        row_len: usize,
+        blocks: &[(usize, usize)],
+    ) -> Result<bool> {
+        if self.world < 3 || blocks.len() != self.world || row_len == 0 || row_len % 8 != 0 {
+            return Ok(false);
+        }
+        let Some(x) = self.xchg.as_ref().filter(|x| x.pair) else { return Ok(false); };
+        let Some(s) = self.single.as_ref() else { return Ok(false); };
+        let st_u64 = if !raw_stream.is_null() { raw_stream as u64 } else { fallback_stream.stream as u64 };
+        let (ctx2, dual_min) = self.dual.as_ref().map_or((None, usize::MAX), |d| (Some(d.ctx), d.min_bytes));
+        x.direct_rs_rows_bf16_io(st_u64, s.ctx, ctx2, base, row_len, blocks, self.single_cap, dual_min)?;
+        Ok(true)
+    }
+
+    /// Pipelined G=3 Dual-Rail Native BF16-IO Direct All-Gather for ALL `world in {3,4,6,8}`.
+    /// Gathers each rank's `blocks[rank]` span of `row_len` BF16 elements (`row_len % 8 == 0`) in-place.
+    pub fn all_gather_bf16_rows_wn_raw(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        fallback_stream: &CudaStream,
+        base: u64,
+        row_len: usize,
+        blocks: &[(usize, usize)],
+    ) -> Result<bool> {
+        if self.world < 3 || blocks.len() != self.world || row_len == 0 || row_len % 8 != 0 {
+            return Ok(false);
+        }
+        let Some(x) = self.xchg.as_ref().filter(|x| x.pair) else { return Ok(false); };
+        let Some(s) = self.single.as_ref() else { return Ok(false); };
+        let st_u64 = if !raw_stream.is_null() { raw_stream as u64 } else { fallback_stream.stream as u64 };
+        let (ctx2, dual_min) = self.dual.as_ref().map_or((None, usize::MAX), |d| (Some(d.ctx), d.min_bytes));
+        x.direct_ag_rows_multi(st_u64, s.ctx, ctx2, &[(base, row_len * 2)], blocks, self.single_cap, dual_min)?;
+        Ok(true)
+    }
+
+    /// Pipelined G=3 Dual-Rail Native BF16-IO Wide All-Reduce (RS + AG) for ALL `world in {3,4,6,8}`.
+    /// Handles wide BF16 prefill reductions (`>= 256 KiB`, outside CUDA graph capture) with ZERO
+    /// `bf16<->f32` conversions, ZERO `tp_f32_scratch` bounce, and canonical FP32 summation order.
+    pub fn all_reduce_bf16_io_pipe_wn_raw(
+        &self,
+        raw_stream: cudarc::driver::sys::CUstream,
+        fallback_stream: &CudaStream,
+        bf16_ptr: u64,
+        n: usize,
+    ) -> Result<bool> {
+        if self.world < 3 || n == 0 || n % 8 != 0 || n * 2 < 256 * 1024 {
+            return Ok(false);
+        }
+        if !raw_stream.is_null() {
+            let mut st = cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+            if unsafe { cudarc::driver::sys::cuStreamIsCapturing(raw_stream, &mut st) } == cudarc::driver::sys::CUresult::CUDA_SUCCESS
+                && st == cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE
+            {
+                return Ok(false);
+            }
+        }
+        let Some(x) = self.xchg.as_ref().filter(|x| x.pair) else { return Ok(false); };
+        let Some(s) = self.single.as_ref() else { return Ok(false); };
+        let st_u64 = if !raw_stream.is_null() { raw_stream as u64 } else { fallback_stream.stream as u64 };
+        let (ctx2, dual_min) = self.dual.as_ref().map_or((None, usize::MAX), |d| (Some(d.ctx), d.min_bytes));
+        x.direct_wide_allreduce_bf16_io(st_u64, s.ctx, ctx2, bf16_ptr, n, self.single_cap, dual_min)?;
+        Ok(true)
     }
 
     /// Resolve single- or dual-rail `(ctx1, ctx2, ha, hb)` for a single-slot exchange of `n` elements (`eb` = 2 or 4).
