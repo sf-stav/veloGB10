@@ -836,7 +836,8 @@ impl Exl3Scheduler {
             lane.last_wall = Some(std::time::Instant::now());
             lane.arms.push('S', ro.emitted.len());
             // every sampler row of the stretch is consumed (rows past a were drawn and discarded: never reused)
-            lane.ctr = lane.ctr.wrapping_add((nn + 1) as u32);
+            lane.ctr = lane.ctr.wrapping_add(crate::exl3_forward::ctr_advance(
+                crate::exl3_forward::numerics_bitwise(), false, nn + 1, ro.emitted.len()));
             lane.gate_first = false;
             lane.st_rounds += 1;
             lane.st_drafted += nn;

@@ -847,11 +847,21 @@ pub fn run_tp_node_serve(args: &[String], model_dir: &str, ctx: crate::tp::TpCon
 /// sampling (gate: --probe-spec-sampling), but seeded sampled bytes change. Greedy requests are
 /// unaffected. --draft-temperature default = the request's temperature.
 pub fn parse_spec_sampling(args: &[String]) -> Result<(bool, Option<f32>)> {
+    let bitwise = crate::exl3_forward::numerics_bitwise();
     let spec_ratio = match arg(args, "--spec-sampling") {
+        // NUMERICS-BITWISE: the ratio rule's accept/residual draws make the emitted bytes depend on the
+        // round split; bitwise serves the match rule (sample == draft), whose bytes equal plain decoding.
+        None if bitwise => false,
+        Some("ratio") if bitwise => anyhow::bail!("--numerics bitwise needs --spec-sampling match (ratio is distribution-exact, not byte-exact)"),
         None | Some("ratio") => true, // owner ruling 2026-09-27: ratio is the default (χ² gate PASS, +5.1% T=1 thinking)
         Some("match") => false,
         Some(v) => anyhow::bail!("--spec-sampling must be match or ratio (got '{v}')"),
     };
+    if bitwise {
+        let fast = crate::opts::get(crate::opt!("spec-profile")).map_or(false, |v| v.trim().eq_ignore_ascii_case("fast"));
+        anyhow::ensure!(!fast, "--numerics bitwise refuses --spec-profile fast (budgeted expert sharing and relaxed acceptance are not exact)");
+        crate::rprintln!("[exl3-serve] numerics: bitwise (seeded sampling keyed by token position; sampled lanes verify by the match rule; speculative tokens == plain decoding)");
+    }
     let draft_temp: Option<f32> = match arg(args, "--draft-temperature") {
         None => None,
         Some(v) => {

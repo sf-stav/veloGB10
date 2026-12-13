@@ -163,6 +163,26 @@ pub fn mtp_off_by_opt() -> Option<MtpOff> {
                crate::opts::var(crate::opt!("exl3-no-mtp")).is_ok())
 }
 
+/// NUMERICS-BITWISE: `--numerics bitwise` (read once). Under it a sampled lane's sampler counter
+/// advances by the tokens a round emits, so counter == 1 + (tokens generated so far) at every
+/// row: the draw for a position never depends on how the scheduler split the stream into rounds.
+pub fn numerics_bitwise() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| numerics_bitwise_of(crate::opts::get(crate::opt!("numerics")).as_deref()))
+}
+
+pub fn numerics_bitwise_of(v: Option<&str>) -> bool {
+    v.map_or(false, |v| v.trim().eq_ignore_ascii_case("bitwise"))
+}
+
+/// NUMERICS-BITWISE: the sampler-counter advance of one round. auto = every row the round staged
+/// (today); bitwise = the tokens it emitted (a discarded row's uniform was never observed, so the
+/// next round may draw it again for the same position: the law is unchanged, and the stream equals
+/// plain decoding's, which advances one per emitted token).
+pub fn ctr_advance(bitwise: bool, plain_step: bool, staged_rows: usize, emitted: usize) -> u32 {
+    if plain_step { 1 } else if bitwise { emitted.max(1) as u32 } else { staged_rows as u32 }
+}
+
 /// THE gate every EXL3 site reads (serve boot + every step, the TP boot agree, the graph
 /// precapture, the WP24 gate): the draft head is off by `--mtp off` or by the hatch.
 pub fn mtp_disabled_by_opt() -> bool {
@@ -226,3 +246,31 @@ pub fn a_xcheck_on() -> bool {
 pub(super) static TAP_XCHECK: std::sync::Mutex<BTreeMap<usize, (usize, Vec<u32>)>> = std::sync::Mutex::new(BTreeMap::new());
 pub(super) static TAP_XCHECK_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub(super) static TAP_XCHECK_BAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+mod numerics_bitwise_tests {
+    use super::{ctr_advance, numerics_bitwise_of};
+
+    #[test]
+    fn parses_only_bitwise() {
+        assert!(!numerics_bitwise_of(None));
+        assert!(!numerics_bitwise_of(Some("auto")));
+        assert!(numerics_bitwise_of(Some("bitwise")));
+        assert!(numerics_bitwise_of(Some(" BITWISE ")));
+        assert!(!numerics_bitwise_of(Some("bitwis")));
+    }
+
+    #[test]
+    fn counter_tracks_emitted_tokens_under_bitwise() {
+        // plain step: one row either way
+        assert_eq!(ctr_advance(false, true, 1, 1), 1);
+        assert_eq!(ctr_advance(true, true, 1, 1), 1);
+        // a k=7 round that emits 3 tokens: auto skips all 8 staged rows, bitwise only the 3 used
+        assert_eq!(ctr_advance(false, false, 8, 3), 8);
+        assert_eq!(ctr_advance(true, false, 8, 3), 3);
+        // the counter of a position never depends on how the stream was split into rounds
+        let split = |rounds: &[(usize, usize)]| rounds.iter().map(|&(st, em)| ctr_advance(true, false, st, em)).sum::<u32>();
+        assert_eq!(split(&[(8, 3), (8, 5), (4, 2)]), 10);
+        assert_eq!(split(&[(3, 1); 10]), 10);
+    }
+}
