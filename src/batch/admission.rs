@@ -56,16 +56,20 @@ pub(super) fn plan_in_chunk_ring_snaps(
     ring_ckpt_base: usize,
     slot_lens: &[usize],
     cursor: usize,
+    grid: usize,
 ) -> (Vec<(usize, usize)>, Vec<usize>, usize) {
+    // `grid` = the snapshot spacing, a multiple of RING_CKPT_STRIDE (RING_CKPT_STRIDE normally; the
+    // bitwise prefill grid under --numerics bitwise, where only those points are ever reused, so the
+    // rolling tail slots then reach 7 grids behind the frontier instead of 7 x 512 tokens).
     let mut sim_lens = slot_lens.to_vec();
     let mut sim_cursor = cursor;
     let mut by_slot: [Option<usize>; RING_CKPT_K] = [None; RING_CKPT_K];
-    let mut p = ((w0 / RING_CKPT_STRIDE) + 1) * RING_CKPT_STRIDE;
+    let mut p = ((w0 / grid) + 1) * grid;
     while p < w1 {
         let j = pick_ring_slot_idx(p, &sim_lens, &mut sim_cursor);
         sim_lens[j] = p;
         by_slot[j] = Some(p);
-        p += RING_CKPT_STRIDE;
+        p += grid;
     }
     let mut snaps: Vec<(usize, usize)> = by_slot
         .iter()
@@ -704,9 +708,12 @@ without them (this line prints once per boot)"));
                 // ring checkpoint `reuse` up to `target` (<= live, <= valid_end, < plen) via
                 // state-only conv1d + GDN recurrence + PLE conv state, skipping up to 511 full
                 // 40-layer MoE+FA+HC prefill tokens!
-                if let Some(target) = self.gpu.frontier_replay_target(
-                    &self.state, phys, reuse, live_at_admit, req.prompt.len(),
-                ) {
+                // NUMERICS-BITWISE: no replay (a state-only recurrence is not the prefill's arithmetic);
+                // the prefill resumes on the grid.
+                let replay = if bw { None } else {
+                    self.gpu.frontier_replay_target(&self.state, phys, reuse, live_at_admit, req.prompt.len())
+                };
+                if let Some(target) = replay {
                     if images_compatible(&self.slot_cache_images[phys], &req_imgs, target) {
                         let t_fr = std::time::Instant::now();
                         let old_reuse = reuse;
@@ -1279,9 +1286,14 @@ without them (this line prints once per boot)"));
                 && w0 % 32 == 0
                 && self.gpu.gdn_in_chunk_snap_supported()
             {
+                let snap_grid = if crate::exl3_forward::numerics_bitwise() {
+                    bitwise_pf_grid(self.prefill_chunk)
+                } else {
+                    RING_CKPT_STRIDE
+                };
                 let (snaps, nl, nc) = plan_in_chunk_ring_snaps(
                     w0, w1, self.ring_ckpt_slot + phys * RING_CKPT_K,
-                    &self.slot_ring_len[phys], self.ring_cursor[phys],
+                    &self.slot_ring_len[phys], self.ring_cursor[phys], snap_grid,
                 );
                 if snaps.is_empty() { (snaps, None, 0) } else { (snaps, Some(nl), nc) }
             } else {
@@ -1469,7 +1481,8 @@ without them (this line prints once per boot)"));
         // A6: two-tier ring checkpoint at every 512-aligned boundary (including w1 == plen when
         // plen is an exact multiple of 512 so Turn 2 hits plen on the grid instead of plen - 512)
         // — fixed multi-scale anchors in slots 0..8 + rolling tail in slots 8..16.
-        if self.prefix_cache && w1 > 0 && w1 % RING_CKPT_STRIDE == 0 {
+        let end_grid = if crate::exl3_forward::numerics_bitwise() { bitwise_pf_grid(self.prefill_chunk) } else { RING_CKPT_STRIDE };
+        if self.prefix_cache && w1 > 0 && w1 % end_grid == 0 {
             let j = pick_ring_slot_idx(w1, &self.slot_ring_len[phys], &mut self.ring_cursor[phys]);
             self.gpu.copy_gdn_slot(&self.state, phys,
                 self.ring_ckpt_slot + phys * RING_CKPT_K + j);
@@ -1711,6 +1724,9 @@ without them (this line prints once per boot)"));
             || self.step_dump.is_some()
             || self.dflash.is_some()
             || self.dspark.is_some()
+            // NUMERICS-BITWISE: a packed prefill computes a prompt together with its neighbours, so
+            // its bytes would depend on which requests arrived with it
+            || crate::exl3_forward::numerics_bitwise()
         {
             return 0;
         }
@@ -2003,5 +2019,16 @@ mod bitwise_grid_tests {
         assert!(reuse_len_ok(true, 4096, g));
         assert!(reuse_len_ok(true, 12288, g));
         assert!(!reuse_len_ok(true, 9000, g));
+    }
+
+    #[test]
+    fn bitwise_snapshots_only_on_the_grid() {
+        let lens = vec![0usize; RING_CKPT_K];
+        let (snaps, nl, _) = plan_in_chunk_ring_snaps(0, 4096 * 3 + 100, 0, &lens, 0, 4096);
+        let pos: Vec<usize> = snaps.iter().map(|&(rel, _)| rel).collect();
+        assert_eq!(pos, vec![4096, 8192, 12288]);
+        assert!(nl.iter().all(|&l| l == 0 || l % 4096 == 0));
+        let (snaps512, _, _) = plan_in_chunk_ring_snaps(0, 4096, 0, &lens, 0, RING_CKPT_STRIDE);
+        assert_eq!(snaps512.len(), 4096 / RING_CKPT_STRIDE - 1);
     }
 }

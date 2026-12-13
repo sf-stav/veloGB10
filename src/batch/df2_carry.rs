@@ -157,7 +157,7 @@
         // 1. Single 2,222-token chunk must capture every 512-grid point (anchors 512, 1024, 2048
         //    plus rolling tail 1536) inside the chunk with zero chunk splitting!
         let lens0 = vec![0usize; RING_CKPT_K];
-        let (snaps_2k, lens_2k, _) = plan_in_chunk_ring_snaps(0, 2222, 100, &lens0, 0);
+        let (snaps_2k, lens_2k, _) = plan_in_chunk_ring_snaps(0, 2222, 100, &lens0, 0, RING_CKPT_STRIDE);
         let rels: Vec<usize> = snaps_2k.iter().map(|&(rl, _)| rl).collect();
         assert_eq!(rels, vec![512, 1024, 1536, 2048]);
         assert!(lens_2k.contains(&512) && lens_2k.contains(&1024) && lens_2k.contains(&1536) && lens_2k.contains(&2048));
@@ -169,7 +169,7 @@
         let mut w0 = 0usize;
         while w0 < plen {
             let w1 = (w0 + 8192).min(plen);
-            let (snaps, nl, nc) = plan_in_chunk_ring_snaps(w0, w1, 200, &lens, cursor);
+            let (snaps, nl, nc) = plan_in_chunk_ring_snaps(w0, w1, 200, &lens, cursor, RING_CKPT_STRIDE);
             // Strictly sorted, strictly interior, 32-aligned, <= RING_CKPT_K slots per 8K chunk
             assert!(snaps.len() <= RING_CKPT_K);
             assert!(snaps.windows(2).all(|w| w[0].0 < w[1].0));
