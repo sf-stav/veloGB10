@@ -2367,6 +2367,34 @@ fn main() {
         return;
     }
 
+    // Stage / PLE / local-loader cache ops (everything under --tp-cache outside models/ + referenced blobs).
+    if args.iter().any(|a| a == "--cached-stage-list") {
+        if let Err(e) = gb10_inference::cluster::list_cached_stage() {
+            eprintln!("error: {e:#}"); std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--cached-stage-remove") {
+        let pats: Vec<&str> = args[pos + 1..].iter()
+            .take_while(|a| !a.starts_with('-'))
+            .map(|s| s.as_str())
+            .collect();
+        if pats.is_empty() {
+            eprintln!("{} requires <id|bucket|glob> (e.g. stage_v1, ple_v1, orphans, tmp, 'kimi31*')", args[pos]);
+            std::process::exit(2);
+        }
+        if let Err(e) = gb10_inference::cluster::remove_cached_stage(&pats) {
+            eprintln!("error: {e:#}"); std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--cached-stage-remove-all") {
+        if let Err(e) = gb10_inference::cluster::remove_all_cached_stage() {
+            eprintln!("error: {e:#}"); std::process::exit(1);
+        }
+        return;
+    }
+
     // Perplexity on held-out text — the quality gate for quantization.
     if gb10_inference::opts::on(gb10_inference::opt!("perplexity")) {
         run_perplexity(&args);

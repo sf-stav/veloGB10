@@ -2116,6 +2116,59 @@ extern "C" __global__ void d41x_a2a2d_collect(tp_dev_ctx* c1, tp_dev_ctx* c2, un
     }
 }
 
+// Phase P5: Pipelined lag-indexed World-2 All-to-All / All-Gather collect (e = c->epoch - lag, G <= R/2).
+extern "C" __global__ void d41x_a2a2_collect_lag(tp_dev_ctx* c, unsigned char* dst_peer, unsigned chunk_bytes,
+                                                 int lag, int gpu_recv, unsigned long long* rel) {
+    D41_PDL_ENTRY();
+    const unsigned long long e = c->epoch - (unsigned long long)lag;
+    const unsigned wire = (chunk_bytes + 7u) & ~7u;
+    __shared__ int s_ab;
+    if (threadIdx.x == 0) {
+        s_ab = gpu_recv ? d41x_xc_gate_gpu_w2(c, e, wire, rel) : d41x_xc_gate_single(c, e, rel);
+    }
+    __syncthreads();
+    if (s_ab) return;
+    const float4* sp = (const float4*)(c->recv_ring + (size_t)(e & (TP_RING_SLOTS - 1)) * c->slot_stride);
+    float4* dp = (float4*)dst_peer;
+    const unsigned n16 = chunk_bytes >> 4;
+    const unsigned stride = gridDim.x * blockDim.x;
+    for (unsigned i0 = blockIdx.x * blockDim.x + threadIdx.x; i0 < n16; i0 += stride * 4) {
+        float4 v[4];
+#pragma unroll
+        for (int k = 0; k < 4; k++) { const unsigned i = i0 + k * stride; if (i < n16) v[k] = d41x_xc_ldcv4(sp + i); }
+#pragma unroll
+        for (int k = 0; k < 4; k++) { const unsigned i = i0 + k * stride; if (i < n16) dp[i] = v[k]; }
+    }
+}
+
+extern "C" __global__ void d41x_a2a2d_collect_lag(tp_dev_ctx* c1, tp_dev_ctx* c2, unsigned char* dst1, unsigned char* dst2,
+                                                  unsigned nb1, unsigned nb2, int lag, int gpu_recv, unsigned long long* rel2) {
+    D41_PDL_ENTRY();
+    tp_dev_ctx* c = blockIdx.y ? c2 : c1;
+    unsigned char* dst_peer = blockIdx.y ? dst2 : dst1;
+    const unsigned chunk_bytes = blockIdx.y ? nb2 : nb1;
+    unsigned long long* rel = rel2 ? (rel2 + blockIdx.y) : nullptr;
+    const unsigned long long e = c->epoch - (unsigned long long)lag;
+    const unsigned wire = (chunk_bytes + 7u) & ~7u;
+    __shared__ int s_ab;
+    if (threadIdx.x == 0) {
+        s_ab = gpu_recv ? d41x_xc_gate_gpu_w2(c, e, wire, rel) : d41x_xc_gate_single(c, e, rel);
+    }
+    __syncthreads();
+    if (s_ab) return;
+    const float4* sp = (const float4*)(c->recv_ring + (size_t)(e & (TP_RING_SLOTS - 1)) * c->slot_stride);
+    float4* dp = (float4*)dst_peer;
+    const unsigned n16 = chunk_bytes >> 4;
+    const unsigned stride = gridDim.x * blockDim.x;
+    for (unsigned i0 = blockIdx.x * blockDim.x + threadIdx.x; i0 < n16; i0 += stride * 4) {
+        float4 v[4];
+#pragma unroll
+        for (int k = 0; k < 4; k++) { const unsigned i = i0 + k * stride; if (i < n16) v[k] = d41x_xc_ldcv4(sp + i); }
+#pragma unroll
+        for (int k = 0; k < 4; k++) { const unsigned i = i0 + k * stride; if (i < n16) dp[i] = v[k]; }
+    }
+}
+
 // 1-RTT Direct Reduce-Scatter collect (world >= 3, after d41x_a2a_stage / d41x_a2a_var_stage):
 // sums all W ranks' slices for this rank in canonical order 0..W directly into `dst_my` (FP32).
 // `wire` is the uniform slot wire length (align8(max_ch)) while `n` is this rank's actual float count (n*4 <= wire).
@@ -2384,6 +2437,95 @@ extern "C" __global__ void d41x_rsnd_collect_b16(tp_dev_ctx* c1, tp_dev_ctx* c2,
     const uint2* q[8];
     for (int p = 0; p < w; p++) q[p] = (p == (int)c->rank) ? nullptr : (const uint2*)d41x_xc_os_slot(c, p, e);
     d41x_xcn_sum_b16_rs(dst_my, q, w, (int)c->rank, n >> 2);
+}
+
+// 1-RTT Direct Native BF16-IO Reduce-Scatter collect (world in {3,4,6,8}, after d41x_a2a[d]_var_stage):
+// reads BF16 payloads directly from peers + local BF16 dst_my, reduces in exact canonical FP32 order
+// (matching d41x_xc_sum_bf16_io 0-ULP bit-for-bit), and writes BF16 directly into dst_my (0 bf16<->f32 bounce).
+static __device__ __forceinline__ void d41x_xcn_sum_bf16_io_rs(
+    tp_dev_ctx* c, __nv_bfloat16* dst_my, unsigned long long e, int n4)
+{
+    const int w = (int)c->world;
+    const int rk = (int)c->rank;
+    __shared__ const uint2* s_q[8];
+    if (threadIdx.x < w) {
+        s_q[threadIdx.x] = (threadIdx.x == rk) ? nullptr : (const uint2*)d41x_xc_os_slot(c, threadIdx.x, e);
+    }
+    __syncthreads();
+    uint2* b2 = (uint2*)dst_my;
+    const int stride = gridDim.x * blockDim.x;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    auto load_p = [&](int p, int i) -> float4 {
+        return d41x_b16x4_to_f4((p == rk) ? b2[i] : d41x_xc_ldcv2_u32(s_q[p] + i));
+    };
+    if (w == 4) {
+        for (int i = tid; i < n4; i += stride) {
+            const float4 a0 = load_p(0, i), a2 = load_p(2, i);
+            const float4 e02 = make_float4(a0.x + a2.x, a0.y + a2.y, a0.z + a2.z, a0.w + a2.w);
+            const float4 a1 = load_p(1, i), a3 = load_p(3, i);
+            const float4 o13 = make_float4(a1.x + a3.x, a1.y + a3.y, a1.z + a3.z, a1.w + a3.w);
+            b2[i] = d41x_f4_to_b16x4(make_float4(e02.x + o13.x, e02.y + o13.y, e02.z + o13.z, e02.w + o13.w));
+        }
+    } else if (w == 8) {
+        for (int i = tid; i < n4; i += stride) {
+            const float4 a0 = load_p(0, i), a2 = load_p(2, i);
+            const float4 e02 = make_float4(a0.x + a2.x, a0.y + a2.y, a0.z + a2.z, a0.w + a2.w);
+            const float4 a4 = load_p(4, i), a6 = load_p(6, i);
+            const float4 e46 = make_float4(a4.x + a6.x, a4.y + a6.y, a4.z + a6.z, a4.w + a6.w);
+            const float4 even = make_float4(e02.x + e46.x, e02.y + e46.y, e02.z + e46.z, e02.w + e46.w);
+            const float4 a1 = load_p(1, i), a3 = load_p(3, i);
+            const float4 o13 = make_float4(a1.x + a3.x, a1.y + a3.y, a1.z + a3.z, a1.w + a3.w);
+            const float4 a5 = load_p(5, i), a7 = load_p(7, i);
+            const float4 o57 = make_float4(a5.x + a7.x, a5.y + a7.y, a5.z + a7.z, a5.w + a7.w);
+            const float4 odd = make_float4(o13.x + o57.x, o13.y + o57.y, o13.z + o57.z, o13.w + o57.w);
+            b2[i] = d41x_f4_to_b16x4(make_float4(even.x + odd.x, even.y + odd.y, even.z + odd.z, even.w + odd.w));
+        }
+    } else {
+        for (int i = tid; i < n4; i += stride) {
+            float4 acc = load_p(0, i);
+            for (int p = 1; p < w; p++) {
+                const float4 v = load_p(p, i);
+                acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+            }
+            b2[i] = d41x_f4_to_b16x4(acc);
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) d41x_rsn_collect_bf16_io(
+    tp_dev_ctx* c, __nv_bfloat16* dst_my, int n, unsigned wire, int gpu_recv,
+    unsigned long long* rel, unsigned lag)
+{
+    D41_PDL_ENTRY();
+    const unsigned long long e = c->epoch - lag;
+    __shared__ int s_ab;
+    if (threadIdx.x == 0) {
+        s_ab = gpu_recv ? d41x_xc_gate_gpu_os(c, e, wire, rel) : d41x_xc_gate_single(c, e, rel);
+    }
+    __syncthreads();
+    if (s_ab || n <= 0) return;
+    d41x_xcn_sum_bf16_io_rs(c, dst_my, e, n >> 2);
+}
+
+extern "C" __global__ void __launch_bounds__(256) d41x_rsnd_collect_bf16_io(
+    tp_dev_ctx* c1, tp_dev_ctx* c2, __nv_bfloat16* dst1, __nv_bfloat16* dst2,
+    int n1, int n2, unsigned w1, unsigned w2, int gpu_recv,
+    unsigned long long* rel2, unsigned lag)
+{
+    tp_dev_ctx* c = blockIdx.y ? c2 : c1;
+    __nv_bfloat16* dst_my = blockIdx.y ? dst2 : dst1;
+    const int n = blockIdx.y ? n2 : n1;
+    const unsigned wire = blockIdx.y ? w2 : w1;
+    unsigned long long* rel = rel2 ? (rel2 + blockIdx.y) : nullptr;
+    D41_PDL_ENTRY();
+    const unsigned long long e = c->epoch - lag;
+    __shared__ int s_ab;
+    if (threadIdx.x == 0) {
+        s_ab = gpu_recv ? d41x_xc_gate_gpu_os(c, e, wire, rel) : d41x_xc_gate_single(c, e, rel);
+    }
+    __syncthreads();
+    if (s_ab || n <= 0) return;
+    d41x_xcn_sum_bf16_io_rs(c, dst_my, e, n >> 2);
 }
 
 // =============================================================================
@@ -3082,6 +3224,47 @@ extern "C" __global__ void d41x_xcd_collect_bf16_io(tp_dev_ctx* c1, tp_dev_ctx* 
     const unsigned long long t_in = d41x_xc_now();
     D41_PDL_ENTRY();
     d41x_xc_collect_bf16_io_body(c, buf, n, gpu_recv, tr_r, rel, t_in);
+}
+
+// Phase P5: Pipelined lag-indexed native BF16-IO world-2 collect (e = c->epoch - lag, G <= R/2).
+// Exact canonical rank-0 + rank-1 sum, zero CPU bounce (gpu_recv), zero bf16<->f32 scratch.
+extern "C" __global__ void d41x_xc_collect_bf16_io_lag(tp_dev_ctx* c, __nv_bfloat16* buf, int n, int lag, int gpu_recv,
+                                                       unsigned long long* tr, unsigned long long* rel) {
+    const unsigned long long t_in = d41x_xc_now();
+    D41_PDL_ENTRY();
+    const unsigned long long e = c->epoch - (unsigned long long)lag;
+    const unsigned wire = (((unsigned)n * 2u) + 7u) & ~7u;
+    __shared__ int s_ab;
+    if (threadIdx.x == 0) {
+        if (blockIdx.x == 0) { d41x_xc_stamp(tr, e, D41X_XC_TR_C_IN, t_in); d41x_xc_stamp(tr, e, D41X_XC_TR_C_GO, d41x_xc_now()); }
+        s_ab = gpu_recv ? d41x_xc_gate_gpu_w2(c, e, wire, rel) : d41x_xc_gate_single(c, e, rel);
+        if (blockIdx.x == 0) d41x_xc_stamp(tr, e, D41X_XC_TR_C_SEEN, d41x_xc_now());
+    }
+    __syncthreads();
+    if (s_ab) return;
+    d41x_xc_sum_bf16_io(c, buf, e, n);
+}
+
+extern "C" __global__ void d41x_xcd_collect_bf16_io_lag(tp_dev_ctx* c1, tp_dev_ctx* c2, __nv_bfloat16* buf1, __nv_bfloat16* buf2,
+                                                        int n1, int n2, int lag, int gpu_recv, unsigned long long* tr, unsigned long long* rel2) {
+    tp_dev_ctx* c = blockIdx.y ? c2 : c1;
+    __nv_bfloat16* buf = blockIdx.y ? buf2 : buf1;
+    const int n = blockIdx.y ? n2 : n1;
+    unsigned long long* rel = rel2 ? (rel2 + blockIdx.y) : nullptr;
+    unsigned long long* tr_r = blockIdx.y ? nullptr : tr;
+    const unsigned long long t_in = d41x_xc_now();
+    D41_PDL_ENTRY();
+    const unsigned long long e = c->epoch - (unsigned long long)lag;
+    const unsigned wire = (((unsigned)n * 2u) + 7u) & ~7u;
+    __shared__ int s_ab;
+    if (threadIdx.x == 0) {
+        if (blockIdx.x == 0) { d41x_xc_stamp(tr_r, e, D41X_XC_TR_C_IN, t_in); d41x_xc_stamp(tr_r, e, D41X_XC_TR_C_GO, d41x_xc_now()); }
+        s_ab = gpu_recv ? d41x_xc_gate_gpu_w2(c, e, wire, rel) : d41x_xc_gate_single(c, e, rel);
+        if (blockIdx.x == 0) d41x_xc_stamp(tr_r, e, D41X_XC_TR_C_SEEN, d41x_xc_now());
+    }
+    __syncthreads();
+    if (s_ab) return;
+    d41x_xc_sum_bf16_io(c, buf, e, n);
 }
 
 static __device__ __forceinline__ float d41x_ldcv_bf16_f32(const __nv_bfloat16* p) {

@@ -33,6 +33,9 @@ pub(crate) fn print_help() {
     println!("  --cached-models-list  List cached TP models (name, total size, blob count)");
     println!("  --cached-models-remove <ID|GLOB>  Remove cached model(s) (exact, unique prefix, or wildcard e.g. 'gemma-4-31b-it*')");
     println!("  --cached-models-remove-all  Clear the whole TP model cache");
+    println!("  --cached-stage-list  List local stage/PLE/loader caches (stage_v1, head-rank0, naive-load, dsv41-load, ple_v1, ergo_stage_v1, orphans)");
+    println!("  --cached-stage-remove <ID|BUCKET|GLOB>  Remove stage cache item(s), whole bucket(s), globs, 'orphans', or 'tmp'");
+    println!("  --cached-stage-remove-all  Clear all stage/PLE/loader caches + orphan blobs (preserves assembled models/)");
     println!("  (default)           Interactive CLI: load model, generate from a prompt");
     println!("  --version           Print the app name and version, then exit");
     println!("  --update            Update this installed binary to the latest GitHub release");

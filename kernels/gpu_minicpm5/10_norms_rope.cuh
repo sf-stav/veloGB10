@@ -252,3 +252,145 @@ extern "C" __global__ void __launch_bounds__(256) mc5_capture_tap_bf16(
         dst[i] = __float2bfloat16_rn(src[i]);
     }
 }
+
+// =============================================================================
+// BF16-Residual Stream Kernels (2x less residual DRAM BW on TP=1 & unlocks
+// 1-RTT consumer-fused `d41x_xc_collect_k31_resnorm` on TP=2..8 — ST-TP-004!)
+// Exact MiniCPM5 semantics: residual is already BF16-rounded at every layer!
+// =============================================================================
+extern "C" __global__ void __launch_bounds__(256) mc5_rmsnorm_bf16_to_bf16(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int rows, int H, float eps
+) {
+    MC5_PDL_ENTRY();
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+    const __nv_bfloat16* xr = x + (size_t)row * H;
+
+    float ss = 0.0f;
+    for (int i = tid; i < H; i += 256) {
+        const float v = __bfloat162float(xr[i]);
+        ss = __fmaf_rn(v, v, ss);
+    }
+    __shared__ float sm[8];
+    const int warp = tid >> 5, lane = tid & 31;
+    ss = mc5_warp_sum(ss);
+    if (lane == 0) sm[warp] = ss;
+    __syncthreads();
+    if (tid < 8) {
+        float t = sm[tid];
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) t = __fadd_rn(t, __shfl_xor_sync(0xFFu, t, off));
+        if (tid == 0) sm[0] = rsqrtf(__fmaf_rn(t, 1.0f / (float)H, eps));
+    }
+    __syncthreads();
+    const float inv = sm[0];
+
+    __nv_bfloat16* ob = out_bf16 + (size_t)row * H;
+    for (int i = tid; i < H; i += 256) {
+        const float n_bf16 = mc5_bf16_round(__fmul_rn(__bfloat162float(xr[i]), inv));
+        ob[i] = __float2bfloat16_rn(__fmul_rn(n_bf16, __bfloat162float(w[i])));
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) mc5_res_add_f32_to_bf16_rmsnorm(
+    __nv_bfloat16* __restrict__ res_bf16,
+    const float* __restrict__ delta_f32,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int rows, int H, float eps
+) {
+    MC5_PDL_ENTRY();
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+    __nv_bfloat16* rr = res_bf16 + (size_t)row * H;
+    const float* dr = delta_f32 + (size_t)row * H;
+
+    float ss = 0.0f;
+    for (int i = tid; i < H; i += 256) {
+        const float v = mc5_bf16_round(__fadd_rn(__bfloat162float(rr[i]), dr[i]));
+        rr[i] = __float2bfloat16_rn(v);
+        ss = __fmaf_rn(v, v, ss);
+    }
+    __shared__ float sm[8];
+    const int warp = tid >> 5, lane = tid & 31;
+    ss = mc5_warp_sum(ss);
+    if (lane == 0) sm[warp] = ss;
+    __syncthreads();
+    if (tid < 8) {
+        float t = sm[tid];
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) t = __fadd_rn(t, __shfl_xor_sync(0xFFu, t, off));
+        if (tid == 0) sm[0] = rsqrtf(__fmaf_rn(t, 1.0f / (float)H, eps));
+    }
+    __syncthreads();
+    const float inv = sm[0];
+
+    __nv_bfloat16* ob = out_bf16 + (size_t)row * H;
+    for (int i = tid; i < H; i += 256) {
+        const float n_bf16 = mc5_bf16_round(__fmul_rn(__bfloat162float(rr[i]), inv));
+        ob[i] = __float2bfloat16_rn(__fmul_rn(n_bf16, __bfloat162float(w[i])));
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) mc5_res_add_bf16_to_bf16_rmsnorm(
+    __nv_bfloat16* __restrict__ res_bf16,
+    const __nv_bfloat16* __restrict__ delta_bf16,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int rows, int H, float eps
+) {
+    MC5_PDL_ENTRY();
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+    __nv_bfloat16* rr = res_bf16 + (size_t)row * H;
+    const __nv_bfloat16* dr = delta_bf16 + (size_t)row * H;
+
+    float ss = 0.0f;
+    for (int i = tid; i < H; i += 256) {
+        const float v = mc5_bf16_round(__fadd_rn(__bfloat162float(rr[i]), __bfloat162float(dr[i])));
+        rr[i] = __float2bfloat16_rn(v);
+        ss = __fmaf_rn(v, v, ss);
+    }
+    __shared__ float sm[8];
+    const int warp = tid >> 5, lane = tid & 31;
+    ss = mc5_warp_sum(ss);
+    if (lane == 0) sm[warp] = ss;
+    __syncthreads();
+    if (tid < 8) {
+        float t = sm[tid];
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) t = __fadd_rn(t, __shfl_xor_sync(0xFFu, t, off));
+        if (tid == 0) sm[0] = rsqrtf(__fmaf_rn(t, 1.0f / (float)H, eps));
+    }
+    __syncthreads();
+    const float inv = sm[0];
+
+    __nv_bfloat16* ob = out_bf16 + (size_t)row * H;
+    for (int i = tid; i < H; i += 256) {
+        const float n_bf16 = mc5_bf16_round(__fmul_rn(__bfloat162float(rr[i]), inv));
+        ob[i] = __float2bfloat16_rn(__fmul_rn(n_bf16, __bfloat162float(w[i])));
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) mc5_capture_tap_bf16_direct(
+    const __nv_bfloat16* __restrict__ res_bf16,
+    __nv_bfloat16* __restrict__ taps_bf16,
+    int rows, int H, int tap_idx
+) {
+    MC5_PDL_ENTRY();
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+    const uint32_t* src = reinterpret_cast<const uint32_t*>(res_bf16 + (size_t)row * H);
+    uint32_t* dst = reinterpret_cast<uint32_t*>(taps_bf16 + ((size_t)row * 5 + tap_idx) * H);
+    const int h2 = H >> 1;
+    for (int i = tid; i < h2; i += 256) {
+        dst[i] = src[i];
+    }
+}

@@ -363,6 +363,670 @@ extern "C" __global__ __launch_bounds__(GTC_THR, 1) void gdn_chunk_tc_b(
     }
 }
 
+// Phase P2: SMEM-resident 3-CTA/SM single-wave fused tensor-core chunked GDN (`gdn_chunk_tc_v2_b`, C=32, VC=32):
+//   - Eliminates `gdn_prep_b` completely (-95 ms & -4.1 GB DRAM!): reads post-conv1d `qkv` + strided `b/a` directly.
+//   - Disjoint SMEM aliasing (`Af[32][32]+Wf[32][32]` over dead `Qb`, `Ub_t` over dead `Vb`, `Kt` over dead `Qb+Db`)
+//     packs total SMEM into 31,504 B (30.77 KiB) -> 3 CTAs/SM (144 concurrent CTAs -> ALL 128 CTAs in 1 single wave!).
+//   - Exact FP32 8x8 -> 16x16 -> 32x32 block-triangular inverse for T=(I+diag(beta)A)^-1 + U=T*(beta*W):
+//     0 warp shuffles, all 256 threads active, ~140 FMAs/chunk vs 640 SHFLs!
+//   - Transposed `Sb_t[32][136]` and `Ub_t[32][40]` eliminate EVERY scalar `gtc_pack2(b2f(...))` round-trip.
+//   - Master state `Sr[4][4]` stays in FP32 registers across all chunks (o/S rel-L2 ~2e-3 vs FP32 seq oracle).
+// Grid: (NH * 4, 1, 1), Block: (256, 1, 1), Dyn SMEM: 31504 B (<= 33 KiB -> 3 CTAs/SM!).
+extern "C" __global__ __launch_bounds__(256, 3) void gdn_chunk_tc_v2_b(
+    __nv_bfloat16* __restrict__ core,
+    float* __restrict__ state,
+    const __nv_bfloat16* __restrict__ qkv,
+    const __nv_bfloat16* __restrict__ b_in,
+    const __nv_bfloat16* __restrict__ a_in,
+    int qkv_ba_stride,
+    int kd_vd,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    int N_nkh,
+    const int* __restrict__ snap_ends,
+    const unsigned long long* __restrict__ snap_ptrs,
+    int n_snaps)
+{
+    (void)kd_vd;
+    constexpr int C = 32, VC = 32, KD = 128, VD = 128;
+    constexpr int KD2 = 136, CD2 = 40;
+    const int qkv_stride = (unsigned)qkv_ba_stride >> 15;
+    const int ba_stride = qkv_ba_stride & 0x7FFF;
+    const int N = N_nkh & 0xFFFFFF;
+    const int n_k_heads = (N_nkh >> 24) & 0xFF;
+    const int NH_ = (int)(gridDim.x >> 2);
+    const int head = (int)(blockIdx.x >> 2);
+    const int bb0 = (int)(blockIdx.x & 3) * VC;
+    const int key_head = head * n_k_heads / NH_;
+    const int key_dim = n_k_heads * KD;
+    const int t = threadIdx.x;
+    const int warp = t >> 5, lane = t & 31;
+    const int g = lane >> 2, tq = lane & 3;
+
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    __nv_bfloat16* Qb   = (__nv_bfloat16*)(smem_raw + 0);       // [32][136] = 8704 B  (aliased by Af[32][32]+Wf[32][32]=8192 B, then Kt)
+    __nv_bfloat16* Db   = (__nv_bfloat16*)(smem_raw + 8704);    // [32][40]  = 2560 B  (Qb+Db = 11264 B >= Kt[128][40] = 10240 B)
+    __nv_bfloat16* Kb   = (__nv_bfloat16*)(smem_raw + 11264);   // [32][136] = 8704 B
+    __nv_bfloat16* Sb_t = (__nv_bfloat16*)(smem_raw + 19968);   // [32][136] = 8704 B  (transposed [col][k])
+    __nv_bfloat16* Vb   = (__nv_bfloat16*)(smem_raw + 28672);   // [32][40]  = 2560 B  (aliased by Ub_t[32][40] in Phases 2-4)
+    float* bt           = (float*)(smem_raw + 31232);           // [32]      = 128 B
+    float* lg           = (float*)(smem_raw + 31360);           // [36]      = 144 B   (total = 31504 B = 30.77 KiB!)
+    float* Af           = (float*)(smem_raw + 0);               // [32][32]  = 4096 B
+    float* Wf           = (float*)(smem_raw + 4096);            // [32][32]  = 4096 B
+    __nv_bfloat16* Ub_t = Vb;
+    __nv_bfloat16* Kt   = Qb;
+
+    const float neg_a = -__expf(__ldg(a_log + head));
+    const float dtb   = __ldg(dt_bias + head);
+    const float inv_sqrt_kd = rsqrtf((float)KD);
+
+    const float* S_in = state + ((long long)head * KD) * VD + bb0;
+    float Sr[4][4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int row = warp * 16 + g + 8 * (e >= 2);
+            const int col = j * 8 + 2 * tq + (e & 1);
+            const float sv = S_in[(long long)row * VD + col];
+            Sr[j][e] = sv;
+            Sb_t[col * KD2 + row] = f2b(sv);
+        }
+    }
+    __syncthreads();
+
+    const int mt = warp >> 2, nt = warp & 3;
+    int snap_idx = 0;
+
+    for (int c0 = 0; c0 < N; c0 += C) {
+        const int n = min(C, N - c0);
+
+        // ---- Phase 0: Direct Q/K normalization + V + beta/log-g staging ----
+        for (int tt = warp; tt < C; tt += 8) {
+            if (tt < n) {
+                const __nv_bfloat16* col = qkv + (long long)(c0 + tt) * qkv_stride;
+                const __nv_bfloat16* qp = col + key_head * KD;
+                const __nv_bfloat16* kp = col + key_dim + key_head * KD;
+                const float q0 = b2f(qp[lane +  0]), q1 = b2f(qp[lane + 32]);
+                const float q2 = b2f(qp[lane + 64]), q3 = b2f(qp[lane + 96]);
+                const float k0 = b2f(kp[lane +  0]), k1 = b2f(kp[lane + 32]);
+                const float k2 = b2f(kp[lane + 64]), k3 = b2f(kp[lane + 96]);
+                float sq = q0*q0 + q1*q1 + q2*q2 + q3*q3;
+                float sk = k0*k0 + k1*k1 + k2*k2 + k3*k3;
+                #pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, o);
+                    sk += __shfl_xor_sync(0xFFFFFFFFu, sk, o);
+                }
+                const float qn = rsqrtf(sq + 1e-6f) * inv_sqrt_kd;
+                const float kn = rsqrtf(sk + 1e-6f);
+                Qb[tt * KD2 + lane +  0] = f2b(q0 * qn);
+                Qb[tt * KD2 + lane + 32] = f2b(q1 * qn);
+                Qb[tt * KD2 + lane + 64] = f2b(q2 * qn);
+                Qb[tt * KD2 + lane + 96] = f2b(q3 * qn);
+                Kb[tt * KD2 + lane +  0] = f2b(k0 * kn);
+                Kb[tt * KD2 + lane + 32] = f2b(k1 * kn);
+                Kb[tt * KD2 + lane + 64] = f2b(k2 * kn);
+                Kb[tt * KD2 + lane + 96] = f2b(k3 * kn);
+            } else {
+                const __nv_bfloat16 z0 = f2b(0.f);
+                Qb[tt * KD2 + lane +  0] = z0; Qb[tt * KD2 + lane + 32] = z0;
+                Qb[tt * KD2 + lane + 64] = z0; Qb[tt * KD2 + lane + 96] = z0;
+                Kb[tt * KD2 + lane +  0] = z0; Kb[tt * KD2 + lane + 32] = z0;
+                Kb[tt * KD2 + lane + 64] = z0; Kb[tt * KD2 + lane + 96] = z0;
+            }
+        }
+        #pragma unroll
+        for (int i = t; i < C * VC; i += 256) {
+            const int tt = i >> 5, cc = i & 31;
+            Vb[tt * CD2 + cc] = (tt < n)
+                ? qkv[(long long)(c0 + tt) * qkv_stride + 2 * key_dim + head * VD + bb0 + cc]
+                : f2b(0.f);
+        }
+        if (t < C) {
+            if (t < n) {
+                bt[t] = 1.0f / (1.0f + __expf(-b2f(b_in[(long long)(c0 + t) * ba_stride + head])));
+                float sp = b2f(a_in[(long long)(c0 + t) * ba_stride + head]) + dtb;
+                sp = (sp > 20.0f) ? sp : __logf(1.0f + __expf(sp));
+                lg[t + 1] = neg_a * sp;
+            } else {
+                bt[t] = 0.f;
+                lg[t + 1] = 0.f;
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float v = lg[lane + 1];
+            #pragma unroll
+            for (int o = 1; o < C; o <<= 1) {
+                const float u = __shfl_up_sync(0xFFFFFFFFu, v, o);
+                if (lane >= o) v += u;
+            }
+            lg[lane + 1] = v;
+            if (lane == 0) lg[0] = 0.f;
+        }
+        __syncthreads();
+
+        // ---- Phase 1: 4-way fused MMA (A=KK^T, D=QK^T, KS=KS, QS=QS) ----
+        float accA[4] = {0.f, 0.f, 0.f, 0.f};
+        float accD[4] = {0.f, 0.f, 0.f, 0.f};
+        float accKS[4] = {0.f, 0.f, 0.f, 0.f};
+        float accQS[4] = {0.f, 0.f, 0.f, 0.f};
+        {
+            const int r0 = mt * 16 + g, r1 = r0 + 8, col_b = nt * 8 + g;
+            #pragma unroll
+            for (int ks = 0; ks < KD; ks += 16) {
+                const int cc = ks + 4 * tq;
+                unsigned aK[4] = {
+                    *(const unsigned*)(Kb + r0 * KD2 + cc),     *(const unsigned*)(Kb + r1 * KD2 + cc),
+                    *(const unsigned*)(Kb + r0 * KD2 + cc + 2), *(const unsigned*)(Kb + r1 * KD2 + cc + 2)
+                };
+                unsigned aQ[4] = {
+                    *(const unsigned*)(Qb + r0 * KD2 + cc),     *(const unsigned*)(Qb + r1 * KD2 + cc),
+                    *(const unsigned*)(Qb + r0 * KD2 + cc + 2), *(const unsigned*)(Qb + r1 * KD2 + cc + 2)
+                };
+                unsigned bK[2] = {
+                    *(const unsigned*)(Kb + col_b * KD2 + cc),
+                    *(const unsigned*)(Kb + col_b * KD2 + cc + 2)
+                };
+                unsigned bS[2] = {
+                    *(const unsigned*)(Sb_t + col_b * KD2 + cc),
+                    *(const unsigned*)(Sb_t + col_b * KD2 + cc + 2)
+                };
+                gtc_mma(accA,  aK, bK);
+                gtc_mma(accD,  aQ, bK);
+                gtc_mma(accKS, aK, bS);
+                gtc_mma(accQS, aQ, bS);
+            }
+        }
+        // Wait for all warps to finish reading Qb before Af+Wf overwrite Qb!
+        __syncthreads();
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int row = mt * 16 + g + 8 * (e >= 2);
+            const int col = nt * 8 + 2 * tq + (e & 1);
+            const float exp_row = __expf(lg[row + 1]);
+            const float decay = (col <= row) ? __expf(lg[row + 1] - lg[col + 1]) : 0.f;
+            const float b_r = bt[row];
+            Af[row * 32 + col] = (col < row) ? (b_r * accA[e] * decay) : ((col == row) ? 1.0f : 0.f);
+            Db[row * CD2 + col] = (col <= row && col < n) ? f2b(accD[e] * decay) : f2b(0.f);
+            const float v = (row < n) ? b2f(Vb[row * CD2 + col]) : 0.f;
+            Wf[row * 32 + col] = b_r * (v - exp_row * accKS[e]);
+            accQS[e] = exp_row * accQS[e];
+        }
+        __syncthreads();
+
+        // ---- Phase 2: Exact FP32 8x8 -> 16x16 -> 32x32 in-place inverse T=(I+M)^-1, U=T*(beta*W) ----
+        // Step 2.1: Invert 4 diagonal 8x8 blocks in parallel (32 threads = warp 0, 28 FMAs, 0 shfl, 0 local stack).
+        // Uses dead `Vb` (`2560 B >= 256 floats`) as bank-conflict-free scratch `tv_sm[8][32]`.
+        if (warp == 0) {
+            float* tv_sm = reinterpret_cast<float*>(Vb);
+            const int b = lane >> 3, j = lane & 7, base = b * 8;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) tv_sm[i * 32 + lane] = (i == j) ? 1.0f : 0.0f;
+            for (int i = j + 1; i < 8; ++i) {
+                float acc = 0.f;
+                for (int r = j; r < i; ++r) acc -= Af[(base + i) * 32 + (base + r)] * tv_sm[r * 32 + lane];
+                tv_sm[i * 32 + lane] = acc;
+            }
+            __syncwarp();
+            for (int i = j + 1; i < 8; ++i) Af[(base + i) * 32 + (base + j)] = tv_sm[i * 32 + lane];
+        }
+        __syncthreads();
+
+        // Step 2.2: Merge pairs into two 16x16 blocks (T_10 = -T_11*M_10*T_00, T_32 = -T_33*M_32*T_22).
+        {
+            float z = 0.f;
+            const int blk = t >> 6, rr = (t >> 3) & 7, cc = t & 7;
+            const int rb = blk * 16 + 8, cb = blk * 16;
+            if (t < 128) {
+                for (int k = cc; k < 8; ++k) z = fmaf(Af[(rb + rr) * 32 + (cb + k)], Af[(cb + k) * 32 + (cb + cc)], z);
+            }
+            __syncthreads();
+            if (t < 128) Af[(rb + rr) * 32 + (cb + cc)] = z;
+            __syncthreads();
+            float v = 0.f;
+            if (t < 128) {
+                for (int k = 0; k <= rr; ++k) v = fmaf(-Af[(rb + rr) * 32 + (rb + k)], Af[(rb + k) * 32 + (cb + cc)], v);
+            }
+            __syncthreads();
+            if (t < 128) Af[(rb + rr) * 32 + (cb + cc)] = v;
+            __syncthreads();
+        }
+
+        // Step 2.3: Merge two 16x16 halves into full 32x32 T (T_bot_top = -T_bot*M_bot_top*T_top, all 256 threads!).
+        {
+            const int rr = t >> 4, cc = t & 15;
+            float z = 0.f;
+            for (int k = cc; k < 16; ++k) z = fmaf(Af[(16 + rr) * 32 + k], Af[k * 32 + cc], z);
+            __syncthreads();
+            Af[(16 + rr) * 32 + cc] = z;
+            __syncthreads();
+            float v = 0.f;
+            for (int k = 0; k <= rr; ++k) v = fmaf(-Af[(16 + rr) * 32 + (16 + k)], Af[(16 + k) * 32 + cc], v);
+            __syncthreads();
+            Af[(16 + rr) * 32 + cc] = v;
+            __syncthreads();
+        }
+
+        // Step 2.4: Exact FP32 U = T @ Wf (all 256 threads: warp owns 4 rows [u_r0..u_r0+3], lane owns col).
+        const int u_r0 = warp * 4, u_col = lane;
+        float u0 = 0.f, u1 = 0.f, u2 = 0.f, u3 = 0.f;
+        for (int s = 0; s <= u_r0 + 3; ++s) {
+            const float ws = Wf[s * 32 + u_col];
+            if (s <= u_r0 + 0) u0 = fmaf(Af[(u_r0 + 0) * 32 + s], ws, u0);
+            if (s <= u_r0 + 1) u1 = fmaf(Af[(u_r0 + 1) * 32 + s], ws, u1);
+            if (s <= u_r0 + 2) u2 = fmaf(Af[(u_r0 + 2) * 32 + s], ws, u2);
+            u3 = fmaf(Af[(u_r0 + 3) * 32 + s], ws, u3);
+        }
+        Ub_t[u_col * CD2 + u_r0 + 0] = f2b(u0);
+        Ub_t[u_col * CD2 + u_r0 + 1] = f2b(u1);
+        Ub_t[u_col * CD2 + u_r0 + 2] = f2b(u2);
+        Ub_t[u_col * CD2 + u_r0 + 3] = f2b(u3);
+        __syncthreads();
+
+        // ---- Phase 3: Output O = accQS + D @ U (k=32, 2 MMAs) + store core ----
+        {
+            const int r0 = mt * 16 + g, r1 = r0 + 8, col_b = nt * 8 + g;
+            #pragma unroll
+            for (int ks = 0; ks < C; ks += 16) {
+                const int cc = ks + 4 * tq;
+                unsigned aD[4] = {
+                    *(const unsigned*)(Db + r0 * CD2 + cc),     *(const unsigned*)(Db + r1 * CD2 + cc),
+                    *(const unsigned*)(Db + r0 * CD2 + cc + 2), *(const unsigned*)(Db + r1 * CD2 + cc + 2)
+                };
+                unsigned bU[2] = {
+                    *(const unsigned*)(Ub_t + col_b * CD2 + cc),
+                    *(const unsigned*)(Ub_t + col_b * CD2 + cc + 2)
+                };
+                gtc_mma(accQS, aD, bU);
+            }
+        }
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int row = mt * 16 + g + 8 * (e >= 2);
+            if (row < n) {
+                const int col = nt * 8 + 2 * tq + (e & 1);
+                core[(long long)(c0 + row) * (NH_ * VD) + head * VD + bb0 + col] = f2b(accQS[e]);
+            }
+        }
+        __syncthreads();
+
+        // ---- Phase 4: State update Sr = exp(lg[n])*Sr + Kt @ Ulb_t (8 MMAs) + refresh Sb_t ----
+        const float lg_n = lg[n];
+        Ub_t[u_col * CD2 + u_r0 + 0] = f2b((u_r0 + 0 < n) ? (u0 * __expf(lg_n - lg[u_r0 + 1])) : 0.f);
+        Ub_t[u_col * CD2 + u_r0 + 1] = f2b((u_r0 + 1 < n) ? (u1 * __expf(lg_n - lg[u_r0 + 2])) : 0.f);
+        Ub_t[u_col * CD2 + u_r0 + 2] = f2b((u_r0 + 2 < n) ? (u2 * __expf(lg_n - lg[u_r0 + 3])) : 0.f);
+        Ub_t[u_col * CD2 + u_r0 + 3] = f2b((u_r0 + 3 < n) ? (u3 * __expf(lg_n - lg[u_r0 + 4])) : 0.f);
+        for (int i = t; i < C * KD; i += 256) {
+            const int tt = i >> 7, kd_i = i & 127;
+            Kt[kd_i * CD2 + tt] = Kb[tt * KD2 + kd_i];
+        }
+        __syncthreads();
+
+        const float gam = __expf(lg_n);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) Sr[j][e] *= gam;
+
+        {
+            const int sr0 = warp * 16 + g, sr1 = sr0 + 8;
+            #pragma unroll
+            for (int ks = 0; ks < C; ks += 16) {
+                const int cc = ks + 4 * tq;
+                unsigned aKt[4] = {
+                    *(const unsigned*)(Kt + sr0 * CD2 + cc),     *(const unsigned*)(Kt + sr1 * CD2 + cc),
+                    *(const unsigned*)(Kt + sr0 * CD2 + cc + 2), *(const unsigned*)(Kt + sr1 * CD2 + cc + 2)
+                };
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int cb = j * 8 + g;
+                    unsigned bU[2] = {
+                        *(const unsigned*)(Ub_t + cb * CD2 + cc),
+                        *(const unsigned*)(Ub_t + cb * CD2 + cc + 2)
+                    };
+                    gtc_mma(Sr[j], aKt, bU);
+                }
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int row = warp * 16 + g + 8 * (e >= 2);
+                const int col = j * 8 + 2 * tq + (e & 1);
+                Sb_t[col * KD2 + row] = f2b(Sr[j][e]);
+            }
+        }
+        if (snap_idx < n_snaps && (c0 + n) == snap_ends[snap_idx]) {
+            float* S_snap = reinterpret_cast<float*>(snap_ptrs[snap_idx]) + ((long long)head * KD) * VD + bb0;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int row = warp * 16 + g + 8 * (e >= 2);
+                    const int col = j * 8 + 2 * tq + (e & 1);
+                    S_snap[(long long)row * VD + col] = Sr[j][e];
+                }
+            }
+            snap_idx++;
+        }
+        __syncthreads();
+    }
+
+    float* S_out = state + ((long long)head * KD) * VD + bb0;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int row = warp * 16 + g + 8 * (e >= 2);
+            const int col = j * 8 + 2 * tq + (e & 1);
+            S_out[(long long)row * VD + col] = Sr[j][e];
+        }
+    }
+}
+
+// Phase P2: Single-wave 2-CTA/SM VC=64 variant of `gdn_chunk_tc_v2_b` (`gdn_chunk_tc_v2_vc64_b`).
+// For NH >= 24 (TP=1 NH=32 -> 64 CTAs on 48 SMs @ 2 CTAs/SM = ONE single wave, 0 wave-2 tail!),
+// halves redundant `qkv` reads & `A/D` gram computations vs VC=32 while fitting in 47,376 B SMEM
+// (<= 48 KiB default) via strict disjoint aliasing (`Wf` overwrites dead `Qb`, `Ub_t` overwrites
+// dead `Vb`, `Kt` overwrites dead `Qb+Db`).
+// Grid: (NH * 2, 1, 1), Block: (256, 1, 1), Dyn SMEM: 47376 B.
+extern "C" __global__ __launch_bounds__(256, 2) void gdn_chunk_tc_v2_vc64_b(
+    __nv_bfloat16* __restrict__ core,
+    float* __restrict__ state,
+    const __nv_bfloat16* __restrict__ qkv,
+    const __nv_bfloat16* __restrict__ b_in,
+    const __nv_bfloat16* __restrict__ a_in,
+    int qkv_ba_stride,
+    int kd_vd,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    int N_nkh)
+{
+    (void)kd_vd;
+    constexpr int C = 32, VC = 64, KD = 128, VD = 128;
+    constexpr int KD2 = 136, CD2 = 40, VD2 = 72, WD2 = 68;
+    const int qkv_stride = (unsigned)qkv_ba_stride >> 15;
+    const int ba_stride = qkv_ba_stride & 0x7FFF;
+    const int N = N_nkh & 0xFFFFFF;
+    const int n_k_heads = (N_nkh >> 24) & 0xFF;
+    const int NH_ = (int)(gridDim.x >> 1);
+    const int head = (int)(blockIdx.x >> 1);
+    const int bb0 = (int)(blockIdx.x & 1) * VC;
+    const int key_head = head * n_k_heads / NH_;
+    const int key_dim = n_k_heads * KD;
+    const int t = threadIdx.x;
+    const int warp = t >> 5, lane = t & 31;
+    const int g = lane >> 2, tq = lane & 3;
+
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    __nv_bfloat16* Qb   = (__nv_bfloat16*)(smem_raw + 0);       // [32][136] = 8704 B  (aliased by Wf[32][68]=8704 B, then Kt)
+    __nv_bfloat16* Db   = (__nv_bfloat16*)(smem_raw + 8704);    // [32][40]  = 2560 B  (Qb+Db = 11264 B >= Kt[128][40] = 10240 B)
+    __nv_bfloat16* Kb   = (__nv_bfloat16*)(smem_raw + 11264);   // [32][136] = 8704 B
+    __nv_bfloat16* Sb_t = (__nv_bfloat16*)(smem_raw + 19968);   // [64][136] = 17408 B (transposed [col][k])
+    __nv_bfloat16* Vb   = (__nv_bfloat16*)(smem_raw + 37376);   // [32][72]  = 4608 B  (reserved 5120 B; aliased by Ub_t[64][40]=5120 B)
+    float* Af           = (float*)(smem_raw + 42496);           // [32][36]  = 4608 B
+    float* bt           = (float*)(smem_raw + 47104);           // [32]      = 128 B
+    float* lg           = (float*)(smem_raw + 47232);           // [36]      = 144 B   (total = 47376 B)
+    float* Wf           = (float*)(smem_raw + 0);
+    __nv_bfloat16* Ub_t = Vb;
+    __nv_bfloat16* Kt   = Qb;
+
+    const float neg_a = -__expf(__ldg(a_log + head));
+    const float dtb   = __ldg(dt_bias + head);
+    const float inv_sqrt_kd = rsqrtf((float)KD);
+
+    // Master FP32 state in registers: warp w owns kd rows [16w, 16w+16) x VC=64 cols (8 n-tiles x 4).
+    const float* S_in = state + ((long long)head * KD) * VD + bb0;
+    float Sr[8][4];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int row = warp * 16 + g + 8 * (e >= 2);
+            const int col = j * 8 + 2 * tq + (e & 1);
+            const float sv = S_in[(long long)row * VD + col];
+            Sr[j][e] = sv;
+            Sb_t[col * KD2 + row] = f2b(sv);
+        }
+    }
+    __syncthreads();
+
+    const int mt = warp >> 2, nt = warp & 3;
+    const int r0 = mt * 16 + g, r1 = r0 + 8;
+    const int col_b = nt * 8 + g;
+    const int c0_w = warp * 8;
+    const int sr0 = warp * 16 + g, sr1 = sr0 + 8;
+
+    for (int c0 = 0; c0 < N; c0 += C) {
+        const int n = min(C, N - c0);
+
+        // ---- Phase 0: Direct Q/K normalization + V + beta/log-g staging ----
+        for (int tt = warp; tt < C; tt += 8) {
+            if (tt < n) {
+                const __nv_bfloat16* col = qkv + (long long)(c0 + tt) * qkv_stride;
+                const __nv_bfloat16* qp = col + key_head * KD;
+                const __nv_bfloat16* kp = col + key_dim + key_head * KD;
+                const float q0 = b2f(qp[lane +  0]), q1 = b2f(qp[lane + 32]);
+                const float q2 = b2f(qp[lane + 64]), q3 = b2f(qp[lane + 96]);
+                const float k0 = b2f(kp[lane +  0]), k1 = b2f(kp[lane + 32]);
+                const float k2 = b2f(kp[lane + 64]), k3 = b2f(kp[lane + 96]);
+                float sq = q0*q0 + q1*q1 + q2*q2 + q3*q3;
+                float sk = k0*k0 + k1*k1 + k2*k2 + k3*k3;
+                #pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, o);
+                    sk += __shfl_xor_sync(0xFFFFFFFFu, sk, o);
+                }
+                const float qn = rsqrtf(sq + 1e-6f) * inv_sqrt_kd;
+                const float kn = rsqrtf(sk + 1e-6f);
+                Qb[tt * KD2 + lane +  0] = f2b(q0 * qn);
+                Qb[tt * KD2 + lane + 32] = f2b(q1 * qn);
+                Qb[tt * KD2 + lane + 64] = f2b(q2 * qn);
+                Qb[tt * KD2 + lane + 96] = f2b(q3 * qn);
+                Kb[tt * KD2 + lane +  0] = f2b(k0 * kn);
+                Kb[tt * KD2 + lane + 32] = f2b(k1 * kn);
+                Kb[tt * KD2 + lane + 64] = f2b(k2 * kn);
+                Kb[tt * KD2 + lane + 96] = f2b(k3 * kn);
+            } else {
+                const __nv_bfloat16 z0 = f2b(0.f);
+                Qb[tt * KD2 + lane +  0] = z0; Qb[tt * KD2 + lane + 32] = z0;
+                Qb[tt * KD2 + lane + 64] = z0; Qb[tt * KD2 + lane + 96] = z0;
+                Kb[tt * KD2 + lane +  0] = z0; Kb[tt * KD2 + lane + 32] = z0;
+                Kb[tt * KD2 + lane + 64] = z0; Kb[tt * KD2 + lane + 96] = z0;
+            }
+        }
+        #pragma unroll
+        for (int i = t; i < C * VC; i += 256) {
+            const int tt = i >> 6, cc = i & 63;
+            Vb[tt * VD2 + cc] = (tt < n)
+                ? qkv[(long long)(c0 + tt) * qkv_stride + 2 * key_dim + head * VD + bb0 + cc]
+                : f2b(0.f);
+        }
+        if (t < C) {
+            if (t < n) {
+                bt[t] = 1.0f / (1.0f + __expf(-b2f(b_in[(long long)(c0 + t) * ba_stride + head])));
+                float sp = b2f(a_in[(long long)(c0 + t) * ba_stride + head]) + dtb;
+                sp = (sp > 20.0f) ? sp : __logf(1.0f + __expf(sp));
+                lg[t + 1] = neg_a * sp;
+            } else {
+                bt[t] = 0.f;
+                lg[t + 1] = 0.f;
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float v = lg[lane + 1];
+            #pragma unroll
+            for (int o = 1; o < C; o <<= 1) {
+                const float u = __shfl_up_sync(0xFFFFFFFFu, v, o);
+                if (lane >= o) v += u;
+            }
+            lg[lane + 1] = v;
+            if (lane == 0) lg[0] = 0.f;
+        }
+        __syncthreads();
+
+        // ---- Phase 1: Fused MMA (A=KK^T, D=QK^T, KS=KS [2 tiles], QS=QS [2 tiles]) ----
+        float accA[4] = {0.f, 0.f, 0.f, 0.f};
+        float accD[4] = {0.f, 0.f, 0.f, 0.f};
+        float accKS[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+        float accQS[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+        #pragma unroll
+        for (int ks = 0; ks < KD; ks += 16) {
+            const int cc = ks + 4 * tq;
+            unsigned aK[4] = {
+                *(const unsigned*)(Kb + r0 * KD2 + cc),     *(const unsigned*)(Kb + r1 * KD2 + cc),
+                *(const unsigned*)(Kb + r0 * KD2 + cc + 2), *(const unsigned*)(Kb + r1 * KD2 + cc + 2)
+            };
+            unsigned aQ[4] = {
+                *(const unsigned*)(Qb + r0 * KD2 + cc),     *(const unsigned*)(Qb + r1 * KD2 + cc),
+                *(const unsigned*)(Qb + r0 * KD2 + cc + 2), *(const unsigned*)(Qb + r1 * KD2 + cc + 2)
+            };
+            unsigned bK[2] = {
+                *(const unsigned*)(Kb + col_b * KD2 + cc),
+                *(const unsigned*)(Kb + col_b * KD2 + cc + 2)
+            };
+            gtc_mma(accA, aK, bK);
+            gtc_mma(accD, aQ, bK);
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int cs = (nt * 2 + j) * 8 + g;
+                unsigned bS[2] = {
+                    *(const unsigned*)(Sb_t + cs * KD2 + cc),
+                    *(const unsigned*)(Sb_t + cs * KD2 + cc + 2)
+                };
+                gtc_mma(accKS[j], aK, bS);
+                gtc_mma(accQS[j], aQ, bS);
+            }
+        }
+        // Barrier so every warp is done reading Qb before Wf overwrites Qb!
+        __syncthreads();
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int row = mt * 16 + g + 8 * (e >= 2);
+            const int col = nt * 8 + 2 * tq + (e & 1);
+            const float exp_row = __expf(lg[row + 1]);
+            const float decay = (col <= row) ? __expf(lg[row + 1] - lg[col + 1]) : 0.f;
+            Af[row * 36 + col] = (col < row) ? (accA[e] * decay) : 0.f;
+            Db[row * CD2 + col] = (col <= row && col < n) ? f2b(accD[e] * decay) : f2b(0.f);
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int c2 = (nt * 2 + j) * 8 + 2 * tq + (e & 1);
+                const float v = (row < n) ? b2f(Vb[row * VD2 + c2]) : 0.f;
+                Wf[row * WD2 + c2] = v - exp_row * accKS[j][e];
+                accQS[j][e] = exp_row * accQS[j][e];
+            }
+        }
+        __syncthreads();
+
+        // ---- Phase 2: 8-warp parallel forward-sub (8 cols/warp = 64 cols) ----
+        float u[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int tt = 0; tt < n; ++tt) {
+            const float b_tt = bt[tt];
+            const float a_s = (lane < tt) ? (b_tt * Af[tt * 36 + lane]) : 0.f;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float s_k = a_s * u[k];
+                #pragma unroll
+                for (int o = 16; o > 0; o >>= 1) s_k += __shfl_xor_sync(0xFFFFFFFFu, s_k, o);
+                if (lane == tt) u[k] = b_tt * Wf[tt * WD2 + c0_w + k] - s_k;
+            }
+        }
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) Ub_t[(c0_w + k) * CD2 + lane] = f2b(u[k]);
+        __syncthreads();
+
+        // ---- Phase 3: Output O = accQS + D @ U (2 tiles/warp, k=32 -> 4 MMAs) + store core ----
+        #pragma unroll
+        for (int ks = 0; ks < C; ks += 16) {
+            const int cc = ks + 4 * tq;
+            unsigned aD[4] = {
+                *(const unsigned*)(Db + r0 * CD2 + cc),     *(const unsigned*)(Db + r1 * CD2 + cc),
+                *(const unsigned*)(Db + r0 * CD2 + cc + 2), *(const unsigned*)(Db + r1 * CD2 + cc + 2)
+            };
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int cs = (nt * 2 + j) * 8 + g;
+                unsigned bU[2] = {
+                    *(const unsigned*)(Ub_t + cs * CD2 + cc),
+                    *(const unsigned*)(Ub_t + cs * CD2 + cc + 2)
+                };
+                gtc_mma(accQS[j], aD, bU);
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int row = mt * 16 + g + 8 * (e >= 2);
+                if (row < n) {
+                    const int c2 = (nt * 2 + j) * 8 + 2 * tq + (e & 1);
+                    core[(long long)(c0 + row) * (NH_ * VD) + head * VD + bb0 + c2] = f2b(accQS[j][e]);
+                }
+            }
+        }
+        __syncthreads();
+
+        // ---- Phase 4: State update Sr[8][4] = exp(lg[n])*Sr + Kt @ Ulb_t (16 MMAs) + refresh Sb_t ----
+        const float lam = (lane < n) ? __expf(lg[n] - lg[lane + 1]) : 0.f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) Ub_t[(c0_w + k) * CD2 + lane] = f2b(u[k] * lam);
+        for (int i = t; i < C * KD; i += 256) {
+            const int tt = i >> 7, kd_i = i & 127;
+            Kt[kd_i * CD2 + tt] = Kb[tt * KD2 + kd_i];
+        }
+        __syncthreads();
+
+        const float gam = __expf(lg[n]);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) Sr[j][e] *= gam;
+
+        #pragma unroll
+        for (int ks = 0; ks < C; ks += 16) {
+            const int cc = ks + 4 * tq;
+            unsigned aKt[4] = {
+                *(const unsigned*)(Kt + sr0 * CD2 + cc),     *(const unsigned*)(Kt + sr1 * CD2 + cc),
+                *(const unsigned*)(Kt + sr0 * CD2 + cc + 2), *(const unsigned*)(Kt + sr1 * CD2 + cc + 2)
+            };
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int cb = j * 8 + g;
+                unsigned bU[2] = {
+                    *(const unsigned*)(Ub_t + cb * CD2 + cc),
+                    *(const unsigned*)(Ub_t + cb * CD2 + cc + 2)
+                };
+                gtc_mma(Sr[j], aKt, bU);
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int row = warp * 16 + g + 8 * (e >= 2);
+                const int col = j * 8 + 2 * tq + (e & 1);
+                Sb_t[col * KD2 + row] = f2b(Sr[j][e]);
+            }
+        }
+        __syncthreads();
+    }
+
+    float* S_out = state + ((long long)head * KD) * VD + bb0;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int row = warp * 16 + g + 8 * (e >= 2);
+            const int col = j * 8 + 2 * tq + (e & 1);
+            S_out[(long long)row * VD + col] = Sr[j][e];
+        }
+    }
+}
+
 
 // ================== SPLIT CHUNKED GDN PREFILL (F8 P2c', 2026-09-06) ==================
 // The fused gdn_chunk_tc_b serializes C=32-token chunk steps inside ONE block per (head,

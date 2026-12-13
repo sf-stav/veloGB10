@@ -53,9 +53,10 @@ __device__ __forceinline__ float mc5_block_sum256(float v) {
 
 // 1. Sampling Conditioner MLP: `[t, t^2, is_samp, top_p]` -> `samp_h[lane, H]`
 //    Matches `MiniCPM5DWarpV1.encode_sampling` exactly!
-//    Grid: (num_lanes, 1, 1), Block: 256 (samp_dim = 128, H = 2048).
+//    Grid: (num_lanes, ceil(H / 256), 1), Block: 256 (samp_dim = 128, H = 2048).
+//    Early-exits inactive physical lanes (`lane_temp[lid] < -0.5f`) so solo decode runs only 1 lane!
 extern "C" __global__ void __launch_bounds__(256) mc5_dwarp_encode_sampling(
-    const float* __restrict__ lane_temp,       // [num_lanes]
+    const float* __restrict__ lane_temp,       // [num_lanes] (< -0.5f => inactive lane, skip!)
     const float* __restrict__ lane_top_p,      // [num_lanes]
     const __nv_bfloat16* __restrict__ fc1_w,   // [128, 4]
     const __nv_bfloat16* __restrict__ fc1_b,   // [128]
@@ -68,10 +69,12 @@ extern "C" __global__ void __launch_bounds__(256) mc5_dwarp_encode_sampling(
     MC5_PDL_ENTRY();
     __shared__ float s_z1[128];
     __shared__ float s_z2[128];
-    const int lid = blockIdx.x, tid = threadIdx.x;
+    const int lid = (int)blockIdx.x, h_blk = (int)blockIdx.y, tid = (int)threadIdx.x;
     if (lid >= num_lanes) return;
+    const float raw_t = lane_temp[lid];
+    if (raw_t < -0.5f) return;
 
-    const float t_norm = fminf(2.0f, fmaxf(0.0f, lane_temp[lid]));
+    const float t_norm = fminf(2.0f, fmaxf(0.0f, raw_t));
     const float is_samp = (t_norm > 1.0e-4f) ? 1.0f : 0.0f;
     const float tp_norm = fminf(1.0f, fmaxf(0.0f, lane_top_p[lid]));
     const float f0 = mc5_bf16_round(t_norm);
@@ -100,12 +103,14 @@ extern "C" __global__ void __launch_bounds__(256) mc5_dwarp_encode_sampling(
     }
     __syncthreads();
 
+    const int i_start = h_blk * 256 + tid;
+    const int i_step  = (int)gridDim.y * 256;
     float* dst = samp_h_out + (size_t)lid * H;
-    for (int i = tid; i < H; i += 256) {
+    for (int i = i_start; i < H; i += i_step) {
         const __nv_bfloat16* w = to_h_w + (size_t)i * samp_dim;
         float acc = 0.0f;
         for (int j = 0; j < samp_dim; ++j) {
-            acc = __fmaf_rn(s_z2[j], __bfloat162float(w[j]), acc);
+            acc = __fmaf_rn(s_z2[j], __bfloat162float(__ldg(&w[j])), acc);
         }
         dst[i] = mc5_bf16_round(acc);
     }
@@ -128,7 +133,7 @@ extern "C" __global__ void __launch_bounds__(256) mc5_dwarp_block_in(
     const __nv_bfloat16* __restrict__ commit_embed,   // [H] BF16
     const __nv_bfloat16* __restrict__ slot_pos_embed, // [16, H] BF16
     const float* __restrict__ samp_h,                 // [num_lanes, H] F32
-    float* __restrict__ h_out_f32,                    // [total_rows, H] F32
+    __nv_bfloat16* __restrict__ h_out_bf16,           // [total_rows, H] BF16 (unlocks ST-TP-004 fused AR+ResNorm!)
     int total_rows, int H, int v_off, int v_local
 ) {
     MC5_PDL_ENTRY();
@@ -152,7 +157,7 @@ extern "C" __global__ void __launch_bounds__(256) mc5_dwarp_block_in(
     const __nv_bfloat16* sp_emb = slot_pos_embed + (size_t)depth * H;
     const float* sh = samp_h + (size_t)lid * H;
     const float* ep = (em != 0.0f) ? (edit_proj_out + (size_t)row * H) : nullptr;
-    float* dst = h_out_f32 + (size_t)row * H;
+    __nv_bfloat16* dst = h_out_bf16 + (size_t)row * H;
 
     for (int i = tid; i < H; i += 256) {
         float h = tok_hit ? __bfloat162float(tok_emb[i]) : 0.0f;
@@ -167,7 +172,7 @@ extern "C" __global__ void __launch_bounds__(256) mc5_dwarp_block_in(
         }
         h = mc5_bf16_round(__fadd_rn(h, __bfloat162float(sp_emb[i])));
         h = mc5_bf16_round(__fadd_rn(h, sh[i]));
-        dst[i] = h;
+        dst[i] = __float2bfloat16_rn(h);
     }
 }
 
@@ -563,7 +568,11 @@ extern "C" __global__ void __launch_bounds__(32) mc5_dwarp_attn_general(
 //    - `dd_out[row, rank] = delta_down(fin_pred[row])` (`rank = 256`)
 //    - `pg_out[row]       = 1.0 + tanh(dot(pair_gate_w, fin_pred[row]) + pair_gate_b)`
 //    - `conf_h_out[row]   = dot(conf_w[0..H], fin_pred[row]) + conf_b`
-//    Grid: (total_rows, 1, 1), Block: 256 (`8` warps; `rank = 256` -> 32 rows/warp).
+//    Weight-reuse grid: `(total_rows + ceil(rank / 8), 1, 1)`, Block: `256` (`8` warps).
+//      - CTAs `0..total_rows`: compute `pg_out[row]` & `conf_h_out[row]` (reads 8 KB/row).
+//      - CTAs `total_rows .. total_rows + ceil(rank/8)`: each warp owns 1 `r in 0..rank`,
+//        reads `delta_down_w[r]` ONCE via coalesced `uint4` (8 BF16s) and dots ALL `total_rows`!
+//        (8x less DRAM traffic vs reading 1.05 MB `delta_down_w` per row!)
 extern "C" __global__ void __launch_bounds__(256) mc5_dwarp_trilinear_prep(
     const __nv_bfloat16* __restrict__ fin_pred,     // [total_rows, H] BF16
     const __nv_bfloat16* __restrict__ delta_down_w, // [rank, H] BF16
@@ -577,36 +586,74 @@ extern "C" __global__ void __launch_bounds__(256) mc5_dwarp_trilinear_prep(
     int total_rows, int H, int rank
 ) {
     MC5_PDL_ENTRY();
-    __shared__ float s_h[2048];
-    const int row = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    if (row >= total_rows) return;
+    const int bx = (int)blockIdx.x, tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
 
-    const __nv_bfloat16* hr = fin_pred + (size_t)row * H;
-    float pg_acc = 0.0f, cf_acc = 0.0f;
-    for (int i = tid; i < H; i += 256) {
-        const float hv = __bfloat162float(hr[i]);
-        s_h[i] = hv;
-        pg_acc = __fmaf_rn(hv, __bfloat162float(pair_gate_w[i]), pg_acc);
-        cf_acc = __fmaf_rn(hv, __bfloat162float(conf_w_h[i]), cf_acc);
-    }
-    const float pg_tot = mc5_block_sum256(pg_acc);
-    __syncthreads();
-    const float cf_tot = mc5_block_sum256(cf_acc);
-    if (tid == 0) {
-        pg_out[row]     = __fadd_rn(1.0f, tanhf(__fadd_rn(pg_tot, pair_gate_b)));
-        conf_h_out[row] = __fadd_rn(cf_tot, conf_b);
-    }
-
-    // 8 warps compute `dd_out[row, r]` for `r in 0..rank` (1 warp per output dim)
-    float* ddr = dd_out + (size_t)row * rank;
-    for (int r = warp; r < rank; r += 8) {
-        const __nv_bfloat16* wr = delta_down_w + (size_t)r * H;
-        float dot = 0.0f;
-        for (int i = lane; i < H; i += 32) {
-            dot = __fmaf_rn(s_h[i], __bfloat162float(wr[i]), dot);
+    if (bx < total_rows) {
+        const __nv_bfloat16* hr = fin_pred + (size_t)bx * H;
+        float pg_acc = 0.0f, cf_acc = 0.0f;
+        for (int i = tid; i < H; i += 256) {
+            const float hv = __bfloat162float(__ldg(&hr[i]));
+            pg_acc = __fmaf_rn(hv, __bfloat162float(__ldg(&pair_gate_w[i])), pg_acc);
+            cf_acc = __fmaf_rn(hv, __bfloat162float(__ldg(&conf_w_h[i])), cf_acc);
         }
-        dot = mc5_warp_sum(dot);
-        if (lane == 0) ddr[r] = dot;
+        const float pg_tot = mc5_block_sum256(pg_acc);
+        __syncthreads();
+        const float cf_tot = mc5_block_sum256(cf_acc);
+        if (tid == 0) {
+            pg_out[bx]     = __fadd_rn(1.0f, tanhf(__fadd_rn(pg_tot, pair_gate_b)));
+            conf_h_out[bx] = __fadd_rn(cf_tot, conf_b);
+        }
+        return;
+    }
+
+    const int r = (bx - total_rows) * 8 + warp;
+    if (r >= rank) return;
+    const __nv_bfloat16* wr = delta_down_w + (size_t)r * H;
+
+    if ((H & 7) == 0) {
+        const int n8 = H >> 3;
+        for (int row0 = 0; row0 < total_rows; row0 += 8) {
+            const int nr = min(8, total_rows - row0);
+            float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            for (int k = lane; k < n8; k += 32) {
+                const uint4 wv = __ldg(reinterpret_cast<const uint4*>(wr) + k);
+                const float2 w0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+                const float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+                const float2 w2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
+                const float2 w3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
+                #pragma unroll
+                for (int ri = 0; ri < 8; ++ri) {
+                    if (ri < nr) {
+                        const uint4 hv = __ldg(reinterpret_cast<const uint4*>(fin_pred + (size_t)(row0 + ri) * H) + k);
+                        const float2 h0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hv.x));
+                        const float2 h1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hv.y));
+                        const float2 h2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hv.z));
+                        const float2 h3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hv.w));
+                        float s = acc[ri];
+                        s = __fmaf_rn(h0.x, w0.x, s); s = __fmaf_rn(h0.y, w0.y, s);
+                        s = __fmaf_rn(h1.x, w1.x, s); s = __fmaf_rn(h1.y, w1.y, s);
+                        s = __fmaf_rn(h2.x, w2.x, s); s = __fmaf_rn(h2.y, w2.y, s);
+                        s = __fmaf_rn(h3.x, w3.x, s); s = __fmaf_rn(h3.y, w3.y, s);
+                        acc[ri] = s;
+                    }
+                }
+            }
+            #pragma unroll
+            for (int ri = 0; ri < 8; ++ri) {
+                if (ri < nr) {
+                    const float tot = mc5_warp_sum(acc[ri]);
+                    if (lane == 0) dd_out[(size_t)(row0 + ri) * rank + r] = tot;
+                }
+            }
+        }
+    } else {
+        for (int row = 0; row < total_rows; ++row) {
+            const __nv_bfloat16* hr = fin_pred + (size_t)row * H;
+            float dot = 0.0f;
+            for (int i = lane; i < H; i += 32) dot = __fmaf_rn(__bfloat162float(hr[i]), __bfloat162float(wr[i]), dot);
+            dot = mc5_warp_sum(dot);
+            if (lane == 0) dd_out[(size_t)row * rank + r] = dot;
+        }
     }
 }
 
@@ -639,7 +686,8 @@ extern "C" __global__ void __launch_bounds__(256) mc5_dwarp_markov_decode_batch(
     const float* __restrict__ lane_freq_pen,     // [num_lanes]
     const float* __restrict__ lane_pres_pen,     // [num_lanes]
     const uint64_t* __restrict__ lane_rng_seed,  // [num_lanes]
-    const int32_t* __restrict__ lane_hist_full,  // nullable [num_lanes][V] i32
+    const int32_t* __restrict__ row_lane,        // nullable [total_rows] physical lane id per row
+    const int32_t* __restrict__ lane_hist_full,  // nullable [max_lanes][V] i32
     int32_t* __restrict__ out_drafts,            // [num_lanes][16]
     int32_t* __restrict__ out_lens,              // [num_lanes]
     float* __restrict__ out_confs,               // [num_lanes][16]
@@ -678,7 +726,8 @@ extern "C" __global__ void __launch_bounds__(256) mc5_dwarp_markov_decode_batch(
     const float freq_pen = lane_freq_pen[lid];
     const float pres_pen = lane_pres_pen[lid];
     const bool has_pen   = (lane_hist_full != nullptr) && (rep_pen != 1.0f || freq_pen != 0.0f || pres_pen != 0.0f);
-    const int32_t* h_full = has_pen ? (lane_hist_full + (size_t)lid * V) : nullptr;
+    const int phys_lid   = (row_lane != nullptr) ? row_lane[br0] : lid;
+    const int32_t* h_full = has_pen ? (lane_hist_full + (size_t)phys_lid * V) : nullptr;
     const uint64_t seed  = lane_rng_seed[lid];
 
     if (tid == 0) {

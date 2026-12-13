@@ -1,8 +1,34 @@
 # Changelog
 
-## v0.8.5 — Qwen4-35B-A3B huge speed upgrade, VeloQ1 SM121a, TP=1..8 SP-HC4, public benches on veloengine.ai
+## v0.8.6 — Hotfix for withdrawn v0.8.5 + Qwen4-35B-A3B huge speed upgrade, VeloQ1 SM121a, TP=1..8 SP-HC4
 
-**Qwen4-35B-A3B: the biggest speed upgrade in a veloGB10 release**, VeloQ1 SM121a kernels, TP=1..8 SP-HC4, and extensive public performance numbers on [veloengine.ai/bench](https://veloengine.ai/bench/).
+> **v0.8.5 has been withdrawn.** Its release tarball was built from a tree missing 15 updated
+> `kernels/*/*.cuh` headers, so nvcc compiled stale PTX and the binary failed at boot with
+> `DriverError(CUDA_ERROR_NOT_FOUND, "named symbol not found")` on `prompt_logprobs_fp64_b`.
+> **Use v0.8.6.** Every v0.8.5 feature is included below.
+
+### Hotfixes (v0.8.5 defects)
+
+- **All `kernels/*/*.cuh` subdirectory headers are now shipped and compiled.** The release sync
+  copied only top-level `kernels/*.cu`, so 15 stale `.cuh` headers (8 `gpu_batch/`, 1 `gpu_dsv41/`,
+  6 `gpu_minicpm5/`) left 29 `gpu_batch`, 4 `gpu_dsv41`, and 6+ `gpu_minicpm5` kernels out of the
+  build — the boot crash above. The sync is now `rsync -a --delete kernels/ native/`, and a
+  **PTX symbol-parity gate** (every `__global__` in `kernels/<mod>/**` must appear as a `.visible .entry`
+  in `src/ptx/<mod>.ptx`) is a mandatory pre-commit release check.
+- **Clean committed release build.** v0.8.5 was built before its release commit, so `--version`
+  printed `commit e1d19e57 + uncommitted changes` and `--update` refused the build. v0.8.6 is built
+  on the committed, clean HEAD (`TUNE_GIT_DIRTY=0`).
+- **`SHA256SUMS` asset restored** (alongside `SHA256SUMS.txt`). Only `SHA256SUMS.txt` was uploaded in
+  v0.8.5, so `install.sh` and `--update` 404'd on `SHA256SUMS` and checksum verification failed.
+- **`--cached-stage-*` CLI included** — commit `195820f6` was in the stable build but missed the
+  v0.8.5 source sync.
+
+### New: local NVMe stage/PLE/loader cache management
+
+- `--cached-stage-list` — show staged model caches and orphan blobs under `~/.cache/gb10_tp`
+  (or the `--tp-cache` root), with sizes and last-use times.
+- `--cached-stage-remove <model>` — drop one staged cache.
+- `--cached-stage-remove-all` — drop every staged cache; orphan blobs are reclaimed.
 
 ## Qwen4-35B-A3B — huge speed upgrade
 

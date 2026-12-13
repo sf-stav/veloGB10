@@ -673,6 +673,34 @@ extern "C" __global__ void embed_gather_fp8_tiled_b(__nv_bfloat16* out, const ui
     out[i] = f2b(fp8_tiled_at(Wt, h >> 4, row, i % h) * RowScale[row]);
 }
 
+// Phase P3: Unified k32 panel element lookup + dequant/embed gather (matches `fp8_repack_e_b`).
+__device__ __forceinline__ float fp8_k32_at(const uint8_t* We, int nk32, int row, int col) {
+    const int mt = row >> 4, r_in = row & 15, g = r_in & 7, hi_row = r_in >> 3;
+    const int kb32 = col >> 5, c_in = col & 31, hi_k = c_in >> 4;
+    const int t = (c_in & 15) >> 2, byte_in = c_in & 3;
+    const int lane = (g << 2) | t;
+    const int word = (hi_k << 1) | hi_row;
+    const long long pan = (long long)mt * nk32 + kb32;
+    return e4m3_f(We[pan * 512 + lane * 16 + word * 4 + byte_in]);
+}
+
+extern "C" __global__ void dequant_fp8_k32_b(__nv_bfloat16* out, const uint8_t* We,
+                                             const float* RowScale, int M, int K) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)M * K) return;
+    int row = (int)(i / K);
+    out[i] = f2b(fp8_k32_at(We, K >> 5, row, (int)(i % K)) * RowScale[row]);
+}
+
+extern "C" __global__ void embed_gather_fp8_k32_b(__nv_bfloat16* out, const uint8_t* We,
+                                                  const float* RowScale, const int* tokens,
+                                                  int h, int batch) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= h * batch) return;
+    int row = tokens[i / h];
+    out[i] = f2b(fp8_k32_at(We, h >> 5, row, i % h) * RowScale[row]);
+}
+
 // ---- STREAM-style read-bandwidth probe. Settles "what is the roofline, actually?".
 //
 // Two of our own documents disagreed (248 GB/s "measured sustained" vs 216 GB/s observed by the best
@@ -738,6 +766,38 @@ extern "C" __global__ void split_qkv_b(__nv_bfloat16* qg, __nv_bfloat16* k, __nv
     if (r < qg_dim)                qg[(long long)n * qg_dim + r] = val;
     else if (r < qg_dim + kv_dim)  k[(long long)n * kv_dim + (r - qg_dim)] = val;
     else                           v[(long long)n * kv_dim + (r - qg_dim - kv_dim)] = val;
+}
+
+/// Phase P5: Fused 16-byte (`uint4` = 8 BF16) vectorized `fused[nh*hd*2 + 2*nkv*hd, N]` -> `(q, gate, k, v)` in 1 pass!
+/// Eliminates the `qg` intermediate buffer AND replaces both scalar `split_qkv_b` + `split_qgate_b` launches.
+/// Requires `hd % 8 == 0` (always true for Qwen4 `hd = 256`).
+extern "C" __global__ void split_qkv_qgate_vec8_b(
+        __nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ gate,
+        __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v,
+        const __nv_bfloat16* __restrict__ fused, int nh, int nkv, int hd, int batch) {
+    const int hd8 = hd >> 3;
+    const int q_dim8 = nh * hd8;
+    const int qg_dim8 = q_dim8 * 2;
+    const int kv_dim8 = nkv * hd8;
+    const int mtot8 = qg_dim8 + 2 * kv_dim8;
+    const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (long long)mtot8 * batch) return;
+    const int n = (int)(idx / mtot8);
+    const int r8 = (int)(idx - (long long)n * mtot8);
+    const uint4 val = reinterpret_cast<const uint4*>(fused)[(long long)n * mtot8 + r8];
+    if (r8 < qg_dim8) {
+        const int h_idx = r8 / (hd8 * 2);
+        const int rem = r8 - h_idx * (hd8 * 2);
+        if (rem < hd8) {
+            reinterpret_cast<uint4*>(q)[(long long)n * q_dim8 + (long long)h_idx * hd8 + rem] = val;
+        } else {
+            reinterpret_cast<uint4*>(gate)[(long long)n * q_dim8 + (long long)h_idx * hd8 + (rem - hd8)] = val;
+        }
+    } else if (r8 < qg_dim8 + kv_dim8) {
+        reinterpret_cast<uint4*>(k)[(long long)n * kv_dim8 + (r8 - qg_dim8)] = val;
+    } else {
+        reinterpret_cast<uint4*>(v)[(long long)n * kv_dim8 + (r8 - qg_dim8 - kv_dim8)] = val;
+    }
 }
 
 // ===================================================================================================

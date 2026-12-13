@@ -740,6 +740,38 @@ extern "C" __global__ void conv1d_prefill(__nv_bfloat16* out, const __nv_bfloat1
     }
 }
 
+// Phase P5: 64-token sliding-window shift-register `conv1d_prefill` for `k == 4` (win_src == null, mid_state == null).
+// Reads each input BF16 and each conv weight ONCE instead of 4x / 64x; exact ascending FMA order (0-ULP bit-identical).
+// Grid: (ceil(conv_dim/256), ceil(N/64), 1), Block: (256, 1, 1).
+extern "C" __global__ void conv1d_prefill_k4_tile(__nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restrict__ in,
+                                                  const float* __restrict__ state, const float* __restrict__ w,
+                                                  int conv_dim, int N, int in_stride) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+    const int t0 = blockIdx.y * 64;
+    const int t1 = (t0 + 64 < N) ? (t0 + 64) : N;
+    if (t0 >= t1) return;
+
+    const float4 wv = __ldg(reinterpret_cast<const float4*>(w + (long long)c * 4));
+    const float* st0 = state + (long long)c * 4;
+    const int i0 = t0 - 3, i1 = t0 - 2, i2 = t0 - 1;
+    float s0 = (i0 < 0) ? st0[i0 + 4] : b2f(__ldg(&in[(long long)i0 * in_stride + c]));
+    float s1 = (i1 < 0) ? st0[i1 + 4] : b2f(__ldg(&in[(long long)i1 * in_stride + c]));
+    float s2 = (i2 < 0) ? st0[i2 + 4] : b2f(__ldg(&in[(long long)i2 * in_stride + c]));
+
+    for (int t = t0; t < t1; ++t) {
+        const float s3 = b2f(__ldg(&in[(long long)t * in_stride + c]));
+        float acc = wv.x * s0;
+        acc += wv.y * s1;
+        acc += wv.z * s2;
+        acc += wv.w * s3;
+        out[(long long)t * conv_dim + c] = f2b(silu_f(acc));
+        s0 = s1;
+        s1 = s2;
+        s2 = s3;
+    }
+}
+
 // ---- conv1d prefill: carry the final window back into `state` ----
 // Separate launch, because conv1d_prefill READS `state` from every thread: writing it there would race.
 // One thread per channel; reads the whole final window before writing any of it, so the in-place update

@@ -90,7 +90,7 @@ pub fn mode(args: &[String]) -> String {
     if has(args, "--quantize") { return "quantizer (offline)".into(); }
     if has(args, "--perplexity") { return "perplexity tool".into(); }
     let tool = args.iter().skip(1).find(|a| {
-        ["--bench", "--probe", "--autotune", "--cached-models", "--dump-", "--capture-", "--sweep-", "--net-test", "--gen-", "--exl3-", "--pp-", "--dsv41-"]
+        ["--bench", "--probe", "--autotune", "--cached-models", "--cached-stage", "--dump-", "--capture-", "--sweep-", "--net-test", "--gen-", "--exl3-", "--pp-", "--dsv41-"]
             .iter().any(|p| a.starts_with(p))
     });
     match tool {

@@ -399,17 +399,164 @@ extern "C" __global__ void __launch_bounds__(256) mc5_fp8_b32_wide(
     mc5_dense_store_pair(Y, out_mode, ldy, M, N_valid, mbase + 48, n0, gid, c30, c31);
 }
 
+// Dynamic per-128-K block BF16 -> FP8 E4M3 activation quantizer for native W8A8 FP8 TC prefill!
+// Grid: ((K + 127) / 128, M, 1), Block: 32 (1 warp per 128-element K block).
+extern "C" __global__ void __launch_bounds__(32) mc5_quant_x_bf16_to_e4m3_b128(
+    const uint16_t* __restrict__ X_bf16, // [M, K] BF16
+    uint8_t* __restrict__ X_e4m3,        // [M, K] FP8 E4M3 (plain row-major!)
+    float* __restrict__ X_sc,            // [M, (K + 127) / 128] FP32
+    int M, int K
+) {
+    MC5_PDL_ENTRY();
+    const int b   = (int)blockIdx.x;
+    const int row = (int)blockIdx.y;
+    const int nb  = (K + 127) >> 7;
+    if (b >= nb || row >= M) return;
+    const int lane = threadIdx.x;
+    const int d0   = b * 128 + lane * 4;
+
+    float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f;
+    if (d0 + 3 < K) {
+        const uint2 raw = *reinterpret_cast<const uint2*>(X_bf16 + (size_t)row * K + d0);
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+        v0 = f0.x; v1 = f0.y; v2 = f1.x; v3 = f1.y;
+    } else {
+        const __nv_bfloat16* xp = reinterpret_cast<const __nv_bfloat16*>(X_bf16) + (size_t)row * K;
+        if (d0 + 0 < K) v0 = __bfloat162float(xp[d0 + 0]);
+        if (d0 + 1 < K) v1 = __bfloat162float(xp[d0 + 1]);
+        if (d0 + 2 < K) v2 = __bfloat162float(xp[d0 + 2]);
+        if (d0 + 3 < K) v3 = __bfloat162float(xp[d0 + 3]);
+    }
+
+    float am = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    am = mc5_warp_max(am);
+    const float sc  = (am > 1e-30f) ? __fmul_rn(am, 1.0f / 448.0f) : 1.0f;
+    const float inv = (am > 1e-30f) ? __fdiv_rn(448.0f, am) : 0.0f;
+    if (lane == 0) X_sc[(size_t)row * nb + b] = sc;
+
+    if (d0 + 3 < K) {
+        const __nv_fp8x2_storage_t lo = __nv_cvt_float2_to_fp8x2(
+            make_float2(__fmul_rn(v0, inv), __fmul_rn(v1, inv)), __NV_SATFINITE, __NV_E4M3);
+        const __nv_fp8x2_storage_t hi = __nv_cvt_float2_to_fp8x2(
+            make_float2(__fmul_rn(v2, inv), __fmul_rn(v3, inv)), __NV_SATFINITE, __NV_E4M3);
+        *reinterpret_cast<uint32_t*>(X_e4m3 + (size_t)row * K + d0) = (uint32_t)lo | ((uint32_t)hi << 16);
+    }
+}
+
+// Native 2x W8A8 FP8 E4M3 Tensor-Core (`m16n8k32.e4m3.e4m3`) Wide Prefill directly on
+// existing `Mc5DenseWeight::Fp8` B32 weights (ZERO weight repacking, ZERO extra weight VRAM!).
+// Grid: (ceil(ntiles/8), ceil(M/64), 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256) mc5_fp8_b32_wide_w8a8(
+    const uint8_t* __restrict__ W8, const float* __restrict__ Sc,
+    const uint8_t* __restrict__ X_e4m3, const float* __restrict__ X_sc,
+    void* __restrict__ Y,
+    int ldy, int M, int K, int ntiles, int N_valid, int out_mode
+) {
+    MC5_PDL_ENTRY();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int gid = lane >> 2, tig = lane & 3;
+    const int tile = blockIdx.x * 8 + warp;
+    const int mbase = blockIdx.y * 64;
+    if (tile >= ntiles || mbase >= M) return;
+
+    float c00[4] = {0,0,0,0}, c01[4] = {0,0,0,0};
+    float c10[4] = {0,0,0,0}, c11[4] = {0,0,0,0};
+    float c20[4] = {0,0,0,0}, c21[4] = {0,0,0,0};
+    float c30[4] = {0,0,0,0}, c31[4] = {0,0,0,0};
+
+    const int G  = K >> 5;
+    const int nb = (K + 127) >> 7;
+    const uint8_t* wt = W8 + (size_t)tile * G * 512;
+    const int r0a = min(mbase + 0  + gid, M - 1), r0b = min(mbase + 0  + gid + 8, M - 1);
+    const int r1a = min(mbase + 16 + gid, M - 1), r1b = min(mbase + 16 + gid + 8, M - 1);
+    const int r2a = min(mbase + 32 + gid, M - 1), r2b = min(mbase + 32 + gid + 8, M - 1);
+    const int r3a = min(mbase + 48 + gid, M - 1), r3b = min(mbase + 48 + gid + 8, M - 1);
+
+    auto scale_acc = [](float (&c)[4], const float (&t)[4], float sa, float sb) {
+        c[0] = __fmaf_rn(t[0], sa, c[0]);
+        c[1] = __fmaf_rn(t[1], sa, c[1]);
+        c[2] = __fmaf_rn(t[2], sb, c[2]);
+        c[3] = __fmaf_rn(t[3], sb, c[3]);
+    };
+
+    for (int b = 0; b < nb; ++b) {
+        const int g0 = b * 4;
+        const int g1 = min(g0 + 4, G);
+        float t00[4]={0,0,0,0}, t01[4]={0,0,0,0};
+        float t10[4]={0,0,0,0}, t11[4]={0,0,0,0};
+        float t20[4]={0,0,0,0}, t21[4]={0,0,0,0};
+        float t30[4]={0,0,0,0}, t31[4]={0,0,0,0};
+
+        uint4 w_cur = mc5_ldw4(wt + (size_t)g0 * 512 + lane * 16);
+        for (int g = g0; g < g1; ++g) {
+            uint4 w_nxt;
+            if (g + 1 < g1) w_nxt = mc5_ldw4(wt + (size_t)(g + 1) * 512 + lane * 16);
+            const int k_off = g * 32 + 8 * tig;
+            {
+                const uint2 a = *reinterpret_cast<const uint2*>(X_e4m3 + (size_t)r0a * K + k_off);
+                const uint2 x = *reinterpret_cast<const uint2*>(X_e4m3 + (size_t)r0b * K + k_off);
+                mc5_mma_fp8(t00, a.x, x.x, a.y, x.y, w_cur.x, w_cur.y);
+                mc5_mma_fp8(t01, a.x, x.x, a.y, x.y, w_cur.z, w_cur.w);
+            }
+            {
+                const uint2 a = *reinterpret_cast<const uint2*>(X_e4m3 + (size_t)r1a * K + k_off);
+                const uint2 x = *reinterpret_cast<const uint2*>(X_e4m3 + (size_t)r1b * K + k_off);
+                mc5_mma_fp8(t10, a.x, x.x, a.y, x.y, w_cur.x, w_cur.y);
+                mc5_mma_fp8(t11, a.x, x.x, a.y, x.y, w_cur.z, w_cur.w);
+            }
+            {
+                const uint2 a = *reinterpret_cast<const uint2*>(X_e4m3 + (size_t)r2a * K + k_off);
+                const uint2 x = *reinterpret_cast<const uint2*>(X_e4m3 + (size_t)r2b * K + k_off);
+                mc5_mma_fp8(t20, a.x, x.x, a.y, x.y, w_cur.x, w_cur.y);
+                mc5_mma_fp8(t21, a.x, x.x, a.y, x.y, w_cur.z, w_cur.w);
+            }
+            {
+                const uint2 a = *reinterpret_cast<const uint2*>(X_e4m3 + (size_t)r3a * K + k_off);
+                const uint2 x = *reinterpret_cast<const uint2*>(X_e4m3 + (size_t)r3b * K + k_off);
+                mc5_mma_fp8(t30, a.x, x.x, a.y, x.y, w_cur.x, w_cur.y);
+                mc5_mma_fp8(t31, a.x, x.x, a.y, x.y, w_cur.z, w_cur.w);
+            }
+            w_cur = w_nxt;
+        }
+
+        const float s0a = __ldg(&X_sc[(size_t)r0a * nb + b]), s0b = __ldg(&X_sc[(size_t)r0b * nb + b]);
+        const float s1a = __ldg(&X_sc[(size_t)r1a * nb + b]), s1b = __ldg(&X_sc[(size_t)r1b * nb + b]);
+        const float s2a = __ldg(&X_sc[(size_t)r2a * nb + b]), s2b = __ldg(&X_sc[(size_t)r2b * nb + b]);
+        const float s3a = __ldg(&X_sc[(size_t)r3a * nb + b]), s3b = __ldg(&X_sc[(size_t)r3b * nb + b]);
+        scale_acc(c00, t00, s0a, s0b); scale_acc(c01, t01, s0a, s0b);
+        scale_acc(c10, t10, s1a, s1b); scale_acc(c11, t11, s1a, s1b);
+        scale_acc(c20, t20, s2a, s2b); scale_acc(c21, t21, s2a, s2b);
+        scale_acc(c30, t30, s3a, s3b); scale_acc(c31, t31, s3a, s3b);
+    }
+
+    const int n0 = tile * 16 + 2 * tig;
+    mc5_apply_row_scale(Sc, n0, N_valid, c00, c01);
+    mc5_apply_row_scale(Sc, n0, N_valid, c10, c11);
+    mc5_apply_row_scale(Sc, n0, N_valid, c20, c21);
+    mc5_apply_row_scale(Sc, n0, N_valid, c30, c31);
+    mc5_dense_store_pair(Y, out_mode, ldy, M, N_valid, mbase + 0,  n0, gid, c00, c01);
+    mc5_dense_store_pair(Y, out_mode, ldy, M, N_valid, mbase + 16, n0, gid, c10, c11);
+    mc5_dense_store_pair(Y, out_mode, ldy, M, N_valid, mbase + 32, n0, gid, c20, c21);
+    mc5_dense_store_pair(Y, out_mode, ldy, M, N_valid, mbase + 48, n0, gid, c30, c31);
+}
+
 // =============================================================================
 // 2. Lossless BF12 B32 Dense GEMM (exact inverse of `crate::bf12::b32_pack_bf12`)
 // =============================================================================
+// ST-PTX-023: Branchless SWAR `prmt.b32 + lop3.b32` BF12 pair decoder (0-ULP bit-exact!)
 __device__ __forceinline__ uint32_t mc5_bf12_dec2_m1(uint32_t sm16, uint32_t en8, uint32_t eb_m1) {
-    const uint32_t s0 = sm16 & 0xFFu, s1 = (sm16 >> 8) & 0xFFu;
-    const uint32_t c0 = en8 & 0xFu,   c1 = (en8 >> 4) & 0xFu;
+    uint32_t sm_u;
+    asm("prmt.b32 %0, %1, 0, 0x4140;" : "=r"(sm_u) : "r"(sm16));
+    const uint32_t c0 = en8 & 0xFu, c1 = (en8 >> 4) & 0xFu;
     const uint32_t e0 = c0 ? (eb_m1 + c0) : 0u;
     const uint32_t e1 = c1 ? (eb_m1 + c1) : 0u;
-    const uint32_t b0 = ((s0 & 0x80u) << 8) | (e0 << 7) | (s0 & 0x7Fu);
-    const uint32_t b1 = ((s1 & 0x80u) << 8) | (e1 << 7) | (s1 & 0x7Fu);
-    return b0 | (b1 << 16);
+    const uint32_t s_hi   = (sm_u & 0x00800080u) << 8;
+    const uint32_t m_lo   = sm_u & 0x007F007Fu;
+    const uint32_t e_pack = (e0 << 7) | (e1 << 23);
+    uint32_t out;
+    asm("lop3.b32 %0, %1, %2, %3, 0xFE;" : "=r"(out) : "r"(s_hi), "r"(m_lo), "r"(e_pack));
+    return out;
 }
 
 __device__ __forceinline__ uint4 mc5_bf12_dec8_fast(uint2 sm, uint32_t e_nib, uint32_t eb_m1) {

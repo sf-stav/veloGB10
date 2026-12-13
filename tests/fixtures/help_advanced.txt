@@ -986,6 +986,9 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --cached-models-list
     --cached-models-remove
     --cached-models-remove-all
+    --cached-stage-list
+    --cached-stage-remove
+    --cached-stage-remove-all
     --capture-layers
     --chat
     --chat-template <value>

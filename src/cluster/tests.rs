@@ -354,6 +354,140 @@
     }
 
     #[test]
+    fn cached_stage_list_remove_and_safety_guards() {
+        let tmp = std::env::temp_dir().join(format!("stage_cache_ops_{}", std::process::id()));
+        let ext = std::env::temp_dir().join(format!("stage_cache_ext_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&ext);
+        std::fs::create_dir_all(&ext).unwrap();
+        let ext_file = ext.join("nas_config.json");
+        std::fs::write(&ext_file, vec![b'x'; 8192]).unwrap();
+
+        let _g = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::opts::set(crate::opt!("tp-cache"), &tmp.to_string_lossy());
+
+        // Seed 1 assembled model + 1 referenced blob + 1 orphan blob + 1 tmp.* blob
+        let mk_blob = |name: &str, bytes: &[u8]| -> Artifact {
+            let mut h = Sha256::new(); h.update(bytes);
+            let hash = hex(&h.finalize());
+            let p = blob_path(&hash);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, bytes).unwrap();
+            Artifact { logical: name.into(), hash, size: bytes.len() as u64 }
+        };
+        let kept_blob = mk_blob("weights.st", &[1u8; 4096]);
+        let orphan_blob = mk_blob("orphan.st", &[2u8; 2048]);
+        assemble_model_dir("Qwen4-Test@w2", &[kept_blob.clone()]).unwrap();
+        std::fs::write(cache_root().join("blobs/tmp.42.part"), &[3u8; 1024]).unwrap();
+        std::fs::write(cache_root().join("hashcache.json"), b"{}").unwrap();
+
+        // Seed all 6 stage/PLE/loader buckets + 1 unknown extra bucket
+        std::fs::create_dir_all(tmp.join("stage_v1")).unwrap();
+        std::fs::write(tmp.join("stage_v1/kimi31-w8-r1-aaaa.gbstg"), &[0u8; 4096]).unwrap();
+        std::fs::write(tmp.join("stage_v1/gemma4-w2-r0-bbbb.gbstg"), &[0u8; 2048]).unwrap();
+        std::fs::write(tmp.join("stage_v1/stale.tmp.999"), &[0u8; 512]).unwrap();
+
+        std::fs::create_dir_all(tmp.join("head-rank0/Inkling-2-w2-r0")).unwrap();
+        std::fs::write(tmp.join("head-rank0/Inkling-2-w2-r0/moe_L00.tffp5"), &[0u8; 3072]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&ext_file, tmp.join("head-rank0/Inkling-2-w2-r0/config.json")).unwrap();
+
+        std::fs::create_dir_all(tmp.join("naive-load/Naive-N0.5-w4r0L48")).unwrap();
+        std::fs::write(tmp.join("naive-load/Naive-N0.5-w4r0L48/layer-00000.bin"), &[0u8; 1024]).unwrap();
+
+        std::fs::create_dir_all(tmp.join("dsv41-load/DeepSeek-V4.1-w8-r0")).unwrap();
+        std::fs::write(tmp.join("dsv41-load/DeepSeek-V4.1-w8-r0/seg.bin"), &[0u8; 1024]).unwrap();
+
+        std::fs::create_dir_all(tmp.join("ple_v1")).unwrap();
+        let ple_free = tmp.join("ple_v1/qwen4-bf16-1111.gbple");
+        let ple_free_meta = tmp.join("ple_v1/qwen4-bf16-1111.meta.json");
+        std::fs::write(&ple_free, &[0u8; 2048]).unwrap();
+        std::fs::write(&ple_free_meta, r#"{"source":"/models/Qwen4-35B-A3B/model.safetensors"}"#).unwrap();
+
+        let ple_busy = tmp.join("ple_v1/exl3-trellis-2222.gbple");
+        let ple_busy_meta = tmp.join("ple_v1/exl3-trellis-2222.meta.json");
+        std::fs::write(&ple_busy, &[0u8; 2048]).unwrap();
+        std::fs::write(&ple_busy_meta, r#"{"source":"/models/Qwen3.8/ngram.safetensors"}"#).unwrap();
+
+        std::fs::create_dir_all(tmp.join("ergo_stage_v1")).unwrap();
+        std::fs::write(tmp.join("ergo_stage_v1/ergo_abc_r1of8.stg"), &[0u8; 1024]).unwrap();
+        std::fs::write(tmp.join("ergo_stage_v1/ergo_def_r1of8.stg"), &[0u8; 1024]).unwrap();
+
+        std::fs::create_dir_all(tmp.join("future_cache_v2")).unwrap();
+        std::fs::write(tmp.join("future_cache_v2/slab_001.bin"), &[0u8; 512]).unwrap();
+
+        // Hold a shared flock on ple_busy to simulate a live serving process
+        #[cfg(target_os = "linux")]
+        let _busy_guard = {
+            use std::os::unix::io::AsRawFd;
+            let f = std::fs::File::open(&ple_busy).unwrap();
+            assert_eq!(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) }, 0);
+            f
+        };
+
+        // List works cleanly for both --cached-stage-list and --cached-models-list
+        list_cached_stage().unwrap();
+        list_cached_models().unwrap();
+
+        // Safety refusals
+        assert!(remove_cached_stage(&["*"]).is_err());
+        assert!(remove_cached_stage(&["*/*"]).is_err());
+        assert!(remove_cached_stage(&["../etc"]).is_err());
+        assert!(remove_cached_stage(&["/tmp/foo"]).is_err());
+        assert!(remove_cached_stage(&["models"]).is_err());
+        assert!(remove_cached_stage(&["blobs"]).is_err());
+        assert!(remove_cached_stage(&["kim"]).is_err()); // < 4 chars
+        let ci_err = remove_cached_stage(&["KIMI31*"]).unwrap_err().to_string();
+        assert!(ci_err.contains("case-sensitive"), "{ci_err}");
+
+        // 1. Glob removal removes kimi31* in stage_v1 without touching gemma4*
+        remove_cached_stage(&["kimi31*"]).unwrap();
+        assert!(!tmp.join("stage_v1/kimi31-w8-r1-aaaa.gbstg").exists());
+        assert!(tmp.join("stage_v1/gemma4-w2-r0-bbbb.gbstg").exists());
+
+        // 2. Removing head-rank0 dir preserves external symlink target on NAS
+        remove_cached_stage(&["head-rank0/Inkling-2-w2-r0"]).unwrap();
+        assert!(!tmp.join("head-rank0/Inkling-2-w2-r0").exists());
+        assert!(ext_file.exists(), "external symlink target must never be deleted");
+
+        // 3. Removing ple_v1 item also cleans up its paired .meta.json
+        remove_cached_stage(&["qwen4-bf16-1111"]).unwrap();
+        assert!(!ple_free.exists());
+        assert!(!ple_free_meta.exists(), "paired .meta.json must be removed alongside .gbple");
+
+        // 4. Whole-bucket removal + orphans + tmp
+        remove_cached_stage(&["ergo_stage_v1", "orphans", "tmp"]).unwrap();
+        assert!(!tmp.join("ergo_stage_v1/ergo_abc_r1of8.stg").exists());
+        assert!(!tmp.join("ergo_stage_v1/ergo_def_r1of8.stg").exists());
+        assert!(!blob_path(&orphan_blob.hash).exists(), "orphan blob must be reclaimed");
+        assert!(blob_path(&kept_blob.hash).exists(), "model-referenced blob must stay");
+        assert!(!tmp.join("blobs/tmp.42.part").exists(), "tmp.* blob partial must be reclaimed");
+        assert!(!tmp.join("stage_v1/stale.tmp.999").exists(), ".tmp.* stage partial must be reclaimed");
+
+        // 5. remove_all_cached_stage clears remaining unlocked stage/loader/unknown items + hashcache,
+        //    skips live flock-locked ple_busy, and keeps models/ + referenced blobs intact!
+        remove_all_cached_stage().unwrap();
+        assert!(!tmp.join("stage_v1/gemma4-w2-r0-bbbb.gbstg").exists());
+        assert!(!tmp.join("naive-load/Naive-N0.5-w4r0L48").exists());
+        assert!(!tmp.join("dsv41-load/DeepSeek-V4.1-w8-r0").exists());
+        assert!(!tmp.join("future_cache_v2/slab_001.bin").exists());
+        assert!(!tmp.join("hashcache.json").exists());
+        #[cfg(target_os = "linux")]
+        assert!(ple_busy.exists() && ple_busy_meta.exists(), "active flock-locked .gbple must be skipped");
+        assert!(tmp.join("models/Qwen4-Test@w2").exists(), "assembled models must be preserved");
+        assert!(blob_path(&kept_blob.hash).exists(), "referenced model blobs must be preserved");
+
+        #[cfg(target_os = "linux")]
+        drop(_busy_guard);
+        // Once unlocked, remove_all_cached_stage reclaims ple_busy too
+        remove_all_cached_stage().unwrap();
+        assert!(!ple_busy.exists() && !ple_busy_meta.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&ext);
+    }
+
+    #[test]
     #[ignore]
     fn emit_dsv41_exl3_segment_hashes() {
         let model_dir = Path::new("/path/to/models/Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw");

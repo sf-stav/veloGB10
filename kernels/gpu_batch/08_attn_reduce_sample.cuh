@@ -1889,4 +1889,165 @@ __device__ __forceinline__ uint8_t f32_to_e4m3(float f) {
     return (uint8_t)(sgn | (E << 3) | m3);
 }
 
+// ---- Phase P0: OOM-free Chunked FP64 Teacher-Forced Prompt Logprobs (TP=1 & TP>=2) ----
+// `prompt_logprobs_fp64_b`: one 256-thread CTA per row `b in [0, batch)`.
+// Computes exact FP64 `log_softmax(logits[b, :])[tgt]` + exact argmax `(best_id, max_v)`
+// (lowest id wins ties, matching `argmax_b`). If `targets[b] < 0`, scores `best_id` (first gen token).
+// Zero `.local` spills.
+extern "C" __global__ void prompt_logprobs_fp64_b(
+    float* __restrict__ out_lp,
+    int* __restrict__ out_argmax,
+    const __nv_bfloat16* __restrict__ logits,
+    const int* __restrict__ targets,
+    int V,
+    int batch)
+{
+    const int b = (int)blockIdx.x;
+    if (b >= batch) return;
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const __nv_bfloat16* row = logits + (size_t)b * (size_t)V;
+
+    // Pass 1: exact max + lowest-id argmax (f32 matches bf16 exact ordering)
+    float lmax = -3.402823466e+38f;
+    int lid = 0;
+    for (int j = tid; j < V; j += 256) {
+        const float v = __bfloat162float(row[j]);
+        if (v > lmax || (v == lmax && j < lid)) {
+            lmax = v;
+            lid = j;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xFFFFFFFFu, lmax, off);
+        const int   oi = __shfl_down_sync(0xFFFFFFFFu, lid,  off);
+        if (ov > lmax || (ov == lmax && oi < lid)) {
+            lmax = ov;
+            lid = oi;
+        }
+    }
+    __shared__ float  s_max[8];
+    __shared__ int    s_id[8];
+    __shared__ double s_sum[8];
+    if (lane == 0) { s_max[warp] = lmax; s_id[warp] = lid; }
+    __syncthreads();
+    if (tid == 0) {
+        float bm = s_max[0];
+        int   bi = s_id[0];
+        for (int w = 1; w < 8; ++w) {
+            if (s_max[w] > bm || (s_max[w] == bm && s_id[w] < bi)) {
+                bm = s_max[w];
+                bi = s_id[w];
+            }
+        }
+        s_max[0] = bm;
+        s_id[0]  = bi;
+    }
+    __syncthreads();
+
+    const double gmax = (double)s_max[0];
+    double lsum = 0.0;
+    for (int j = tid; j < V; j += 256) {
+        const double v = (double)__bfloat162float(row[j]);
+        lsum += exp(v - gmax);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        lsum += __shfl_down_sync(0xFFFFFFFFu, lsum, off);
+    }
+    if (lane == 0) s_sum[warp] = lsum;
+    __syncthreads();
+    if (tid == 0) {
+        double gsum = s_sum[0];
+        for (int w = 1; w < 8; ++w) gsum += s_sum[w];
+        const int best_id = s_id[0];
+        out_argmax[b] = best_id;
+        const int tgt = targets[b];
+        const double tgt_v = (tgt >= 0 && tgt < V)
+            ? (double)__bfloat162float(row[tgt])
+            : gmax;
+        out_lp[b] = (float)(tgt_v - gmax - log(gsum));
+    }
+}
+
+// `prompt_lse_local_fp64_b`: distributed vocab-parallel twin for TP >= 2 (works for ANY world/uneven split).
+// Outputs 4 doubles per row: [local_max, local_sum_exp, local_tgt_or_nan, bitcast(pack_okey_id(best))].
+// Only 32 B/row gathered over RDMA (4 KiB per 128-row sub-chunk!). Zero `.local` spills.
+extern "C" __global__ void prompt_lse_local_fp64_b(
+    double* __restrict__ out_lse4,
+    const __nv_bfloat16* __restrict__ local_logits,
+    const int* __restrict__ targets,
+    int v_off,
+    int v_local,
+    int batch)
+{
+    const int b = (int)blockIdx.x;
+    if (b >= batch) return;
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const __nv_bfloat16* row = local_logits + (size_t)b * (size_t)v_local;
+
+    unsigned long long lbest = 0ULL;
+    float lmax = -3.402823466e+38f;
+    for (int j = tid; j < v_local; j += 256) {
+        const unsigned short bits = *reinterpret_cast<const unsigned short*>(row + j);
+        const unsigned ok = bf16_to_okey(bits);
+        const unsigned long long pk = pack_okey_id(ok, (unsigned)(v_off + j));
+        if (pk > lbest) lbest = pk;
+        const float v = __bfloat162float(row[j]);
+        if (v > lmax) lmax = v;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const unsigned long long ob = __shfl_down_sync(0xFFFFFFFFu, lbest, off);
+        if (ob > lbest) lbest = ob;
+        const float om = __shfl_down_sync(0xFFFFFFFFu, lmax, off);
+        if (om > lmax) lmax = om;
+    }
+    __shared__ unsigned long long s_best[8];
+    __shared__ float  s_max[8];
+    __shared__ double s_sum[8];
+    if (lane == 0) { s_best[warp] = lbest; s_max[warp] = lmax; }
+    __syncthreads();
+    if (tid == 0) {
+        unsigned long long gb = s_best[0];
+        float gm = s_max[0];
+        for (int w = 1; w < 8; ++w) {
+            if (s_best[w] > gb) gb = s_best[w];
+            if (s_max[w] > gm) gm = s_max[w];
+        }
+        s_best[0] = gb;
+        s_max[0]  = gm;
+    }
+    __syncthreads();
+
+    const double gmax = (double)s_max[0];
+    double lsum = 0.0;
+    for (int j = tid; j < v_local; j += 256) {
+        lsum += exp((double)__bfloat162float(row[j]) - gmax);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        lsum += __shfl_down_sync(0xFFFFFFFFu, lsum, off);
+    }
+    if (lane == 0) s_sum[warp] = lsum;
+    __syncthreads();
+    if (tid == 0) {
+        double gsum = s_sum[0];
+        for (int w = 1; w < 8; ++w) gsum += s_sum[w];
+        const int tgt = targets[b];
+        double tgt_v = __longlong_as_double(0x7FF8000000000000LL); // quiet NaN = not owned by this rank
+        if (tgt >= v_off && tgt < v_off + v_local) {
+            tgt_v = (double)__bfloat162float(row[tgt - v_off]);
+        }
+        double* dst = out_lse4 + (size_t)b * 4u;
+        dst[0] = gmax;
+        dst[1] = gsum;
+        dst[2] = tgt_v;
+        dst[3] = __longlong_as_double((long long)s_best[0]);
+    }
+}
+
+
 

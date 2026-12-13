@@ -891,6 +891,7 @@ qsa_adindex_fused_topk_b(
                 run_sel += t_s;
                 run_eq += t_eq;
             }
+            __syncthreads(); // Wait for all warps' final-cbase s_sc_tmp/s_id_tmp writes before copy-back!
             for (int i = tid; i < K; i += 256) {
                 s_sc[i] = s_sc_tmp[i];
                 s_id[i] = s_id_tmp[i];
@@ -1622,7 +1623,7 @@ extern "C" __global__ void __launch_bounds__(128) gqa_attn_sel_prefill_tc(
             const int chunk = c & 31;
             const int gidx = cb + key;
             const int tt = (gidx < pc) ? selrow[gidx] : -1;
-            const bool valid = (tt >= 0);
+            const bool valid = (tt >= 0 && tt < stride);
             const int cs = (chunk & 24) | ((chunk & 7) ^ (key & 7));
             __nv_bfloat16* kd = Ks + key * HD + (cs << 3);
             __nv_bfloat16* vd = Vs + key * HD + (cs << 3);
@@ -1633,7 +1634,8 @@ extern "C" __global__ void __launch_bounds__(128) gqa_attn_sel_prefill_tc(
         }
         if (tid < TE) {
             const int gidx = cb + tid;
-            s_ok[tid] = (gidx < pc && selrow[gidx] >= 0) ? 1 : 0;
+            const int tt = (gidx < pc) ? selrow[gidx] : -1;
+            s_ok[tid] = (tt >= 0 && tt < stride) ? 1 : 0;
         }
         asm volatile("cp.async.commit_group;");
         asm volatile("cp.async.wait_group 0;");
@@ -1857,7 +1859,8 @@ extern "C" __global__ void __launch_bounds__(128) gqa_attn_sel_prefill_tc_k8v4(
         }
         if (tid < TE) {
             const int gidx = cb + tid;
-            s_ok[tid] = (gidx < pc && selrow[gidx] >= 0) ? 1 : 0;
+            const int tt = (gidx < pc) ? selrow[gidx] : -1;
+            s_ok[tid] = (tt >= 0 && tt < stride) ? 1 : 0;
         }
         __syncthreads();
 
