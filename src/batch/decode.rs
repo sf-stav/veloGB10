@@ -552,7 +552,7 @@ impl BatchScheduler {
                 if eos_hit || lane.generated >= lane.max_new {
                     finished[i] = true;
                 }
-                if self.prefix_cache && new_pos % RING_CKPT_STRIDE == 0 {
+                if self.prefix_cache && new_pos % RING_CKPT_STRIDE == 0 && !crate::exl3_forward::numerics_bitwise() {
                     self.record_ring_ckpt(phys, phys, new_pos);
                 }
                 // W2: advance the schema FSM over the token this step actually emitted, and end the

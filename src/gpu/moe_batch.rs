@@ -1426,7 +1426,10 @@ impl GpuModel {
             // For `ns <= det_max` (default 2048 — covering all short prompts and packed bursts,
             // <=128 MiB `moe_yf`), keep full 2x-rate SM121a FP8 TC math via `tfq5_moe_down_wide_fp8_b`
             // + deterministic fixed-order FP32 `tfq5_moe_combine_bf16_b` (`0.000000` exact!).
-            let det_max: usize = 2048;
+            // NUMERICS-BITWISE: every wide chunk takes the deterministic FP32 combine (a cm*k*h FP32 moe_yf,
+            // 512 MiB at an 8,192-token chunk): above 2,048 tokens the bf16 atomic path made the same prompt's
+            // prefill differ run to run (and so cold vs warm vs loaded requests).
+            let det_max: usize = if crate::exl3_forward::numerics_bitwise() { CHUNK_M } else { 2048 };
             let cm = batch.min(CHUNK_M);
             let max_p = cm * k;
             let det_yf_p = if use_wide_fp8 && cm <= det_max { max_p } else { (64 * k).min(max_p) };

@@ -10,6 +10,22 @@ use super::*;
 /// rolling 512-stride tail slots (`3,584` tokens behind the frontier) with ZERO extra GPU memory!
 const RING_ANCHORS: [usize; 9] = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072];
 
+/// NUMERICS-BITWISE (`--numerics bitwise`): the prefill window width, fixed for every prefill whatever
+/// the load (the concurrent chunk, a 512 multiple). Window width perturbs the prefill hiddens by ulps,
+/// so under bitwise a prompt is always prefilled as `[0,G),[G,2G),...,[kG,plen)` and a prefix is reused
+/// only at a multiple of G, from a state that same window sequence produced: cold, warm, solo and
+/// concurrent requests then see the same bytes.
+pub(super) fn bitwise_pf_grid(prefill_chunk: usize) -> usize {
+    let g = super::PREFILL_CHUNK_CONC.min(prefill_chunk);
+    (g - g % RING_CKPT_STRIDE).max(RING_CKPT_STRIDE)
+}
+
+/// Whether a prefix of `len` tokens may be reused (always, unless `--numerics bitwise`: then only at a
+/// multiple of the fixed prefill grid `g`).
+pub(super) fn reuse_len_ok(bitwise: bool, len: usize, g: usize) -> bool {
+    !bitwise || (len > 0 && len % g == 0)
+}
+
 /// Pure two-tier ring slot picker (SPMD-deterministic across all TP ranks):
 /// - Fixed multi-scale anchors (`512, 1024, ..., 131072`) land in dedicated slots `0..9`.
 /// - Every other 512-aligned position rolls through tail slots `9..RING_CKPT_K` (7 × 512 = 3,584
@@ -127,7 +143,8 @@ impl BatchScheduler {
     /// Record any 512-aligned ring checkpoints crossed by a chain verify step (`[main_pos .. main_pos + nacc + 1]`).
     /// Must be called AFTER rollback (`phys` holds column `nacc`; `snapshot + k` holds column `k < nacc`).
     pub(super) fn record_decode_ring_ckpts(&mut self, phys: usize, main_pos: usize, nacc: usize, snapshot: usize) {
-        if !self.prefix_cache { return; }
+        // NUMERICS-BITWISE: a state reached by decoding is not the one a prefill of the same tokens reaches.
+        if !self.prefix_cache || crate::exl3_forward::numerics_bitwise() { return; }
         let new_len = main_pos + nacc + 1;
         let mut len = ((main_pos / RING_CKPT_STRIDE) + 1) * RING_CKPT_STRIDE;
         while len <= new_len {
@@ -140,7 +157,7 @@ impl BatchScheduler {
 
     /// Tree-verify twin of `record_decode_ring_ckpts` (`path` has length `nacc + 1`).
     pub(super) fn record_decode_ring_ckpts_path(&mut self, phys: usize, main_pos: usize, path: &[usize], ckpt: usize) {
-        if !self.prefix_cache || path.is_empty() { return; }
+        if !self.prefix_cache || path.is_empty() || crate::exl3_forward::numerics_bitwise() { return; }
         let nacc = path.len() - 1;
         let new_len = main_pos + nacc + 1;
         let mut len = ((main_pos / RING_CKPT_STRIDE) + 1) * RING_CKPT_STRIDE;
@@ -413,18 +430,22 @@ without them (this line prints once per boot)"));
         );
         self.reclaim_prefix_pool_for_uma(init_headroom, None);
         // Phase P0: prompt_logprobs MUST prefill from pos 0 (reuse = 0) so every prompt token is scored.
+        let bw = crate::exl3_forward::numerics_bitwise();
+        let bw_g = bitwise_pf_grid(self.prefill_chunk);
         let best = if !self.prefix_cache || req.prompt_logprobs { None } else {
             let mut ring_cands = Vec::new();
             let mut exact_cands = Vec::new();
             for (i, &sl) in self.free_slots.iter().enumerate() {
                 let live = common_prefix_len(&self.slot_cache[sl], &req.prompt);
                 let ckpt = common_prefix_len(&self.slot_ckpt_seq[sl], &req.prompt);
-                if live > 0 && live == self.slot_cache[sl].len() && live < req.prompt.len()
+                // NUMERICS-BITWISE: no token-exact hits (they resume mid-window, and a live slot's tail was
+                // decoded, not prefilled); only grid ring checkpoints below.
+                if !bw && live > 0 && live == self.slot_cache[sl].len() && live < req.prompt.len()
                     && images_compatible(&self.slot_cache_images[sl], &req_imgs, live)
                 {
                     exact_cands.push((i, sl, live, From_::Live, live));
                 }
-                if ckpt > 0 && ckpt == self.slot_ckpt_seq[sl].len()
+                if !bw && ckpt > 0 && ckpt == self.slot_ckpt_seq[sl].len()
                     && (ckpt < req.prompt.len()
                         || (ckpt == req.prompt.len() && self.slot_ckpt_first_tok[sl].is_some()))
                     && images_compatible(&self.slot_ckpt_images[sl], &req_imgs, ckpt)
@@ -435,7 +456,7 @@ without them (this line prints once per boot)"));
                 // slot_ring_len[sl][j] — reusable when that whole prefix matches (lcp ≥ len).
                 if live > 0 {
                     for (j, &rlen) in self.slot_ring_len[sl].iter().enumerate() {
-                        if rlen > 0 && rlen <= live && rlen < req.prompt.len()
+                        if rlen > 0 && rlen <= live && rlen < req.prompt.len() && reuse_len_ok(bw, rlen, bw_g)
                             && images_compatible(&self.slot_cache_images[sl], &req_imgs, rlen)
                         {
                             ring_cands.push((i, sl, rlen, From_::Ring(j), live));
@@ -475,7 +496,7 @@ without them (this line prints once per boot)"));
                         continue;
                     }
                     let n = e.toks.len();
-                    let full_ok = lcp == n && (n < plen_req || (n == plen_req && e.buf.first_tok.is_some()));
+                    let full_ok = !bw && lcp == n && (n < plen_req || (n == plen_req && e.buf.first_tok.is_some()));
                     if full_ok && images_compatible(&e.buf.imgs, &req_imgs, n) {
                         if best_p.map_or(true, |(_, _, b, _)| n > b) {
                             best_p = Some((i, e.id, n, None));
@@ -483,7 +504,7 @@ without them (this line prints once per boot)"));
                     } else if !e.buf.snap.ring_snaps.is_empty() {
                         for (ri, rs) in e.buf.snap.ring_snaps.iter().enumerate() {
                             let rlen = rs.pos_len;
-                            if rlen > slot_reuse_best && rlen <= lcp && rlen < plen_req
+                            if rlen > slot_reuse_best && rlen <= lcp && rlen < plen_req && reuse_len_ok(bw, rlen, bw_g)
                                 && images_compatible(&e.buf.imgs, &req_imgs, rlen)
                             {
                                 if best_p.map_or(true, |(_, _, b, _)| rlen > b) {
@@ -1215,7 +1236,9 @@ without them (this line prints once per boot)"));
         // interleaved streaming gap stays <= ~0.7s while allowing incoming prefills to join
         // batched decode quickly (PREFILL_CHUNK_CONC = 4096 is 512-aligned for ring checkpoints;
         // dense non-QSA models past 32K drop to 2048; solo cold prefill keeps the full 8192 chunk).
-        let chunk_cap = if self.lanes.iter().any(|l| l.is_some()) {
+        let chunk_cap = if crate::exl3_forward::numerics_bitwise() {
+            bitwise_pf_grid(self.prefill_chunk)
+        } else if self.lanes.iter().any(|l| l.is_some()) {
             let conc = if self.gpu.cfg().is_q4() || w0 < 32768 {
                 PREFILL_CHUNK_CONC
             } else {
@@ -1953,5 +1976,32 @@ without them (this line prints once per boot)"));
         self.pool.release_bf16(hw, rw * total_n);
         self.resident_dirty = true;
         crate::metrics::sched_touch();
+    }
+}
+
+#[cfg(test)]
+mod bitwise_grid_tests {
+    use super::*;
+
+    #[test]
+    fn bitwise_grid_is_fixed_and_512_aligned() {
+        assert_eq!(bitwise_pf_grid(8192), 4096);
+        assert_eq!(bitwise_pf_grid(4096), 4096);
+        assert_eq!(bitwise_pf_grid(3000), 2560);
+        assert_eq!(bitwise_pf_grid(100), RING_CKPT_STRIDE);
+    }
+
+    #[test]
+    fn reuse_only_on_the_grid_under_bitwise() {
+        let g = 4096;
+        for len in [1usize, 511, 512, 4095, 4096, 8192, 9000] {
+            assert!(reuse_len_ok(false, len, g), "off: every length reusable ({len})");
+        }
+        assert!(!reuse_len_ok(true, 0, g));
+        assert!(!reuse_len_ok(true, 512, g));
+        assert!(!reuse_len_ok(true, 4095, g));
+        assert!(reuse_len_ok(true, 4096, g));
+        assert!(reuse_len_ok(true, 12288, g));
+        assert!(!reuse_len_ok(true, 9000, g));
     }
 }
