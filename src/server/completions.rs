@@ -12,6 +12,7 @@ pub(super) async fn completions(
                                          req.frequency_penalty, req.min_p) {
         return bad_param(msg);
     }
+    let lp_as_ids = req.return_tokens_as_token_ids.unwrap_or(false);
     let logprobs_req = match completion_logprobs_param(req.logprobs) {
         Ok(n) => n,
         Err(msg) => return bad_param(msg),
@@ -303,7 +304,8 @@ pub(super) async fn completions(
             }
         }
     } else if logprobs_n.is_some() {
-        let mut lp_json = completion_logprobs_json(&state.tokenizer, &state.stop_ids, &toks, &lps, &gen_text)
+        let mut lp_json = completion_logprobs_json(&state.tokenizer, &state.stop_ids, &toks, &lps, &gen_text,
+            lp_as_ids)
             .unwrap_or_else(|| {
                 crate::reprintln!("[req] logprobs: the engine sent no entry for some output token(s); returning null");
                 serde_json::Value::Null

@@ -534,6 +534,7 @@ impl GpuModel {
                         (d(&logits), *bufs.mask_words_dev.device_ptr() as u64,
                          *bufs.mask_flags_dev.device_ptr() as u64, v as i32, batch as i32));
                 }
+                lp_capture::lp_capture_store_f32(&self.dev, &logits, v * batch);
                 if sampling {
                     blaunch!(self, "sample_f32_b", (batch as u32,1,1), (nthr,1,1), smem,
                         (*bufs.token_ids_dev.device_ptr() as u64, d(&logits),
@@ -559,6 +560,7 @@ impl GpuModel {
                         (d(&logits), *bufs.mask_words_dev.device_ptr() as u64,
                          *bufs.mask_flags_dev.device_ptr() as u64, v as i32, batch as i32));
                 }
+                lp_capture::lp_capture_store_bf16(&self.dev, &logits, v * batch);
                 if sampling {
                     blaunch!(self, "sample_b", (batch as u32,1,1), (nthr,1,1), smem,
                         (*bufs.token_ids_dev.device_ptr() as u64, d(&logits),

@@ -1120,9 +1120,14 @@ pub(crate) fn run_server(args: &[String]) {
             prefix_cache,
             // this scheduler applies a schema from the first token
             schema_defer: false,
-            // PR #30 port: this scheduler computes no log probabilities (served with logprobs null, counted);
+            // Decode log probabilities at TP=1 (such a lane decodes plain; gpu::lp_capture). Under TP no
+            // rank holds a full logits row: served with logprobs null, counted (PR #30 port).
             // W2: it applies response_format masks itself (greedy MTP verify included), the TP head too
-            logprobs_ok: false,
+            logprobs_ok: {
+                let ok = tp_world.unwrap_or(1) <= 1;
+                gb10_inference::batch::set_decode_logprobs_ok(ok);
+                ok
+            },
             schema_ok: true,
             // Vision tower(s) (v3): load the 333 model.visual.* tensors, and build the GPU fast path
             // on the shared device. Fails softly — a text-only / GPU-less server keeps its exact

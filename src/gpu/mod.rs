@@ -96,6 +96,8 @@ mod graphs;
 mod launch_args;
 mod launch_gemm;
 mod load;
+mod lp_capture;
+pub use lp_capture::{lp_capture_arm, lp_capture_take, row_logprobs};
 mod moe_batch;
 mod mtp;
 mod pool;

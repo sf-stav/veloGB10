@@ -152,10 +152,11 @@ impl BatchScheduler {
         }
     }
 
-    /// This scheduler does not compute log probabilities (the EXL3 serve path does). PR #30 port, owner rule
-    /// (fall back, never refuse): the request is served without them. The HTTP layer already decides this
-    /// (AppState logprobs_ok = false: `logprobs: null`, counted); this is the backstop for direct callers.
+    /// Decode log probabilities are served at TP=1 (`decode_logprobs_ok`; such a lane decodes plain). Otherwise,
+    /// PR #30 port, owner rule (fall back, never refuse): the request is served without them. The HTTP layer
+    /// already decides this (AppState logprobs_ok = false: `logprobs: null`, counted); this is the backstop.
     pub(super) fn refuse_logprobs(mut req: BatchRequest) -> Option<BatchRequest> {
+        if super::decode_logprobs_ok() { return Some(req); }
         if !req.prompt_logprobs && req.logprobs.take().is_some() {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| crate::reprintln!("[serve] logprobs: this scheduler computes prompt logprobs only; decode-only requests are served \
@@ -426,7 +427,8 @@ without them (this line prints once per boot)"));
                 }
                 if ckpt > 0 && ckpt == self.slot_ckpt_seq[sl].len()
                     && (ckpt < req.prompt.len()
-                        || (ckpt == req.prompt.len() && self.slot_ckpt_first_tok[sl].is_some()))
+                        || (ckpt == req.prompt.len() && self.slot_ckpt_first_tok[sl].is_some()
+                            && req.logprobs.is_none()))
                     && images_compatible(&self.slot_ckpt_images[sl], &req_imgs, ckpt)
                 {
                     exact_cands.push((i, sl, ckpt, From_::Ckpt, live));
@@ -475,7 +477,10 @@ without them (this line prints once per boot)"));
                         continue;
                     }
                     let n = e.toks.len();
-                    let full_ok = lcp == n && (n < plen_req || (n == plen_req && e.buf.first_tok.is_some()));
+                    // a decode-logprobs request must run its last prefill window (the first token's logprob
+                    // comes from that window's logits row), so it never takes a FULL hit
+                    let full_ok = lcp == n && (n < plen_req
+                        || (n == plen_req && e.buf.first_tok.is_some() && req.logprobs.is_none()));
                     if full_ok && images_compatible(&e.buf.imgs, &req_imgs, n) {
                         if best_p.map_or(true, |(_, _, b, _)| n > b) {
                             best_p = Some((i, e.id, n, None));
@@ -773,6 +778,7 @@ without them (this line prints once per boot)"));
             }
         }
         let req_prompt_logprobs = req.prompt_logprobs;
+        let req_logprobs = req.logprobs;
         let domain = req.domain;
         let tx = req.tx;
         let plen = req.prompt.len();
@@ -785,7 +791,8 @@ without them (this line prints once per boot)"));
         let presence_penalty = req.presence_penalty;
         let frequency_penalty = req.frequency_penalty;
         let _has_penalty = rep_penalty > 1.0 || presence_penalty > 0.0 || frequency_penalty > 0.0;
-        let will_use_mtp = self.mtp.active();
+        // A decode-logprobs lane never speculates: no MTP / drafter prime (it decodes plain, eager).
+        let will_use_mtp = self.mtp.active() && req_logprobs.is_none();
         if mtp_dispatch_trace() {
             crate::reprintln!("[b31-trace] admit: active={} depth={} src={:?} reuse={} plen={}",
                       will_use_mtp, self.mtp.depth(), self.mtp.spec_source(), reuse, plen);
@@ -1173,6 +1180,7 @@ without them (this line prints once per boot)"));
             first_tok: exact_first_tok.unwrap_or(0), first_sent: false,
             prompt_logprobs: req_prompt_logprobs,
             prompt_lps: if req_prompt_logprobs { Vec::with_capacity(plen) } else { Vec::new() },
+            logprobs: req_logprobs,
             pf_hash_str: String::new(),
             df2_primed_ok: true, dspark_primed_ok: true,
             tx, greedy, domain, temperature, top_p, top_k, min_p, max_new, min_new, ignore_eos,
@@ -1313,9 +1321,12 @@ without them (this line prints once per boot)"));
 
         let need_residual = (c.will_use_mtp && c.mtp_primed_ok)
             || (w1 == plen && crate::opts::var(crate::opt!("dump-pfhash")).is_ok());
+        let lp_first = w1 == plen && c.logprobs.is_some() && !c.prompt_logprobs && c.schema.is_none();
+        if lp_first { crate::gpu::lp_capture_arm(); }
         let (tok, hw, chunk_lps) = self.gpu.prefill_batch_ex_snaps(
             &mut self.pool, &c.prompt[w0..w1], &mut self.state, phys, self.kv_stride, w0,
             w1 == plen, lp_targets.as_deref(), &in_chunk_snaps, need_residual);
+        let first_row = if lp_first { crate::gpu::lp_capture_take() } else { None };
         if let Some(nl) = next_ring_lens {
             self.slot_ring_len[phys] = nl;
             self.ring_cursor[phys] = next_ring_cursor;
@@ -1363,6 +1374,11 @@ without them (this line prints once per boot)"));
                             logprob: gen0_lp,
                             top: vec![(c.first_tok, gen0_lp)],
                         });
+                    }
+                }
+                if let (Some(n), Some(row)) = (c.logprobs, first_row.as_deref()) {
+                    if let Some((logprob, top)) = crate::gpu::row_logprobs(row, c.first_tok, n as usize) {
+                        let _ = c.tx.send(TokEvent::Logprob { logprob, top });
                     }
                 }
                 let _ = c.tx.send(TokEvent::Tok(c.first_tok));
@@ -1571,7 +1587,7 @@ without them (this line prints once per boot)"));
             top_p: c.top_p, top_k: c.top_k, min_p: c.min_p,
             rep_penalty: c.rep_penalty, presence_penalty: c.presence_penalty,
             frequency_penalty: c.frequency_penalty, min_new: c.min_new, ignore_eos: c.ignore_eos,
-            history: vec![c.first_tok], tx: c.tx,
+            history: vec![c.first_tok], tx: c.tx, logprobs: c.logprobs,
             // The prefill token is the first output token; a penalized lane counts it at its first sync.
             pen_total: 1, pen_synced: if pen_on { 0 } else { 1 },
             schema_state: c.schema.as_ref().map(|sm| sm.start_state()).unwrap_or(0),
@@ -1706,6 +1722,7 @@ without them (this line prints once per boot)"));
                 break;
             }
             if req.prompt_logprobs
+                || req.logprobs.is_some()
                 || req.image_embeds.is_some()
                 || !req.image_spans.is_empty()
                 || req.max_new == 0
@@ -1930,6 +1947,7 @@ without them (this line prints once per boot)"));
                 ignore_eos: req.ignore_eos,
                 history: vec![first_tok],
                 tx: req.tx,
+                logprobs: None,
                 pen_total: 1,
                 pen_synced: if pen_on { 0 } else { 1 },
                 schema_state: req.schema.as_ref().map(|sm| sm.start_state()).unwrap_or(0),

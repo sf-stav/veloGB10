@@ -124,15 +124,17 @@ pub(super) fn chat_logprobs_json(tok: &QwenTokenizer, stop_ids: &[u32], tokens: 
 /// character offsets into `text` (the decoded completion). A `top_logprobs` object keeps the
 /// most likely entry when two alternatives print the same string.
 pub(super) fn completion_logprobs_json(tok: &QwenTokenizer, stop_ids: &[u32], tokens: &[u32], lps: &[TokLp],
-                            text: &str) -> Option<serde_json::Value> {
+                            text: &str, as_ids: bool) -> Option<serde_json::Value> {
+    let name = |id: u32| if as_ids { format!("token_id:{id}") }
+        else { String::from_utf8_lossy(&tok.token_bytes(id, false)).into_owned() };
     let (mut ts, mut tl, mut tt, mut to) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (i, off, _) in logprob_token_span(|t| tok.token_bytes(t, true), stop_ids, tokens, 0..usize::MAX) {
         let (lp, top) = lps.get(i)?.as_ref()?;
-        ts.push(String::from_utf8_lossy(&tok.token_bytes(tokens[i], false)).into_owned());
+        ts.push(name(tokens[i]));
         tl.push(*lp);
         let mut m = serde_json::Map::new();
         for &(id, l) in top {
-            let k = String::from_utf8_lossy(&tok.token_bytes(id, false)).into_owned();
+            let k = name(id);
             m.entry(k).or_insert(serde_json::json!(l));
         }
         tt.push(serde_json::Value::Object(m));

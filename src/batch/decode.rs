@@ -186,7 +186,7 @@ impl BatchScheduler {
         {
             (0..b).filter(|&i| {
                 let Some(l) = self.lanes[i].as_ref() else { return false; };
-                if !l.df2_primed || l.df2_stale || l.schema.is_some() || finished[i] {
+                if !l.df2_primed || l.df2_stale || l.schema.is_some() || l.logprobs.is_some() || finished[i] {
                     return false;
                 }
                 let eff = df2_effective_src(src, l.domain, self.prose_lane_greedy, l.greedy);
@@ -255,6 +255,9 @@ impl BatchScheduler {
                 let bare = |r: CopySkip| if self.mtp.head_present() { Ok(CopyMode::Bare) } else { Err(r) };
                 let mode = if lane.schema.is_some() {
                     Err(CopySkip::Schema)
+                } else if lane.logprobs.is_some() {
+                    // a decode-logprobs lane decodes plain (its logits row is read back on Phase B)
+                    Err(CopySkip::SpecOff)
                 } else if !policy_active {
                     bare(CopySkip::SpecOff)
                 } else if df2_live {
@@ -487,7 +490,11 @@ impl BatchScheduler {
             } else {
                 false
             };
+            let lp_any = batch_idx.iter().any(|&i| self.lanes[i].as_ref().is_some_and(|l| l.logprobs.is_some()));
+            if lp_any { crate::gpu::lp_capture_arm(); }
             let next_toks = self.batched_decode(&batch_idx);
+            let lp_rows = if lp_any { crate::gpu::lp_capture_take() } else { None };
+            let vocab = self.gpu.cfg().vocab_size;
             // The mask kernel is armed for exactly this step: disarm it immediately after, so a
             // later non-schema caller can never inherit a stale mask.
             if armed { self.gpu.upload_decode_masks(&mut self.bufs, &[], &[], false); }
@@ -530,6 +537,13 @@ impl BatchScheduler {
                 } else {
                     lane.df2_carry_tail.clear();
                     lane.df2_burst_b16 = false;
+                }
+                if let (Some(n), Some(rows)) = (lane.logprobs, lp_rows.as_deref()) {
+                    if let Some(row) = rows.get(k * vocab..(k + 1) * vocab) {
+                        if let Some((logprob, top)) = crate::gpu::row_logprobs(row, t, n as usize) {
+                            let _ = lane.tx.send(TokEvent::Logprob { logprob, top });
+                        }
+                    }
                 }
                 let _ = lane.tx.send(TokEvent::Tok(t));
                 // THE CACHE RECORDS WHAT THE STATE HAS CONSUMED, NOT WHAT WE EMITTED. This step fed the
@@ -835,6 +849,10 @@ impl BatchScheduler {
         // both bake their kernel sequence (and the mask kernel's operands) at capture/admission
         // time, while the mask content changes every step. Schema batches take the eager core.
         let any_schema = batch_idx.iter().any(|&i| self.lanes[i].as_ref().unwrap().schema.is_some());
+        // Decode logprobs: the logits row is read back by the eager core (`gpu::lp_capture_*`); a captured
+        // graph or the resident loop never runs that host code. Same kernels, so the same tokens.
+        let any_lp = batch_idx.iter().any(|&i| self.lanes[i].as_ref().unwrap().logprobs.is_some());
+        let any_schema = any_schema || any_lp;
         let resident = crate::gpu::GpuModel::device_loop_on() && !any_schema;
         let any_sampling = batch_idx.iter().any(|&i| !self.lanes[i].as_ref().unwrap().greedy);
         let can_graph = !any_sampling && !any_schema && self.graphs.contains_key(&s);
