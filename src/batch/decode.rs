@@ -189,6 +189,11 @@ impl BatchScheduler {
                 if !l.df2_primed || l.df2_stale || l.schema.is_some() || finished[i] {
                     return false;
                 }
+                // NUMERICS-BITWISE: the packed forest verifies sampled lanes by the ratio rule; a sampled
+                // lane in a batch decodes plain (position-keyed draws: the same bytes as its solo stream).
+                if crate::exl3_forward::numerics_bitwise() && !l.greedy {
+                    return false;
+                }
                 let eff = df2_effective_src(src, l.domain, self.prose_lane_greedy, l.greedy);
                 let src_ok = l.greedy || eff == SpecSource::DFlash2Rq;
                 src_ok && self.df2.as_ref().is_some_and(|d| d.has_ring_or_pending_at(l.phys, l.pos))
@@ -255,6 +260,9 @@ impl BatchScheduler {
                 let bare = |r: CopySkip| if self.mtp.head_present() { Ok(CopyMode::Bare) } else { Err(r) };
                 let mode = if lane.schema.is_some() {
                     Err(CopySkip::Schema)
+                } else if crate::exl3_forward::numerics_bitwise() && !lane.greedy {
+                    // NUMERICS-BITWISE: copy-span / GaaD rounds accept sampled drafts by p(draft) draws
+                    Err(CopySkip::SpecOff)
                 } else if !policy_active {
                     bare(CopySkip::SpecOff)
                 } else if df2_live {
@@ -318,6 +326,9 @@ impl BatchScheduler {
                 // routes GREEDY (temp-0) General requests to the greedy-draft lane (the quad
                 // sweep's +10.5% prose tau); sampled-temp General keeps the real-q walk.
                 let src = df2_effective_src(src, lane.domain, self.prose_lane_greedy, lane.greedy);
+                // NUMERICS-BITWISE: a sampled lane takes the coupled chain (point-mass drafts, position-keyed
+                // target draws), never the real-q walk, whose accept/residual bytes follow the round split.
+                let src = if crate::exl3_forward::numerics_bitwise() && !lane.greedy { SpecSource::DFlash2 } else { src };
                 let done = match src {
                     SpecSource::DFlash2Rq => self.df2_lane_step_sample_rq(0),
                     // PLAN/25 Phase 1: the tree lane (greedy v0; sampled falls back to the rq walk).

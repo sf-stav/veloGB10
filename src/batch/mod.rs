@@ -324,7 +324,9 @@ impl Lane {
         // length. The SAMPLED spec chain (rejection sampling over unmasked draft candidates) is
         // not — and a wrong-but-fast speculative emission is exactly the failure class W2 exists
         // wired for schemas: those lanes take the plain (masked) decode path. W2 v1.
+        // NUMERICS-BITWISE: the MTP sampled chain verifies by the ratio rule -> a sampled lane decodes plain.
         active && self.mtp_primed && !self.mtp_stale && (self.schema.is_none() || self.greedy)
+            && !(crate::exl3_forward::numerics_bitwise() && !self.greedy)
     }
 }
 
