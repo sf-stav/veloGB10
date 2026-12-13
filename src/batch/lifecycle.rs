@@ -231,6 +231,12 @@ impl BatchScheduler {
                 graphs.clear();
                 println!("unsupported (legacy stream); using non-graph decode.");
             }
+        } else if smem_bytes == usize::MAX {
+            // usize::MAX is the "graphs off" sentinel set above (--no-decode-graphs, or an SSD-resident
+            // PLE table, which already printed its reason) - not a shared-memory size.
+            if crate::opts::var(crate::opt!("no-decode-graphs")).is_ok() {
+                crate::boot_report::notice("Skipping CUDA graphs: --no-decode-graphs. Using non-graph decode.");
+            }
         } else {
             crate::boot_report::notice(&format!("Skipping CUDA graphs: attention smem {} KB > 48 KB. Using non-graph decode.",
                                           smem_bytes / 1024));
