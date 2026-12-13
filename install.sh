@@ -97,6 +97,22 @@ esac
 VERSION=$( "$DEST/$BIN" --version 2>/dev/null | head -1 || echo "$TAG" )
 say ""
 say "${C_G}${C_B}installed:${C_0} ${DEST}/${BIN}  ${C_D}($VERSION)${C_0}"
+
+# ---------- self-update capability guard (added 2026-12-13, after v0.8.5) ----------
+# A binary built from an uncommitted tree carries a compile-time marker that makes its
+# `--update` refuse itself PERMANENTLY ("refused: this is a dev build"). Such a binary can
+# only ever be replaced by re-running this installer, so say so at install time instead of
+# letting the user discover it when they are trying to upgrade.
+case "$VERSION" in
+  *"uncommitted changes"*|*"-dev"*)
+    say ""
+    say "${C_R}${C_B}warning:${C_0} this release was built from an uncommitted tree."
+    say "         Its ${C_C}--update${C_0} command will refuse to run — permanently."
+    say "         To upgrade later, re-run this installer:"
+    say "         ${C_C}curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sh${C_0}"
+    say "         ${C_D}Please report this: releases are meant to be clean builds.${C_0}"
+    ;;
+esac
 [ "$PATH_OK" = 1 ] || say "${C_Y}note:${C_0} ${DEST} is not on your PATH. Add it with:"
 say "      ${C_C}echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc && source ~/.bashrc${C_0}"
 say ""
