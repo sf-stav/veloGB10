@@ -48,6 +48,14 @@ pub(super) fn lp_capture_store_f32(dev: &std::sync::Arc<cudarc::driver::CudaDevi
     }
 }
 
+/// Store an already host-side logits block (the CPU-sampling decode path reads its penalized logits back
+/// anyway) if the capture is armed and still empty. `make` runs only when armed.
+pub(super) fn lp_capture_store_host(make: impl FnOnce() -> Vec<f32>) {
+    if !armed_empty() { return; }
+    let v = make();
+    LP_CAPTURE.with(|c| *c.borrow_mut() = Some(v));
+}
+
 /// The natural log probability of `tok` in one logits row (log-softmax in f64) and the `n` most likely
 /// tokens with theirs, most likely first; ties broken by the lower token id. None = `tok` is out of range
 /// or its logit is not finite (e.g. masked away). Same contract as the EXL3 path's `token_logprobs`.
@@ -102,5 +110,17 @@ mod tests {
         assert!(armed_empty());
         assert!(lp_capture_take().is_none(), "armed but nothing stored");
         assert!(!armed_empty(), "take disarms");
+    }
+
+    #[test]
+    fn host_store_only_when_armed_and_once() {
+        let mut ran = false;
+        lp_capture_store_host(|| { ran = true; vec![1.0] });
+        assert!(!ran, "disarmed: the host copy is never built");
+        assert!(lp_capture_take().is_none());
+        lp_capture_arm();
+        lp_capture_store_host(|| vec![1.0, 2.0]);
+        lp_capture_store_host(|| vec![9.0]); // the first block of the step wins
+        assert_eq!(lp_capture_take(), Some(vec![1.0, 2.0]));
     }
 }

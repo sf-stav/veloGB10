@@ -237,7 +237,9 @@ impl BatchScheduler {
         // forced-token chains (`|V_valid| == 1`, 100% lossless at any T>=0) and DWarp schema-spliced
         // drafts verified under `set_verify_mask` BEFORE falling back to MTP or Phase-B decode.
         let mut gaad_served = false;
-        if b == 1 && !finished[0] && schema_lane {
+        // Decode logprobs: GaaD emits tokens without the Phase-B logits readback, so a logprobs lane skips it.
+        let gaad_lp_ok = self.lanes[0].as_ref().map_or(true, |l| l.logprobs.is_none());
+        if b == 1 && !finished[0] && schema_lane && gaad_lp_ok {
             if let Some(done) = self.gaad_schema_step(0) {
                 gaad_served = true;
                 served[0] = true;
@@ -1004,6 +1006,10 @@ impl BatchScheduler {
             toks
         } else {
             // ---- non-resident path (stream-ordered async H2D, zero NULL-stream spin) ----
+            // Under `--device-loop on` this path serves schema / logprobs batches: it must call the explicitly
+            // non-resident entry points (`*_eager`), and the next resident step re-uploads its device state.
+            let eager_dl = crate::gpu::GpuModel::device_loop_on();
+            if eager_dl { self.resident_dirty = true; }
             self.bufs.tokens_host[..mb].fill(0);
             self.bufs.pos_host[..mb].fill(0);
             self.bufs.slot_ids_host[..mb].fill(0);
@@ -1081,11 +1087,11 @@ impl BatchScheduler {
                         if let Some(g) = self.sample_graphs.get(&s) {
                             self.gpu.replay_decode_sample(&self.bufs, g, s)
                         } else {
-                            self.gpu.forward_decode_sample_gpu(
+                            self.gpu.forward_decode_sample_gpu_eager(
                                 &mut self.pool, &mut self.bufs, &mut self.state, self.kv_stride, max_pc, s)
                         }
                     } else {
-                        self.gpu.forward_decode_sample_gpu(
+                        self.gpu.forward_decode_sample_gpu_eager(
                             &mut self.pool, &mut self.bufs, &mut self.state, self.kv_stride, max_pc, s)
                     }
                 } else {
@@ -1094,7 +1100,7 @@ impl BatchScheduler {
                         &temps, &tks, &tps, &mps)
                 }
             } else {
-                self.gpu.forward_decode(
+                self.gpu.forward_decode_eager(
                     &mut self.pool, &mut self.bufs, &mut self.state, self.kv_stride, max_pc, s)
             };
             toks
