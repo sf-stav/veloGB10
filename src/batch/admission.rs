@@ -112,6 +112,10 @@ impl BatchScheduler {
         }
         self.gpu.sync_stream();
         self.mtp_kv_allocated = true;
+        // The draft head's KV is part of the boot allocation, but it is lazy: report it
+        // when it is actually taken. kc_elems/vc_elems are bf16 elements per slot.
+        crate::metrics::kv_pool_add_bytes(2,
+            (self.max_batch * (kc_elems + vc_elems) * std::mem::size_of::<half::bf16>()) as u64);
         crate::reprintln!("[mtp] lazily allocated full MTP KV buffers ({} slots × kv_stride={kv_stride})", self.max_batch);
     }
 
