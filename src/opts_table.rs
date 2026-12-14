@@ -373,7 +373,7 @@ pub const REG: &[Opt] = &[
     Opt { flag: "load-sync-upload", env: "GB10_LOAD_SYNC_UPLOAD", ty: Ty::Flag, def: "off", cat: Cat::Load, scope: Scope::Spmd, vis: Vis::Adv,
           help: "load: synchronous uploads" },
     Opt { flag: "load-workers", env: "GB10_LOAD_WORKERS", ty: Ty::Int, def: "8", cat: Cat::Load, scope: Scope::Spmd, vis: Vis::Adv,
-          help: "load worker threads" },
+          help: "load parallelism 1..16 for shard upload, MoE layer reads, qwen4 PLE reads; 1 = serial" },
     Opt { flag: "loop-trace", env: "GB10_LOOP_TRACE", ty: Ty::Flag, def: "off", cat: Cat::Diag, scope: Scope::Spmd, vis: Vis::Adv,
           help: "scheduler loop trace" },
     Opt { flag: "max-seq-len", env: "GB10_MAX_SEQ_LEN", ty: Ty::Int, def: "per mode", cat: Cat::Serve, scope: Scope::Spmd, vis: Vis::Day,

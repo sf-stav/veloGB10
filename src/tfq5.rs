@@ -435,8 +435,36 @@ impl Tfq5SwigluLayerHost {
         let m_last = &metas[3 * (file_e1 - 1) + 2];
         let end_word = m_last.word_off + (m_last.word_count as u64);
         let slice_words = (end_word - first_word) as usize;
-        let mut raw_w = vec![0u8; slice_words * 4];
-        pread_exact_chunked(file, off_weights + first_word * 4, &mut raw_w, "tfp5_weights")?;
+        // Fast path (`direct`): when the slice spans the whole Inner-TP axis, every source tensor is
+        // ONE contiguous word run and its destination order is identical to file order — so `pread`
+        // straight into the final `Vec<u32>` and verify the bytes in place. That drops the staging
+        // buffer (one extra full copy of the layer's 350 MB), the byte->u32 re-copy of every word
+        // (14 GB re-expanded per model), and keeps the checksum on exactly the same bytes.
+        let direct = br0 == 0 && nbr_local == nbr_full;
+        let mut raw_w: Vec<u8> = Vec::new();
+        if !direct {
+            raw_w = vec![0u8; slice_words * 4];
+            pread_exact_chunked(file, off_weights + first_word * 4, &mut raw_w, "tfp5_weights")?;
+        }
+        // `direct` path: one tensor = one contiguous word run in file order, so read it straight into
+        // the destination and check the XXH64 on those same bytes (no staging copy).
+        let read_verified = |dst: &mut Vec<u32>, m: &Tfp5Meta, n: usize| -> Result<()> {
+            ensure!(
+                n == m.word_count as usize,
+                "{}: {} word_count={} != slice {n}", path.display(), m.name, m.word_count
+            );
+            let base = dst.len();
+            dst.resize(base + n, 0);
+            pread_exact_chunked(file, off_weights + m.word_off * 4,
+                                bytemuck::cast_slice_mut(&mut dst[base..]), "tfp5_weights")?;
+            let got_h = xxh64(bytemuck::cast_slice(&dst[base..]), 0);
+            ensure!(
+                got_h == m.weight_xxh64,
+                "{}: XXH64 mismatch on {} ({got_h:#018x} != {:#018x})",
+                path.display(), m.name, m.weight_xxh64
+            );
+            Ok(())
+        };
 
         let mut gt_rx2 = Vec::with_capacity(e_local);
         let mut up_rx2 = Vec::with_capacity(e_local);
@@ -463,15 +491,18 @@ impl Tfq5SwigluLayerHost {
             let md = &metas[3 * e + 2];
 
             // Verify XXH64 on every source tensor before extracting any Inner-TP sub-blocks.
-            for m in [mg, mu, md] {
-                let rel_b0 = ((m.word_off - first_word) as usize) * 4;
-                let rel_b1 = rel_b0 + m.word_count * 4;
-                let got_h = xxh64(&raw_w[rel_b0..rel_b1], 0);
-                ensure!(
-                    got_h == m.weight_xxh64,
-                    "{}: XXH64 mismatch on {} ({got_h:#018x} != {:#018x})",
-                    path.display(), m.name, m.weight_xxh64
-                );
+            // (`direct` verifies each tensor right after its own `pread` instead — same bytes.)
+            if !direct {
+                for m in [mg, mu, md] {
+                    let rel_b0 = ((m.word_off - first_word) as usize) * 4;
+                    let rel_b1 = rel_b0 + m.word_count * 4;
+                    let got_h = xxh64(&raw_w[rel_b0..rel_b1], 0);
+                    ensure!(
+                        got_h == m.weight_xxh64,
+                        "{}: XXH64 mismatch on {} ({got_h:#018x} != {:#018x})",
+                        path.display(), m.name, m.weight_xxh64
+                    );
+                }
             }
 
             let gt_blk_words = 64 * 4 * (mg.rate_x2 as usize);
@@ -490,23 +521,36 @@ impl Tfq5SwigluLayerHost {
                 (mg, gt_blk_words, &mut gt_w, &mut gt_sc),
                 (mu, up_blk_words, &mut up_w, &mut up_sc),
             ] {
-                let base_b = ((m.word_off - first_word) as usize) * 4;
                 let w0 = br0 * nbc_h * blk_w;
                 let w_cnt = nbr_local * nbc_h * blk_w;
-                let slice_b = &raw_w[base_b + w0 * 4..base_b + (w0 + w_cnt) * 4];
-                dst_w.extend(slice_b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+                if direct {
+                    read_verified(dst_w, m, w_cnt)?;
+                } else {
+                    let base_b = ((m.word_off - first_word) as usize) * 4;
+                    let slice_b = &raw_w[base_b + w0 * 4..base_b + (w0 + w_cnt) * 4];
+                    dst_w.extend(slice_b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+                }
                 dst_sc.extend_from_slice(&all_scales[m.sc_off + br0 * nbc_h..m.sc_off + (br0 + nbr_local) * nbc_h]);
             }
 
             // Down: [nbc_h][nbr_full] blocks -> for each hidden row block `br_h`, take `bc in br0..br0+nbr_local`.
-            let dn_base_b = ((md.word_off - first_word) as usize) * 4;
-            for br_h in 0..nbc_h {
-                let blk0 = br_h * nbr_full + br0;
-                let w0 = blk0 * dn_blk_words;
-                let w_cnt = nbr_local * dn_blk_words;
-                let slice_b = &raw_w[dn_base_b + w0 * 4..dn_base_b + (w0 + w_cnt) * 4];
-                dn_w.extend(slice_b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
-                dn_sc.extend_from_slice(&all_scales[md.sc_off + blk0..md.sc_off + blk0 + nbr_local]);
+            if direct {
+                // Whole Inner-TP width: the per-`br_h` bands are consecutive, so this is the whole
+                // tensor in file order — one `pread`, one checksum, no re-copy.
+                let n = md.word_count as usize;
+                ensure!(n == nbc_h * nbr_full * dn_blk_words, "{}: bad down word_count", path.display());
+                read_verified(&mut dn_w, md, n)?;
+                dn_sc.extend_from_slice(&all_scales[md.sc_off..md.sc_off + n_sc_local]);
+            } else {
+                let dn_base_b = ((md.word_off - first_word) as usize) * 4;
+                for br_h in 0..nbc_h {
+                    let blk0 = br_h * nbr_full + br0;
+                    let w0 = blk0 * dn_blk_words;
+                    let w_cnt = nbr_local * dn_blk_words;
+                    let slice_b = &raw_w[dn_base_b + w0 * 4..dn_base_b + (w0 + w_cnt) * 4];
+                    dn_w.extend(slice_b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+                    dn_sc.extend_from_slice(&all_scales[md.sc_off + blk0..md.sc_off + blk0 + nbr_local]);
+                }
             }
 
             gt_su.extend_from_slice(&all_susv[mg.su_off..mg.su_off + hidden]);

@@ -12,6 +12,10 @@ pub mod vision_encoder;
 pub mod vision_gpu;
 pub mod gpu;
 pub mod ptx_embed; // EMB1: every PTX module embedded at compile time (one-file deploy)
+/// Background sequential streaming of a model file into the page cache with io_uring (load-speed:
+/// one `read_to_end` is one read in flight, so the stock 128 KB block read-ahead caps it at
+/// ~1.2 GB/s on a device that does 4.3 GB/s).
+pub mod load_pf;
 /// S-B9-REL-PPL: alignment-safe reads of file-derived bytes (safetensors offsets are not
 /// guaranteed aligned; a bare `bytemuck::cast_slice` panics on them).
 pub mod podread;
