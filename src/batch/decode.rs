@@ -456,7 +456,17 @@ impl BatchScheduler {
 
         // Phase B: batched decode for the lanes Phase A did NOT serve (the served set is the
         // single source of truth — a source switch can never strand or double-serve a lane).
-        let batch_idx: Vec<usize> = (0..b).filter(|&i| !served[i]).collect();
+        // A lane whose budget is already spent (max_tokens 1: the prefill emitted its only token) must not
+        // take a Phase-B step: that step emits unconditionally, so it returned max_tokens + 1 tokens. The
+        // speculative paths check the budget before every emit; this is the plain path's equivalent.
+        for i in 0..b {
+            if !served[i] && !finished[i]
+                && self.lanes[i].as_ref().is_some_and(|l| l.schema.is_none() && l.generated >= l.max_new) {
+                finished[i] = true;
+            }
+        }
+        let batch_idx: Vec<usize> = (0..b).filter(|&i| !served[i] && !(finished[i]
+            && self.lanes[i].as_ref().is_some_and(|l| l.schema.is_none() && l.generated >= l.max_new))).collect();
         if mtp_dispatch_trace() && policy_active && !batch_idx.is_empty() {
             crate::reprintln!("[b31-trace] phaseB: b={} unserved={:?} (policy active but lanes fell to plain decode)",
                       b, batch_idx);
