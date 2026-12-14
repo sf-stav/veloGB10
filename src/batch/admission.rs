@@ -1269,7 +1269,10 @@ without them (this line prints once per boot)"));
         // If `w0` starts off the 32-token grid (e.g. after FrontierReplay or a `< 512` prompt ckpt),
         // align ONLY that single leading window to the next `512`-boundary so every remaining 8K chunk
         // runs on-grid with zero splits.
-        if self.prefix_cache && !c.prompt_logprobs {
+        // NUMERICS-BITWISE: windows are exactly the fixed grid (`bitwise_pf_grid`); the legacy anchor / 512-grid
+        // splits below would make a cold prompt's interior boundaries differ from a warm request's (it resumes at a
+        // grid snapshot), so the last window's width - and its bytes - would depend on the prefix cache.
+        if self.prefix_cache && !c.prompt_logprobs && !crate::exl3_forward::numerics_bitwise() {
             if w0 % 32 != 0 {
                 let next_grid = ((w0 / RING_CKPT_STRIDE) + 1) * RING_CKPT_STRIDE;
                 if next_grid < w1 {

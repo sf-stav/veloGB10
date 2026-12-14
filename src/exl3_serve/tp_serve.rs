@@ -858,8 +858,7 @@ pub fn parse_spec_sampling(args: &[String]) -> Result<(bool, Option<f32>)> {
         Some(v) => anyhow::bail!("--spec-sampling must be match or ratio (got '{v}')"),
     };
     if bitwise {
-        let fast = crate::opts::get(crate::opt!("spec-profile")).map_or(false, |v| v.trim().eq_ignore_ascii_case("fast"));
-        anyhow::ensure!(!fast, "--numerics bitwise refuses --spec-profile fast (budgeted expert sharing and relaxed acceptance are not exact)");
+        crate::exl3_forward::numerics_bitwise_check(true)?;
         crate::rprintln!("[exl3-serve] numerics: bitwise (seeded sampling keyed by token position; sampled lanes verify by the match rule; speculative tokens == plain decoding)");
     }
     let draft_temp: Option<f32> = match arg(args, "--draft-temperature") {

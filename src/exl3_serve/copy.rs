@@ -623,6 +623,10 @@ impl Exl3Scheduler {
     fn cpv_eval(&self, s: usize, solo: bool, plain_step: bool, p: usize, remaining: usize,
                 think_room: Option<usize>, busy: Option<f64>) -> Option<(crate::copy_prefill::Decision, usize, bool)> {
         use crate::copy_prefill as cp;
+        // NUMERICS-BITWISE: the prefill-width stretch judges copied rows with prefill arithmetic (documented to differ
+        // from the decode verify on near-ties) and is taken by a load/timing-dependent price: never under bitwise.
+        // Ordinary copy rounds (decode-verify rows) still run.
+        if crate::exl3_forward::numerics_bitwise() { return None; }
         let lane = self.lanes[s].as_ref()?;
         let cs = lane.copy.as_ref();
         let cursor = cs.and_then(|c| c.cursor());

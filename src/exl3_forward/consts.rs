@@ -175,6 +175,35 @@ pub fn numerics_bitwise_of(v: Option<&str>) -> bool {
     v.map_or(false, |v| v.trim().eq_ignore_ascii_case("bitwise"))
 }
 
+/// NUMERICS-BITWISE: why a resolved serving configuration cannot honour `--numerics bitwise` (None = it can). Pure, so
+/// both startup paths (EXL3 serve and the batch scheduler) apply the same rule to the RESOLVED settings, not to a
+/// profile name: explicit `--moe-budget` / `--accept-*` overrides are caught as well as `--spec-profile fast`.
+pub fn bitwise_conflict(cpu_sample: bool, sp: &crate::gpu::SpecProfileCfg) -> Option<&'static str> {
+    if cpu_sample {
+        return Some("--cpu-sample draws from an unseeded host RNG (not position-keyed); drop --cpu-sample");
+    }
+    if sp.fast {
+        return Some("--spec-profile fast (budgeted expert sharing, relaxed acceptance) is not exact");
+    }
+    if sp.moe_budget_active() {
+        return Some("--moe-budget shares experts across verify rows (verify != plain decoding); use --moe-budget 0");
+    }
+    if sp.pack_relax().0 != 0 {
+        return Some("--accept-top-k/--accept-margin/--accept-soft relax speculative acceptance; leave them at auto");
+    }
+    None
+}
+
+/// NUMERICS-BITWISE: the startup check (no-op unless `--numerics bitwise`). `is_exl3` picks the profile defaults.
+pub fn numerics_bitwise_check(is_exl3: bool) -> anyhow::Result<()> {
+    if !numerics_bitwise() { return Ok(()); }
+    let cpu_sample = crate::opts::var(crate::opt!("cpu-sample")).is_ok();
+    match bitwise_conflict(cpu_sample, &crate::gpu::spec_profile_cfg(is_exl3)) {
+        None => Ok(()),
+        Some(why) => anyhow::bail!("--numerics bitwise refused: {why}"),
+    }
+}
+
 /// NUMERICS-BITWISE: the sampler-counter advance of one round. auto = every row the round staged
 /// (today); bitwise = the tokens it emitted (a discarded row's uniform was never observed, so the
 /// next round may draw it again for the same position: the law is unchanged, and the stream equals
@@ -249,7 +278,26 @@ pub(super) static TAP_XCHECK_BAD: std::sync::atomic::AtomicUsize = std::sync::at
 
 #[cfg(test)]
 mod numerics_bitwise_tests {
-    use super::{ctr_advance, numerics_bitwise_of};
+    use super::{bitwise_conflict, ctr_advance, numerics_bitwise_of};
+
+    fn exact() -> crate::gpu::SpecProfileCfg {
+        crate::gpu::SpecProfileCfg { fast: false, moe_per_req: 0, moe_max_cap: 0, moe_keep: 4, moe_parseval: true,
+            moe_parseval_beta: -0.25, accept_top_k: 1, accept_margin: 0.0, accept_soft: 0.0, soft_gate_k: 0,
+            soft_gate_margin: 0.0 }
+    }
+
+    #[test]
+    fn conflict_rules_on_resolved_settings() {
+        assert_eq!(bitwise_conflict(false, &exact()), None);
+        assert!(bitwise_conflict(true, &exact()).is_some(), "cpu-sample");
+        assert!(bitwise_conflict(false, &crate::gpu::SpecProfileCfg { fast: true, ..exact() }).is_some());
+        // explicit overrides without the profile name
+        assert!(bitwise_conflict(false, &crate::gpu::SpecProfileCfg { moe_max_cap: 40, moe_per_req: 18, ..exact() }).is_some());
+        assert!(bitwise_conflict(false, &crate::gpu::SpecProfileCfg { accept_top_k: 3, accept_margin: 2.0, ..exact() }).is_some());
+        assert!(bitwise_conflict(false, &crate::gpu::SpecProfileCfg { accept_soft: 0.35, ..exact() }).is_some());
+        // a top-k override with zero margin stays exact (pack_relax == 0)
+        assert_eq!(bitwise_conflict(false, &crate::gpu::SpecProfileCfg { accept_top_k: 3, ..exact() }), None);
+    }
 
     #[test]
     fn parses_only_bitwise() {

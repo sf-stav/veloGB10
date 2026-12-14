@@ -242,7 +242,11 @@ impl BatchScheduler {
         // forced-token chains (`|V_valid| == 1`, 100% lossless at any T>=0) and DWarp schema-spliced
         // drafts verified under `set_verify_mask` BEFORE falling back to MTP or Phase-B decode.
         let mut gaad_served = false;
-        if b == 1 && !finished[0] && schema_lane {
+        // NUMERICS-BITWISE: GaaD accepts sampled schema drafts by its own draws (seed advanced per round), so a
+        // sampled schema lane decodes plain; greedy schema lanes keep GaaD (forced tokens == the masked argmax).
+        let gaad_ok = !(crate::exl3_forward::numerics_bitwise()
+            && self.lanes[0].as_ref().is_some_and(|l| !l.greedy));
+        if b == 1 && !finished[0] && schema_lane && gaad_ok {
             if let Some(done) = self.gaad_schema_step(0) {
                 gaad_served = true;
                 served[0] = true;
@@ -372,7 +376,11 @@ impl BatchScheduler {
                 crate::reprintln!("[dspark] ring frontier {} != lane pos {}: lane continues on MTP",
                           self.dspark.as_ref().map_or(0, |d| d.nprev()), lane.pos);
             }
-            if lane.df2_primed && !lane.df2_stale && ring_ok {
+            if crate::exl3_forward::numerics_bitwise() && !lane.greedy {
+                // NUMERICS-BITWISE: the DSpark sampled verify uses its own acceptance draws, not the plain sampler's
+                // position-keyed stream: the lane decodes plain (Phase B). Its ring now misses this step's taps.
+                if lane.df2_primed { self.lanes[0].as_mut().unwrap().df2_stale = true; }
+            } else if lane.df2_primed && !lane.df2_stale && ring_ok {
                 served[0] = true;
                 // WI1 v1: the greedy drafts on greedy lanes, the q=1 rejection-sampling verify on
                 // sampled lanes (the DF2 lane pair's shape; DSpark has no tree/selector variants).
