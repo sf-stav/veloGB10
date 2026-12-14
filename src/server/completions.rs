@@ -12,6 +12,7 @@ pub(super) async fn completions(
                                          req.frequency_penalty, req.min_p) {
         return bad_param(msg);
     }
+    let lp_as_ids = req.return_tokens_as_token_ids.unwrap_or(false);
     let logprobs_req = match completion_logprobs_param(req.logprobs) {
         Ok(n) => n,
         Err(msg) => return bad_param(msg),
@@ -242,6 +243,9 @@ pub(super) async fn completions(
                 let mut tt: Vec<serde_json::Value> = Vec::with_capacity(prompt_len + toks.len());
                 let mut to: Vec<usize> = Vec::with_capacity(prompt_len + toks.len());
                 let mut char_pos = 0usize;
+                // `return_tokens_as_token_ids`: tokens and top_logprobs keys become `token_id:<id>`; text_offset
+                // still counts the characters of the actual text.
+                let name = |id: u32, text: &str| if lp_as_ids { format!("token_id:{id}") } else { text.to_string() };
                 for (i, &tid) in prompt_tokens.iter().enumerate() {
                     let s = String::from_utf8_lossy(&state.tokenizer.token_bytes(tid, false)).into_owned();
                     to.push(char_pos);
@@ -253,10 +257,10 @@ pub(super) async fn completions(
                         let lp = plps.get(i - 1).copied();
                         tl.push(lp);
                         let mut m = serde_json::Map::new();
-                        if let Some(v) = lp { m.insert(s.clone(), serde_json::json!(v)); }
+                        if let Some(v) = lp { m.insert(name(tid, &s), serde_json::json!(v)); }
                         tt.push(serde_json::Value::Object(m));
                     }
-                    ts.push(s);
+                    ts.push(name(tid, &s));
                 }
                 for (i, &tid) in toks.iter().enumerate() {
                     let s = String::from_utf8_lossy(&state.tokenizer.token_bytes(tid, false)).into_owned();
@@ -267,16 +271,16 @@ pub(super) async fn completions(
                     let mut m = serde_json::Map::new();
                     if let Some((v, top)) = lp_opt {
                         if top.is_empty() {
-                            m.insert(s.clone(), serde_json::json!(v));
+                            m.insert(name(tid, &s), serde_json::json!(v));
                         } else {
                             for &(alt_id, alt_lp) in top {
-                                let k = String::from_utf8_lossy(&state.tokenizer.token_bytes(alt_id, false)).into_owned();
+                                let k = name(alt_id, &String::from_utf8_lossy(&state.tokenizer.token_bytes(alt_id, false)));
                                 m.entry(k).or_insert(serde_json::json!(alt_lp));
                             }
                         }
                     }
                     tt.push(serde_json::Value::Object(m));
-                    ts.push(s);
+                    ts.push(name(tid, &s));
                 }
                 json["choices"][0]["logprobs"] = serde_json::json!({
                     "tokens": ts, "token_logprobs": tl, "top_logprobs": tt, "text_offset": to,
@@ -303,7 +307,8 @@ pub(super) async fn completions(
             }
         }
     } else if logprobs_n.is_some() {
-        let mut lp_json = completion_logprobs_json(&state.tokenizer, &state.stop_ids, &toks, &lps, &gen_text)
+        let mut lp_json = completion_logprobs_json(&state.tokenizer, &state.stop_ids, &toks, &lps, &gen_text,
+            lp_as_ids)
             .unwrap_or_else(|| {
                 crate::reprintln!("[req] logprobs: the engine sent no entry for some output token(s); returning null");
                 serde_json::Value::Null

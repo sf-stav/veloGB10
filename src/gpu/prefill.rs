@@ -1539,11 +1539,13 @@ impl GpuModel {
             let token_id_dev = self.dev.alloc_zeros::<i32>(1).unwrap();
             if self.cfg.lm_head_fp32 {
                 let logits = self.logits_batch_f32(pool, &last, 1);
+                lp_capture::lp_capture_store_f32(&self.dev, &logits, v);
                 blaunch!(self, "argmax_f32_b", (1,1,1), (block,1,1), (block*8),
                     (*token_id_dev.device_ptr() as u64, d(&logits), v as i32, 1));
                 pool.release(logits, v);
             } else {
                 let logits = self.logits_batch(pool, &last, 1);
+                lp_capture::lp_capture_store_bf16(&self.dev, &logits, v);
                 blaunch!(self, "argmax_b", (1,1,1), (block,1,1), (block*8),
                     (*token_id_dev.device_ptr() as u64, d(&logits), v as i32, 1));
                 pool.release_bf16(logits, v);
@@ -1688,6 +1690,7 @@ impl GpuModel {
             let tlog = gtg.as_mut().unwrap();
             let w = self.lm_head.as_ref().unwrap_or(&self.embed);
             self.gemm_act(w, tl, tlog, h, v, 1);
+            lp_capture::lp_capture_store_bf16(&self.dev, tlog, v);
             let token_id_dev = self.dev.alloc_zeros::<i32>(1).unwrap();
             let block = 1024u32;
             blaunch!(self, "argmax_b", (1,1,1), (block,1,1), (block*8),
@@ -1721,6 +1724,7 @@ impl GpuModel {
         if self.cfg.lm_head_fp32 {
             // hy_v3: the first generated token comes from UNROUNDED fp32 logits (f32 twin kernels).
             let logits = self.logits_batch_f32(pool, &last, 1);
+            lp_capture::lp_capture_store_f32(&self.dev, &logits, v);
             blaunch!(self, "argmax_f32_b", (1,1,1), (block,1,1), (block*8),
                 (*token_id_dev.device_ptr() as u64, d(&logits), v as i32, 1));
             pool.release(logits, v);
@@ -1758,6 +1762,7 @@ impl GpuModel {
                     }
                 }
             }
+            lp_capture::lp_capture_store_bf16(&self.dev, &logits, v);
             blaunch!(self, "argmax_b", (1,1,1), (block,1,1), (block*8),
                 (*token_id_dev.device_ptr() as u64, d(&logits), v as i32, 1));
             pool.release_bf16(logits, v);

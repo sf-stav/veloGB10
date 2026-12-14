@@ -534,6 +534,7 @@ impl GpuModel {
                         (d(&logits), *bufs.mask_words_dev.device_ptr() as u64,
                          *bufs.mask_flags_dev.device_ptr() as u64, v as i32, batch as i32));
                 }
+                lp_capture::lp_capture_store_f32(&self.dev, &logits, v * batch);
                 if sampling {
                     blaunch!(self, "sample_f32_b", (batch as u32,1,1), (nthr,1,1), smem,
                         (*bufs.token_ids_dev.device_ptr() as u64, d(&logits),
@@ -559,6 +560,7 @@ impl GpuModel {
                         (d(&logits), *bufs.mask_words_dev.device_ptr() as u64,
                          *bufs.mask_flags_dev.device_ptr() as u64, v as i32, batch as i32));
                 }
+                lp_capture::lp_capture_store_bf16(&self.dev, &logits, v * batch);
                 if sampling {
                     blaunch!(self, "sample_b", (batch as u32,1,1), (nthr,1,1), smem,
                         (*bufs.token_ids_dev.device_ptr() as u64, d(&logits),
@@ -587,6 +589,26 @@ impl GpuModel {
         self.sync_stream();
         self.dev.dtoh_sync_copy(&bufs.token_ids_dev).unwrap()
             .into_iter().take(batch).map(|x| x as u32).collect()
+    }
+
+    /// `forward_decode` without the device-resident loop: the batch scheduler's non-resident path (schema and
+    /// decode-logprobs batches under `--device-loop on`) uploads the CURRENT token and position, which the resident
+    /// head (`ids_advance_b`) would overwrite and advance a second time. Identical to `forward_decode` with the loop off.
+    pub fn forward_decode_eager(&self, pool: &mut Pool, bufs: &mut DecodeBuffers,
+                                state: &mut BatchGpuState, kv_stride: usize, max_pc: usize, batch: usize) -> Vec<u32> {
+        self.forward_decode_gpu(pool, bufs, state, kv_stride, max_pc, batch);
+        self.sync_stream();
+        self.dev.dtoh_sync_copy(&bufs.token_ids_dev).unwrap()
+            .into_iter().take(batch).map(|x| x as u32).collect()
+    }
+
+    /// `forward_decode_sample_gpu` without the device-resident loop (see `forward_decode_eager`).
+    pub fn forward_decode_sample_gpu_eager(&self, pool: &mut Pool, bufs: &mut DecodeBuffers,
+                                           state: &mut BatchGpuState, kv_stride: usize, max_pc: usize, batch: usize) -> Vec<u32> {
+        self.decode_sample_gpu_core(pool, bufs, state, kv_stride, max_pc, batch);
+        self.sync_stream();
+        let ids: Vec<i32> = self.dev.dtoh_sync_copy(&bufs.token_ids_dev).unwrap();
+        ids.into_iter().take(batch).map(|x| x as u32).collect()
     }
 
     /// Decode with CPU sampling (for non-greedy requests). Reads logits to host,
@@ -618,6 +640,7 @@ impl GpuModel {
             self.sync_stream();
             let lh: Vec<f32> = self.dev.dtoh_sync_copy(&logits).unwrap();
             pool.release(logits, v * batch);
+            lp_capture::lp_capture_store_host(|| lh[..v * batch].to_vec());
             return (0..batch).map(|i| {
                 crate::sampler::sample_with_min_p(&lh[i*v..(i+1)*v], temps[i], top_ks[i], top_ps[i], min_ps[i])
             }).collect();
@@ -630,6 +653,7 @@ impl GpuModel {
         self.sync_stream();
         let lh: Vec<half::bf16> = self.dev.dtoh_sync_copy(&logits).unwrap();
         pool.release_bf16(logits, v * batch);
+        lp_capture::lp_capture_store_host(|| lh[..v * batch].iter().map(|x| x.to_f32()).collect());
 
         (0..batch).map(|i| {
             let col: Vec<f32> = lh[i*v..(i+1)*v].iter().map(|x| half::bf16::to_f32(*x)).collect();

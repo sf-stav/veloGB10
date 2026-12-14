@@ -684,6 +684,10 @@ struct CompletionRequest {
     /// alternatives (`choices[].logprobs` = tokens / token_logprobs / top_logprobs / text_offset).
     #[serde(default)]
     logprobs: Option<u32>,
+    /// vLLM extension: render `logprobs.tokens` and the `top_logprobs` keys as `token_id:<id>` instead of
+    /// text (exact ids for eval harnesses; two tokens that print the same string stay distinct).
+    #[serde(default)]
+    return_tokens_as_token_ids: Option<bool>,
     /// S-B9-REL-SMALLFIXES item 6: OpenAI streaming options. `include_usage: true` adds the final
     /// usage chunk to a streamed completion (it was accepted and dropped: a known v0.7.3 gap).
     #[serde(default)]

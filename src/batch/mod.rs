@@ -185,6 +185,11 @@ struct Lane {
     schema: Option<std::sync::Arc<crate::json_schema::SchemaMask>>,
     schema_state: u32,
     tx: crate::server::TokTx,
+    /// Decode log probabilities: `Some(n)` = send a `TokEvent::Logprob` (with the n most likely
+    /// alternatives) before every emitted token. Such a lane never speculates (no drafter or MTP prime,
+    /// no copy-span round): it decodes on the eager Phase-B core, which reads its logits row back
+    /// (`gpu::lp_capture_*`). Only set when `decode_logprobs_ok()` (TP=1).
+    logprobs: Option<u8>,
     /// MTP KV cursor: the main-model position of the last committed token = next MTP write pos - 1.
     /// Only meaningful when this lane is served via the MTP path.
     mtp_pos: usize,
@@ -325,6 +330,7 @@ impl Lane {
         // not — and a wrong-but-fast speculative emission is exactly the failure class W2 exists
         // wired for schemas: those lanes take the plain (masked) decode path. W2 v1.
         active && self.mtp_primed && !self.mtp_stale && (self.schema.is_none() || self.greedy)
+            && self.logprobs.is_none()
     }
 }
 
@@ -368,6 +374,8 @@ struct PfCursor {
     first_sent: bool,
     prompt_logprobs: bool,
     prompt_lps: Vec<f32>,
+    /// Decode log probabilities requested (see `Lane::logprobs`).
+    logprobs: Option<u8>,
     pf_hash_str: String,
     df2_primed_ok: bool,
     dspark_primed_ok: bool,
@@ -478,6 +486,13 @@ const COPY_MTP_EVAL_WINDOW: u64 = 32;
 /// KV positions kept beyond the requested output: MTP draft/verify plus re-prime slop,
 /// or one guard row for plain decode. (PR #4 — the admission contract, shared with the
 /// server's context budget; see `admit` for dev's clamp-before-reject refinement.)
+/// Whether this process's batch scheduler serves decode log probabilities (TP=1 only: under TP no rank
+/// holds a full logits row). Set once at boot by the serve entry; false = requests are served without
+/// them (`logprobs: null`, counted), exactly as before.
+static DECODE_LP_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_decode_logprobs_ok(on: bool) { DECODE_LP_OK.store(on, std::sync::atomic::Ordering::Relaxed); }
+pub fn decode_logprobs_ok() -> bool { DECODE_LP_OK.load(std::sync::atomic::Ordering::Relaxed) }
+
 pub fn decode_headroom(mtp_active: bool) -> usize {
     if mtp_active { MAX_AUTO_DEPTH + 8 } else { 1 }
 }
