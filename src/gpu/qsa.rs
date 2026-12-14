@@ -13,6 +13,8 @@ use super::*;
 pub struct QsaIn<'a> {
     pub idx: &'a GpuIndexer,
     pub keys_ptr: u64,
+    /// Raw keys are FP8 e4m3 rows (--kv-cache nvfp4 main layers; the MTP head stays bf16).
+    pub fp8_keys: bool,
     pub logical_ptr: u64,
     pub path_ptr: u64,
     pub cps_ptr: u64,
@@ -34,7 +36,7 @@ impl GpuModel {
         // mirror/scratch (prefill); SealKV is served by gqa_attn_sel_splitk_sealkv_{k4v2,k2v2}[_gq]
         // (decode/verify) and by dequant_kv_sealkv_{k4v2,k2v2}_b (prefill).
         assert!(!(self.kv_quant || self.kv_tq || self.kv_k8v8),
-                "qwen4_exp QSA sparse attention reads a bf16, k8v4, or sealkv KV cache: use --kv-cache bf16|k8v4|sealkv|sealkv-k4v2|sealkv-k2v2 (or --max-seq-len <= {})", self.qsa_limit());
+                "qwen4_exp QSA sparse attention reads a bf16, k8v4, nvfp4, or sealkv KV cache: use --kv-cache bf16|k8v4|nvfp4|sealkv|sealkv-k4v2|sealkv-k2v2 (or --max-seq-len <= {})", self.qsa_limit());
         true
     }
 
@@ -70,7 +72,7 @@ impl GpuModel {
         if !self.qsa_enabled(kv_stride) { return None; }
         let idx = fa.indexer.as_ref()?;
         let keys = state.qsa_keys.get(li).and_then(|k| k.as_ref()).expect("qwen4_exp QSA: raw-key cache missing for a full-attention layer");
-        Some(QsaIn { idx, keys_ptr: d(keys), logical_ptr, path_ptr, cps_ptr })
+        Some(QsaIn { idx, keys_ptr: d(keys), fp8_keys: self.kv_nvfp4, logical_ptr, path_ptr, cps_ptr })
     }
 
     /// Indexer inputs of the MTP head: its raw-key cache is the tail of its K buffer (`mtp_kc_elems`).
@@ -78,7 +80,7 @@ impl GpuModel {
         if !self.qsa_enabled(kv_stride) { return None; }
         let idx = fa.indexer.as_ref()?;
         let keys_ptr = mtp_kc_ptr + (self.mtp_kv_heads() * kv_stride * self.cfg.head_dim * 2) as u64;
-        Some(QsaIn { idx, keys_ptr, logical_ptr, path_ptr: 0, cps_ptr: 0 })
+        Some(QsaIn { idx, keys_ptr, fp8_keys: false, logical_ptr, path_ptr: 0, cps_ptr: 0 })
     }
 
     /// index_qk_proj on `batch` columns → `[qk_dim, batch]` bf16 (heads*hd q | raw key), and the q
@@ -98,18 +100,18 @@ impl GpuModel {
     /// Decode / verify selection: writes the columns' raw keys at (slot_ids[b], pos[b]), scores every
     /// complete block of each column's visible ranks, keeps the top-k blocks + tail. Returns
     /// (sel `[batch][sel_max]` i32 cache columns, pos_sel `[batch]` = nsel-1), pool-owned.
-    pub(crate) fn qsa_select_cols(&self, pool: &mut Pool, idx: &GpuIndexer, hidden: &B, keys_ptr: u64, stride: usize,
+    pub(crate) fn qsa_select_cols(&self, pool: &mut Pool, idx: &GpuIndexer, hidden: &B, keys_ptr: u64, fp8_keys: bool, stride: usize,
                                   pos_ptr: u64, logical_ptr: u64, slot_ids_ptr: u64, path_ptr: u64, cps_ptr: u64,
                                   cos: &S, sin: &S, batch: usize, max_pc: usize) -> (S, S) {
         let cfg = &self.cfg;
         let (hdx, heads, ratio) = (cfg.indexer_head_dim, cfg.indexer_n_heads, cfg.indexer_compress_ratio);
         let (qk, qk_dim) = self.qsa_qk(pool, idx, hidden, cos, sin, batch);
-        blaunch!(self, "qsa_key_write_b", grid(batch*hdx), (256,1,1), 0,
+        blaunch!(self, if fp8_keys { "qsa_key_write_fp8_b" } else { "qsa_key_write_b" }, grid(batch*hdx), (256,1,1), 0,
             (keys_ptr, d(&qk), pos_ptr, slot_ids_ptr, stride as i32, 0i32, qk_dim as i32, (heads*hdx) as i32, hdx as i32, batch as i32));
         let nblk_stride = (max_pc / ratio).max(1);
         let scores = pool.get(batch * nblk_stride);
         let geom: u64 = pack_qsa_geom(stride, qk_dim, nblk_stride);
-        blaunch!(self, "qsa_score_b", (nblk_stride.div_ceil(8) as u32, batch as u32, 1), (256,1,1), 0,
+        blaunch!(self, if fp8_keys { "qsa_score_fp8_b" } else { "qsa_score_b" }, (nblk_stride.div_ceil(8) as u32, batch as u32, 1), (256,1,1), 0,
             (d(&scores), d(&qk), keys_ptr, logical_ptr, slot_ids_ptr, path_ptr, cps_ptr, d(&idx.params), geom as i64));
         let sel_max = self.qsa_limit();
         let sel = pool.get(batch * sel_max);
@@ -150,14 +152,14 @@ impl GpuModel {
     /// Prefill selection for a chain of `n` tokens at positions pos_start.. into ONE slot (`keys_ptr`
     /// = that slot's raw-key base): block keys are built once from the committed raw keys, then every
     /// query is scored against the blocks it can see. Same return contract as `qsa_select_cols`.
-    pub(crate) fn qsa_select_prefill(&self, pool: &mut Pool, idx: &GpuIndexer, hidden: &B, keys_ptr: u64, stride: usize,
+    pub(crate) fn qsa_select_prefill(&self, pool: &mut Pool, idx: &GpuIndexer, hidden: &B, keys_ptr: u64, fp8_keys: bool, stride: usize,
                                      pos_start: usize, n: usize, cos: &S, sin: &S) -> Option<(S, S, bool)> {
         let cfg = &self.cfg;
         let (hdx, heads, ratio) = (cfg.indexer_head_dim, cfg.indexer_n_heads, cfg.indexer_compress_ratio);
         let timing = crate::opts::var(crate::opt!("qsa-time")).is_ok();
         let t0 = std::time::Instant::now();
         let (qk, qk_dim) = self.qsa_qk(pool, idx, hidden, cos, sin, n);
-        blaunch!(self, "qsa_key_write_b", grid(n*hdx), (256,1,1), 0,
+        blaunch!(self, if fp8_keys { "qsa_key_write_fp8_b" } else { "qsa_key_write_b" }, grid(n*hdx), (256,1,1), 0,
             (keys_ptr, d(&qk), 0u64, 0u64, stride as i32, pos_start as i32, qk_dim as i32, (heads*hdx) as i32, hdx as i32, n as i32));
         if pos_start + n <= self.qsa_limit() {
             // Every query of this window sees at most `limit` tokens: the indexer would select every
@@ -177,7 +179,7 @@ impl GpuModel {
                 (d(&sel), d(&pos_sel), d(&pos_sel), 0u64, 0u64, 0u64, d(&idx.params), 1i32, pos_start as i32));
         } else {
             let blocks = pool.get_bf16(nblk * hdx);
-            blaunch!(self, "qsa_block_keys_b", (nblk.div_ceil(8) as u32,1,1), (256,1,1), 0,
+            blaunch!(self, if fp8_keys { "qsa_block_keys_fp8_b" } else { "qsa_block_keys_b" }, (nblk.div_ceil(8) as u32,1,1), (256,1,1), 0,
                 (d(&blocks), keys_ptr, d(&idx.params), nblk as i32, -1i32));
             if timing { self.sync_stream(); eprintln!("[qsa-time] prefill n={n} pos_start={pos_start}: qk+keys+blocks {:.2} ms", t0.elapsed().as_secs_f32()*1e3); }
             // Milestone 4 (Item #7): AttnEx Fused Streaming SMEM Top-K + ADIndex G=16 query-group
@@ -321,20 +323,21 @@ impl GpuModel {
              n as i32, pos_ratio, sel_ptr, pos_sel_ptr, self.qsa_limit() as i32));
     }
 
-    /// Direct on-the-fly `k8v4` QSA Tensor-Core prefill (zero `kv_mirror`, zero `kdq`/`vdq`),
-    /// using the 8-query shared-bank `_g8` kernel whenever `ADIndex G=16` is active (`8x` KV reuse!).
+    /// Direct on-the-fly packed-KV QSA Tensor-Core prefill (zero `kv_mirror`, zero
+    /// `kdq`/`vdq`): k8v4 or nvfp4, dispatched on `self.kv_nvfp4`. Uses the 8-query
+    /// shared-bank `_g8` kernel whenever `ADIndex G=16` is active (`8x` KV reuse!).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn qsa_attn_prefill_k8v4_ptrs(&self, attn: &mut B, q: &B, kc_ptr: u64, vc_ptr: u64, stride: usize,
+    pub(crate) fn qsa_attn_prefill_direct_tc_ptrs(&self, attn: &mut B, q: &B, kc_ptr: u64, vc_ptr: u64, stride: usize,
                                              nh: usize, nkv: usize, hd: usize, scale: f32, n: usize, pos_start: usize,
                                              sel_ptr: u64, pos_sel_ptr: u64, adindex_grouped: bool) {
         let nh_packed = pack_nh(nh, hd, nkv);
         if self.can_qsa_g8_tc(nh, nkv, hd, n, adindex_grouped) {
             let pos_ratio = ((pos_start as i64) << 16) | (self.cfg.indexer_compress_ratio as i64);
-            blaunch!(self, "gqa_attn_sel_prefill_tc_k8v4_g8", ((n.div_ceil(8) * nkv) as u32, 1, 1), (512, 1, 1), 0,
+            blaunch!(self, if self.kv_nvfp4 { "gqa_attn_sel_prefill_tc_nvfp4_g8" } else { "gqa_attn_sel_prefill_tc_k8v4_g8" }, ((n.div_ceil(8) * nkv) as u32, 1, 1), (512, 1, 1), 0,
                 (d(attn), d(q), kc_ptr, vc_ptr, stride as i32, nh_packed, fbits(scale),
                  n as i32, pos_ratio, sel_ptr, pos_sel_ptr, self.qsa_limit() as i32));
         } else {
-            blaunch!(self, "gqa_attn_sel_prefill_tc_k8v4", ((n * nkv) as u32, 1, 1), (128, 1, 1), 0,
+            blaunch!(self, if self.kv_nvfp4 { "gqa_attn_sel_prefill_tc_nvfp4" } else { "gqa_attn_sel_prefill_tc_k8v4" }, ((n * nkv) as u32, 1, 1), (128, 1, 1), 0,
                 (d(attn), d(q), kc_ptr, vc_ptr, stride as i32, nh_packed, fbits(scale), n as i32, sel_ptr, pos_sel_ptr, self.qsa_limit() as i32));
         }
     }
@@ -645,6 +648,177 @@ mod qsa_adindex_tests {
     }
 
     #[test]
+    fn qsa_direct_tc_nvfp4_parity() {
+        use cudarc::driver::{CudaDevice, DevicePtr, LaunchAsync, LaunchConfig};
+        use cudarc::nvrtc::Ptx;
+        use half::bf16;
+
+        let dev = CudaDevice::new(0).expect("CUDA device");
+        let ptx = Ptx::from_src(crate::ptx_embed::GPU_BATCH);
+        // Own load list: missing nvfp4 PTX must not take k8v4/SealKV coverage down.
+        let fnames = [
+            "write_kv_prefill_nvfp4", "write_kv_b_nvfp4", "dequant_kv_nvfp4",
+            "gqa_attn_sel_prefill_tc", "gqa_attn_sel_prefill_tc_nvfp4",
+        ];
+        dev.load_ptx(ptx, "gpu_batch_qsa_nvfp4_t", &fnames).expect("load_ptx");
+        let f = |n: &str| dev.get_func("gpu_batch_qsa_nvfp4_t", n).unwrap();
+
+        let (nh, nkv, hd) = (16usize, 2usize, 256usize);
+        let nh_packed = pack_nh(nh, hd, nkv);
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let seq_len = 240usize;
+        let n_q = 8usize;
+        let sel_max = 96usize;
+        let stride = seq_len + 16;
+
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let mut next_f = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((rng >> 40) as f32) * (1.0 / 16777216.0) - 0.5
+        };
+        let q_h: Vec<bf16> = (0..n_q * nh * hd).map(|_| bf16::from_f32(next_f() * 1.2)).collect();
+        let mut k_h: Vec<bf16> = (0..seq_len * nkv * hd).map(|_| bf16::from_f32(next_f() * 1.2)).collect();
+        let v_h: Vec<bf16> = (0..seq_len * nkv * hd).map(|_| bf16::from_f32(next_f() * 1.2)).collect();
+        // tie block (t=0, kvh=0, blk=0): amax=6.0, all 7 E2M1 midpoints both signs.
+        for (i, x) in [6.0f32, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0,
+                       -0.25, -0.75, -1.25, -1.75, -2.5, -3.5, -5.0, -6.0].iter().enumerate() {
+            k_h[i] = bf16::from_f32(*x);
+        }
+        let mut sel_h = vec![-1i32; n_q * sel_max];
+        let mut pos_sel_h = vec![0i32; n_q];
+        for q_i in 0..n_q {
+            let mut list = Vec::new();
+            for t in (0..32).step_by(3) { list.push(t as i32); }
+            for t in (32 + q_i..192).step_by(4) { list.push(t as i32); }
+            for t in (192..232 + q_i).step_by(2) { list.push(t as i32); }
+            assert!(list.len() <= sel_max);
+            for (j, &pos) in list.iter().enumerate() { sel_h[q_i * sel_max + j] = pos; }
+            pos_sel_h[q_i] = (list.len() - 1) as i32;
+        }
+        let q_d = dev.htod_sync_copy(&q_h).unwrap();
+        let k_d = dev.htod_sync_copy(&k_h).unwrap();
+        let v_d = dev.htod_sync_copy(&v_h).unwrap();
+        let sel_d = dev.htod_sync_copy(&sel_h).unwrap();
+        let pos_sel_d = dev.htod_sync_copy(&pos_sel_h).unwrap();
+
+        let kdq_d = dev.alloc_zeros::<bf16>(nkv * seq_len * hd).unwrap();
+        let vdq_d = dev.alloc_zeros::<bf16>(nkv * seq_len * hd).unwrap();
+        let row_bytes = hd / 2 + hd / 16; // 144 B at hd=256: codes + e4m3 scales
+        let kc_nv = dev.alloc_zeros::<u8>(nkv * stride * row_bytes).unwrap();
+        let vc_nv = dev.alloc_zeros::<u8>(nkv * stride * row_bytes).unwrap();
+        let out_nref_d = dev.alloc_zeros::<bf16>(n_q * nh * hd).unwrap();
+        let out_ndir_d = dev.alloc_zeros::<bf16>(n_q * nh * hd).unwrap();
+        unsafe {
+            let g = ((seq_len * nkv * (hd / 16)).div_ceil(256) as u32, 1, 1);
+            f("write_kv_prefill_nvfp4").launch(
+                LaunchConfig { grid_dim: g, block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                (*kc_nv.device_ptr() as u64, *vc_nv.device_ptr() as u64, *k_d.device_ptr() as u64, *v_d.device_ptr() as u64,
+                 stride as i32, nkv as i32, hd as i32, seq_len as i32, 0i32),
+            ).unwrap();
+            for (dq, cache) in [(&kdq_d, &kc_nv), (&vdq_d, &vc_nv)] {
+                f("dequant_kv_nvfp4").launch(
+                    LaunchConfig { grid_dim: g, block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                    (*dq.device_ptr() as u64, *cache.device_ptr() as u64, nkv as i32, stride as i32, hd as i32, seq_len as i32, 0i32, seq_len as i32),
+                ).unwrap();
+            }
+            f("gqa_attn_sel_prefill_tc").launch(
+                LaunchConfig { grid_dim: ((n_q * nkv) as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 },
+                (*out_nref_d.device_ptr() as u64, *q_d.device_ptr() as u64, *kdq_d.device_ptr() as u64, *vdq_d.device_ptr() as u64,
+                 seq_len as i32, nh_packed, fbits(scale), n_q as i32, *sel_d.device_ptr() as u64, *pos_sel_d.device_ptr() as u64, sel_max as i32),
+            ).unwrap();
+            f("gqa_attn_sel_prefill_tc_nvfp4").launch(
+                LaunchConfig { grid_dim: ((n_q * nkv) as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 },
+                (*out_ndir_d.device_ptr() as u64, *q_d.device_ptr() as u64, *kc_nv.device_ptr() as u64, *vc_nv.device_ptr() as u64,
+                 stride as i32, nh_packed, fbits(scale), n_q as i32, *sel_d.device_ptr() as u64, *pos_sel_d.device_ptr() as u64, sel_max as i32),
+            ).unwrap();
+        }
+        dev.synchronize().unwrap();
+        let nr = dev.dtoh_sync_copy(&out_nref_d).unwrap();
+        let nd = dev.dtoh_sync_copy(&out_ndir_d).unwrap();
+        let max_nv = nr.iter().zip(&nd).map(|(a, b)| (a.to_f32() - b.to_f32()).abs()).fold(0.0f32, f32::max);
+        // oracle: bit-identical to dequant + BF16 TC.
+        assert_eq!(max_nv, 0.0, "gqa_attn_sel_prefill_tc_nvfp4 max diff {max_nv} != 0");
+
+        fn e4m3_val(b: u8) -> f32 {
+            let (sign, exp, man) = ((b >> 7) as i32, ((b >> 3) & 0xF) as i32, (b & 7) as f32);
+            let v = if exp == 0 { man / 8.0 * 2f32.powi(-6) }
+                    else { (1.0 + man / 8.0) * 2f32.powi(exp - 7) };
+            if sign == 1 { -v } else { v }
+        }
+        fn f32_to_e4m3(x: f32) -> u8 {
+            let mut best = 0u8;
+            let mut best_err = f32::INFINITY;
+            for b in 0u8..=0x7E {
+                let err = (e4m3_val(b) - x).abs();
+                if err < best_err || (err == best_err && b % 2 == 0 && best % 2 == 1) {
+                    best = b; best_err = err;
+                }
+            }
+            best
+        }
+        fn e2m1_code(x: f32) -> u8 {
+            let a = x.abs();
+            let mag = (a > 0.25) as u8 + (a >= 0.75) as u8 + (a > 1.25) as u8
+                + (a >= 1.75) as u8 + (a > 2.5) as u8 + (a >= 3.5) as u8 + (a > 5.0) as u8;
+            mag | if x < 0.0 && mag != 0 { 8 } else { 0 }
+        }
+        let kc_host = dev.dtoh_sync_copy(&kc_nv).unwrap();
+        assert_eq!(&kc_host[0..8], &[0x07, 0x22, 0x44, 0x66, 0xA0, 0xCA, 0xEC, 0xFE],
+                   "nvfp4 tie codes (ties-to-even) regressed");
+        assert_eq!(kc_host[hd / 2], 0x38, "nvfp4 tie-block scale != e4m3(1.0)");
+        for kvh in 0..nkv {
+            for t in 0..seq_len {
+                let row = &k_h[(t * nkv + kvh) * hd..(t * nkv + kvh + 1) * hd];
+                let packed = &kc_host[(kvh * stride + t) * row_bytes..(kvh * stride + t + 1) * row_bytes];
+                for blk in 0..hd / 16 {
+                    let xs: Vec<f32> = row[blk * 16..blk * 16 + 16].iter().map(|v| v.to_f32()).collect();
+                    let amax = xs.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                    let s = if amax > 0.0 { e4m3_val(f32_to_e4m3(amax / 6.0)) } else { 0.0 };
+                    let inv_s = if s > 0.0 { 1.0 / s } else { 0.0 };
+                    assert_eq!(packed[hd / 2 + blk], f32_to_e4m3(amax / 6.0),
+                               "nvfp4 scale kvh={kvh} t={t} blk={blk}");
+                    for j in 0..8 {
+                        let want = e2m1_code(xs[2 * j] * inv_s)
+                            | (e2m1_code(xs[2 * j + 1] * inv_s) << 4);
+                        assert_eq!(packed[blk * 8 + j], want,
+                                   "nvfp4 code kvh={kvh} t={t} blk={blk} j={j}");
+                    }
+                }
+            }
+        }
+
+        // decode write (write_kv_b_nvfp4) == prefill write, byte for byte.
+        let kc_b = dev.alloc_zeros::<u8>(nkv * stride * row_bytes).unwrap();
+        let vc_b = dev.alloc_zeros::<u8>(nkv * stride * row_bytes).unwrap();
+        let t_one = 137usize;
+        let k_one: Vec<bf16> = (0..nkv * hd).map(|i| k_h[(t_one * nkv) * hd + i]).collect();
+        let v_one: Vec<bf16> = (0..nkv * hd).map(|i| v_h[(t_one * nkv) * hd + i]).collect();
+        let k_one_d = dev.htod_sync_copy(&k_one).unwrap();
+        let v_one_d = dev.htod_sync_copy(&v_one).unwrap();
+        let pos_d = dev.htod_sync_copy(&[t_one as i32]).unwrap();
+        let slot_d = dev.htod_sync_copy(&[0i32]).unwrap();
+        unsafe {
+            f("write_kv_b_nvfp4").launch(
+                LaunchConfig { grid_dim: ((nkv * (hd / 16)).div_ceil(256) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                (*kc_b.device_ptr() as u64, *vc_b.device_ptr() as u64, *k_one_d.device_ptr() as u64, *v_one_d.device_ptr() as u64,
+                 *pos_d.device_ptr() as u64, stride as i32, nkv as i32, hd as i32, 1i32, *slot_d.device_ptr() as u64),
+            ).unwrap();
+        }
+        dev.synchronize().unwrap();
+        let kc_b_host = dev.dtoh_sync_copy(&kc_b).unwrap();
+        let vc_host = dev.dtoh_sync_copy(&vc_nv).unwrap();
+        let vc_b_host = dev.dtoh_sync_copy(&vc_b).unwrap();
+        for kvh in 0..nkv {
+            let at = (kvh * stride + t_one) * row_bytes;
+            assert_eq!(&kc_b_host[at..at + row_bytes], &kc_host[at..at + row_bytes],
+                       "write_kv_b_nvfp4 K row kvh={kvh} differs from prefill write");
+            assert_eq!(&vc_b_host[at..at + row_bytes], &vc_host[at..at + row_bytes],
+                       "write_kv_b_nvfp4 V row kvh={kvh} differs from prefill write");
+        }
+        crate::reprintln!("[qsa-direct-tc test] gqa_attn_sel_prefill_tc_nvfp4: max_diff={max_nv:.6} + quantizer golden + decode-write parity PASS!");
+    }
+
+    #[test]
     fn qsa_g8_shared_bank_parity() {
         use cudarc::driver::{CudaDevice, DevicePtr, LaunchAsync, LaunchConfig};
         use cudarc::nvrtc::Ptx;
@@ -657,6 +831,7 @@ mod qsa_adindex_tests {
             "write_kv_prefill_k8v4", "dequant_kv_k8v4", "dequant_kv_q4",
             "gqa_attn_sel_prefill_tc", "gqa_attn_sel_prefill_tc_k8v4",
             "gqa_attn_sel_prefill_tc_g8", "gqa_attn_sel_prefill_tc_k8v4_g8",
+            "write_kv_prefill_nvfp4", "dequant_kv_nvfp4", "gqa_attn_sel_prefill_tc_nvfp4_g8",
         ];
         dev.load_ptx(ptx, "gpu_batch_qsa_g8_t", &fnames).expect("load_ptx");
         let f = |n: &str| dev.get_func("gpu_batch_qsa_g8_t", n).unwrap();
@@ -722,6 +897,14 @@ mod qsa_adindex_tests {
         let out_bf_g8  = dev.alloc_zeros::<bf16>(n * nh * hd).unwrap();
         let out_q_ref  = dev.alloc_zeros::<bf16>(n * nh * hd).unwrap();
         let out_q_g8   = dev.alloc_zeros::<bf16>(n * nh * hd).unwrap();
+        // g8: nvfp4 staging vs bf16 on the same plane.
+        let row_bytes = hd / 2 + hd / 16;
+        let kc_nv = dev.alloc_zeros::<u8>(nkv * stride * row_bytes).unwrap();
+        let vc_nv = dev.alloc_zeros::<u8>(nkv * stride * row_bytes).unwrap();
+        let kdq_nv = dev.alloc_zeros::<bf16>(nkv * seq_len * hd).unwrap();
+        let vdq_nv = dev.alloc_zeros::<bf16>(nkv * seq_len * hd).unwrap();
+        let out_bf_nv_g8 = dev.alloc_zeros::<bf16>(n * nh * hd).unwrap();
+        let out_nv_g8    = dev.alloc_zeros::<bf16>(n * nh * hd).unwrap();
 
         unsafe {
             let g = ((seq_len * nkv * (hd / 16)).div_ceil(256) as u32, 1, 1);
@@ -761,17 +944,47 @@ mod qsa_adindex_tests {
                  stride as i32, nh_packed, fbits(scale), n as i32, pos_ratio,
                  *sel_d.device_ptr() as u64, *pos_sel_d.device_ptr() as u64, sel_max as i32),
             ).unwrap();
+            f("write_kv_prefill_nvfp4").launch(
+                LaunchConfig { grid_dim: g, block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                (*kc_nv.device_ptr() as u64, *vc_nv.device_ptr() as u64, *k_d.device_ptr() as u64, *v_d.device_ptr() as u64,
+                 stride as i32, nkv as i32, hd as i32, seq_len as i32, 0i32),
+            ).unwrap();
+            f("dequant_kv_nvfp4").launch(
+                LaunchConfig { grid_dim: g, block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                (*kdq_nv.device_ptr() as u64, *kc_nv.device_ptr() as u64, nkv as i32, stride as i32, hd as i32, seq_len as i32, 0i32, seq_len as i32),
+            ).unwrap();
+            f("dequant_kv_nvfp4").launch(
+                LaunchConfig { grid_dim: g, block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                (*vdq_nv.device_ptr() as u64, *vc_nv.device_ptr() as u64, nkv as i32, stride as i32, hd as i32, seq_len as i32, 0i32, seq_len as i32),
+            ).unwrap();
+            f("gqa_attn_sel_prefill_tc_g8").launch(
+                LaunchConfig { grid_dim: ((n.div_ceil(8) * nkv) as u32, 1, 1), block_dim: (512, 1, 1), shared_mem_bytes: 0 },
+                (*out_bf_nv_g8.device_ptr() as u64, *q_d.device_ptr() as u64, *kdq_nv.device_ptr() as u64, *vdq_nv.device_ptr() as u64,
+                 seq_len as i32, nh_packed, fbits(scale), n as i32, pos_ratio,
+                 *sel_d.device_ptr() as u64, *pos_sel_d.device_ptr() as u64, sel_max as i32),
+            ).unwrap();
+            f("gqa_attn_sel_prefill_tc_nvfp4_g8").launch(
+                LaunchConfig { grid_dim: ((n.div_ceil(8) * nkv) as u32, 1, 1), block_dim: (512, 1, 1), shared_mem_bytes: 0 },
+                (*out_nv_g8.device_ptr() as u64, *q_d.device_ptr() as u64, *kc_nv.device_ptr() as u64, *vc_nv.device_ptr() as u64,
+                 stride as i32, nh_packed, fbits(scale), n as i32, pos_ratio,
+                 *sel_d.device_ptr() as u64, *pos_sel_d.device_ptr() as u64, sel_max as i32),
+            ).unwrap();
         }
         dev.synchronize().unwrap();
         let bf_ref = dev.dtoh_sync_copy(&out_bf_ref).unwrap();
         let bf_g8  = dev.dtoh_sync_copy(&out_bf_g8).unwrap();
         let q_ref  = dev.dtoh_sync_copy(&out_q_ref).unwrap();
         let q_g8   = dev.dtoh_sync_copy(&out_q_g8).unwrap();
+        let bf_nv_g8 = dev.dtoh_sync_copy(&out_bf_nv_g8).unwrap();
+        let nv_g8    = dev.dtoh_sync_copy(&out_nv_g8).unwrap();
         let d_bf = bf_ref.iter().zip(&bf_g8).map(|(a, b)| (a.to_f32() - b.to_f32()).abs()).fold(0.0f32, f32::max);
         let d_q  = q_ref.iter().zip(&q_g8).map(|(a, b)| (a.to_f32() - b.to_f32()).abs()).fold(0.0f32, f32::max);
+        let d_nv = nv_g8.iter().zip(&bf_nv_g8).map(|(a, b)| (a.to_f32() - b.to_f32()).abs()).fold(0.0f32, f32::max);
         assert!(d_bf <= 1e-3, "gqa_attn_sel_prefill_tc_g8 max diff {d_bf} > 1e-3");
         assert!(d_q  <= 1e-3, "gqa_attn_sel_prefill_tc_k8v4_g8 max diff {d_q} > 1e-3");
-        crate::reprintln!("[qsa-g8 test] bf16_g8 max_diff={d_bf:.6}, k8v4_g8 max_diff={d_q:.6} (pos_start={pos_start}, n={n}) PASS!");
+        // 0 tolerance: only the staging path differs from bf16 _g8.
+        assert_eq!(d_nv, 0.0, "gqa_attn_sel_prefill_tc_nvfp4_g8 max diff {d_nv} != 0");
+        crate::reprintln!("[qsa-g8 test] bf16_g8 max_diff={d_bf:.6}, k8v4_g8 max_diff={d_q:.6}, nvfp4_g8 max_diff={d_nv:.6} (pos_start={pos_start}, n={n}) PASS!");
     }
 
     #[test]

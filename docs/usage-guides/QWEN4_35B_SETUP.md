@@ -185,6 +185,9 @@ Nodes require **no model path and no other flags**. The head preslices **2D `(EP
 
 *(Pass `--kv-cache sealkv` (alias `sealkv-k4v2`, `3.69 bpw`, `10.52 GiB`/active 1M slot, `7.23 GiB`/warm 1M `PrefixPool` entry) or `--kv-cache sealkv-k2v2` (`2.69 bpw`, `9.27 GiB`/active 1M slot, `5.98 GiB`/warm 1M `PrefixPool` entry) on any TP=1/2/3/4/6/8 launch — `TpConfig` ships the KV layout automatically to zero-config `--node` workers.)*
 
+**NVFP4 KV (`--kv-cache nvfp4`):** 144 B per K/V head row at head_dim 256 (E2M1 codes + FP8 e4m3
+scale per 16, split), FP8 QSA raw keys at 128 B/token/layer; 7,040 B/token all-in at 10 layers x
+2 heads (k8v4 12,800, sealkv-k4v2 7,280). Stock per-lane allocation.
 ### Single machine (TP=1) — Zero Extra Drafter Download (Bundled Native `MTP.0`)
 
 ```bash

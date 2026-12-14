@@ -478,6 +478,8 @@ pub(super) fn mem_budget_report(model_dir: &str, cfg: &gb10_inference::qwen::Con
         KM::K8v4 => ((hd / 16) as f64 * 32.0 / (2.0 * hd as f64), true),
         // k8v8: 20 B per 16 elems on BOTH channels = 40/32 = 1.25 B/elem (vs bf16 2.0).
         KM::K8v8 => (1.25, true),
+        // nvfp4: 144 B row per 256 elems both channels = 0.5625 B/elem (4.5 bpw).
+        KM::Nvfp4 => (0.5625, true),
         KM::Tq => {
             let row = if gb10_inference::opts::var(gb10_inference::opt!("kv-tq")).ok().as_deref() == Some("3") { 118.0 } else { 102.0 };
             (row / (2.0 * hd as f64), true)
@@ -511,7 +513,7 @@ pub(super) fn mem_budget_report(model_dir: &str, cfg: &gb10_inference::qwen::Con
             .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()))
         .map(|kb| kb * 1024).unwrap_or(0);
     let fmt = |b: f64| format!("{b:.1}");
-    let kv_label = match kv_mode { KM::Bf16 => "bf16", KM::Q4 => "q4", KM::Tq => "tq", KM::K8v4 => "k8v4", KM::K8v8 => "k8v8", KM::SealKvK4v2 => "sealkv-k4v2", KM::SealKvK2v2 => "sealkv-k2v2" };
+    let kv_label = match kv_mode { KM::Bf16 => "bf16", KM::Q4 => "q4", KM::Tq => "tq", KM::K8v4 => "k8v4", KM::K8v8 => "k8v8", KM::Nvfp4 => "nvfp4", KM::SealKvK4v2 => "sealkv-k4v2", KM::SealKvK2v2 => "sealkv-k2v2" };
     let dbg_mb = gb10_inference::boot_report::debug();
     if dbg_mb {
     eprintln!("[mem-budget] {} ({}), max-seq-len {max_seq_len}, batch {max_batch}, kv-cache {}",

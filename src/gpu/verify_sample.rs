@@ -566,6 +566,8 @@ impl GpuModel {
             // Phase Q3: Qwen4 QSA with `_gq` GQA-packed decode/verify is O(1) capped at 2,051 keys
             // (~0.68 ms across all 10 QSA layers regardless of 2K..1M context length!).
             0.15f32
+        } else if self.kv_nvfp4 {
+            0.85f32
         } else if self.kv_k8v4 {
             1.00f32
         } else if self.kv_k8v8 {

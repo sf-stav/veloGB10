@@ -23,6 +23,19 @@ impl GpuModel {
         (hd / 16) * 20
     }
 
+    /// NVFP4 KV row bytes: hd/2 + hd/16 (144 at hd 256) = KVFP4_ROW_BYTES.
+    pub fn kvfp4_row_bytes(&self, hd: usize) -> usize {
+        assert!(self.kv_nvfp4 && hd % 16 == 0, "nvfp4 layout needs [kv-nvfp4] and hd % 16 == 0");
+        assert!(hd % 128 == 0 && hd <= 512, "the nvfp4 KV readers need head_dim % 128 == 0 and <= 512 (got {hd}); use --kv-cache bf16");
+        hd / 2 + hd / 16
+    }
+
+    pub fn qsa_key_row_bytes(&self) -> usize {
+        if self.kv_nvfp4 { self.cfg.indexer_head_dim } else { self.cfg.indexer_head_dim * 2 }
+    }
+    #[inline]
+    pub fn kv_nvfp4(&self) -> bool { self.kv_nvfp4 }
+
     /// TurboQuant row stride: 52 B (b=2 K, [kv-tq]=1) or 68 B (b=3 K, [kv-tq]=3) for both
     /// K and V rows; the d=128 layout — see TQ_ROW_BYTES / TQ_ROW_BYTES_B3.
     pub fn tq_row_bytes(&self) -> usize {
@@ -38,6 +51,7 @@ impl GpuModel {
         }
         else if self.kv_tq { KVCacheMode::Tq }
         else if self.kv_k8v8 { KVCacheMode::K8v8 }
+        else if self.kv_nvfp4 { KVCacheMode::Nvfp4 }
         else if self.kv_k8v4 { KVCacheMode::K8v4 }
         else if self.kv_quant { KVCacheMode::Q4 }
         else { KVCacheMode::Bf16 }
@@ -58,6 +72,7 @@ impl GpuModel {
     /// time (K rows 20 B/16, V rows 12 B/16) — size sites must use the per-channel halves.
     pub fn kv_k_elems_per_pos(&self) -> usize {
         if self.kv_tq { self.tq_row_bytes() / 2 }
+        else if self.kv_nvfp4 { self.kvfp4_row_bytes(self.cfg.head_dim) / 2 }
         else if self.kv_k8v4 || self.kv_k8v8 { self.kv_k_row_bytes(self.cfg.head_dim) / 2 }
         else if self.kv_quant { self.kvq_row_bytes(self.cfg.head_dim) / 2 }
         else { self.cfg.head_dim }
@@ -67,6 +82,7 @@ impl GpuModel {
     /// under k8v8 both channels are the int8-block layout; otherwise K and V share one size.
     pub fn kv_v_elems_per_pos(&self) -> usize {
         if self.kv_tq { self.tq_row_bytes() / 2 }
+        else if self.kv_nvfp4 { self.kvfp4_row_bytes(self.cfg.head_dim) / 2 }
         else if self.kv_k8v8 { self.kv_k_row_bytes(self.cfg.head_dim) / 2 }
         else if self.kv_k8v4 || self.kv_quant { self.kvq_row_bytes(self.cfg.head_dim) / 2 }
         else { self.cfg.head_dim }
@@ -77,7 +93,8 @@ impl GpuModel {
 }
 
 impl GpuModel {
-    pub fn new_batch_state(&self, kv_slots: usize, state_slots: usize, max_seq_len: usize) -> BatchGpuState {        let cfg = &self.cfg;
+    pub fn new_batch_state(&self, kv_slots: usize, state_slots: usize, max_seq_len: usize) -> BatchGpuState {
+        let cfg = &self.cfg;
         let stride = max_seq_len;
         let mut k_cache = vec![];
         let mut v_cache = vec![];
@@ -183,7 +200,8 @@ impl GpuModel {
         // context length (kv_stride > budget+ratio-1; below it every block is selected — dense).
         let qsa_keys: Vec<Option<B>> = cfg.layer_types.iter().map(|lt| {
             if matches!(lt, LayerType::FullAttention) && self.qsa_enabled(stride) {
-                Some(self.dev.alloc_zeros::<half::bf16>(kv_slots * stride * cfg.indexer_head_dim).unwrap())
+                let elems = kv_slots * stride * self.qsa_key_row_bytes() / 2;
+                Some(self.dev.alloc_zeros::<half::bf16>(elems).unwrap())
             } else { None }
         }).collect();
         BatchGpuState {
@@ -615,10 +633,11 @@ impl GpuModel {
         if self.qsa_enabled(kv_stride) {
             let hdx = self.cfg.indexer_head_dim;
             let scratch = pool.get_bf16(len * hdx);
+            let row_units = self.qsa_key_row_bytes() / 2;
             for keys in state.qsa_keys.iter().flatten() {
                 for dir in 0..2i32 {
-                    blaunch!(self, "qsa_compact_b", grid(len * hdx), (256,1,1), 0,
-                        (d(keys), d(&scratch), sp_ptr, len as i32, pos_start as i32, slot as i32, kv_stride as i32, hdx as i32, dir));
+                    blaunch!(self, "qsa_compact_b", grid(len * row_units), (256,1,1), 0,
+                        (d(keys), d(&scratch), sp_ptr, len as i32, pos_start as i32, slot as i32, kv_stride as i32, row_units as i32, dir));
                 }
             }
             pool.release_bf16(scratch, len * hdx);
@@ -643,7 +662,7 @@ impl GpuModel {
             pool.release_bf16(vs, len * nkv * hd);
             return;
         }
-        if self.kv_quant || self.kv_tq || self.kv_k8v4 || self.kv_k8v8 {
+        if self.kv_quant || self.kv_tq || self.kv_k8v4 || self.kv_k8v8 || self.kv_nvfp4 {
             // Per-channel row sizes: k8v4 is the first mode where K and V diverge (K 20 B/16,
             // V 12 B/16) — the scratch buffers are sized per channel and the k8v4 kernel's grid
             // spans K+V bytes (the shared-rb q4/TQ kernels copy both caches per element over
@@ -651,8 +670,9 @@ impl GpuModel {
             let (k_rb, v_rb) = if self.kv_tq { (self.tq_row_bytes(), self.tq_row_bytes()) }
                                else if self.kv_k8v4 { (self.kv_k_row_bytes(hd), self.kvq_row_bytes(hd)) }
                                else if self.kv_k8v8 { (self.kv_k_row_bytes(hd), self.kv_k_row_bytes(hd)) } // both channels 20 B/16
+                               else if self.kv_nvfp4 { (self.kvfp4_row_bytes(hd), self.kvfp4_row_bytes(hd)) }
                                else { (self.kvq_row_bytes(hd), self.kvq_row_bytes(hd)) };
-            let (total, k_scratch, v_scratch) = if self.kv_k8v4 || self.kv_k8v8 {
+            let (total, k_scratch, v_scratch) = if self.kv_k8v4 || self.kv_k8v8 || self.kv_nvfp4 {
                 (len * nkv * (k_rb + v_rb), len * nkv * k_rb / 2, len * nkv * v_rb / 2)
             } else {
                 (len * nkv * k_rb, len * nkv * k_rb / 2, len * nkv * v_rb / 2)
@@ -671,6 +691,10 @@ impl GpuModel {
                              slot as i32, nkv as i32, kv_stride as i32, dir));
                     } else if self.kv_k8v4 {
                         blaunch!(self, "compact_kv_k8v4", grid(total as usize), (256,1,1), 0,
+                            (kc, vc, d(&ks), d(&vs), sp_ptr, len as i32, pos_start as i32,
+                             slot as i32, nkv as i32, kv_stride as i32, hd as i32, dir));
+                    } else if self.kv_nvfp4 {
+                        blaunch!(self, "compact_kv_nvfp4", grid(total as usize), (256,1,1), 0,
                             (kc, vc, d(&ks), d(&vs), sp_ptr, len as i32, pos_start as i32,
                              slot as i32, nkv as i32, kv_stride as i32, hd as i32, dir));
                     } else if self.kv_k8v8 {
@@ -823,7 +847,7 @@ impl GpuModel {
                         total += (nkv * pos_len * self.kv_v_elems_per_pos() * 2) as u64;
                     }
                     if state.qsa_keys.get(li).and_then(|o| o.as_ref()).is_some() {
-                        total += (pos_len * cfg.indexer_head_dim * 2) as u64;
+                        total += (pos_len * self.qsa_key_row_bytes()) as u64;
                     }
                 }
                 LayerType::LinearAttention => {
@@ -996,8 +1020,8 @@ impl GpuModel {
                     if let Some(qk_src) = state.qsa_keys.get(li).and_then(|o| o.as_ref()) {
                         let hdx = cfg.indexer_head_dim;
                         let qb = self.dev.alloc_zeros::<half::bf16>(pos_len * hdx)?;
-                        let q_copy_b = pos_len * hdx * 2;
-                        let q_off = (kv_slot * kv_stride * hdx * 2) as u64;
+                        let q_copy_b = pos_len * self.qsa_key_row_bytes();
+                        let q_off = (kv_slot * kv_stride * self.qsa_key_row_bytes()) as u64;
                         unsafe {
                             cudarc::driver::result::memcpy_dtod_async(
                                 *qb.device_ptr(), *qk_src.device_ptr() + q_off, q_copy_b, stream)?;
@@ -1216,8 +1240,8 @@ impl GpuModel {
                     if let Some(qk_dst) = state.qsa_keys.get(li).and_then(|o| o.as_ref()) {
                         let hdx = cfg.indexer_head_dim;
                         let qb = &snap.qsa_keys[qsa_idx];
-                        let q_copy_b = pos_len * hdx * 2;
-                        let q_off = (dst_kv_slot * kv_stride * hdx * 2) as u64;
+                        let q_copy_b = pos_len * self.qsa_key_row_bytes();
+                        let q_off = (dst_kv_slot * kv_stride * self.qsa_key_row_bytes()) as u64;
                         unsafe {
                             cudarc::driver::result::memcpy_dtod_async(
                                 *qk_dst.device_ptr() + q_off, *qb.device_ptr(), q_copy_b, stream)?;
@@ -1383,9 +1407,9 @@ impl GpuModel {
             }
             if let Some(qk) = state.qsa_keys.get(li).and_then(|o| o.as_ref()) {
                 let hdx = cfg.indexer_head_dim;
-                let q_copy_b = pos_len * hdx * 2;
-                let q_dst = *qk.device_ptr() + (dst_kv_slot * kv_stride * hdx * 2) as u64;
-                let q_src = *qk.device_ptr() + (src_kv_slot * kv_stride * hdx * 2) as u64;
+                let q_copy_b = pos_len * self.qsa_key_row_bytes();
+                let q_dst = *qk.device_ptr() + (dst_kv_slot * kv_stride * self.qsa_key_row_bytes()) as u64;
+                let q_src = *qk.device_ptr() + (src_kv_slot * kv_stride * self.qsa_key_row_bytes()) as u64;
                 unsafe {
                     cudarc::driver::result::memcpy_dtod_async(q_dst, q_src, q_copy_b, stream)?;
                 }

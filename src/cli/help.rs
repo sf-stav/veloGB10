@@ -539,7 +539,7 @@ println!("  --probe-exl3-ltrows      Sequence-parallel precondition (synthetic):
     println!("  SESSION BEHAVIOR FLAGS");
     println!("════════════════════════════════════════════════════════════════════════════════");
     println!();
-    println!("  --kv-cache bf16|q4|tq|tq3|k8v4|k8v8|sealkv|sealkv-k4v2|sealkv-k2v2  KV cache format");
+    println!("  --kv-cache bf16|q4|tq|tq3|k8v4|k8v8|nvfp4|sealkv|sealkv-k4v2|sealkv-k2v2  KV cache format");
     println!("                           (sealkv = k4v2 3.69 bpw; sealkv-k2v2 = 2.69 bpw; q4/tq/k8v4/k8v8; bf16 = default)");
     println!("  --kv-cache f32|f16|fp8|q8|q4k  EXL3 packs: attention KV format (default q8 = H32-rotated int8");
     println!("                           + f16 per-32 scale, the reference implementation's -cq 8; q4k = the");

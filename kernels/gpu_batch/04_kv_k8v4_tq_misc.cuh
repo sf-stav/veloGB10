@@ -242,6 +242,148 @@ extern "C" __global__ void dequant_kv_k8v4(__nv_bfloat16* out, const unsigned ch
     for (int i = 0; i < KVQ_BLK; i++) o[i] = f2b(x[i]);
 }
 
+
+// NVFP4 KV: [hd/2 E2M1 codes][hd/16 e4m3 scales] = 144 B/head at hd 256, K and V.
+// s = e4m3(amax/6) rounded first, codes = nearest E2M1 of x/s (ties to even), no global scale.
+// Deterministic per (kvh, position); dequant e2m1*e4m3 is exact in bf16.
+#define KVFP4_ROW_BYTES(hd) ((hd) / 2 + (hd) / KVQ_BLK)
+
+__device__ __forceinline__ float e2m1_f(uint8_t c);   // defined in 08 (arithmetic decode)
+
+// f32 -> E2M1 code, ties to even code.
+__device__ __forceinline__ unsigned char kvfp4_e2m1_code(float x) {
+    const float a = fabsf(x);
+    // midpoints of {0,.5,1,1.5,2,3,4,6}
+    const unsigned mag = (a > 0.25f) + (a >= 0.75f) + (a > 1.25f) + (a >= 1.75f)
+                       + (a > 2.5f) + (a >= 3.5f) + (a > 5.0f);
+    return (unsigned char)(mag | (x < 0.f && mag ? 8 : 0));
+}
+
+__device__ __forceinline__ void kvfp4_pack16(const __nv_bfloat16* x, unsigned char* codes,
+                                             unsigned char* scale_out) {
+    float amax = 0.f;
+    #pragma unroll
+    for (int i = 0; i < KVQ_BLK; i++) amax = fmaxf(amax, fabsf(b2f(x[i])));
+    const float s = amax > 0.f ? e4m3_f(f32_to_e4m3(amax / 6.0f)) : 0.f;
+    const float inv_s = s > 0.f ? 1.0f / s : 0.f;
+    #pragma unroll
+    for (int j = 0; j < KVQ_BLK / 2; j++) {
+        const unsigned char lo = kvfp4_e2m1_code(b2f(x[2 * j]) * inv_s);
+        const unsigned char hi = kvfp4_e2m1_code(b2f(x[2 * j + 1]) * inv_s);
+        codes[j] = (unsigned char)(lo | (hi << 4));
+    }
+    *scale_out = f32_to_e4m3(s);
+}
+
+__device__ __forceinline__ void kvfp4_unpack16(const unsigned char* codes, unsigned char scale,
+                                               float* x) {
+    const float s = e4m3_f(scale);
+    #pragma unroll
+    for (int j = 0; j < KVQ_BLK / 2; j++) {
+        x[2 * j]     = e2m1_f(codes[j] & 0xF) * s;
+        x[2 * j + 1] = e2m1_f(codes[j] >> 4) * s;
+    }
+}
+
+// write_kv_b_nvfp4 — quantize + write one token's K/V (decode/verify path), q4 launch shape.
+extern "C" __global__ void write_kv_b_nvfp4(unsigned char* k_cache, unsigned char* v_cache,
+        const __nv_bfloat16* k_new, const __nv_bfloat16* v_new,
+        const int* pos, int stride, int nkv, int hd, int B, const int* slot_ids) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int nb = hd / KVQ_BLK;
+    const int total = B * nkv * nb;
+    if (idx >= total) return;
+    const int b = idx / (nkv * nb);
+    const int rem = idx % (nkv * nb);
+    const int h = rem / nb;
+    const int blk = rem % nb;
+    const int slot = slot_ids[b];
+    const long long crow = ((long long)slot * nkv + h) * (long long)stride + pos[b];
+    const long long rb = KVFP4_ROW_BYTES(hd);
+    __nv_bfloat16 tmp[KVQ_BLK];
+    #pragma unroll
+    for (int i = 0; i < KVQ_BLK; i++)
+        tmp[i] = k_new[((long long)b * nkv * hd + h * hd) + blk * KVQ_BLK + i];
+    kvfp4_pack16(tmp, k_cache + crow * rb + blk * 8, k_cache + crow * rb + hd / 2 + blk);
+    #pragma unroll
+    for (int i = 0; i < KVQ_BLK; i++)
+        tmp[i] = v_new[((long long)b * nkv * hd + h * hd) + blk * KVQ_BLK + i];
+    kvfp4_pack16(tmp, v_cache + crow * rb + blk * 8, v_cache + crow * rb + hd / 2 + blk);
+}
+
+// write_kv_prefill_nvfp4 — quantize + append N tokens' K/V for one slot.
+extern "C" __global__ void write_kv_prefill_nvfp4(unsigned char* k_cache, unsigned char* v_cache,
+        const __nv_bfloat16* k_new, const __nv_bfloat16* v_new,
+        int stride, int nkv, int hd, int N, int pos_start) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int nb = hd / KVQ_BLK;
+    const int total = N * nkv * nb;
+    if (idx >= total) return;
+    const int t = idx / (nkv * nb);
+    const int rem = idx % (nkv * nb);
+    const int h = rem / nb;
+    const int blk = rem % nb;
+    const long long crow = ((long long)h * (long long)stride) + (pos_start + t);
+    const long long rb = KVFP4_ROW_BYTES(hd);
+    __nv_bfloat16 tmp[KVQ_BLK];
+    #pragma unroll
+    for (int i = 0; i < KVQ_BLK; i++)
+        tmp[i] = k_new[((long long)t * nkv * hd + h * hd) + blk * KVQ_BLK + i];
+    kvfp4_pack16(tmp, k_cache + crow * rb + blk * 8, k_cache + crow * rb + hd / 2 + blk);
+    #pragma unroll
+    for (int i = 0; i < KVQ_BLK; i++)
+        tmp[i] = v_new[((long long)t * nkv * hd + h * hd) + blk * KVQ_BLK + i];
+    kvfp4_pack16(tmp, v_cache + crow * rb + blk * 8, v_cache + crow * rb + hd / 2 + blk);
+}
+
+// compact_kv_nvfp4 — verbatim packed-row copy (K and V rows share the 144 B shape).
+extern "C" __global__ void compact_kv_nvfp4(unsigned char* k_cache, unsigned char* v_cache,
+    unsigned char* ks, unsigned char* vs, const int* src_pos, int len, int pos_start,
+    int slot, int nkv, int stride, int hd, int dir) {
+    const int rb = KVFP4_ROW_BYTES(hd);
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = len * nkv * 2 * rb;
+    if (idx >= total) return;
+    const int k = idx / (nkv * 2 * rb);
+    const int rem = idx % (nkv * 2 * rb);
+    const int h = rem / (2 * rb);
+    const int dv = rem % (2 * rb);
+    const long long cache_pos = (dir == 0) ? (pos_start + src_pos[k]) : (pos_start + k);
+    const long long cbase = (((long long)slot * nkv + h) * stride + cache_pos);
+    const long long sbase = ((long long)k * nkv + h);
+    if (dv < rb) {
+        const long long coff = cbase * rb + dv;
+        const long long soff = sbase * rb + dv;
+        if (dir == 0) { ks[soff] = k_cache[coff]; } else { k_cache[coff] = ks[soff]; }
+    } else {
+        const int vdv = dv - rb;
+        const long long coff = cbase * rb + vdv;
+        const long long soff = sbase * rb + vdv;
+        if (dir == 0) { vs[soff] = v_cache[coff]; } else { v_cache[coff] = vs[soff]; }
+    }
+}
+
+// dequant_kv_nvfp4 — expand packed rows to bf16 scratch ([kvh][pos][hd], dequant_kv_q4 contract).
+// Channel-agnostic: launched for K then V.
+extern "C" __global__ void dequant_kv_nvfp4(__nv_bfloat16* out, const unsigned char* cache,
+        int nkv, int stride, int hd, int n_pos, int pos_start, int out_stride) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int nb = hd / KVQ_BLK;
+    const int total = n_pos * nkv * nb;
+    if (idx >= total) return;
+    const int t = idx / (nkv * nb);
+    const int rem = idx % (nkv * nb);
+    const int h = rem / nb;
+    const int blk = rem % nb;
+    const long long crow = ((long long)h * (long long)stride) + (pos_start + t);
+    const unsigned char* row = cache + crow * (long long)KVFP4_ROW_BYTES(hd);
+    float x[KVQ_BLK];
+    kvfp4_unpack16(row + blk * 8, row[hd / 2 + blk], x);
+    __nv_bfloat16* o = out + ((long long)h * out_stride + t) * hd + blk * KVQ_BLK;
+    #pragma unroll
+    for (int i = 0; i < KVQ_BLK; i++) o[i] = f2b(x[i]);
+}
+
 // ===================================================================================================
 // TurboQuant KV (E4, GB10_KV_TQ=1) — 3.5-bit pack-at-write rotated-domain KV cache.
 // Reference: /tmp/tq_ref2 (REPORT.md + tq.py + goldens) + HY3_TURBOQUANT_KV_PLAN.md.
