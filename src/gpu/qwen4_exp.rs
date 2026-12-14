@@ -7,6 +7,14 @@ use super::*;
 // qwen4_exp (Qwen3.8-Flash-Next): hyper-connections + PLE — the GpuModel side of the kernels at the
 // end of kernels/gpu_batch.cu. Everything here is family-gated by `cfg.is_q4()` at the call sites.
 // =====================================================================================================
+/// A device-resident qwen4 PLE table read by `GpuModel::preload_ple_table` while the trunk loaded.
+pub(super) struct PlePreload {
+    meta: crate::ple::PleTableMeta,
+    buf: cudarc::driver::CudaSlice<u8>,
+    /// Seconds the background read took; reported at attach time so the boot log keeps its order.
+    secs: f32,
+}
+
 impl GpuModel {
     /// `--ple-offload ssd` (env [ple-offload]=ssd): keep the n-gram table on disk and `pread` the
     /// rows each forward needs. Costs one host round-trip per forward (graphs off); saves ~11–31 GB.
@@ -49,6 +57,86 @@ impl GpuModel {
     /// Attach the PLE n-gram table to an assembled PLE layer: NVFP4 records (`ple_ngram_nvfp4.json`,
     /// 96-B for dim=160 or 72-B for dim=128) OR raw BF16 shards (`shard_0..N-1.weight` from
     /// `model.safetensors.index.json`), either device-resident or SSD-offloaded (`--ple-offload ssd|auto`).
+    /// Read the NVFP4 n-gram table straight into a device buffer.
+    ///
+    /// Parallel slice reads: one `read_exact` of an 11.5 GB table streams at ~1.2 GB/s when the
+    /// block layer read-ahead is small (the stock 128 KB), because a single reader has one I/O in
+    /// flight; the same bytes at 4 MB read-ahead run at ~4 GB/s. `--load-workers` slice readers keep
+    /// the NVMe queue busy on either setting, the same parallelism it gives the `moe_L*.tffp5` host
+    /// images. Each reader keeps a 1 GiB rolling host buffer, so peak host memory is `workers` GiB
+    /// regardless of table size.
+    fn read_ple_device(dev: &Arc<CudaDevice>, meta: &crate::ple::PleTableMeta) -> anyhow::Result<cudarc::driver::CudaSlice<u8>> {
+        use std::os::unix::fs::FileExt;
+        let total = meta.total_rows * meta.record_bytes;
+        let buf = dev.alloc_zeros::<u8>(total)?;
+        let workers = crate::opts::var(crate::opt!("load-workers")).ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.clamp(1, 16))
+            .unwrap_or(8);
+        let base = *buf.device_ptr();
+        let chunk = (total / workers).max(1);
+        let mut first_err: Option<anyhow::Error> = None;
+        std::thread::scope(|s| {
+            let mut hs = Vec::new();
+            for w in 0..workers {
+                let lo = w * chunk;
+                if lo >= total { break; }
+                let hi = if w + 1 == workers { total } else { (lo + chunk).min(total) };
+                let path = meta.file.clone();
+                let dev = dev.clone();
+                hs.push(s.spawn(move || -> anyhow::Result<()> {
+                    // CUDA contexts are per-thread: bind this reader's thread to the device before
+                    // its H2D copy (cudarc's `bind_to_thread`).
+                    dev.bind_to_thread()?;
+                    let f = std::fs::File::open(&path)?;
+                    let mut hb = vec![0u8; (hi - lo).min(1 << 30)];
+                    let mut off = lo;
+                    while off < hi {
+                        let n = (hi - off).min(hb.len());
+                        f.read_exact_at(&mut hb[..n], off as u64)?;
+                        unsafe {
+                            cudarc::driver::result::memcpy_htod_sync(base + off as u64, &hb[..n])?;
+                        }
+                        off += n;
+                    }
+                    Ok(())
+                }));
+            }
+            for h in hs {
+                match h.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => { first_err.get_or_insert(e); }
+                    Err(_) => { first_err.get_or_insert(anyhow::anyhow!("PLE reader thread panicked")); }
+                }
+            }
+        });
+        if let Some(e) = first_err { return Err(e); }
+        if let Ok(f) = std::fs::File::open(&meta.file) { crate::cluster::evict_file_cache(&f, 0, 0); }
+        Ok(buf)
+    }
+
+    /// Start the device-resident qwen4 PLE table read on a background thread, so its ~11.5 GB lands
+    /// while the trunk loads instead of after it (the read is 3.1 s of a 14 s weights stage on this
+    /// box, 3.7 s at the stock read-ahead). `None` = no NVFP4 sidecar, or `--ple-offload ssd` keeps
+    /// the table on disk anyway.
+    pub(super) fn preload_ple_table(
+        dev: &Arc<CudaDevice>,
+        model_dir: &std::path::Path,
+    ) -> Option<std::thread::JoinHandle<anyhow::Result<PlePreload>>> {
+        if !model_dir.join("ple_ngram_nvfp4.json").is_file() || Self::ple_offload_ssd() {
+            return None;
+        }
+        let dev = dev.clone();
+        let dir = model_dir.to_path_buf();
+        std::thread::Builder::new().name("ple-preload".into()).spawn(move || {
+            dev.bind_to_thread()?;
+            let meta = crate::ple::PleTableMeta::load(&dir)?;
+            let t = std::time::Instant::now();
+            let buf = Self::read_ple_device(&dev, &meta)?;
+            Ok(PlePreload { meta, buf, secs: t.elapsed().as_secs_f32() })
+        }).ok()
+    }
+
     pub(super) fn attach_ple_table(
         dev: &Arc<CudaDevice>,
         ple: &mut GpuPle,
@@ -56,11 +144,17 @@ impl GpuModel {
         ple_layer: usize,
         use_ssd: bool,
         use_bf12: bool,
+        pre: Option<PlePreload>,
     ) -> anyhow::Result<()> {
         let t0 = std::time::Instant::now();
         let heads = ple.hash.ngram_heads();
         if model_dir.join("ple_ngram_nvfp4.json").is_file() {
-            let meta = crate::ple::PleTableMeta::load(model_dir)?;
+            // A boot starts this read on a background thread while the trunk loads
+            // (`preload_ple_table`); without one it happens here, in line.
+            let (meta, pre) = match pre {
+                Some(p) => (p.meta, Some((p.buf, p.secs))),
+                None => (crate::ple::PleTableMeta::load(model_dir)?, None),
+            };
             anyhow::ensure!(meta.total_rows == ple.hash.total_rows,
                 "PLE table has {} rows, config.json implies {} (vocab base / heads mismatch)", meta.total_rows, ple.hash.total_rows);
             ple.gs = dev.htod_sync_copy(&meta.shard_global_scales)?;
@@ -68,6 +162,7 @@ impl GpuModel {
             ple.dim = meta.dim;
             ple.rec_bytes = meta.record_bytes;
             ple.stage = dev.alloc_zeros::<u8>(ple.stage_rows * heads * meta.record_bytes)?;
+            let total = meta.total_rows * meta.record_bytes;
             if use_ssd {
                 let ssd = crate::ple::PleSsd::open(meta)?;
                 println!("PLE n-gram table: SSD-resident NVFP4 ({}, {} rows, dim={}, {} B/row, {:.2} GB on disk) — rows are read per forward",
@@ -75,24 +170,13 @@ impl GpuModel {
                          (ssd.meta.total_rows * ssd.meta.record_bytes) as f64 / 1e9);
                 ple.table = PleTable::Ssd(ssd);
             } else {
-                use std::io::Read;
-                let total = meta.total_rows * meta.record_bytes;
-                let buf = dev.alloc_zeros::<u8>(total)?;
-                let mut f = std::fs::File::open(&meta.file)?;
-                let mut chunk = vec![0u8; 1 << 30];
-                let mut off = 0usize;
-                while off < total {
-                    let n = (total - off).min(chunk.len());
-                    f.read_exact(&mut chunk[..n])?;
-                    unsafe {
-                        cudarc::driver::result::memcpy_htod_sync(*buf.device_ptr() + off as u64, &chunk[..n])?;
-                    }
-                    off += n;
-                }
-                crate::cluster::evict_file_cache(&f, 0, 0);
+                let (buf, secs, how) = match pre {
+                    Some((b, s)) => (b, s, " (background read, overlapped with the trunk load)"),
+                    None => (Self::read_ple_device(dev, &meta)?, t0.elapsed().as_secs_f32(), ""),
+                };
                 dev.synchronize()?;
-                println!("PLE n-gram table: device-resident NVFP4 ({:.2} GB, {} rows, dim={}, {} B/row) in {:.1}s",
-                         total as f64 / 1e9, meta.total_rows, meta.dim, meta.record_bytes, t0.elapsed().as_secs_f32());
+                println!("PLE n-gram table: device-resident NVFP4 ({:.2} GB, {} rows, dim={}, {} B/row) in {:.1}s{how}",
+                         total as f64 / 1e9, meta.total_rows, meta.dim, meta.record_bytes, secs);
                 ple.table = PleTable::Device(buf);
             }
             return Ok(());

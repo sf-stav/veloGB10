@@ -645,7 +645,7 @@ ALL OPTIONS (the complete accepted set; the day-to-day launch subset: --help)
     --load-force <1|unsafe>            bypass the load memory guard (unsafe = also on qwen4_exp)  [off]
     --load-pipe-cap-gb <N>             load pipeline cap (GB)  [built-in]
     --load-sync-upload                 load: synchronous uploads  [off]
-    --load-workers <N>                 load worker threads  [8]
+    --load-workers <N>                 load parallelism 1..16 for shard upload, MoE layer reads, qwen4 PLE reads; 1 = serial  [8]
     --mem-watchdog-gb <X>              host-memory watchdog floor in GB (0 = off)  [5] (per box)
     --ple-cache-dir <PATH>             Local NVMe directory for staged PLE tables (default: <tp-cache>/ple_v1, i.e. ~/.cache/gb10_tp/ple_v1)  [unset] (per box)
     --ple-headroom-per-lane-gb <X>     Opt-in: extra --ple-ram auto headroom, this many GiB per ADDITIONAL decode lane on top of the 16 GiB base (e.g. 2 with --max-batch 10 -> 16 + 2*9 = 34 GiB). Default 0 = the pre-port fixed 16 GiB decision, bit-identical  [0]

@@ -6,19 +6,6 @@ use super::*;
 impl GpuModel {
     pub(super) fn load_from_dir_impl(model_dir: &str, tp_rank: Option<i32>, world: i32) -> anyhow::Result<(Self, crate::qwen::Config)> {
         use safetensors::{SafeTensors, Dtype};
-        // Read-ahead hint for the NEXT shard: the kernel starts pulling it into the page cache
-        // while we process this one, so the serial `std::fs::read` finds its pages already in
-        // flight. No mmap, no extra memory — WILLNEED is a self-throttling kernel hint. Declared
-        // by hand (no libc dep): glibc has had it forever.
-        extern "C" { fn posix_fadvise(fd: std::os::raw::c_int, offset: i64, len: i64,
-                                      advice: std::os::raw::c_int) -> std::os::raw::c_int; }
-        const POSIX_FADV_WILLNEED: std::os::raw::c_int = 3;
-        let readahead = |p: &std::path::Path| {
-            if let Ok(f) = std::fs::File::open(p) {
-                use std::os::fd::AsRawFd;
-                unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, POSIX_FADV_WILLNEED); }
-            }
-        };
         // Phase timers for the [load] summary (load-speed campaign Phase 0): every phase of the
         // load accounted, one line at the end. Zero behavior change — Instant reads only.
         let t_load0 = std::time::Instant::now();
@@ -814,6 +801,15 @@ impl GpuModel {
         let quantized = n_dq4 + n_dq8 > 0 && !dequant_at_load;
         let hy3 = cfg.family == crate::qwen::Family::HyV3;
         let q4 = cfg.is_q4();
+        // qwen4_exp: start the PLE table read on a background thread now, so its ~11.5 GB lands
+        // while the shards and the MoE layers load instead of after them (3.1 s of a 14 s weights
+        // stage on this box, 3.7 s at the stock read-ahead). Device-resident mode only:
+        // `--ple-offload ssd` keeps the table on disk, and `auto` has already decided above.
+        let mut ple_preload = if q4 && !ple_use_ssd && cfg.ple_layer.is_some() {
+            Self::preload_ple_table(&dev, dir)
+        } else {
+            None
+        };
         // True during the RECORD pass (below): rec_gwn hands out 16x16 dummies of the right
         // VARIANT so the assembly's own dispatch sees the shapes — the shape asserts must run
         // on the REAL pass only (they'd fire on every dummy otherwise).
@@ -1927,8 +1923,17 @@ impl GpuModel {
                      skipped_shards, skipped_bytes as f64 / 1e9);
         }
         let active_total_bytes: u64 = active_shards.iter().map(|&i| shard_bytes[i]).sum();
+        // qwen4_exp: start the PLE table read on a background thread now, so its ~11.5 GB lands
+        // while the shards and the MoE layers load instead of after them (3.1 s of a 14 s weights
+        // stage here, 3.7 s at the stock read-ahead). Device-resident mode only: `--ple-offload
+        // ssd` keeps the table on disk, and `auto` has already made that decision above.
+
         let load_prog = crate::boot_report::Progress::new("loading weights", active_total_bytes,
                                                           crate::boot_report::Unit::Bytes);
+        // Held across iterations: shard i+1 is read (io_uring, several I/Os in flight) while shard
+        // i is being uploaded, so the disk read stops sitting in front of the uploads.
+        let mut next_read: Option<std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>> = None;
+        let mut next_read_pos: usize = 0;
         for (pos, &i) in active_shards.iter().enumerate() {
             let sf_path = &safetensors_files[i];
             let t_iter0 = std::time::Instant::now();
@@ -1936,8 +1941,6 @@ impl GpuModel {
                 println!("  Shard {}/{}: {}", pos + 1, active_shards.len(),
                          sf_path.file_name().unwrap_or_default().to_string_lossy());
             }
-            // Overlap the next needed shard's disk read with this shard's CPU work (see `readahead`).
-            if let Some(&next_i) = active_shards.get(pos + 1) { readahead(&safetensors_files[next_i]); }
             let raw = {
                 let t = std::time::Instant::now();
                 // Drop the shard's PAGE-CACHE pages after the read: the 72 GB 122B artifact
@@ -1945,17 +1948,27 @@ impl GpuModel {
                 // grows — the kernel OOM-kills at the crossover even with the streaming drain
                 // (measured 2026-08-07, 22:16:33: total-vm 174 GB at the kill).
                 let r = {
-                    let mut f = std::fs::File::open(sf_path)?;
-                    let mut buf = Vec::with_capacity(f.metadata().map(|m| m.len() as usize).unwrap_or(0));
-                    use std::io::Read;
-                    f.read_to_end(&mut buf)?;
-                    let fd = std::os::unix::io::AsRawFd::as_raw_fd(&f);
-                    unsafe { libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED); }
+                    let buf = if next_read_pos == pos {
+                        next_read.take().map(|rx| rx.recv().unwrap_or_else(|e| {
+                            Err(std::io::Error::other(format!("shard read thread: {e}")))
+                        })).unwrap_or_else(|| crate::load_pf::read_file(sf_path))
+                    } else {
+                        crate::load_pf::read_file(sf_path)
+                    }?;
+                    if let Ok(f) = std::fs::File::open(sf_path) {
+                        let fd = std::os::unix::io::AsRawFd::as_raw_fd(&f);
+                        unsafe { libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED); }
+                    }
                     buf
                 };
                 t_read += t.elapsed();
                 r
             };
+            // Read the NEXT needed shard while this shard's tensors are uploaded (see `load_pf`).
+            if let Some(&n) = active_shards.get(pos + 1) {
+                next_read = Some(crate::load_pf::spawn_read(safetensors_files[n].clone()));
+                next_read_pos = pos + 1;
+            }
             let st = SafeTensors::deserialize(&raw)?;
 
             // --- NVFP4 groups: upload PACKED. Keeping them packed IS the speedup; dequantizing
@@ -2574,44 +2587,135 @@ impl GpuModel {
             let mut max_rx2 = 0u8;
             let mut first_rx2 = (0u8, 0u8, 0u8);
             let mut layout_summary = (1usize, 1usize, cfg.num_experts, cfg.moe_intermediate_size);
-            for (li, layer) in layers.iter_mut().enumerate() {
-                if let Ffn::Moe(ref mut moe) = layer.mlp {
+            // Load-speed: the per-layer host image (pread + XXH64 verify + Inner-TP slicing) is
+            // independent for every layer and is the bulk of this loop, so read/verify ahead on
+            // `--load-workers` threads (default 8) while this thread uploads the previous
+            // layer. 1 = the strictly serial loop this replaces.
+            let readers = crate::opts::var(crate::opt!("load-workers")).ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|n| n.clamp(1, 16))
+                .unwrap_or(8);
+            let pipe_on = readers > 1;
+            let t_tfq_pipe = std::time::Instant::now();
+            let mut plan: Vec<(usize, (usize, usize), (usize, usize), (usize, usize))> = Vec::new();
+            for (li, layer) in layers.iter().enumerate() {
+                if let Ffn::Moe(ref moe) = layer.mlp {
                     let (ep_w, it_w, (e0, e1), (ni0, ni1)) = if moe.experts_sharded {
                         moe_2d_span_for(cfg.num_experts, cfg.moe_intermediate_size, 128, rank_u, w_u, true)
                     } else {
                         (1, 1, (0, cfg.num_experts), (0, cfg.moe_intermediate_size))
                     };
-                    moe.e_base = e0 as i32;
-                    moe.e_span = (e1 - e0) as i32;
-                    moe.mi_local = ni1 - ni0;
-                    layout_summary = (ep_w, it_w, e1 - e0, ni1 - ni0);
-                    let path = crate::tfq5::tfq5_layer_path(dir, li);
-                    let host = crate::tfq5::Tfq5SwigluLayerHost::load_2d_slice(
-                        &path, e0, e1, ni0, ni1, cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size,
-                    )?;
-                    n_tfq_bytes += (host.gt_w.len() + host.up_w.len() + host.dn_w.len()) * 4
-                        + (host.gt_sc.len() + host.up_sc.len() + host.dn_sc.len()
-                           + host.gt_su.len() + host.gt_sv.len()
-                           + host.up_su.len() + host.up_sv.len()
-                           + host.dn_su.len() + host.dn_sv.len()) * 2;
-                    bpw_sum += host.avg_bpw() as f64;
-                    if !host.is_uniform_rates() {
-                        all_uniform = false;
+                    plan.push((li, (ep_w, it_w), (e0, e1), (ni0, ni1)));
+                }
+            }
+            let note_tfq = |host: &crate::tfq5::Tfq5SwigluLayerHost,
+                                n_tfq_layers: usize,
+                                first_rx2: &mut (u8, u8, u8),
+                                all_uniform: &mut bool,
+                                min_rx2: &mut u8, max_rx2: &mut u8,
+                                bpw_sum: &mut f64, n_tfq_bytes: &mut usize| {
+                *n_tfq_bytes += (host.gt_w.len() + host.up_w.len() + host.dn_w.len()) * 4
+                    + (host.gt_sc.len() + host.up_sc.len() + host.dn_sc.len()
+                       + host.gt_su.len() + host.gt_sv.len()
+                       + host.up_su.len() + host.up_sv.len()
+                       + host.dn_su.len() + host.dn_sv.len()) * 2;
+                *bpw_sum += host.avg_bpw() as f64;
+                if !host.is_uniform_rates() {
+                    *all_uniform = false;
+                }
+                if let (Some(&g0), Some(&u0), Some(&d0)) =
+                    (host.gt_rx2.first(), host.up_rx2.first(), host.dn_rx2.first())
+                {
+                    if n_tfq_layers == 0 {
+                        *first_rx2 = (g0, u0, d0);
+                    } else if (g0, u0, d0) != *first_rx2 {
+                        *all_uniform = false;
                     }
-                    if let (Some(&g0), Some(&u0), Some(&d0)) = (host.gt_rx2.first(), host.up_rx2.first(), host.dn_rx2.first()) {
-                        if n_tfq_layers == 0 {
-                            first_rx2 = (g0, u0, d0);
-                        } else if (g0, u0, d0) != first_rx2 {
-                            all_uniform = false;
+                }
+                for &r in host.gt_rx2.iter().chain(&host.up_rx2).chain(&host.dn_rx2) {
+                    *min_rx2 = (*min_rx2).min(r);
+                    *max_rx2 = (*max_rx2).max(r);
+                }
+            };
+            if pipe_on && plan.len() > 1 {
+                use std::sync::atomic::AtomicUsize;
+                let nreaders = readers.min(plan.len());
+                let (tx, rx) = std::sync::mpsc::sync_channel::<
+                    (usize, anyhow::Result<crate::tfq5::Tfq5SwigluLayerHost>)>(nreaders);
+                let next = std::sync::Arc::new(AtomicUsize::new(0));
+                let plan_a = std::sync::Arc::new(plan.clone());
+                let dir_a = dir.to_path_buf();
+                let (ne, hs, mi) = (cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size);
+                let mut handles = Vec::with_capacity(nreaders);
+                for _ in 0..nreaders {
+                    let tx = tx.clone();
+                    let next = next.clone();
+                    let plan = plan_a.clone();
+                    let dir = dir_a.clone();
+                    handles.push(std::thread::Builder::new()
+                        .name("tfq5-load".into())
+                        .spawn(move || loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(li, _, (e0, e1), (ni0, ni1))) = plan.get(k) else { break };
+                            let path = crate::tfq5::tfq5_layer_path(&dir, li);
+                            let r = crate::tfq5::Tfq5SwigluLayerHost::load_2d_slice(
+                                &path, e0, e1, ni0, ni1, ne, hs, mi);
+                            if tx.send((li, r)).is_err() { break; }
+                        })
+                        .expect("spawn tfq5 loader"));
+                }
+                drop(tx);
+                let mut first_err: Option<anyhow::Error> = None;
+                while let Ok((li, host)) = rx.recv() {
+                    let host = match host { Ok(h) => h, Err(e) => { first_err.get_or_insert(e); continue; } };
+                    let (ep_w, it_w) = plan.iter().find(|p| p.0 == li).map(|p| p.1).unwrap_or((1, 1));
+                    note_tfq(&host, n_tfq_layers, &mut first_rx2, &mut all_uniform,
+                             &mut min_rx2, &mut max_rx2, &mut bpw_sum, &mut n_tfq_bytes);
+                    let e_span = host.e_local;
+                    let mi_local = host.moe_ni;
+                    if let Ffn::Moe(ref mut moe) = layers[li].mlp {
+                        // e_base comes from the 2D span the readers used.
+                        let (_, _, (e0, _), _) = *plan.iter().find(|p| p.0 == li).map(|p| p).unwrap();
+                        moe.e_base = e0 as i32;
+                        moe.e_span = e_span as i32;
+                        moe.mi_local = mi_local;
+                        layout_summary = (ep_w, it_w, e_span, mi_local);
+                        match upload_tfq5(host) {
+                            Ok(g) => moe.tfq5 = Some(g),
+                            Err(e) => { first_err.get_or_insert(e); }
                         }
                     }
-                    for &r in host.gt_rx2.iter().chain(&host.up_rx2).chain(&host.dn_rx2) {
-                        min_rx2 = min_rx2.min(r);
-                        max_rx2 = max_rx2.max(r);
-                    }
-                    moe.tfq5 = Some(upload_tfq5(host)?);
                     n_tfq_layers += 1;
                 }
+                for h in handles { let _ = h.join(); }
+                if let Some(e) = first_err { return Err(e); }
+            } else {
+                for (li, layer) in layers.iter_mut().enumerate() {
+                    if let Ffn::Moe(ref mut moe) = layer.mlp {
+                        let (ep_w, it_w, (e0, e1), (ni0, ni1)) = if moe.experts_sharded {
+                            moe_2d_span_for(cfg.num_experts, cfg.moe_intermediate_size, 128, rank_u, w_u, true)
+                        } else {
+                            (1, 1, (0, cfg.num_experts), (0, cfg.moe_intermediate_size))
+                        };
+                        moe.e_base = e0 as i32;
+                        moe.e_span = (e1 - e0) as i32;
+                        moe.mi_local = ni1 - ni0;
+                        layout_summary = (ep_w, it_w, e1 - e0, ni1 - ni0);
+                        let path = crate::tfq5::tfq5_layer_path(dir, li);
+                        let host = crate::tfq5::Tfq5SwigluLayerHost::load_2d_slice(
+                            &path, e0, e1, ni0, ni1, cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size,
+                        )?;
+                        note_tfq(&host, n_tfq_layers, &mut first_rx2, &mut all_uniform,
+                                 &mut min_rx2, &mut max_rx2, &mut bpw_sum, &mut n_tfq_bytes);
+                        moe.tfq5 = Some(upload_tfq5(host)?);
+                        n_tfq_layers += 1;
+                    }
+                }
+            }
+            if crate::boot_report::debug() {
+                eprintln!("[load] tfq5: wall {:.2}s ({} layers, readers={}, pipe={})",
+                          t_tfq_pipe.elapsed().as_secs_f64(), plan.len(),
+                          if pipe_on { readers } else { 0 }, if pipe_on { "on" } else { "off" });
             }
             let mut mtp_loaded = false;
             if let Some(ref mut mtp_l) = mtp {
@@ -2706,8 +2810,13 @@ impl GpuModel {
         // qwen4_exp: attach the PLE n-gram table (NVFP4 records, lossless bf12, or raw BF16/FP8 shards; device-resident or SSD).
         if q4 {
             if let Some(pl) = cfg.ple_layer {
+                let pre = match ple_preload.take() {
+                    Some(h) => Some(h.join().map_err(|_| anyhow::anyhow!(
+                        "qwen4_exp: PLE preload thread panicked"))??),
+                    None => None,
+                };
                 let ple = layers[pl].ple.as_mut().expect("qwen4_exp: PLE layer not assembled");
-                Self::attach_ple_table(&dev, ple, std::path::Path::new(model_dir), pl, ple_use_ssd, use_bf12)?;
+                Self::attach_ple_table(&dev, ple, std::path::Path::new(model_dir), pl, ple_use_ssd, use_bf12, pre)?;
             }
         }
 
