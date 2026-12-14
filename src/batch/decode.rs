@@ -580,6 +580,9 @@ impl BatchScheduler {
                 l.in_reason = think_state_after(l.in_reason, &tail);
             }
         }
+        // A finished lane's final position is published before the lane is dropped;
+        // the loop-top publication next step would already see a free slot and lose it.
+        if finished[..b].iter().any(|&f| f) { self.publish_kv(); }
         // compact: keep non-finished lanes front-packed. Each lane keeps its physical slot —
         // finished lanes return their slot to the free list; no state copying needed.
         let mut write = 0usize;

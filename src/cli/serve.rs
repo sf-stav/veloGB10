@@ -1063,6 +1063,10 @@ pub(crate) fn run_server(args: &[String]) {
         // later, so retain the startup value for the server lifetime; the scheduler's own
         // `admit` re-checks per request (its clamp is authoritative).
         let decode_headroom = gb10_inference::batch::decode_headroom(mtp_active_at_start);
+        // The served window (after the YaRN clamp) and the lane count are final here, so this is
+        // where the KV occupancy gauges learn their denominator. The Qwen4 server emits the same
+        // `velogb10_kv_*` series as the other engines.
+        gb10_inference::metrics::kv_pool_init(max_batch, max_seq_len);
         gb10_inference::metrics::set_max_batch(max_batch);
         // Phase P0: pin serving/scheduler host threads onto Cortex-X925 big cores (5-9,15-19) on GB10.
         if let Err(e) = gb10_inference::cpu_affinity::apply_for_serve(args, &[5, 18, 19], "trunk") {

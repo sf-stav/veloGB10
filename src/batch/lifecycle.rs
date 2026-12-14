@@ -143,6 +143,22 @@ impl BatchScheduler {
         // GB of extra KV allocation on an audit boot; the serving layout is UNCHANGED when off.
         let kv_alloc_slots = if audit_on { n_state_slots } else { max_batch };
         let mut state = gpu.new_batch_state(kv_alloc_slots, n_state_slots, kv_stride);
+        // Report the SERVING allocation's KV bytes once, from the buffers that
+        // were just allocated. Doing it inside `new_batch_state` would also count the MTP-cost
+        // calibration's throwaway state (one extra state at boot), and probes/benches would count
+        // theirs. SealKV (sealed) and row-major formats are both covered here.
+        use cudarc::driver::DeviceSlice;
+        let (kv_bytes, qsa_bytes): (u64, u64) = (
+            state.k_cache.iter().chain(state.v_cache.iter()).flatten()
+                .map(|s| s.len() as u64 * 2).sum::<u64>()
+            + state.sealkv_layers.iter().flatten()
+                .map(|l| l.sealed_buf.len() as u64
+                    + (l.k_sink.len() + l.v_sink.len() + l.k_tail.len() + l.v_tail.len()) as u64 * 2)
+                .sum::<u64>(),
+            state.qsa_keys.iter().flatten().map(|s| s.len() as u64 * 2).sum(),
+        );
+        crate::metrics::kv_pool_add_bytes(0, kv_bytes);
+        crate::metrics::kv_pool_add_bytes(1, qsa_bytes);
         if prefix_cache {
             gpu.enable_frontier_replay(&mut state, max_batch);
         }
@@ -311,6 +327,10 @@ impl BatchScheduler {
                         hp.push(p);
                     }
                     gpu.sync_stream(); // ensure MTP KV zeroing visible before any primed lane reads it
+                    // The draft head's KV (K incl. the QSA tail + V), all slots, bf16.
+                    crate::metrics::kv_pool_add_bytes(2,
+                        (max_batch as u64)
+                            * (gpu.mtp_kc_elems(kv_stride) + nkv * kv_stride * hd) as u64 * 2);
                 }
                 let save = dev.alloc_zeros::<half::bf16>(h).unwrap();
                 let scr = dev.alloc_zeros::<half::bf16>(h).unwrap();
@@ -592,6 +612,27 @@ impl BatchScheduler {
         req
     }
 
+    /// Publish each lane's KV occupancy to `/metrics`, once per scheduler step.
+    ///
+    /// Qwen4 decouples the LANE index from the physical KV slot (`Lane::phys`), so the publication
+    /// is ordered by physical slot: an active lane reports the positions it holds (`Lane::pos`), an
+    /// in-flight prefill reports the rows its cursor has already written (`PfCursor::w0`), and a
+    /// free slot reports the positions its prefix-cache snapshot keeps (`slot_cache[phys]`, whose
+    /// length equals the slot's position for the sequence it holds). This is the same used/cached
+    /// rule as EXL3's `kv_lane_occupancy`, with the physical slot as the lane label.
+    pub(super) fn publish_kv(&self) {
+        let pf = self.pf.as_ref();
+        crate::metrics::kv_publish((0..self.max_batch).map(|phys| {
+            if let Some(l) = self.lanes.iter().flatten().find(|l| l.phys == phys) {
+                (l.pos, 0)
+            } else if let Some(p) = pf.filter(|p| p.phys == phys) {
+                (p.w0, 0)
+            } else {
+                (0, self.slot_cache.get(phys).map_or(0, |c| c.len()))
+            }
+        }));
+    }
+
     pub async fn run(mut self) {
         self.tp_drill_notice();   // S-B9-CF-AGREE16B (W3): a lockstep drill flag at TP=1 is INERT, said once
         let mut oc_last: usize = 0; // PREHARD1 [ISSUES 104]: over-cap arrival accounting state
@@ -607,6 +648,7 @@ impl BatchScheduler {
         let mut pending: Vec<BatchRequest> = Vec::new();
         let mut closed = false;
         loop {
+            self.publish_kv(); // this scheduler step's KV occupancy
             // F8 diagnosis (temporary, --loop-trace): split the wall around decode_step so the
             // serve-vs-bench per-step gap (261 vs 188 ms) can be attributed.
             let loop_trace = crate::opts::var(crate::opt!("loop-trace")).is_ok();
@@ -882,6 +924,7 @@ impl BatchScheduler {
         let mut decode_owed_ns: u128 = 0;
         let mut decode_burst_steps: usize = 0;
         loop {
+            self.publish_kv(); // head rank reports its own share
             let mut events: Vec<crate::tp_serve::TpEvent> = Vec::new();
             if !closed {
                 loop {
@@ -1108,6 +1151,7 @@ impl BatchScheduler {
         let mut keepalive: Vec<mpsc::UnboundedReceiver<TokEvent>> = Vec::new();
         let mut step: u64 = 0;
         loop {
+            self.publish_kv(); // mirror reports the step it last applied
             let msg = match crate::tp_serve::recv_serving(&mut stream) {
                 Ok(m) => m,
                 Err(e) => {

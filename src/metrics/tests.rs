@@ -382,3 +382,22 @@
         }
         assert!(!s.contains("a thread besides the scheduler touched the device"));
     }
+
+/// KV occupancy wiring for the Qwen4/NVFP4 server: same gauges as EXL3/DSV41/Inkling, fed from the
+/// one scheduler thread. This reads the source because the alternative is constructing the whole
+/// GPU scheduler in a unit test.
+#[test]
+fn qwen4_scheduler_wires_the_kv_gauges() {
+    let life = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/batch/lifecycle.rs"));
+    let decode = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/batch/decode.rs"));
+    let serve = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/cli/serve.rs"));
+    assert!(life.contains("fn publish_kv(&self)"), "the scheduler must define publish_kv");
+    assert_eq!(life.matches("self.publish_kv();").count(), 3,
+        "run, run_tp_head and run_tp_mirror publish every step");
+    assert_eq!(life.matches("crate::metrics::kv_pool_add_bytes(").count(), 3,
+        "trunk K/V, QSA keys and the draft head are each reported once");
+    assert!(decode.contains("self.publish_kv();"),
+        "a finished lane's final position is published before the lane is dropped");
+    assert!(serve.contains("kv_pool_init(max_batch, max_seq_len)"),
+        "the served window and lane count are the capacity denominator");
+}
