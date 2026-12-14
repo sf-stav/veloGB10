@@ -1197,8 +1197,18 @@ impl BatchScheduler {
         let mut verify_input = Vec::with_capacity(1 + v_drafts);
         verify_input.push(committed_tok);
         verify_input.extend_from_slice(&drafts[..v_drafts]);
-        let verify_seeds: Vec<u32> =
-            (0..verify_input.len()).map(|j| rng_u32(step_key, RNG_DOM_VERIFY, j)).collect();
+        // NUMERICS-BITWISE: row j draws exactly as the plain decode of token `generated + j` would
+        // (key = the lane key advanced j times, the plain sampler's domain), and the kernel samples
+        // every row from the FULL p_j (draft -1 = leaf): the coupled rule below then emits the
+        // plain stream whatever the drafts or the round split.
+        let bitwise = crate::exl3_forward::numerics_bitwise();
+        let verify_seeds: Vec<u32> = if bitwise {
+            let mut k = step_key;
+            (0..verify_input.len()).map(|_| { let s = rng_u32(k, RNG_DOM_SAMPLE, 0); k = splitmix64(k); s }).collect()
+        } else {
+            (0..verify_input.len()).map(|j| rng_u32(step_key, RNG_DOM_VERIFY, j)).collect()
+        };
+        let kernel_drafts: Vec<u32> = if bitwise { vec![u32::MAX; v_drafts] } else { drafts[..v_drafts].to_vec() };
         let qprobs: Vec<f32> = vec![1.0; v_drafts];   // greedy draft = point mass (S3T2 b1)
 
         // ---- Verify with stochastic output (Sun Alg. 2 block verify / opt-in fast, or spec_verify_b). ----
@@ -1208,14 +1218,19 @@ impl BatchScheduler {
         let (vsample, vout) = self.gpu.verify_forward_sample(
             &mut self.pool, &verify_input, &mut self.state, phys, kv_stride, main_pos,
             Some(snapshot), penalty,
-            &drafts[..v_drafts], &qprobs, temperature, top_k, top_p, min_p, &verify_seeds,
+            &kernel_drafts, &qprobs, temperature, top_k, top_p, min_p, &verify_seeds,
             if self.cov_trace { Some(&mut t20) } else { None });
         let verify_ms = verify_t0.elapsed().as_secs_f32() * 1e3;
 
         // ---- Speculative rejection sampling accept loop (Sun Alg. 2 block verify / opt-in fast, or q = 1 token). ----
         let mut nacc = 0usize;
         let mut emitted: Vec<u32> = Vec::with_capacity(verify_input.len());
-        if let Some((na, bn)) = vsample.block_result {
+        if bitwise {
+            // coupled rule: x_j ~ p_j (resid_tok of a leaf column); accept the draft iff it equals x_j
+            let (e, na) = coupled_accept(&drafts[..v_drafts], &vsample.resid_tok, vsample.bonus_tok);
+            emitted = e;
+            nacc = na;
+        } else if let Some((na, bn)) = vsample.block_result {
             emitted.extend_from_slice(&drafts[..na]);
             emitted.push(bn);
             nacc = na;
@@ -1281,7 +1296,8 @@ impl BatchScheduler {
                 lane.hist_trim();
             }
             lane.generated += emit_count;
-            lane.seed = splitmix64(step_key);
+            // NUMERICS-BITWISE: the key advances once per EMITTED token, as plain decoding's does.
+            lane.seed = if bitwise { (0..emit_count).fold(step_key, |k, _| splitmix64(k)) } else { splitmix64(step_key) };
             lane.last_tok = *to_emit.last().unwrap_or(&committed_tok);
             lane.pos = if !finished { main_pos + nacc + 1 } else { main_pos + emit_count };
             let ct_ref = auto_cands.as_deref().or_else(|| full_out.as_ref().map(|o| o.candidates.as_slice()));
@@ -2520,5 +2536,37 @@ mod dwarp_adapt_tests {
             dwarp_pick_action_prof_ex(&hi8, 4, (10.9, 0.088, 2.1), 1024, false, 0.0, 0.0, 1.0, false),
             DwarpAction::Chain(4),
         );
+    }
+}
+
+
+/// NUMERICS-BITWISE coupled acceptance: `xs[j]` is the target's own draw for row j (a leaf column),
+/// `bonus` the draw for the row after the last draft. Emits the accepted drafts then the first
+/// disagreeing draw (or the bonus): the emitted tokens are xs[0..], independent of the drafts.
+pub(crate) fn coupled_accept(drafts: &[u32], xs: &[u32], bonus: u32) -> (Vec<u32>, usize) {
+    let mut out = Vec::with_capacity(drafts.len() + 1);
+    for (j, &d) in drafts.iter().enumerate() {
+        let x = xs[j];
+        out.push(x);
+        if x != d { return (out, j); }
+    }
+    out.push(bonus);
+    (out, drafts.len())
+}
+
+#[cfg(test)]
+mod coupled_accept_tests {
+    use super::coupled_accept;
+    #[test]
+    fn emitted_stream_does_not_depend_on_drafts() {
+        let xs = [5u32, 6, 7, 8];
+        assert_eq!(coupled_accept(&[5, 6, 7], &xs[..3], 8), (vec![5, 6, 7, 8], 3)); // all accepted + bonus
+        assert_eq!(coupled_accept(&[5, 9, 7], &xs[..3], 8), (vec![5, 6], 1));       // reject at row 1 -> x_1
+        assert_eq!(coupled_accept(&[1, 2, 3], &xs[..3], 8), (vec![5], 0));          // reject at row 0 -> x_0
+        assert_eq!(coupled_accept(&[], &[], 5), (vec![5], 0));                      // no drafts -> plain step
+        for d in [[5u32, 6, 7], [5, 6, 0], [0, 0, 0]] {
+            let (e, _) = coupled_accept(&d, &xs[..3], 8);
+            assert_eq!(&e[..], &xs[..e.len()]); // every outcome is a prefix of the target's own draws
+        }
     }
 }

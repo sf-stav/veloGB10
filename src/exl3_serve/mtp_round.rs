@@ -541,7 +541,8 @@ sparse switch (depth {k_eff} -> {kd}; --qsa-row-regime 0 = rounds may straddle i
             lane.arms.push(if packed { 'P' } else if control { 'c' } else if plain_step { 'p' } else { 'S' }, out.emitted.len());
             // WIDEVERIFY1 refinement 2: a wide copy round consumes drafts+1 > k+1 rows; never hand a
             // row counter it used to the next round (max is a no-op for every round of <= k drafts)
-            lane.ctr = lane.ctr.wrapping_add(if plain_step { 1 } else { (k + 1).max(out.drafts.len() + 1) as u32 });
+            lane.ctr = lane.ctr.wrapping_add(crate::exl3_forward::ctr_advance(
+                crate::exl3_forward::numerics_bitwise(), plain_step, (k + 1).max(out.drafts.len() + 1), out.emitted.len()));
             // WP24: past every draft counter this round could use (passes 0..k_eff-1 incl. a
             // HOST speculative pass the DDS then stopped before; k_eff <= k)
             if rq_ratio { lane.dctr = lane.dctr.wrapping_add(k as u32); }

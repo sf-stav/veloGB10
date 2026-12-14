@@ -602,6 +602,14 @@ pub(crate) fn run_server(args: &[String]) {
             println!("Stop tokens: {:?}  (config.json advertises {})", eos, config_eos);
         }
 
+        // NUMERICS-BITWISE: the batch scheduler validates the resolved settings the same way EXL3 serve does.
+        if let Err(e) = gb10_inference::exl3_forward::numerics_bitwise_check(false) {
+            gb10_inference::boot_report::error(&format!("{e:#}"));
+            gb10_inference::logq::flush_and_exit(std::time::Duration::from_millis(300), 2);
+        }
+        if gb10_inference::exl3_forward::numerics_bitwise() {
+            gb10_inference::boot_report::notice("numerics: bitwise (batch scheduler: seeded draws keyed by token position; sampled lanes decode plain)");
+        }
         // Serving-option values, parsed once here so the TP config (below) and BatchScheduler::new
         // (further down) agree. The explanatory prints stay at their original spots.
         let prefix_cache = matches!(parse_arg(args, "--prefix-cache").unwrap_or("off"),

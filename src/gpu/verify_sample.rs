@@ -426,6 +426,10 @@ impl GpuModel {
         if self.cfg.lm_head_fp32 || self.tp_world() > 8 {
             return false;
         }
+        // NUMERICS-BITWISE: block verification decides a whole block jointly (bytes follow the split).
+        if crate::exl3_forward::numerics_bitwise() {
+            return false;
+        }
         static BLK_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *BLK_ON.get_or_init(|| {
             crate::opts::get(crate::opt!("spec-verify"))

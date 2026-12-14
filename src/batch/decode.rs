@@ -189,6 +189,11 @@ impl BatchScheduler {
                 if !l.df2_primed || l.df2_stale || l.schema.is_some() || finished[i] {
                     return false;
                 }
+                // NUMERICS-BITWISE: the packed forest verifies sampled lanes by the ratio rule; a sampled
+                // lane in a batch decodes plain (position-keyed draws: the same bytes as its solo stream).
+                if crate::exl3_forward::numerics_bitwise() && !l.greedy {
+                    return false;
+                }
                 let eff = df2_effective_src(src, l.domain, self.prose_lane_greedy, l.greedy);
                 let src_ok = l.greedy || eff == SpecSource::DFlash2Rq;
                 src_ok && self.df2.as_ref().is_some_and(|d| d.has_ring_or_pending_at(l.phys, l.pos))
@@ -237,7 +242,11 @@ impl BatchScheduler {
         // forced-token chains (`|V_valid| == 1`, 100% lossless at any T>=0) and DWarp schema-spliced
         // drafts verified under `set_verify_mask` BEFORE falling back to MTP or Phase-B decode.
         let mut gaad_served = false;
-        if b == 1 && !finished[0] && schema_lane {
+        // NUMERICS-BITWISE: GaaD accepts sampled schema drafts by its own draws (seed advanced per round), so a
+        // sampled schema lane decodes plain; greedy schema lanes keep GaaD (forced tokens == the masked argmax).
+        let gaad_ok = !(crate::exl3_forward::numerics_bitwise()
+            && self.lanes[0].as_ref().is_some_and(|l| !l.greedy));
+        if b == 1 && !finished[0] && schema_lane && gaad_ok {
             if let Some(done) = self.gaad_schema_step(0) {
                 gaad_served = true;
                 served[0] = true;
@@ -255,6 +264,9 @@ impl BatchScheduler {
                 let bare = |r: CopySkip| if self.mtp.head_present() { Ok(CopyMode::Bare) } else { Err(r) };
                 let mode = if lane.schema.is_some() {
                     Err(CopySkip::Schema)
+                } else if crate::exl3_forward::numerics_bitwise() && !lane.greedy {
+                    // NUMERICS-BITWISE: copy-span / GaaD rounds accept sampled drafts by p(draft) draws
+                    Err(CopySkip::SpecOff)
                 } else if !policy_active {
                     bare(CopySkip::SpecOff)
                 } else if df2_live {
@@ -318,6 +330,9 @@ impl BatchScheduler {
                 // routes GREEDY (temp-0) General requests to the greedy-draft lane (the quad
                 // sweep's +10.5% prose tau); sampled-temp General keeps the real-q walk.
                 let src = df2_effective_src(src, lane.domain, self.prose_lane_greedy, lane.greedy);
+                // NUMERICS-BITWISE: a sampled lane takes the coupled chain (point-mass drafts, position-keyed
+                // target draws), never the real-q walk, whose accept/residual bytes follow the round split.
+                let src = if crate::exl3_forward::numerics_bitwise() && !lane.greedy { SpecSource::DFlash2 } else { src };
                 let done = match src {
                     SpecSource::DFlash2Rq => self.df2_lane_step_sample_rq(0),
                     // PLAN/25 Phase 1: the tree lane (greedy v0; sampled falls back to the rq walk).
@@ -361,7 +376,11 @@ impl BatchScheduler {
                 crate::reprintln!("[dspark] ring frontier {} != lane pos {}: lane continues on MTP",
                           self.dspark.as_ref().map_or(0, |d| d.nprev()), lane.pos);
             }
-            if lane.df2_primed && !lane.df2_stale && ring_ok {
+            if crate::exl3_forward::numerics_bitwise() && !lane.greedy {
+                // NUMERICS-BITWISE: the DSpark sampled verify uses its own acceptance draws, not the plain sampler's
+                // position-keyed stream: the lane decodes plain (Phase B). Its ring now misses this step's taps.
+                if lane.df2_primed { self.lanes[0].as_mut().unwrap().df2_stale = true; }
+            } else if lane.df2_primed && !lane.df2_stale && ring_ok {
                 served[0] = true;
                 // WI1 v1: the greedy drafts on greedy lanes, the q=1 rejection-sampling verify on
                 // sampled lanes (the DF2 lane pair's shape; DSpark has no tree/selector variants).
@@ -541,7 +560,7 @@ impl BatchScheduler {
                 if eos_hit || lane.generated >= lane.max_new {
                     finished[i] = true;
                 }
-                if self.prefix_cache && new_pos % RING_CKPT_STRIDE == 0 {
+                if self.prefix_cache && new_pos % RING_CKPT_STRIDE == 0 && !crate::exl3_forward::numerics_bitwise() {
                     self.record_ring_ckpt(phys, phys, new_pos);
                 }
                 // W2: advance the schema FSM over the token this step actually emitted, and end the
