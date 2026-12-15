@@ -140,6 +140,10 @@ pub static RESERVED_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static EVICTIONS: AtomicU64 = AtomicU64::new(0);
 pub static LENGTH_ENDS: AtomicU64 = AtomicU64::new(0);
 pub static WAITS: AtomicU64 = AtomicU64::new(0);
+/// Active-lane prefix forks served by aliasing fully filled pages (Qwen4 SealKV lazy pool).
+pub static FORKS: AtomicU64 = AtomicU64::new(0);
+/// Extra mappings beyond the first for physical pages currently aliased into another lane.
+pub static SHARED_PAGES: AtomicU64 = AtomicU64::new(0);
 
 /// `--kv-pool-gb` (decimal GB, like the boot fit message). None = size the pool to cover every plane.
 pub fn pool_bytes_from_opts() -> Option<usize> {
@@ -191,6 +195,11 @@ pub struct KvVmm {
     dev_id: i32,
     planes: Vec<Plane>,
     handles: Vec<cu::CUmemGenericAllocationHandle>,
+    /// Mapping refcount per handle. A handle is in `free` iff its refcount is zero;
+    /// aliasing one physical page into a second lane raises it above one.
+    refs: Vec<u32>,
+    /// Sum of `refs - 1` over mapped handles (the `SHARED_PAGES` gauge).
+    shared_mappings: usize,
     free: Vec<u32>,
     /// Lazy with no explicit pool size: grow the pool to cover each reserved plane (boot only).
     cover_all: bool,
@@ -210,7 +219,8 @@ impl KvVmm {
     /// `pool_bytes`: the physical pool for `Mode::Lazy` (None = grow to cover every plane reserved before
     /// `seal`). `Mode::Full` ignores it (each plane brings its own pages).
     pub fn new(mode: Mode, dev_ordinal: usize, pool_bytes: Option<usize>) -> Result<Self> {
-        let mut v = KvVmm { mode, dev_id: dev_ordinal as i32, planes: Vec::new(), handles: Vec::new(), free: Vec::new(),
+        let mut v = KvVmm { mode, dev_id: dev_ordinal as i32, planes: Vec::new(), handles: Vec::new(), refs: Vec::new(),
+                            shared_mappings: 0, free: Vec::new(),
                             cover_all: mode == Mode::Full || pool_bytes.is_none(), sealed: false, stat_maps: 0, stat_unmaps: 0 };
         let prop = v.prop();
         let mut gran = 0usize;
@@ -239,6 +249,7 @@ impl KvVmm {
                 .with_context(|| format!("after {} pages ({:.2} GB)", self.handles.len(), (self.handles.len() * PAGE) as f64 / 1e9))?;
             self.free.push(self.handles.len() as u32);
             self.handles.push(h);
+            self.refs.push(0);
         }
         Ok(())
     }
@@ -280,7 +291,15 @@ impl KvVmm {
         if self.mode == Mode::Full || len == 0 { return Ok(0); }
         let pi = self.plane_of(at, len)?;
         let base = self.planes[pi].base;
-        Ok(count_pages(&self.planes[pi].pages, drop_page_bounds((at - base) as usize, len), true))
+        let (p0, p1) = drop_page_bounds((at - base) as usize, len);
+        // A range covering no whole page yields p0 > p1 and frees nothing.
+        if p0 >= p1 { return Ok(0); }
+        let pages = &self.planes[pi].pages;
+        // Dropping an aliased page only removes this mapping; the physical page
+        // returns to the pool when its last mapping goes away.
+        Ok(pages[p0..p1.min(pages.len())].iter()
+            .filter(|&&h| h != 0 && self.refs[(h - 1) as usize] == 1)
+            .count())
     }
     /// TPPOOL (design v3 step 4): how many pages a SEQUENCE of `ensure` calls over `ranges` would map right now.
     /// The union, not the sum: two neighbouring ranges (two planes of one lane, or two lanes) can share their
@@ -317,6 +336,8 @@ impl KvVmm {
             // Ownership is published the moment the mapping exists: a later access/zero failure must leave the page
             // registered (drop_range and Drop unmap it, a retry does not map over it) — the error still propagates.
             self.planes[pi].pages[pg] = hi + 1;
+            debug_assert_eq!(self.refs[hi as usize], 0);
+            self.refs[hi as usize] = 1;
             self.stat_maps += 1;
             ck(unsafe { cu::cuMemSetAccess(addr, PAGE, &acc, 1) }, "cuMemSetAccess")?;
             if zero { ck(unsafe { cu::cuMemsetD8_v2(addr, 0, PAGE) }, "cuMemsetD8 (fresh key page)")?; }
@@ -334,19 +355,168 @@ impl KvVmm {
         let pi = self.plane_of(at, len)?;
         let base = self.planes[pi].base;
         let (p0, p1) = drop_page_bounds((at - base) as usize, len);
-        let mut n = 0usize;
+        let mut unmapped = 0usize;
+        let mut freed = 0usize;
         for pg in p0..p1 {
             let h = self.planes[pi].pages[pg];
             if h == 0 { continue; }
             ck(unsafe { cu::cuMemUnmap((base + (pg * PAGE) as u64) as cu::CUdeviceptr, PAGE) }, "cuMemUnmap")?;
             self.planes[pi].pages[pg] = 0;
-            self.free.push(h - 1);
+            unmapped += 1;
+            if self.release_ref(h - 1) {
+                freed += 1;
+            }
+        }
+        self.stat_unmaps += unmapped as u64;
+        self.publish_counters();
+        Ok(freed)
+    }
+
+    /// Drop one mapping reference. Returns true when the physical page returned
+    /// to the free list (its last mapping went away).
+    fn release_ref(&mut self, hi: u32) -> bool {
+        let refs = &mut self.refs[hi as usize];
+        debug_assert!(*refs > 0);
+        if *refs > 1 {
+            self.shared_mappings -= 1;
+        }
+        *refs -= 1;
+        if *refs == 0 {
+            self.free.push(hi);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn publish_counters(&self) {
+        MAPPED_BYTES.store(self.mapped_bytes() as u64, Relaxed);
+        SHARED_PAGES.store(self.shared_mappings as u64, Relaxed);
+    }
+
+    fn access_desc(&self) -> cu::CUmemAccessDesc {
+        let mut acc: cu::CUmemAccessDesc = unsafe { std::mem::zeroed() };
+        acc.location.type_ = cu::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
+        acc.location.id = self.dev_id;
+        acc.flags = cu::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        acc
+    }
+
+    /// Alias the fully mapped physical pages under `[src, src+len)` into the
+    /// currently unmapped pages under `[dst, dst+len)`. Both ranges must be
+    /// page-aligned and `len` a page multiple, so every byte keeps the same
+    /// offset inside its physical page. This consumes no pool pages: each
+    /// handle's refcount rises, and dropping either mapping later only
+    /// decrements it. The caller guarantees the aliased contents are immutable
+    /// for as long as both mappings live (or privatizes before writing).
+    pub fn alias_range(&mut self, src: u64, dst: u64, len: usize) -> Result<usize> {
+        if len == 0 { return Ok(0); }
+        ensure!(self.mode == Mode::Lazy, "kv-vmm: alias_range is lazy-pool only");
+        ensure!(len.is_multiple_of(PAGE), "kv-vmm: alias length {len} is not a page multiple");
+        let spi = self.plane_of(src, len)?;
+        let dpi = self.plane_of(dst, len)?;
+        let soff = (src - self.planes[spi].base) as usize;
+        let doff = (dst - self.planes[dpi].base) as usize;
+        ensure!(soff.is_multiple_of(PAGE) && doff.is_multiple_of(PAGE),
+                "kv-vmm: alias ranges must be page-aligned (src offset {soff}, dst offset {doff})");
+        let n = len / PAGE;
+        let sp0 = soff / PAGE;
+        let dp0 = doff / PAGE;
+        // Validate the whole range before mapping anything, so a bad plan
+        // cannot leave a half-aliased destination behind.
+        for i in 0..n {
+            ensure!(self.planes[spi].pages[sp0 + i] != 0,
+                    "kv-vmm: alias source page {} is unmapped", sp0 + i);
+            ensure!(self.planes[dpi].pages[dp0 + i] == 0,
+                    "kv-vmm: alias destination page {} is already mapped", dp0 + i);
+        }
+        let acc = self.access_desc();
+        let dbase = self.planes[dpi].base;
+        let mut done = 0usize;
+        let result = (|| -> Result<()> {
+            for i in 0..n {
+                let h = self.planes[spi].pages[sp0 + i];
+                let addr = (dbase + ((dp0 + i) * PAGE) as u64) as cu::CUdeviceptr;
+                ck(unsafe { cu::cuMemMap(addr, PAGE, 0, self.handles[(h - 1) as usize], 0) },
+                   "cuMemMap (alias)")?;
+                self.planes[dpi].pages[dp0 + i] = h;
+                self.refs[(h - 1) as usize] += 1;
+                self.shared_mappings += 1;
+                done += 1;
+                ck(unsafe { cu::cuMemSetAccess(addr, PAGE, &acc, 1) }, "cuMemSetAccess (alias)")?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            // Roll back the mappings made so far; the destination returns to
+            // its previous unmapped state.
+            for i in 0..done {
+                let h = self.planes[dpi].pages[dp0 + i];
+                let addr = (dbase + ((dp0 + i) * PAGE) as u64) as cu::CUdeviceptr;
+                let _ = unsafe { cu::cuMemUnmap(addr, PAGE) };
+                self.planes[dpi].pages[dp0 + i] = 0;
+                self.release_ref(h - 1);
+            }
+            self.publish_counters();
+            return Err(e);
+        }
+        self.stat_maps += n as u64;
+        self.publish_counters();
+        Ok(n)
+    }
+
+    /// How many aliased (refcount > 1) pages `[at, at+len)` touches, including
+    /// pages straddling either edge. Dry run for `privatize_range`.
+    pub fn shared_pages_touched(&self, at: u64, len: usize) -> Result<usize> {
+        if len == 0 { return Ok(0); }
+        let pi = self.plane_of(at, len)?;
+        let base = self.planes[pi].base;
+        let (p0, p1) = ensure_page_bounds((at - base) as usize, len);
+        let pages = &self.planes[pi].pages;
+        Ok(pages[p0..p1.min(pages.len())].iter()
+            .filter(|&&h| h != 0 && self.refs[(h - 1) as usize] > 1)
+            .count())
+    }
+
+    /// Whether the page containing `at` is aliased (refcount > 1).
+    pub fn is_shared_page(&self, at: u64) -> bool {
+        if self.mode == Mode::Full { return false; }
+        let Ok(pi) = self.plane_of(at, 1) else { return false };
+        let pg = ((at - self.planes[pi].base) as usize) / PAGE;
+        match self.planes[pi].pages.get(pg) {
+            Some(&h) if h != 0 => self.refs[(h - 1) as usize] > 1,
+            _ => false,
+        }
+    }
+
+    /// Unmap every aliased page `[at, at+len)` touches, including straddling
+    /// edge pages, leaving those addresses unmapped for a later `ensure` to
+    /// refill with private pages. Private pages in the range stay mapped.
+    /// This is the write barrier for slot reuse: after it, writing the range
+    /// cannot disturb another lane that aliases the same physical pages.
+    /// The caller has synchronized the device.
+    pub fn privatize_range(&mut self, at: u64, len: usize) -> Result<usize> {
+        if self.mode == Mode::Full || len == 0 { return Ok(0); }
+        let pi = self.plane_of(at, len)?;
+        let base = self.planes[pi].base;
+        let (p0, p1) = ensure_page_bounds((at - base) as usize, len);
+        let mut n = 0usize;
+        for pg in p0..p1.min(self.planes[pi].pages.len()) {
+            let h = self.planes[pi].pages[pg];
+            if h == 0 || self.refs[(h - 1) as usize] <= 1 { continue; }
+            ck(unsafe { cu::cuMemUnmap((base + (pg * PAGE) as u64) as cu::CUdeviceptr, PAGE) },
+               "cuMemUnmap (privatize)")?;
+            self.planes[pi].pages[pg] = 0;
+            self.release_ref(h - 1);
             n += 1;
         }
         self.stat_unmaps += n as u64;
-        MAPPED_BYTES.store(self.mapped_bytes() as u64, Relaxed);
+        self.publish_counters();
         Ok(n)
     }
+
+    /// Current number of extra mappings created by aliasing.
+    pub fn shared_mappings(&self) -> usize { self.shared_mappings }
 
     pub fn mode(&self) -> Mode { self.mode }
     pub fn pool_pages(&self) -> usize { self.handles.len() }

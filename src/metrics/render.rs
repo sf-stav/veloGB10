@@ -454,6 +454,10 @@ pub fn render(engine_alive: bool) -> String {
         o.push_str(&format!("velogb10_kv_vmm_evictions_total {}\n", crate::kv_vmm::EVICTIONS.load(R)));
         o.push_str(&format!("velogb10_kv_vmm_length_ends_total {}\n", crate::kv_vmm::LENGTH_ENDS.load(R)));
         o.push_str(&format!("velogb10_kv_vmm_waits_total {}\n", crate::kv_vmm::WAITS.load(R)));
+        o.push_str("# HELP velogb10_kv_vmm_forks_total active-lane prefix forks served by aliasing completely filled pages (Qwen4 SealKV lazy pool)\n");
+        o.push_str(&format!("velogb10_kv_vmm_forks_total {}\n", crate::kv_vmm::FORKS.load(R)));
+        o.push_str("# HELP velogb10_kv_vmm_shared_pages extra mappings of physical pages currently aliased into another lane\n");
+        o.push_str(&format!("velogb10_kv_vmm_shared_pages {}\n", crate::kv_vmm::SHARED_PAGES.load(R)));
     }
     o.push_str("# HELP velogb10_vision_cache vision-tower embed cache (--vision-embed-cache-mb): bytes = merged embeddings held now; hits = images served from the cache (the tower never ran for them); misses = images that ran the tower and were inserted; evictions = images shifted out by the LRU cap\n");
     o.push_str(&format!("velogb10_vision_cache_bytes {}\n", VISION_CACHE_BYTES.load(Relaxed)));

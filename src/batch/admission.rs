@@ -237,7 +237,7 @@ without them (this line prints once per boot)"));
     /// live state when longer) into `self.prefix_pool` BEFORE the slot is overwritten by another
     /// conversation. Captures KV + QSA + GDN + PLE + DWarp ring snapshot so later turns hitting
     /// the pool restore onto ANY free slot with full DWarp carry (`mtp = 0`).
-    fn archive_slot_to_pool(&mut self, phys: usize, protect_id: Option<u64>) {
+    pub(super) fn archive_slot_to_pool(&mut self, phys: usize, protect_id: Option<u64>) {
         if !self.prefix_cache || !self.prefix_pool.on() { return; }
         const MIN_POOL_TOKS: usize = 256;
         // Build up to 2 deduplicated candidates:
@@ -386,7 +386,7 @@ without them (this line prints once per boot)"));
         // sits immediately after its last token, so we need at least one token left to prefill and we
         // cannot resume from a point the state never occupied. Prefer the longer.
         #[derive(Clone, Copy, PartialEq)]
-        enum From_ { Live, Ckpt, Ring(usize), Pool, CopyRing }
+        enum From_ { Live, Ckpt, Ring(usize), Pool, CopyRing, Fork }
         // Image-content identities for this request (empty for text-only). A prefix candidate whose
         // reused range includes a DIFFERENT image is discarded below, so the visual content of the
         // shared prefix is never replayed from a stale image.
@@ -464,7 +464,12 @@ without them (this line prints once per boot)"));
         // across previously evicted conversations — checking BOTH full archived entries AND their
         // multi-scale `ring_snaps` (so a shorter prompt or modified-suffix follow-up still hits an
         // archived 209K document at 2K/4K/8K/16K/32K/64K/128K/tail!).
-        let slot_reuse_best = best.map_or(0, |(_, _, l, _, _)| l);
+        // Active-lane fork candidate (lazy KV pool only): a still-decoding
+        // lane's checkpoint deeper than every free slot. The PrefixPool must
+        // beat it too, so it counts toward the bar below.
+        let fork_cand = self.active_fork_candidate(&req, &req_imgs);
+        let slot_reuse_best = best.map_or(0, |(_, _, l, _, _)| l)
+            .max(fork_cand.as_ref().map_or(0, |f| f.reuse));
         let pool_hit: Option<(usize, u64, usize, Option<usize>)> = if self.prefix_cache && !req.prompt_logprobs && self.prefix_pool.on() {
             let plen_req = req.prompt.len();
             let mut best_p: Option<(usize, u64, usize, Option<usize>)> = None;
@@ -508,6 +513,29 @@ without them (this line prints once per boot)"));
             self.prefix_pool.touch(pidx);
             // Archive victim `s` before overwriting it (protecting `pid` from eviction).
             self.archive_slot_to_pool(s, Some(pid));
+            // The restore overwrites the slot: break any page aliasing first so
+            // the copy cannot disturb another lane sharing those pages. A
+            // failed write barrier must not fall through to the copy.
+            if let Err(e) = self.gpu.kv_pool_privatize_past(&mut self.state, s, 0) {
+                crate::reprintln!("[kv-vmm] privatize slot {s} before prefix-pool restore failed ({e:#}) — finish=length");
+                crate::kv_vmm::LENGTH_ENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.kv_pool_invalidate_slot(s);
+                self.free_slots.push(s);
+                let _ = req.tx.send(TokEvent::Finish { reason: "length".to_string() });
+                return;
+            }
+            // Shared KV pool: ensure the destination extent BEFORE the restore copy
+            // writes it (evicting idle slots, never the entry being restored).
+            if !self.kv_pool_room(s, pat, Some(pid)) {
+                crate::reprintln!(
+                    "[kv-vmm] pool full: {}-token prompt (prefix-pool restore of {pat}) \
+                     cannot fit — finish=length", req.prompt.len());
+                crate::kv_vmm::LENGTH_ENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.kv_pool_invalidate_slot(s);
+                self.free_slots.push(s);
+                let _ = req.tx.send(TokEvent::Finish { reason: "length".to_string() });
+                return;
+            }
             if let Some(cur_idx) = self.prefix_pool.index_of(pid) {
                 let t_res = std::time::Instant::now();
                 let (toks_restored, imgs_restored, first_tok_restored, mtp_h_restored, restored_ok, restored_rings) = {
@@ -570,6 +598,87 @@ without them (this line prints once per boot)"));
             } else {
                 (s, 0, None, 0)
             }
+        } else if let Some(fork) = fork_cand {
+            // Active-lane fork: resume from a still-decoding lane's checkpoint
+            // in a free slot, aliasing only completely filled pages. The
+            // source lane is untouched and keeps decoding.
+            let Some(dst) = pick_miss_slot(&mut self.free_slots, &self.slot_cache, self.prefix_cache) else {
+                crate::reprintln!("[req] DROPPED: no free physical slot (free_slots=0) — caller capacity accounting disagrees with the slot table");
+                let _ = req.tx.send(TokEvent::Finish { reason: "capacity".to_string() });
+                return;
+            };
+            self.archive_slot_to_pool(dst, None);
+            let seal_end = self.gpu.sealkv_seal_end(&self.state, fork.src);
+            match self.gpu.kv_pool_alias_fork(&mut self.state, fork.src, dst, fork.reuse, seal_end) {
+                Ok(plan) => {
+                    if !self.kv_pool_room(dst, fork.reuse, None) {
+                        crate::reprintln!(
+                            "[kv-vmm] pool full: {}-token prompt (active-lane fork of {}) \
+                             cannot fit its private tail — finish=length",
+                            req.prompt.len(), fork.reuse);
+                        crate::kv_vmm::LENGTH_ENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.gpu.kv_pool_alias_rollback(&mut self.state, dst, &plan);
+                        self.kv_pool_invalidate_slot(dst);
+                        self.free_slots.push(dst);
+                        let _ = req.tx.send(TokEvent::Finish { reason: "length".to_string() });
+                        return;
+                    }
+                    match self.gpu.kv_pool_copy_fork_tail(
+                        &mut self.state, fork.src, dst, fork.reuse, seal_end, &plan,
+                    ) {
+                        Ok(()) => {
+                            self.gpu.copy_gdn_slot(&self.state, fork.gdn_slot, dst);
+                            self.gpu.copy_gdn_slot(&self.state, dst, self.prompt_ckpt_slot + dst);
+                            self.slot_ring_len[dst].fill(0);
+                            self.ring_cursor[dst] = 0;
+                            for rj in 0..RING_CKPT_K {
+                                let rlen = self.slot_ring_len[fork.src][rj];
+                                if rlen > 0 && rlen <= fork.reuse {
+                                    self.gpu.copy_gdn_slot(
+                                        &self.state,
+                                        self.ring_ckpt_slot + fork.src * RING_CKPT_K + rj,
+                                        self.ring_ckpt_slot + dst * RING_CKPT_K + rj,
+                                    );
+                                    self.slot_ring_len[dst][rj] = rlen;
+                                }
+                            }
+                            let toks_cut = req.prompt[..fork.reuse].to_vec();
+                            let imgs_cut: Vec<ImageIdentity> = fork.images.iter()
+                                .filter(|x| x.start < fork.reuse).copied().collect();
+                            self.slot_cache[dst] = toks_cut.clone();
+                            self.slot_cache_images[dst] = imgs_cut.clone();
+                            self.slot_ckpt_seq[dst] = toks_cut;
+                            self.slot_ckpt_images[dst] = imgs_cut;
+                            self.slot_ckpt_first_tok[dst] = None;
+                            self.slot_ckpt_mtp_h[dst] = None;
+                            self.slot_dspark_len[dst] = 0;
+                            self.slot_mtp_primed_len[dst] = 0;
+                            self.gpu.frontier_clamp(&mut self.state, dst, 0);
+                            if let Some(df2) = self.df2.as_mut() {
+                                df2.invalidate_slot_ring(dst);
+                            }
+                            crate::kv_vmm::FORKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            crate::reprintln!(
+                                "[kv-vmm] active-lane fork ({}): slot {} -> {dst}, reuse {} of {} tokens, \
+                                 {} pages aliased, {:.1} MiB tail copied",
+                                fork.kind, fork.src, fork.reuse, req.prompt.len(),
+                                plan.shared_pages(), plan.copy_bytes() as f64 / (1024.0 * 1024.0));
+                            (dst, fork.reuse, Some(From_::Fork), fork.reuse)
+                        }
+                        Err(e) => {
+                            crate::reprintln!("[kv-vmm] active-lane fork tail copy failed ({e:#}); cold prefill");
+                            self.gpu.kv_pool_alias_rollback(&mut self.state, dst, &plan);
+                            self.kv_pool_invalidate_slot(dst);
+                            (dst, 0, None, 0)
+                        }
+                    }
+                }
+                Err(e) => {
+                    crate::reprintln!("[kv-vmm] active-lane fork failed ({e:#}); cold prefill");
+                    self.kv_pool_invalidate_slot(dst);
+                    (dst, 0, None, 0)
+                }
+            }
         } else {
             match best {
                 Some((idx, sl, l, f, live)) => {
@@ -595,7 +704,17 @@ without them (this line prints once per boot)"));
                     if let Some((alt_idx, dst_sl, ring_j)) = copy_target {
                         self.free_slots.remove(alt_idx);
                         self.archive_slot_to_pool(dst_sl, None);
-                        if self.gpu.copy_prefix_slot_range(&mut self.state, sl, dst_sl, self.kv_stride, l).is_ok() {
+                        // The copy overwrites the destination: break page aliasing
+                        // first; on failure fall back to the source slot below
+                        // rather than copying into possibly shared pages.
+                        let privatized = self.gpu.kv_pool_privatize_past(&mut self.state, dst_sl, 0)
+                            .map_err(|e| crate::reprintln!(
+                                "[kv-vmm] privatize CopyRing destination {dst_sl} failed ({e:#})"))
+                            .is_ok();
+                        // Shared KV pool: destination extent mapped before the copy
+                        // (source extent is already mapped — its cache claims `l` rows).
+                        if privatized && self.kv_pool_room(dst_sl, l, None)
+                            && self.gpu.copy_prefix_slot_range(&mut self.state, sl, dst_sl, self.kv_stride, l).is_ok() {
                             self.gpu.copy_gdn_slot(&self.state, self.ring_ckpt_slot + sl * RING_CKPT_K + ring_j, dst_sl);
                             self.gpu.copy_gdn_slot(&self.state, dst_sl, self.prompt_ckpt_slot + dst_sl);
                             self.slot_ring_len[dst_sl].fill(0);
@@ -627,6 +746,9 @@ without them (this line prints once per boot)"));
                             }
                             (dst_sl, l, Some(From_::CopyRing), l)
                         } else {
+                            // Destination may be partly copied / privatized: its old
+                            // cached-prefix claim no longer describes its pages.
+                            self.kv_pool_invalidate_slot(dst_sl);
                             self.free_slots.push(dst_sl);
                             let sl_idx = self.free_slots.iter().position(|&s| s == sl).unwrap();
                             self.free_slots.remove(sl_idx);
@@ -820,6 +942,7 @@ without them (this line prints once per boot)"));
                 Some(From_::Ring(_)) => "ring",
                 Some(From_::Pool) => "pool",
                 Some(From_::CopyRing) => "copy-ring",
+                Some(From_::Fork) => "fork",
                 None => unreachable!(),
             };
             // DF2_CARRY telemetry (spec §6.7): print the guard's own INPUTS, so a refusal is
@@ -961,6 +1084,53 @@ without them (this line prints once per boot)"));
         }
         // (max_new was already clamped to the KV budget above the reject — BUG2 fix, 2026-09-06.)
 
+        // Write barrier for aliased pages: the suffix prefill (or a cold
+        // prefill at reuse 0) writes everything past `reuse`, including the
+        // straddling page. Unmap any aliased pages there so the writes land
+        // in private pages and cannot disturb a lane still sharing them.
+        // Pages wholly inside the kept prefix stay aliased. When the seal
+        // frontier already reached the 16-aligned boundary below `reuse`,
+        // suffix prefill also reseals the partial block containing `reuse`,
+        // so the sealed write barrier starts at that boundary (the COW in
+        // privatize preserves kept bytes in the straddling page).
+        let aligned_below = if reuse <= crate::gpu::SEALKV_SINK_CAP {
+            crate::gpu::SEALKV_SINK_CAP
+        } else {
+            crate::gpu::SEALKV_SINK_CAP
+                + ((reuse - crate::gpu::SEALKV_SINK_CAP) & !(crate::gpu::SEALKV_BLK_TOKENS - 1))
+        };
+        let sealed_keep = if self.gpu.sealkv_seal_end(&self.state, phys) >= aligned_below {
+            aligned_below
+        } else {
+            reuse
+        };
+        if let Err(e) = self.gpu.kv_pool_privatize_past_split(&mut self.state, phys, sealed_keep, reuse) {
+            // Continuing would write the suffix into pages another lane may
+            // still alias — cross-lane KV corruption. End the request instead.
+            crate::reprintln!("[kv-vmm] privatize slot {phys} past {reuse} failed ({e:#}) — finish=length");
+            crate::kv_vmm::LENGTH_ENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.kv_pool_invalidate_slot(phys);
+            self.free_slots.push(phys);
+            let _ = tx.send(TokEvent::Finish { reason: "length".to_string() });
+            return;
+        }
+
+        // Shared KV pool: map the prompt's whole extent up front (evicting idle slots),
+        // before any prefill window writes it. The run-loop gate already queued this
+        // request while running lanes held the pool, so reaching here exhausted means
+        // the prompt cannot fit the pool at all — finish `length`, never wait forever
+        // and never prefill into unmapped rows.
+        if !self.kv_pool_room(phys, plen, None) {
+            crate::reprintln!(
+                "[kv-vmm] pool full: {plen}-token prompt cannot fit the shared KV pool \
+                 — finish=length (raise --kv-pool-gb or lower --max-seq-len)");
+            crate::kv_vmm::LENGTH_ENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.kv_pool_invalidate_slot(phys);
+            self.free_slots.push(phys);
+            let _ = tx.send(TokEvent::Finish { reason: "length".to_string() });
+            return;
+        }
+
         // Bound the pool. Safe here: `trim` synchronizes before freeing, and this runs before any GPU
         // work for this request. Without it the pool grows forever — see Pool::trim.
         self.pool.trim();
@@ -982,6 +1152,7 @@ without them (this line prints once per boot)"));
             crate::reprintln!("[req] prefix hit ({}): {}/{} tokens cached, prefilling {} ({:.0}% skipped)",
                       match from { Some(From_::Ckpt) => "prompt checkpoint",
                                    Some(From_::Ring(_)) | Some(From_::CopyRing) => "ring grid",
+                                   Some(From_::Fork) => "active-lane fork",
                                    _ => "live state" },
                       reuse, plen, suffix.len(), 100.0 * reuse as f32 / plen as f32);
         }
@@ -993,7 +1164,8 @@ without them (this line prints once per boot)"));
             && !self.cov_trace
             && req_schema.is_none();
         let mtp_prefix_valid = reuse == 0
-            || (from != Some(From_::Pool) && from != Some(From_::CopyRing) && self.slot_mtp_primed_len[phys] >= reuse);
+            || (from != Some(From_::Pool) && from != Some(From_::CopyRing) && from != Some(From_::Fork)
+                && self.slot_mtp_primed_len[phys] >= reuse);
         let prime_mtp = will_use_mtp && !skip_mtp_prime && mtp_prefix_valid;
         if prime_mtp {
             self.ensure_mtp_kv_allocated();
@@ -1756,6 +1928,24 @@ without them (this line prints once per boot)"));
                 .expect("admit_packed_short_batch: no free physical slot");
             if self.prefix_cache && !self.slot_cache[phys].is_empty() {
                 self.archive_slot_to_pool(phys, None);
+            }
+            // Cold reuse overwrites the slot: break page aliasing and remap
+            // private pages before zeroing/prefilling. A failed write barrier
+            // ends the request rather than writing into shared pages.
+            if let Err(e) = self.gpu.kv_pool_privatize_past(&mut self.state, phys, 0) {
+                crate::reprintln!("[kv-vmm] privatize packed slot {phys} failed ({e:#}) — finish=length");
+                crate::kv_vmm::LENGTH_ENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.kv_pool_invalidate_slot(phys);
+                self.free_slots.push(phys);
+                let _ = req.tx.send(TokEvent::Finish { reason: "length".to_string() });
+                continue;
+            }
+            if !self.kv_pool_room(phys, req.prompt.len(), None) {
+                crate::kv_vmm::LENGTH_ENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.kv_pool_invalidate_slot(phys);
+                self.free_slots.push(phys);
+                let _ = req.tx.send(TokEvent::Finish { reason: "length".to_string() });
+                continue;
             }
             self.slot_cache[phys].clear();
             self.slot_ckpt_seq[phys].clear();

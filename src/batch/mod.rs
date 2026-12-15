@@ -24,6 +24,7 @@ mod df2;
 mod dspark;
 mod gaad;
 mod helpers;
+mod kv_pool;
 mod lifecycle;
 mod mtp_forest;
 mod mtp_lane;
@@ -1083,6 +1084,10 @@ pub struct BatchScheduler {
     /// rebuild shipped `WireRequest::schema_spec` identically on worker ranks.
     tp_tokenizer_path: Option<std::path::PathBuf>,
     tp_schema_vocab: Option<crate::json_schema::VocabTable>,
+    /// Shared KV pool (`--kv-pool lazy`): identity of the admission currently waiting
+    /// for pool room, so `velogb10_kv_vmm_waits_total` counts each waiting request
+    /// once even though the gate retries it after every decode round.
+    kv_pool_wait_key: Option<(std::time::Instant, usize)>,
 }
 
 #[cfg(test)]

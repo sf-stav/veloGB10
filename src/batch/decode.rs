@@ -81,6 +81,10 @@ impl BatchScheduler {
     pub(super) fn decode_step(&mut self, b: usize) {
         crate::metrics::sched_step(); // v0.7.3 gauge: rounds + busy
         crate::thermal::pace(); // NIGHT1: the thermal governor (once per scheduler step)
+        // Shared KV pool map-ahead: every arm below writes at or just past a lane's
+        // position — map the extent here, the one place all decode rounds pass. A
+        // lane the pool cannot grow ends finish=length and leaves the round.
+        let b = self.kv_pool_decode_sweep(b);
         let mut finished = vec![false; b];
         // Cancel lanes whose client is gone (disconnect, or the SSE generator dropped the receiver
         // on a stop-string hit): every send would silently fail and the lane would otherwise decode
