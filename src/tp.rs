@@ -39,7 +39,8 @@ fn default_true() -> bool { true }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct TpConfig {
-    pub config_version: u32,          // = 25 (v25: + ship_shards / sync_only, B32 per-rank shard shipping;
+    pub config_version: u32,          // = 26 (v26: + kv_nvfp4, NVFP4 KV + FP8 QSA;
+                                      //      v25: + ship_shards / sync_only, B32 per-rank shard shipping;
                                       //      v24: + exl3_pack_files, PACK-FIX's per-file pack manifest;
                                       //      v23: exl3_env -> opts, the CLI-1 option registry;
                                       //      v22: + exl3_seq_parallel, TP-SP1's --tp-seq-parallel;
@@ -118,6 +119,9 @@ pub struct TpConfig {
     /// int8 K+V per-16-block cache (20 B/16 both channels) — the direct-read substrate for the
     /// p8b verify kernel. VALUE-based like kv_k8v4: only [kv-k8v8]=1 enables it.
     pub kv_k8v8: bool,                // head's [kv-k8v8] (k8v8 KV cache; node installs as env)
+    /// NVFP4 KV + FP8 QSA (--kv-cache nvfp4); VALUE-based like kv_k8v4.
+    #[serde(default)]
+    pub kv_nvfp4: bool,
     /// SealKV trellis-compressed KV cache: 0 = off, 1 = sealkv-k4v2 (3.69 bpw), 2 = sealkv-k2v2 (2.69 bpw).
     #[serde(default)]
     pub kv_sealkv: u8,
@@ -368,7 +372,7 @@ impl TpConfig {
     pub fn from_opts() -> Self {
         crate::deprintln!("[from_opts] [kv-k8v8]={:?}", crate::opts::var(crate::opt!("kv-k8v8")).ok());
         TpConfig {
-            config_version: 25,
+            config_version: 26,
             // TP rank count. The --tp CLI flag is the single authority for a TP run (bare --tp = 2,
             // --tp N = N); `from_opts` only snapshots the bench `--head` path, which is always TP=2.
             // GB10_TP_WORLD is deliberately NOT read here — one source of truth, zero ambiguity.
@@ -415,6 +419,7 @@ impl TpConfig {
             // VALUE-based like kv_tq: only [kv-k8v4]=1 enables the k8v4 mode.
             kv_k8v4: crate::opts::var(crate::opt!("kv-k8v4")).ok().as_deref() == Some("1"),
             kv_k8v8: crate::opts::var(crate::opt!("kv-k8v8")).ok().as_deref() == Some("1"),
+            kv_nvfp4: crate::opts::var(crate::opt!("kv-nvfp4")).ok().as_deref() == Some("1"),
             kv_sealkv: match crate::opts::var(crate::opt!("kv-sealkv")).ok().as_deref() {
                 Some("k4v2") | Some("1") => 1,
                 Some("k2v2") | Some("2") => 2,

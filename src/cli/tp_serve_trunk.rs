@@ -43,6 +43,9 @@ pub(super) fn tp_serve(model_dir: &str, ctx: anyhow::Result<gb10_inference::tp::
     if gb10_inference::tp::tp_config().map(|c| c.kv_k8v4).unwrap_or(false) {
         gb10_inference::opts::set(gb10_inference::opt!("kv-k8v4"), "1");
     }
+    if gb10_inference::tp::tp_config().map(|c| c.kv_nvfp4).unwrap_or(false) {
+        gb10_inference::opts::set(gb10_inference::opt!("kv-nvfp4"), "1");
+    }
     match gb10_inference::tp::tp_config().map(|c| c.kv_sealkv).unwrap_or(0) {
         1 => gb10_inference::opts::set(gb10_inference::opt!("kv-sealkv"), "k4v2"),
         2 => gb10_inference::opts::set(gb10_inference::opt!("kv-sealkv"), "k2v2"),

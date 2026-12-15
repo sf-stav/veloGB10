@@ -364,6 +364,9 @@ impl GpuModel {
                     } else if self.kv_k8v8 {
                         blaunch!(self, "write_kv_prefill_k8v8", grid(n_bulk * nkv * (hd / 16)), (256, 1, 1), 0,
                             (kc_ptr, vc_ptr, d(&k), d(&v), kv_stride as i32, nkv as i32, hd as i32, n_bulk as i32, pos_start as i32));
+                    } else if self.kv_nvfp4 {
+                        blaunch!(self, "write_kv_prefill_nvfp4", grid(n_bulk * nkv * (hd / 16)), (256, 1, 1), 0,
+                            (kc_ptr, vc_ptr, d(&k), d(&v), kv_stride as i32, nkv as i32, hd as i32, n_bulk as i32, pos_start as i32));
                     } else if self.kv_k8v4 {
                         blaunch!(self, "write_kv_prefill_k8v4", grid(n_bulk * nkv * (hd / 16)), (256, 1, 1), 0,
                             (kc_ptr, vc_ptr, d(&k), d(&v), kv_stride as i32, nkv as i32, hd as i32, n_bulk as i32, pos_start as i32));
@@ -378,10 +381,17 @@ impl GpuModel {
                         let hdx = cfg.indexer_head_dim;
                         let mut qk_em = pool.get_bf16(hdx * np);
                         self.gemm_act(qe, h_cut, &mut qk_em, h, hdx, n_bulk);
-                        let dst = *qk_buf.device_ptr() as u64 + ((slot * kv_stride + pos_start) * hdx * 2) as u64;
-                        unsafe {
-                            cudarc::driver::result::memcpy_dtod_async(dst, d(&qk_em), n_bulk * hdx * 2, self.stream.stream)
-                                .expect("seed qsa_k dtod");
+                        if self.kv_nvfp4 {
+                            // FP8 raw keys: convert on write (slot base + pos_start chain).
+                            let dst = *qk_buf.device_ptr() as u64 + (slot * kv_stride * hdx) as u64;
+                            blaunch!(self, "qsa_key_write_fp8_b", grid(n_bulk * hdx), (256, 1, 1), 0,
+                                (dst, d(&qk_em), 0u64, 0u64, kv_stride as i32, pos_start as i32, hdx as i32, 0i32, hdx as i32, n_bulk as i32));
+                        } else {
+                            let dst = *qk_buf.device_ptr() as u64 + ((slot * kv_stride + pos_start) * hdx * 2) as u64;
+                            unsafe {
+                                cudarc::driver::result::memcpy_dtod_async(dst, d(&qk_em), n_bulk * hdx * 2, self.stream.stream)
+                                    .expect("seed qsa_k dtod");
+                            }
                         }
                         pool.release_bf16(qk_em, hdx * np);
                     }

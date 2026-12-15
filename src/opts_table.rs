@@ -346,6 +346,8 @@ pub const REG: &[Opt] = &[
           help: "NVFP4 int8 K+V KV cache (set by --kv-cache k8v8)" },
     Opt { flag: "kv-mirror-budget", env: "GB10_KV_MIRROR_BUDGET", ty: Ty::Int, def: "32768", cat: Cat::Kv, scope: Scope::Spmd, vis: Vis::Adv,
           help: "packed-KV mirror budget (positions)" },
+    Opt { flag: "kv-nvfp4", env: "GB10_KV_NVFP4", ty: Ty::Internal("--kv-cache nvfp4"), def: "off", cat: Cat::Kv, scope: Scope::Spmd, vis: Vis::Adv,
+          help: "NVFP4 E2M1+e4m3 KV cache, FP8 QSA keys (set by --kv-cache nvfp4)" },
     Opt { flag: "kv-quant", env: "GB10_KV_QUANT", ty: Ty::Internal("--kv-cache q4"), def: "off", cat: Cat::Kv, scope: Scope::Spmd, vis: Vis::Adv,
           help: "NVFP4 4-bit KV cache (set by --kv-cache q4)" },
     Opt { flag: "kv-sealkv", env: "GB10_KV_SEALKV", ty: Ty::Internal("--kv-cache sealkv|sealkv-k4v2|sealkv-k2v2"), def: "off", cat: Cat::Kv, scope: Scope::Spmd, vis: Vis::Adv,

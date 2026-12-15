@@ -521,6 +521,7 @@ pub(super) fn dsv4_tp_serve_server(
         // OUT1: the one idle line for the DSV4 family, resolved from the registry.
         // (UNVERIFIED ON GPU — DSV4 serving needs a TP=2 pair; .11 has none.)
         let kv_b = if gb10_inference::opts::var(gb10_inference::opt!("kv-k8v8")).ok().as_deref() == Some("1") { "k8v8" }
+                   else if gb10_inference::opts::var(gb10_inference::opt!("kv-nvfp4")).ok().as_deref() == Some("1") { "nvfp4" }
                    else if gb10_inference::opts::var(gb10_inference::opt!("kv-k8v4")).ok().as_deref() == Some("1") { "k8v4" } else { "bf16" };
         gb10_inference::boot_report::serving(&gb10_inference::boot_report::ServingLine {
             family: "dsv4", model: &model_id_str, tp: 2, ctx: max_seq_len, batch: tpc.max_batch, kv: kv_b,

@@ -95,7 +95,7 @@ impl GpuModel {
 
         // Load MTP head if present
         let mtp = Self::load_mtp_gpu(&host, &dev)?;
-        let (kv_quant, kv_tq, kv_tq_b3, kv_k8v4, kv_k8v8, kv_sealkv, kv_sealkv_k2v2) = Self::kv_modes_from_opts();
+        let (kv_quant, kv_tq, kv_tq_b3, kv_k8v4, kv_k8v8, kv_nvfp4, kv_sealkv, kv_sealkv_k2v2) = Self::kv_modes_from_opts();
         let sealkv_lut_f16 = if kv_sealkv {
             assert!(cfg.head_dim % 128 == 0 && cfg.head_dim <= 512,
                     "SealKV requires head_dim % 128 == 0 and <= 512 (got {})", cfg.head_dim);
@@ -105,7 +105,7 @@ impl GpuModel {
         dev.synchronize()?;
         let vmask_words = dev.htod_sync_copy(&vec![0u32; mask_words_for(cfg.vocab_size) * MAX_VERIFY]).unwrap();
         let vmask_flags = dev.htod_sync_copy(&vec![0i32; MAX_VERIFY]).unwrap();
-        Ok(Self { dev, blas, stream, cfg, embed, lm_head, final_norm, layers, mtp, k, bk, cos_table, sin_table, sc_pos, sc_rope, sc_slot, sc_winsrc, sc_parent, sc_path, sc_tok, sc_pstart, moe_ids, moe_wts, moe_g, moe_g_pf, sc_i1a, sc_i1b, sv_pf, sv_ki, sv_sd, sv_cand, sv_p, sv_r, mr_tok, mr_pos, verify_params, verify_resid, verify_graphs, verify_sample_graphs, gdn_slot_tables, sv_t20: std::sync::OnceLock::new(), sv_t20_scratch: std::sync::OnceLock::new(), sv_blk: std::sync::OnceLock::new(), moe_budget_dev: std::sync::OnceLock::new(), in_verify: std::sync::atomic::AtomicBool::new(false), vmask_words, vmask_flags, vmask_words_ptr: std::sync::atomic::AtomicU64::new(0), vmask_flags_ptr: std::sync::atomic::AtomicU64::new(0), deq_scratch, fp8e_map, fp8e_scratch, splitk_partials, tp_f32_scratch, tp_topk_stage, mtp_sids, draft_head: None, draft_ids: Vec::new(), lm_head_sharded: false, tp_sharded_at_load: false, gdn_chunk_raw_fn: gdn_chunk_load_raw_fn(), gdn_chunk_tc_raw_fn: gdn_chunk_tc_load_raw_fn(), kv_quant, kv_tq, kv_tq_b3, kv_k8v4, kv_k8v8, kv_sealkv, kv_sealkv_k2v2, sealkv_lut_f16, tq_tables, mxfp4: None, hc_mixer: None, tp_rank: 0, tp_world: 1, tp_ctx_dptr: 0, tp_fabric: None, sp_hc_rs_elems: std::sync::atomic::AtomicUsize::new(0), head_visits: None, dflash_tap: None, df2_capture: None, df2_capture_tree: None, df2_prime: None, dspark_capture: None, dspark_capture_tree: None, dspark_prime: None, dflash_lm_head: None, df2_full_head: None, df2_q_head: std::sync::OnceLock::new(), tfq5_lut: None, tfq5_lut_e4m3: None, tfq5_scratch: None, tfq5_global_bpw: None, tfq5_pf_scratch: std::sync::Mutex::new(None), dense_moe_scratch: None, dense_moe_pf_scratch: std::sync::Mutex::new(None), moe_pf_router: std::sync::Mutex::new(None), df2_pack_ev: std::sync::OnceLock::new(), seed_emitters: None, gptq_tap: std::sync::Mutex::new(None), rotated: Default::default(), rot_small: parking_lot::Mutex::new(None), w4a4: None, igs_by_name: Default::default(), igs_tap: std::sync::Mutex::new(None) })
+        Ok(Self { dev, blas, stream, cfg, embed, lm_head, final_norm, layers, mtp, k, bk, cos_table, sin_table, sc_pos, sc_rope, sc_slot, sc_winsrc, sc_parent, sc_path, sc_tok, sc_pstart, moe_ids, moe_wts, moe_g, moe_g_pf, sc_i1a, sc_i1b, sv_pf, sv_ki, sv_sd, sv_cand, sv_p, sv_r, mr_tok, mr_pos, verify_params, verify_resid, verify_graphs, verify_sample_graphs, gdn_slot_tables, sv_t20: std::sync::OnceLock::new(), sv_t20_scratch: std::sync::OnceLock::new(), sv_blk: std::sync::OnceLock::new(), moe_budget_dev: std::sync::OnceLock::new(), in_verify: std::sync::atomic::AtomicBool::new(false), vmask_words, vmask_flags, vmask_words_ptr: std::sync::atomic::AtomicU64::new(0), vmask_flags_ptr: std::sync::atomic::AtomicU64::new(0), deq_scratch, fp8e_map, fp8e_scratch, splitk_partials, tp_f32_scratch, tp_topk_stage, mtp_sids, draft_head: None, draft_ids: Vec::new(), lm_head_sharded: false, tp_sharded_at_load: false, gdn_chunk_raw_fn: gdn_chunk_load_raw_fn(), gdn_chunk_tc_raw_fn: gdn_chunk_tc_load_raw_fn(), kv_quant, kv_tq, kv_tq_b3, kv_k8v4, kv_k8v8, kv_nvfp4, kv_sealkv, kv_sealkv_k2v2, sealkv_lut_f16, tq_tables, mxfp4: None, hc_mixer: None, tp_rank: 0, tp_world: 1, tp_ctx_dptr: 0, tp_fabric: None, sp_hc_rs_elems: std::sync::atomic::AtomicUsize::new(0), head_visits: None, dflash_tap: None, df2_capture: None, df2_capture_tree: None, df2_prime: None, dspark_capture: None, dspark_capture_tree: None, dspark_prime: None, dflash_lm_head: None, df2_full_head: None, df2_q_head: std::sync::OnceLock::new(), tfq5_lut: None, tfq5_lut_e4m3: None, tfq5_scratch: None, tfq5_global_bpw: None, tfq5_pf_scratch: std::sync::Mutex::new(None), dense_moe_scratch: None, dense_moe_pf_scratch: std::sync::Mutex::new(None), moe_pf_router: std::sync::Mutex::new(None), df2_pack_ev: std::sync::OnceLock::new(), seed_emitters: None, gptq_tap: std::sync::Mutex::new(None), rotated: Default::default(), rot_small: parking_lot::Mutex::new(None), w4a4: None, igs_by_name: Default::default(), igs_tap: std::sync::Mutex::new(None) })
     }
 
     /// Stream-load from safetensors directly as bf16 — no f32 intermediate.
@@ -213,8 +213,8 @@ impl GpuModel {
             "gqa_attn_splitk_q4_gq","gqa_attn_splitk_gq","gqa_attn_verify_e","gqa_attn_verify_e_p3","gqa_attn_reduce_e",
             "write_kv_b_k8v4","write_kv_prefill_k8v4","compact_kv_k8v4","dequant_kv_k8v4",
             "gqa_attn_splitk_k8v4","gqa_attn_splitk_k8v4_gq",
-            "write_kv_b_k8v8","write_kv_prefill_k8v8","compact_kv_k8v8","gqa_attn_verify_e_k8v8",
-            "gqa_attn_splitk_k8v8","gqa_attn_splitk_k8v8_gq",
+            "write_kv_b_k8v8", "write_kv_b_nvfp4", "write_kv_prefill_nvfp4", "compact_kv_nvfp4", "dequant_kv_nvfp4","write_kv_prefill_k8v8","compact_kv_k8v8","gqa_attn_verify_e_k8v8",
+            "gqa_attn_splitk_k8v8","gqa_attn_splitk_k8v8_gq", "gqa_attn_splitk_nvfp4", "gqa_attn_splitk_nvfp4_gq",
             "write_kv_b_tq","write_kv_prefill_tq","rotate_q_tq","compact_kv_tq","dequant_kv_tq",
             "dequant_kv_tq_full","gqa_attn_splitk_tq","gqa_attn_splitk_tq_gq","gqa_attn_splitk_tq_dbg_scores",
             "write_kv_sealkv_b","write_kv_prefill_sealkv_b","rotate_q_sealkv_b","compact_kv_sealkv_b",
@@ -269,7 +269,7 @@ impl GpuModel {
             "ple_dconv_state_b",
             "ple_slot_copy_b",
             "hc_add_bcast_b",
-            "qsa_key_write_b",
+            "qsa_key_write_b", "qsa_key_write_fp8_b", "qsa_score_fp8_b", "qsa_block_keys_fp8_b",
             "qsa_score_b",
             "qsa_block_keys_b",
             "qsa_score_prefill_b",
@@ -278,13 +278,13 @@ impl GpuModel {
             "gqa_attn_sel_splitk",
             "gqa_attn_sel_splitk_k8v4",
             "gqa_attn_sel_splitk_gq",
-            "gqa_attn_sel_splitk_k8v4_gq",
+            "gqa_attn_sel_splitk_k8v4_gq", "gqa_attn_sel_splitk_nvfp4", "gqa_attn_sel_splitk_nvfp4_gq",
             "gqa_attn_sel_prefill",
             "gqa_attn_sel_prefill2",
             "gqa_attn_sel_prefill_tc",
             "gqa_attn_sel_prefill_tc_k8v4",
             "gqa_attn_sel_prefill_tc_g8",
-            "gqa_attn_sel_prefill_tc_k8v4_g8",
+            "gqa_attn_sel_prefill_tc_k8v4_g8", "gqa_attn_sel_prefill_tc_nvfp4", "gqa_attn_sel_prefill_tc_nvfp4_g8",
             "gqa_attn_sel_prefill_tc_sealkv_k4v2",
             "gqa_attn_sel_prefill_tc_sealkv_k2v2",
             "qsa_compact_b",
@@ -337,7 +337,7 @@ impl GpuModel {
     /// (b=3 K, the quality fix) enable the TQ path, and only `[kv-k8v4]=1` enables the k8v4
     /// path; `=0` (or unset) restores the current path byte-for-byte (the task's escape-hatch
     /// acceptance).
-    pub(super) fn kv_modes_from_opts() -> (bool, bool, bool, bool, bool, bool, bool) {
+    pub(super) fn kv_modes_from_opts() -> (bool, bool, bool, bool, bool, bool, bool, bool) {
         let q4 = crate::opts::var(crate::opt!("kv-quant")).is_ok();
         let (tq, b3) = match crate::opts::var(crate::opt!("kv-tq")).ok().as_deref() {
             Some("3") => (true, true),
@@ -346,15 +346,16 @@ impl GpuModel {
         };
         let k8v4 = crate::opts::var(crate::opt!("kv-k8v4")).ok().as_deref() == Some("1");
         let k8v8 = crate::opts::var(crate::opt!("kv-k8v8")).ok().as_deref() == Some("1");
+        let nvfp4 = crate::opts::var(crate::opt!("kv-nvfp4")).ok().as_deref() == Some("1");
         let (sealkv, sealkv_k2v2) = match crate::opts::var(crate::opt!("kv-sealkv")).ok().as_deref() {
             Some("k4v2") | Some("1") => (true, false),
             Some("k2v2") | Some("2") => (true, true),
             _ => (false, false),
         };
-        let n_active = (q4 as u8) + (tq as u8) + (k8v4 as u8) + (k8v8 as u8) + (sealkv as u8);
+        let n_active = (q4 as u8) + (tq as u8) + (k8v4 as u8) + (k8v8 as u8) + (nvfp4 as u8) + (sealkv as u8);
         assert!(n_active <= 1,
-                "KV cache modes (q4, tq, k8v4, k8v8, sealkv) are mutually exclusive — pick one");
-        (q4, tq, b3, k8v4, k8v8, sealkv, sealkv_k2v2)
+                "KV cache modes (q4, tq, k8v4, k8v8, nvfp4, sealkv) are mutually exclusive — pick one");
+        (q4, tq, b3, k8v4, k8v8, nvfp4, sealkv, sealkv_k2v2)
     }
 
     pub(super) fn build_rope_tables(dev: &Arc<CudaDevice>, cfg: &crate::qwen::Config,

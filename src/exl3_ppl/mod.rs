@@ -150,7 +150,7 @@ pub(crate) fn check_kv_flag(v: Option<&str>) -> Result<()> {
         None | Some("f32" | "f16" | "fp8" | "q8" | "q4k") => Ok(()),
         Some("q4x") => bail!("--kv-cache q4x is the WP25 kvnll probe's deliberately broken control; it is never \
                               served and a perplexity taken on it is wrong by construction (use f32, f16, fp8 or q8)"),
-        Some(n @ ("bf16" | "q4" | "tq" | "tq3" | "k8v4" | "k8v8")) =>
+        Some(n @ ("bf16" | "q4" | "tq" | "tq3" | "k8v4" | "k8v8" | "nvfp4")) =>
             bail!("--kv-cache {n} is an NVFP4 KV format; an EXL3 pack takes f32, f16, fp8 or q8 (this flag would \
                    be ignored and the default q8 measured)"),
         Some(o) => bail!("--kv-cache must be f32, f16, fp8 or q8 for an EXL3 pack (got '{o}')"),

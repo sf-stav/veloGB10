@@ -179,7 +179,7 @@
         for ok in ["f32", "f16", "fp8", "q8"] { assert!(with(ok).is_ok(), "{ok}"); }
         let e = format!("{:#}", with("q4x").unwrap_err());
         assert!(e.contains("q4x") && e.contains("deliberately broken"), "{e}");
-        for nv in ["bf16", "q4", "tq", "tq3", "k8v4", "k8v8"] {
+        for nv in ["bf16", "q4", "tq", "tq3", "k8v4", "k8v8", "nvfp4"] {
             let e = format!("{:#}", with(nv).unwrap_err());
             assert!(e.contains(&format!("--kv-cache {nv} is an NVFP4 KV format")), "{nv}: {e}");
         }

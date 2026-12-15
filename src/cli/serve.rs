@@ -471,6 +471,7 @@ pub(crate) fn run_server(args: &[String]) {
                 Some("k2v2") | Some("2") => gb10_inference::gpu::KVCacheMode::SealKvK2v2,
                 _ if matches!(gb10_inference::opts::var(gb10_inference::opt!("kv-tq")).ok().as_deref(), Some("1") | Some("3")) => gb10_inference::gpu::KVCacheMode::Tq,
                 _ if gb10_inference::opts::var(gb10_inference::opt!("kv-k8v8")).ok().as_deref() == Some("1") => gb10_inference::gpu::KVCacheMode::K8v8,
+                _ if gb10_inference::opts::var(gb10_inference::opt!("kv-nvfp4")).ok().as_deref() == Some("1") => gb10_inference::gpu::KVCacheMode::Nvfp4,
                 _ if gb10_inference::opts::var(gb10_inference::opt!("kv-k8v4")).ok().as_deref() == Some("1") => gb10_inference::gpu::KVCacheMode::K8v4,
                 _ if gb10_inference::opts::var(gb10_inference::opt!("kv-quant")).is_ok() => gb10_inference::gpu::KVCacheMode::Q4,
                 _ => gb10_inference::gpu::KVCacheMode::Bf16,

@@ -683,7 +683,7 @@ impl GpuModel {
                     // under the default); the escapes + TQ/K8v4/SealKV keep the packed split.
                     let old_pipeline = crate::opts::var(crate::opt!("no-qkv-view")).is_ok()
                         || crate::opts::var(crate::opt!("no-fused-perhead-rope")).is_ok()
-                        || matches!(self.kv_mode(), KVCacheMode::Tq | KVCacheMode::K8v4 | KVCacheMode::K8v8 | KVCacheMode::SealKvK4v2 | KVCacheMode::SealKvK2v2);
+                        || matches!(self.kv_mode(), KVCacheMode::Tq | KVCacheMode::K8v4 | KVCacheMode::K8v8 | KVCacheMode::Nvfp4 | KVCacheMode::SealKvK4v2 | KVCacheMode::SealKvK2v2);
                     let mut qg: Option<B> = None;
                     let mut k: Option<B> = None;
                     let mut vbuf: Option<B> = None;
@@ -739,7 +739,7 @@ impl GpuModel {
                     let eps = fbits(cfg.rms_eps);
                     // qwen4_exp QSA: per-column selection in rank space (path / col_pos_start aware).
                     let qsa_sel: Option<(S, S)> = self.qsa_in(state, fa, li, kv_stride, rope_dev_ptr, path_ptr, col_pos_start_ptr)
-                        .map(|qs| self.qsa_select_cols(pool, qs.idx, &normed, qs.keys_ptr, kv_stride, pos_dev_ptr,
+                        .map(|qs| self.qsa_select_cols(pool, qs.idx, &normed, qs.keys_ptr, qs.fp8_keys, kv_stride, pos_dev_ptr,
                                                        qs.logical_ptr, slot_ids_ptr, qs.path_ptr, qs.cps_ptr, &cos, &sin, n, kv_stride));
                     let qsa_sel_ptrs: Option<(u64, u64)> = qsa_sel.as_ref().map(|(a, b)| (d(a), d(b)));
                     let attn = if !old_pipeline {

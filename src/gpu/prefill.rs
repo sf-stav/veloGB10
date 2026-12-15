@@ -960,7 +960,7 @@ impl GpuModel {
                     // The INNER loop needs no shared memory at all — it is warp shuffles and registers.
                     let nw = (hd / 32) as u32;                 // warps per block (blockDim = hd)
                     let smem = (nw * hd as u32 + 2 * nw) * 4;
-                    if self.kv_quant || self.kv_tq || self.kv_k8v4 || self.kv_k8v8 || self.kv_sealkv {
+                    if self.kv_quant || self.kv_tq || self.kv_k8v4 || self.kv_k8v8 || self.kv_nvfp4 || self.kv_sealkv {
                         let sealkv_old_end = if self.kv_sealkv { state.sealkv_seal_end_host[slot] } else { 0 };
                         let mut sealkv_cur_end = sealkv_old_end;
                         if self.kv_sealkv {
@@ -989,6 +989,9 @@ impl GpuModel {
                         } else if self.kv_k8v8 {
                             blaunch!(self, "write_kv_prefill_k8v8", grid(n*nkv*(hd/16)), (256,1,1), 0,
                                 (kc_ptr, vc_ptr, d(&k), d(&v), kv_stride as i32, nkv as i32, hd as i32, n as i32, pos_start as i32));
+                        } else if self.kv_nvfp4 {
+                            blaunch!(self, "write_kv_prefill_nvfp4", grid(n*nkv*(hd/16)), (256,1,1), 0,
+                                (kc_ptr, vc_ptr, d(&k), d(&v), kv_stride as i32, nkv as i32, hd as i32, n as i32, pos_start as i32));
                         } else if self.kv_k8v4 {
                             blaunch!(self, "write_kv_prefill_k8v4", grid(n*nkv*(hd/16)), (256,1,1), 0,
                                 (kc_ptr, vc_ptr, d(&k), d(&v), kv_stride as i32, nkv as i32, hd as i32, n as i32, pos_start as i32));
@@ -1003,16 +1006,16 @@ impl GpuModel {
                         // attention below reads the bf16 dequant (mirror or scratch), never the
                         // packed rows — the same values the tiled path would read.
                         let qsa_sel_p: Option<(S, S, bool)> = self.qsa_in(state, fa, li, kv_stride, 0, 0, 0).and_then(|qs| {
-                            let keys_ptr = qs.keys_ptr + (slot * kv_stride * cfg.indexer_head_dim * 2) as u64;
-                            self.qsa_select_prefill(pool, qs.idx, &normed, keys_ptr, kv_stride, pos_start, n, &cos, &sin)
+                            let keys_ptr = qs.keys_ptr + (slot * kv_stride * self.qsa_key_row_bytes()) as u64;
+                            self.qsa_select_prefill(pool, qs.idx, &normed, keys_ptr, qs.fp8_keys, kv_stride, pos_start, n, &cos, &sin)
                         });
                         // Direct on-the-fly quantized QSA prefill (`k8v4` & `SealKV`): reads ONLY
                         // the `<= 2,051` selected positions straight from compressed KV, eliminating
                         // BOTH the `kv_mirror` allocation AND the `> 32K` O(L^2) `1 GiB` `kdq`/`vdq`
                         // re-dequant cliff (scales O(1) KV traffic up to 1M tokens!).
                         if let Some((sel, pos_sel, ad_grp)) = &qsa_sel_p {
-                            if self.kv_k8v4 && self.can_qsa_direct_tc(nh, nkv, hd) {
-                                self.qsa_attn_prefill_k8v4_ptrs(&mut attn, &q, kc_ptr, vc_ptr, kv_stride, nh, nkv, hd, scale, n, pos_start, d(sel), d(pos_sel), *ad_grp);
+                            if (self.kv_k8v4 || self.kv_nvfp4) && self.can_qsa_direct_tc(nh, nkv, hd) {
+                                self.qsa_attn_prefill_direct_tc_ptrs(&mut attn, &q, kc_ptr, vc_ptr, kv_stride, nh, nkv, hd, scale, n, pos_start, d(sel), d(pos_sel), *ad_grp);
                             } else if self.kv_sealkv && self.can_qsa_direct_tc(nh, nkv, hd) {
                                 self.qsa_attn_prefill_sealkv_ptrs(&mut attn, &q, kc_ptr, slot, nh, nkv, hd, scale, n, d(sel), d(pos_sel), sealkv_cur_end);
                             } else if npos <= budget && (pos_start > 0 || state.kv_mirror[li][slot].is_some()) {
@@ -1036,10 +1039,12 @@ impl GpuModel {
                                             (mk + (wm * hd * 2) as u64, mv + (wm * hd * 2) as u64, kc_ptr,
                                              slot as i32, nkv as i32, hd as i32, len as i32, wm as i32, budget as i32, sealkv_cur_end as i32));
                                     } else {
-                                        blaunch!(self, "dequant_kv_k8v4", grid(len*nkv*(hd/16)), (256,1,1), 0,
+                                        // k8v4: K int8 / V q4. nvfp4: both channels nvfp4.
+                                        let (dq_k, dq_v) = if self.kv_nvfp4 { ("dequant_kv_nvfp4", "dequant_kv_nvfp4") } else { ("dequant_kv_k8v4", "dequant_kv_q4") };
+                                        blaunch!(self, dq_k, grid(len*nkv*(hd/16)), (256,1,1), 0,
                                             (mk + (wm * hd * 2) as u64, kc_ptr, nkv as i32, kv_stride as i32,
                                              hd as i32, len as i32, wm as i32, budget as i32));
-                                        blaunch!(self, "dequant_kv_q4", grid(len*nkv*(hd/16)), (256,1,1), 0,
+                                        blaunch!(self, dq_v, grid(len*nkv*(hd/16)), (256,1,1), 0,
                                             (mv + (wm * hd * 2) as u64, vc_ptr, nkv as i32, kv_stride as i32,
                                              hd as i32, len as i32, wm as i32, budget as i32));
                                     }
@@ -1055,9 +1060,10 @@ impl GpuModel {
                                     blaunch!(self, dq_k, ((npos.div_ceil(4) * nkv * nsub) as u32, 1, 1), (128, 1, 1), 0,
                                         (d(&kdq), d(&vdq), kc_ptr, slot as i32, nkv as i32, hd as i32, npos as i32, 0i32, npos as i32, sealkv_cur_end as i32));
                                 } else {
-                                    blaunch!(self, "dequant_kv_k8v4", grid(npos*nkv*(hd/16)), (256,1,1), 0,
+                                    let (dq_k, dq_v) = if self.kv_nvfp4 { ("dequant_kv_nvfp4", "dequant_kv_nvfp4") } else { ("dequant_kv_k8v4", "dequant_kv_q4") };
+                                    blaunch!(self, dq_k, grid(npos*nkv*(hd/16)), (256,1,1), 0,
                                         (d(&kdq), kc_ptr, nkv as i32, kv_stride as i32, hd as i32, npos as i32, 0i32, npos as i32));
-                                    blaunch!(self, "dequant_kv_q4", grid(npos*nkv*(hd/16)), (256,1,1), 0,
+                                    blaunch!(self, dq_v, grid(npos*nkv*(hd/16)), (256,1,1), 0,
                                         (d(&vdq), vc_ptr, nkv as i32, kv_stride as i32, hd as i32, npos as i32, 0i32, npos as i32));
                                 }
                                 self.qsa_attn_prefill_ptrs(&mut attn, &q, d(&kdq), d(&vdq), npos, nh, nkv, hd, scale, n, d(sel), d(pos_sel));
@@ -1098,6 +1104,13 @@ impl GpuModel {
                                         (mk + (wm * hd * 2) as u64, mv + (wm * hd * 2) as u64, kc_ptr, vc_ptr,
                                          d(&self.tq_tables), nkv as i32, kv_stride as i32,
                                          len as i32, wm as i32, budget as i32));
+                                } else if self.kv_nvfp4 {
+                                    blaunch!(self, "dequant_kv_nvfp4", grid(len*nkv*(hd/16)), (256,1,1), 0,
+                                        (mk + (wm * hd * 2) as u64, kc_ptr, nkv as i32, kv_stride as i32,
+                                         hd as i32, len as i32, wm as i32, budget as i32));
+                                    blaunch!(self, "dequant_kv_nvfp4", grid(len*nkv*(hd/16)), (256,1,1), 0,
+                                        (mv + (wm * hd * 2) as u64, vc_ptr, nkv as i32, kv_stride as i32,
+                                         hd as i32, len as i32, wm as i32, budget as i32));
                                 } else if self.kv_k8v8 {
                                     // K AND V at int8+fp16 blocks — channel-agnostic reader, twice.
                                     blaunch!(self, "dequant_kv_k8v4", grid(len*nkv*(hd/16)), (256,1,1), 0,
@@ -1151,6 +1164,11 @@ impl GpuModel {
                             blaunch!(self, "dequant_kv_tq", ((npos*nkv) as u32,1,1), (128,1,1), TQ_DEQ_SMEM_BYTES,
                                 (d(&kdq), d(&vdq), kc_ptr, vc_ptr, d(&self.tq_tables),
                                  nkv as i32, kv_stride as i32, npos as i32, 0i32, npos as i32));
+                        } else if self.kv_nvfp4 {
+                            blaunch!(self, "dequant_kv_nvfp4", grid(npos*nkv*(hd/16)), (256,1,1), 0,
+                                (d(&kdq), kc_ptr, nkv as i32, kv_stride as i32, hd as i32, npos as i32, 0i32, npos as i32));
+                            blaunch!(self, "dequant_kv_nvfp4", grid(npos*nkv*(hd/16)), (256,1,1), 0,
+                                (d(&vdq), vc_ptr, nkv as i32, kv_stride as i32, hd as i32, npos as i32, 0i32, npos as i32));
                         } else if self.kv_k8v8 {
                             // K AND V at int8+fp16 blocks — dequant_kv_k8v4 is channel-agnostic.
                             blaunch!(self, "dequant_kv_k8v4", grid(npos*nkv*(hd/16)), (256,1,1), 0,
@@ -1188,8 +1206,8 @@ impl GpuModel {
                     blaunch!(self, "write_kv_prefill", grid(n*nkv*hd), (256,1,1), 0, (kc_ptr, vc_ptr, d(&k), d(&v), kv_stride as i32, nkv as i32, hd as i32, n as i32, pos_start as i32));
                     // qwen4_exp QSA: raw keys → the slot's cache, then per-query block selection.
                     let qsa_sel: Option<(S, S, bool)> = self.qsa_in(state, fa, li, kv_stride, 0, 0, 0).and_then(|qs| {
-                        let keys_ptr = qs.keys_ptr + (slot * kv_stride * cfg.indexer_head_dim * 2) as u64;
-                        self.qsa_select_prefill(pool, qs.idx, &normed, keys_ptr, kv_stride, pos_start, n, &cos, &sin)
+                        let keys_ptr = qs.keys_ptr + (slot * kv_stride * self.qsa_key_row_bytes()) as u64;
+                        self.qsa_select_prefill(pool, qs.idx, &normed, keys_ptr, qs.fp8_keys, kv_stride, pos_start, n, &cos, &sin)
                     });
                     if let Some((sel, pos_sel, ad_grp)) = &qsa_sel {
                         let ta = std::time::Instant::now();
@@ -1786,7 +1804,7 @@ impl GpuModel {
     /// Phase P4: True iff this model's KV cache mode supports packed multi-prompt short-prompt
     /// prefill (`k8v4`, `k8v8`, or plain `bf16` KV; covers 100% of default Qwen4 & Qwen3.5 configs).
     pub fn supports_packed_short_prefill(&self) -> bool {
-        !self.kv_tq && !self.kv_sealkv && (!self.kv_quant || self.kv_k8v4 || self.kv_k8v8)
+        !self.kv_tq && !self.kv_sealkv && (!self.kv_quant || self.kv_k8v4 || self.kv_k8v8 || self.kv_nvfp4)
     }
 
     /// Maximum total packed tokens supported in one `prefill_batch_packed_short` forward
@@ -2071,6 +2089,9 @@ impl GpuModel {
                     if self.kv_k8v8 {
                         blaunch!(self, "write_kv_b_k8v8", grid(n * nkv * (hd / 16)), (256, 1, 1), 0,
                             (kc_base, vc_base, d(&k), d(&v_buf), pos_ptr, kv_stride as i32, nkv as i32, hd as i32, n as i32, slot_ids_ptr));
+                    } else if self.kv_nvfp4 {
+                        blaunch!(self, "write_kv_b_nvfp4", grid(n * nkv * (hd / 16)), (256, 1, 1), 0,
+                            (kc_base, vc_base, d(&k), d(&v_buf), pos_ptr, kv_stride as i32, nkv as i32, hd as i32, n as i32, slot_ids_ptr));
                     } else if self.kv_k8v4 {
                         blaunch!(self, "write_kv_b_k8v4", grid(n * nkv * (hd / 16)), (256, 1, 1), 0,
                             (kc_base, vc_base, d(&k), d(&v_buf), pos_ptr, kv_stride as i32, nkv as i32, hd as i32, n as i32, slot_ids_ptr));
@@ -2083,7 +2104,7 @@ impl GpuModel {
                     if let Some(qs) = self.qsa_in(state, fa, li, kv_stride, 0, 0, 0) {
                         let (hdx, heads) = (cfg.indexer_head_dim, cfg.indexer_n_heads);
                         let (qk, qk_dim) = self.qsa_qk(pool, qs.idx, &normed, &cos, &sin, n);
-                        blaunch!(self, "qsa_key_write_b", grid(n * hdx), (256, 1, 1), 0,
+                        blaunch!(self, if qs.fp8_keys { "qsa_key_write_fp8_b" } else { "qsa_key_write_b" }, grid(n * hdx), (256, 1, 1), 0,
                             (qs.keys_ptr, d(&qk), pos_ptr, slot_ids_ptr, kv_stride as i32, 0i32,
                              qk_dim as i32, (heads * hdx) as i32, hdx as i32, n as i32));
                         pool.release_bf16(qk, qk_dim * n);
@@ -2101,12 +2122,13 @@ impl GpuModel {
                         let kc_s = kc_base + phys_s as u64 * k_slot_bytes;
                         let vc_s = vc_base + phys_s as u64 * v_slot_bytes;
                         let ntile = seg_len.div_ceil(qt);
-                        if self.kv_k8v4 || self.kv_k8v8 {
+                        if self.kv_k8v4 || self.kv_k8v8 || self.kv_nvfp4 {
                             let kdq = pool.get_bf16(nkv * seg_len * hd);
                             let vdq = pool.get_bf16(nkv * seg_len * hd);
-                            blaunch!(self, "dequant_kv_k8v4", grid(seg_len * nkv * (hd / 16)), (256, 1, 1), 0,
+                            let k_dq_k = if self.kv_nvfp4 { "dequant_kv_nvfp4" } else { "dequant_kv_k8v4" };
+                            blaunch!(self, k_dq_k, grid(seg_len * nkv * (hd / 16)), (256, 1, 1), 0,
                                 (d(&kdq), kc_s, nkv as i32, kv_stride as i32, hd as i32, seg_len as i32, 0i32, seg_len as i32));
-                            let v_dq_k = if self.kv_k8v8 { "dequant_kv_k8v4" } else { "dequant_kv_q4" };
+                            let v_dq_k = if self.kv_nvfp4 { "dequant_kv_nvfp4" } else if self.kv_k8v8 { "dequant_kv_k8v4" } else { "dequant_kv_q4" };
                             blaunch!(self, v_dq_k, grid(seg_len * nkv * (hd / 16)), (256, 1, 1), 0,
                                 (d(&vdq), vc_s, nkv as i32, kv_stride as i32, hd as i32, seg_len as i32, 0i32, seg_len as i32));
                             blaunch!(self, "gqa_attn_prefill", ((ntile * nh) as u32, 1, 1), (hd as u32, 1, 1), 0,
