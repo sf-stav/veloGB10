@@ -43,6 +43,63 @@ from **one shared pool** and are mapped only for the rows a lane actually uses.
   finishes (an ended lane is idle and evictable); only when no lane is decoding does it finish
   `error: prefill failed: kv-vmm: pool exhausted`. A failed mapping is rolled back, so no page is left half-owned.
 
+## Qwen4 trunk path (TFQ5/VeloQ1 packs, TP=1)
+
+The trunk (non-EXL3) scheduler serves the pool at **TP=1** for **SealKV** states
+(`--kv-cache sealkv|sealkv-k2v2`) and the **row-major** KV formats (`--kv-cache k8v4` first; the same
+`k_cache`/`v_cache` geometry covers k8v8/q4/bf16): each full-attention layer's positional planes — the
+sealed plane (`[slots][kv_heads][blocks][sub][blk_bytes]`, slot outermost) under SealKV, the K and V
+planes (`[slots][kv_heads][stride][row_bytes]`) under row-major — plus the QSA raw-key plane are
+VMM-backed from the shared pool; sink/tail rings, GDN conv/recurrent state, PLE state, MTP KV and
+drafter ring banks stay stock per-lane allocations. The pool itself is dtype-agnostic: each layout
+registers its planes in one generic registry (`gpu::kv_pool_geom::PoolGeom`, ranges with a linear or
+sealed prefix rule) and the map/drop/write/alias math is written once against it, so bf16/q4/tq/
+k8v4/k8v8/sealkv-k4v2/sealkv-k2v2 all pool through the same code path; a new KV format only
+registers its planes. Kernel row layout and every numeric path are
+unchanged; the pool only changes address mapping, so output is bit-identical. Row-major sizing:
+k8v4 is 12,800 B/token all-in (K 6,400 + V 3,840 + QSA 2,560 at 10 layers x 2 heads), so a 32 GB
+pool holds ~2.5M live tokens. Semantics match the EXL3
+server: admission maps the prompt's whole extent up front (idle lanes evicted smallest-first, largest idle
+kept; the victim's prefix is archived into the PrefixPool before its pages drop), a prompt that cannot fit
+while lanes decode waits at the queue head, a decoding lane the pool cannot grow ends `finish=length`, and a
+prompt larger than the pool itself finishes `length` at admission. `--kv-pool-gb` is required for `lazy` on
+this path; `full` maps every page at boot for parity proving. TP>1 and the lossless auditor fall back to the
+stock allocation with one notice (`velogb10_kv_vmm_fallback`), never a boot refusal.
+
+**Page alignment of row-major planes.** A fork aliases only ranges whose `(slot, head)` start is page
+aligned, at the 2 MiB VMM granularity. The start is `slot * kv_heads * cap * row_bytes` plus
+`head * cap * row_bytes`, so the stride must be a multiple of `2 MiB / gcd(2 MiB, row_bytes)`:
+**32,768 rows for k8v4** (320 B K, 192 B V rows), 16,384 for a 128 B QSA row, 8,192 for 256 B. A size
+that is not a multiple keeps the slot/head phase, and a fork then copies the planes it cannot share
+instead of aliasing them. k8v4 is aligned at every shipped stride; a row size that is not a multiple
+of 64 B only aligns at 131,072 rows and up (128K / 256K / 512K / 1M). The boot `[kv-vmm]` line prints
+a `note:` when the configured stride does not align this model's row size; pick a multiple of the
+printed step for full aliasing, or leave it (the fork is then a bulk copy, still far cheaper than a
+cold prefill).
+
+
+This is what makes `--max-batch 8 --max-seq-len 1048576` a shared budget instead of 8 fixed 1M slabs:
+size `--kv-pool-gb` for the total live context you want (the boot `[kv-vmm]` line prints pool/reserved/mapped;
+`/metrics` carries the same counters as the EXL3 path). Note the PrefixPool and the pool draw from the same
+UMA: on a 128 GiB box, budget `--kv-pool-gb` + `--prefix-pool-gb` + weights together.
+
+**Active-lane fork (lazy only).** A request whose prompt shares a long prefix with a lane that is
+still decoding — the `/btw` shape — resumes from that lane's prompt/ring/live checkpoint in a free
+slot instead of re-prefilling or waiting for it to finish. Only **completely filled** 2 MiB pages
+are shared: the same physical page is aliased (`cuMemMap`) into both lanes' address ranges and
+refcounted in the pool, so it costs no extra pool pages. Each range's partial tail page is copied
+into private pages (at most ~30 pages / 60 MiB for SealKV, ~50 ranges for row-major), the sink/tail
+rings (SealKV) and the GDN/PLE checkpoint are copied as in CopyRing, and sealed pages past the source
+lane's seal frontier are never aliased (the sealer will still write them). Row-major ranges whose
+(slot, head) start is not page-aligned at the chosen stride copy their whole filled prefix instead
+of aliasing. Slot reuse privatizes aliased pages past the
+resume point before writing, so a later request in either slot cannot disturb the other lane.
+The admission gate credits the aliased pages, so a forkable request does not queue behind the
+lane it forks from. Counters: `velogb10_kv_vmm_forks_total`, `velogb10_kv_vmm_shared_pages`.
+Forking needs a shared prefix of at least 8192 tokens deeper than every free slot's reuse; the
+PrefixPool still wins when it holds a deeper prefix. `--kv-pool full` and the stock allocation
+keep the previous behavior (no sharing; the second lane re-prefills).
+
 ## Scope and limits
 
 * Tested on one GB10 (ASUS GX10) (TP=1) only.

@@ -185,6 +185,23 @@ Nodes require **no model path and no other flags**. The head preslices **2D `(EP
 
 *(Pass `--kv-cache sealkv` (alias `sealkv-k4v2`, `3.69 bpw`, `10.52 GiB`/active 1M slot, `7.23 GiB`/warm 1M `PrefixPool` entry) or `--kv-cache sealkv-k2v2` (`2.69 bpw`, `9.27 GiB`/active 1M slot, `5.98 GiB`/warm 1M `PrefixPool` entry) on any TP=1/2/3/4/6/8 launch — `TpConfig` ships the KV layout automatically to zero-config `--node` workers.)*
 
+**Shared KV pool (TP=1):** `--kv-pool lazy --kv-pool-gb N` backs the positional planes (SealKV sealed + QSA, or row-major K + V + QSA under `--kv-cache k8v4` and friends) with one
+shared page pool instead of `max-batch × max-seq-len` fixed slabs, so 8 lanes can each *reach* 1M while the
+total live context is bounded by the pool (idle lanes evict to the PrefixPool; see `docs/KV_POOL.md`).
+With the lazy pool, a same-prefix request issued while the original lane is still decoding (the `/btw`
+shape) forks from that lane's checkpoint: completely filled 2 MiB pages are aliased between the lanes
+at no extra pool cost, and only the partial tail pages are copied:
+
+```bash
+# c=8, up to 1M per request, ~32 GB shared KV budget across all lanes
+./gb10_inference --server --port 9000 \
+  --model-dir ./Qwen4-35B-A3B-Asym-TFQ5-3.00bpw \
+  --draft-dir ./Qwen4-35B-A3B-DotH-DWarp-v2-NVFP4 \
+  --max-batch 8 --max-seq-len 1048576 --kv-cache sealkv --max-tokens 32768 \
+  --kv-pool lazy --kv-pool-gb 32 \
+  --prefix-cache on --prefix-pool-gb 24 --prefix-pool-floor-gb 10 --thermal-guard off
+```
+
 ### Single machine (TP=1) — Zero Extra Drafter Download (Bundled Native `MTP.0`)
 
 ```bash

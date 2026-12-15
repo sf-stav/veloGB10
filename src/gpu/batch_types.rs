@@ -138,6 +138,62 @@ pub struct BatchGpuState {
     pub frontier_replay: Vec<Option<FrontierReplaySlot>>,
     /// Max number of physical slots allowed to hold a `FrontierReplaySlot` (0 = disabled).
     pub frontier_replay_slots: usize,
+    /// Shared KV pool backing the positional planes (`--kv-pool lazy|full`, TP=1
+    /// serving only; see `gpu::kv_pool_geom`). `Some` iff every positional slice
+    /// in this state (`sealed_buf` under SealKV, `k_cache`/`v_cache` under the
+    /// row-major formats, plus `qsa_keys`) is an upgraded pointer over a VMM
+    /// reservation owned by the pool instead of a stock allocation — kernels,
+    /// descriptors and snapshot code see identical VA layout either way. `None`
+    /// (the default) is the stock allocation, byte-for-byte the pre-pool behavior.
+    pub kv_pool: Option<Box<KvPool>>,
+}
+
+/// The shared-pool state of a `BatchGpuState`: the `KvVmm` page pool, the plane
+/// geometry, and each slot's mapped extent in token rows (`mapped_rows[slot]` is the
+/// `kv_pool_geom::extent_rows` value currently mapped for that slot; the floor extent
+/// at boot, the full stride under `--kv-pool full`).
+pub struct KvPool {
+    pub vmm: std::sync::Mutex<crate::kv_vmm::KvVmm>,
+    pub geom: super::kv_pool_geom::PoolGeom,
+    pub mapped_rows: Vec<usize>,
+}
+
+impl KvPool {
+    pub fn mode(&self) -> crate::kv_vmm::Mode {
+        self.vmm.lock().unwrap().mode()
+    }
+    pub fn lazy(&self) -> bool {
+        self.mode() == crate::kv_vmm::Mode::Lazy
+    }
+}
+
+impl Drop for BatchGpuState {
+    fn drop(&mut self) {
+        // Pooled planes are VMM reservations, not cuMemAlloc allocations: dropping their
+        // CudaSlice would cuMemFree a VMM range (the EXL3 FwdModel::drop rule). Leak the
+        // slice handles and let the pool's own Drop unmap + address-free + release the
+        // physical pages. Field order does the rest: `kv_pool` is declared last, so it
+        // drops after every other field; the leaked slices never dereference again.
+        if self.kv_pool.is_some() {
+            for layer in self.sealkv_layers.iter_mut() {
+                if let Some(sl) = layer.take() {
+                    let SealKvLayer { k_sink, v_sink, k_tail, v_tail, sealed_buf, desc_dev, .. } = sl;
+                    std::mem::forget(sealed_buf);
+                    drop((k_sink, v_sink, k_tail, v_tail, desc_dev));
+                }
+            }
+            for cache in self.k_cache.iter_mut().chain(self.v_cache.iter_mut()) {
+                if let Some(slice) = cache.take() {
+                    std::mem::forget(slice);
+                }
+            }
+            for q in self.qsa_keys.iter_mut() {
+                if let Some(slice) = q.take() {
+                    std::mem::forget(slice);
+                }
+            }
+        }
+    }
 }
 
 impl BatchGpuState {
