@@ -1,6 +1,6 @@
 # Qwen 3.5 / Qwen 3.6 Family & Drop-In NVFP4 Models — step-by-step setup
 
-This guide walks through bringing up the **Qwen 3.6** family (including **Qwen3.6-35B-A3B** paired with **DFlash** speculative decoding), the **Qwen 3.5** family (`0.8B` through `122B-A10B`), and compatible **Qwen3.5-architecture community NVFP4 packs** (`Ornith-1.5-122B`, `Kwaipilot-KAT-Coder-V2.5-Dev`, `VeriLoop-E2`) on **veloGB10** across **TP=1, TP=2, and TP=4**.
+This guide walks through bringing up the **Qwen 3.6** family (including **Qwen3.6-35B-A3B** paired with **DFlash** speculative decoding), the **Qwen 3.5** family (`0.8B` through `122B-A10B`), and compatible **Qwen3.5-architecture community NVFP4 packs** (`Ornith-1.5-122B`, `Kwaipilot-KAT-Coder-V2.5-Dev`, `VeriLoop-E2`) on **VeloEngine** across **TP=1, TP=2, and TP=4**.
 
 *(For **Qwen3.8-27B + DFlash2**, see [QWEN_27B_SETUP.md](QWEN_27B_SETUP.md). For **Qwen3.8-Flash-Next**, see [QWEN_38_FLASH_NEXT_SETUP.md](QWEN_38_FLASH_NEXT_SETUP.md) and [QWEN_38_FLASH_NEXT_FP4_LOCAL_SETUP.md](QWEN_38_FLASH_NEXT_FP4_LOCAL_SETUP.md).)*
 

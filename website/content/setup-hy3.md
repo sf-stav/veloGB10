@@ -1,6 +1,6 @@
 # Tencent Hy3 (295B-A21B MoE) — step-by-step setup (TP=2)
 
-This guide walks through bringing up the **Hy3** model on veloGB10 in a **two-node TP=2**
+This guide walks through bringing up the **Hy3** model on VeloEngine in a **two-node TP=2**
 deployment. It covers the required files, the exact launch command, and the log lines you should
 expect. Single-node and TP=4 covers are not documented yet; Hy3 support is still being stabilized
 (see the roadmap).

@@ -1,6 +1,6 @@
 # Qwen 3.8 27B NVFP4: an 8-hour endurance run on NVIDIA GB10
 
-**veloGB10's Qwen 3.8 27B NVFP4 + DFlash 2 configuration, served across four NVIDIA GB10 nodes
+**VeloEngine's Qwen 3.8 27B NVFP4 + DFlash 2 configuration, served across four NVIDIA GB10 nodes
 (tensor-parallel ×4).**
 
 ## What this is
@@ -21,7 +21,7 @@ driven the whole time.
 |---|---|
 | Target model | **Qwen 3.8 27B NVFP4** (FULL, NVFP4-quantized) |
 | Drafter | **Qwen 3.8 27B DFlash 2** (block speculator) |
-| Engine | **veloGB10** |
+| Engine | **VeloEngine** |
 | Hardware | **4 × NVIDIA GB10** (Grace Blackwell Superchip), tensor-parallel **TP=4**, unified LPDDR5X |
 | Decoding | **DFlash 2** speculative. A block is drafted, the trunk verifies it, and the longest matching prefix is accepted |
 

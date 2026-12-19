@@ -1,8 +1,8 @@
 # Google Gemma 4 (31B Dense & 26B-A4B MoE) — step-by-step setup
 
-> **Preview:** Gemma 4 support (31B-it Dense NVFP4/EXL3, 26B-A4B-it MoE NVFP4, DFlash / DFlash2 speculative decoding, multimodal vision, and Velo-Fabric multi-node execution) is in **preview** state in veloGB10.
+> **Preview:** Gemma 4 support (31B-it Dense NVFP4/EXL3, 26B-A4B-it MoE NVFP4, DFlash / DFlash2 speculative decoding, multimodal vision, and Velo-Fabric multi-node execution) is in **preview** state in VeloEngine.
 
-This guide walks through bringing up **Gemma 4 31B-it** (Dense, NVFP4 or EXL3 `mul1`) and **Gemma 4 26B-A4B-it** (MoE, NVFP4) — both standalone and paired with **DFlash / DFlash2** speculative drafters — on **veloGB10** across **TP=1, TP=2, TP=3, TP=4, TP=6, and TP=8** over **Velo-Fabric** (dual-rail 200GbE RoCEv2 Ethernet, no NCCL, no MPI).
+This guide walks through bringing up **Gemma 4 31B-it** (Dense, NVFP4 or EXL3 `mul1`) and **Gemma 4 26B-A4B-it** (MoE, NVFP4) — both standalone and paired with **DFlash / DFlash2** speculative drafters — on **VeloEngine** across **TP=1, TP=2, TP=3, TP=4, TP=6, and TP=8** over **Velo-Fabric** (dual-rail 200GbE RoCEv2 Ethernet, no NCCL, no MPI).
 
 - **Gemma 4 31B-it (Dense) target packs:**
   - **[RedHatAI/gemma-4-31B-it-NVFP4](https://huggingface.co/RedHatAI/gemma-4-31B-it-NVFP4)** *(recommended)* — `23.3 GB` (`21.7 GiB`, 1 safetensors file). Native Blackwell OMMA; fastest long-context prefill (`1.55×` faster at 128K than EXL3) and highest multi-user concurrency.
@@ -21,7 +21,7 @@ This guide walks through bringing up **Gemma 4 31B-it** (Dense, NVFP4 or EXL3 `m
 - **Supported topologies:** **TP=1** (single 128 GB DGX Spark — both 31B and 26B-A4B fit easily!) and multi-node **TP=2, TP=3, TP=4, TP=6, and TP=8**.
 - **Full context:** trained up to **262,144 tokens (256K)** (`--max-seq-len 262144`; defaults to `65536` on TP=1 and `262144` on TP≥2).
 
-> **EXL3 codebook note (`mul1` only):** When running an EXL3 Gemma 4 pack, veloGB10 requires the **`mul1`** codebook (`igor255/gemma-4-31b-it-exl3-sc` `SC_*` branches or `turboderp/gemma-4-31b-it-exl3` `*_mul1` branches). Non-`mul1` (`mcg`) EXL3 repos — including `turboderp/gemma-4-26B-A4B-it-exl3` — are rejected cleanly at load time so the engine never mis-decodes weights. Use one of the verified NVFP4 packs for Gemma 4 26B-A4B-it.
+> **EXL3 codebook note (`mul1` only):** When running an EXL3 Gemma 4 pack, VeloEngine requires the **`mul1`** codebook (`igor255/gemma-4-31b-it-exl3-sc` `SC_*` branches or `turboderp/gemma-4-31b-it-exl3` `*_mul1` branches). Non-`mul1` (`mcg`) EXL3 repos — including `turboderp/gemma-4-26B-A4B-it-exl3` — are rejected cleanly at load time so the engine never mis-decodes weights. Use one of the verified NVFP4 packs for Gemma 4 26B-A4B-it.
 
 > **The head ships only the shards each node needs — you do not copy the model or drafter to the node machines.**
 > On multi-node runs (`--tp 2|3|4|6|8`), the head plans every rank's target and drafter shards and streams only missing blobs over RoCEv2 bulk RDMA into each node's `~/.cache/gb10_tp` cache.

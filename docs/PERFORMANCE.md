@@ -1,7 +1,7 @@
 <!-- Public copy of the measured performance ledger (snapshot 2026-12-01).
      Full per-topology tables for every supported model family. -->
 
-# veloGB10 — Latest Verified Performance Numbers by Model & Topology
+# VeloEngine — Latest Verified Performance Numbers by Model & Topology
 
 **Snapshot Date:** 2026-12-01  
 **Target Codebase Baseline:** `master` @ `caa439ef` (`gb10_inference v0.8.1`, self-contained static binary with embedded `sm_121a` PTX)  

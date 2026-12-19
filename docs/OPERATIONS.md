@@ -1,4 +1,4 @@
-# Operating a long-running veloGB10 deployment
+# Operating a long-running VeloEngine deployment
 
 This is the operational recipe for multi-hour / 24 h-class deployments: how to keep the head
 alive, what the gauges mean, which alerts are real, and how to read an exit. Everything here is
@@ -22,7 +22,7 @@ working directory), so point `WorkingDirectory` at the unpacked release director
 Head unit (`/etc/systemd/system/velogb10-head.service`):
 
     [Unit]
-    Description=veloGB10 TP head
+    Description=VeloEngine TP head
     After=network-online.target
 
     [Service]
@@ -38,7 +38,7 @@ Head unit (`/etc/systemd/system/velogb10-head.service`):
 Node unit (`/etc/systemd/system/velogb10-node.service`), on each peer:
 
     [Unit]
-    Description=veloGB10 TP node supervisor
+    Description=VeloEngine TP node supervisor
     After=network-online.target
 
     [Service]

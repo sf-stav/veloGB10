@@ -148,7 +148,7 @@ reliability improvements across all supported families.
 
 ### Community contributions
 
-- **[PR #54](https://github.com/sf-stav/veloGB10/pull/54) — faster model loading across all
+- **[PR #54](https://github.com/sf-stav/VeloEngine/pull/54) — faster model loading across all
   families (io_uring ShardReader, direct u16 reads, reusable host buffers):** reads EXL3/DSV4.1/
   FP4-Local/Ling-3.2-Air/Inkling-2/Gemma-4 tensors into reused host buffers and streams shards
   with io_uring, with UMA page-cache eviction after load (POSIX_FADV_DONTNEED) so staging a model
@@ -263,7 +263,7 @@ Inkling-2-Mini's 1M `model_max_length` with `/v1/tokenize` and `/v1/detokenize`,
 
 ### Fixes & community contributions
 
-- **[#52](https://github.com/sf-stav/veloGB10/issues/52) — KV-spill exact pre-D2H snapshot budgeting (TP=1 and TP>=2):**
+- **[#52](https://github.com/sf-stav/VeloEngine/issues/52) — KV-spill exact pre-D2H snapshot budgeting (TP=1 and TP>=2):**
   Replaces the heuristic `tokens * 14_300` pre-check with exact serialized v6 snapshot
   sizes (both full-with-WP16 and base) budgeted against live `MemAvailable`, the
   watchdog floor, safety margin, and pinned staging chunk before any host allocation or
@@ -271,16 +271,16 @@ Inkling-2-Mini's 1M `model_max_length` with `/v1/tokenize` and `/v1/detokenize`,
   doubling on WP16 append) and degrades gracefully (`full` -> `base` -> `skip`) in
   lockstep across all ranks under TP>=2 via `spill_agree`. Thanks to
   [@AbsolomBane](https://github.com/AbsolomBane) for the report and design.
-- **[PR #50](https://github.com/sf-stav/veloGB10/pull/50) / [#49](https://github.com/sf-stav/veloGB10/issues/49) — TP proxy `--proxy-owed-wait` (opt-in WFET parking):**
+- **[PR #50](https://github.com/sf-stav/VeloEngine/pull/50) / [#49](https://github.com/sf-stav/VeloEngine/issues/49) — TP proxy `--proxy-owed-wait` (opt-in WFET parking):**
   Adds `--proxy-owed-wait spin|wfet` (default `spin`) in the RDMA `net_shim` proxy so
   ARMv8.7 `FEAT_WFxT` systems can park the proxy thread with a 10 µs deadline on the owed
   wait between collectives instead of spinning. Thanks to [@jetnet](https://github.com/jetnet)
   for the report and PR.
-- **[PR #51](https://github.com/sf-stav/veloGB10/pull/51) — EXL3 `host_wait` coverage:**
+- **[PR #51](https://github.com/sf-stav/VeloEngine/pull/51) — EXL3 `host_wait` coverage:**
   Routes three remaining EXL3 stream waits (`lwv`, `prefill_moe`, `mtp_round`) through
   `host_wait` so they honor `--gpu-wait` instead of spinning in the CUDA driver. Thanks to
   [@jetnet](https://github.com/jetnet) for the PR.
-- **[#48](https://github.com/sf-stav/veloGB10/issues/48) — Inkling-2-Mini `host_wait` coverage:**
+- **[#48](https://github.com/sf-stav/VeloEngine/issues/48) — Inkling-2-Mini `host_wait` coverage:**
   Routes Inkling-2-Mini serving, MTP, GPU, and TP launch waits through `host_wait` so
   `--gpu-wait hybrid` works consistently on Inkling-2-Mini. Thanks to
   [@jetnet](https://github.com/jetnet) for the report.
@@ -295,7 +295,7 @@ Inkling-2-Mini's 1M `model_max_length` with `/v1/tokenize` and `/v1/detokenize`,
 
 ## v0.8.0 — Velo-Fabric, DeepSeek-V4.1-Flash, Inkling-2-Mini, TP=2→8
 
-A major release: veloGB10 gains a purpose-built multi-node fabric layer (**preview**),
+A major release: VeloEngine gains a purpose-built multi-node fabric layer (**preview**),
 two new model families (**preview**), arbitrary-width TP topologies (TP=3 and TP=6), a
 shared KV page pool, a vision-embed cache, and six community-reported fixes and
 contributions.
@@ -352,20 +352,20 @@ contributions.
 
 ### Community fixes & contributions — thank you
 
-- **[PR #42](https://github.com/sf-stav/veloGB10/pull/42) — VISCACHE: content-keyed
+- **[PR #42](https://github.com/sf-stav/VeloEngine/pull/42) — VISCACHE: content-keyed
   vision-tower embed cache.** **Thanks to @rusty-dev.**
-- **[#43](https://github.com/sf-stav/veloGB10/issues/43) — Shared KV page pool across lanes**
+- **[#43](https://github.com/sf-stav/VeloEngine/issues/43) — Shared KV page pool across lanes**
   on CUDA virtual memory, with bench tools and design notes. **Thanks to @AbsolomBane.**
-- **[#44](https://github.com/sf-stav/veloGB10/issues/44) — TP fix: a failed spill capture
+- **[#44](https://github.com/sf-stav/VeloEngine/issues/44) — TP fix: a failed spill capture
   still votes** in the agree instead of stalling the rank; admission engine faults are fatal
   on every rank. **Thanks to @AbsolomBane.**
-- **[#45](https://github.com/sf-stav/veloGB10/issues/45) — TP=2 fix: pairwise rendezvous
+- **[#45](https://github.com/sf-stav/VeloEngine/issues/45) — TP=2 fix: pairwise rendezvous
   before back-to-back agrees**, removing the `--spec-arm-meter v2` agree stall.
   **Thanks to @ablake4427.**
-- **[#46](https://github.com/sf-stav/veloGB10/issues/46) — Admission fix: pick the
+- **[#46](https://github.com/sf-stav/VeloEngine/issues/46) — Admission fix: pick the
   least-recently-released free lane** on unscoped fallback instead of wedging a busy lane.
   **Thanks to @ablake4427.**
-- **[PR #47](https://github.com/sf-stav/veloGB10/pull/47) — gpu-wait covers the DFlash2 /
+- **[PR #47](https://github.com/sf-stav/VeloEngine/pull/47) — gpu-wait covers the DFlash2 /
   DSpark draft rounds** so early-draft GPU waits report correctly. **Thanks to @jetnet.**
 
 ### New public docs
@@ -386,7 +386,7 @@ were 129; the kernel sources are sectioned per component under `kernels/*/` and
 real fixes and two community issues ship with it.
 
 **Thanks to [@gabriel-v](https://github.com/gabriel-v)** for issue
-[#40](https://github.com/sf-stav/veloGB10/issues/40) — Qwen3.6-35B-A3B EXL3 packs
+[#40](https://github.com/sf-stav/VeloEngine/issues/40) — Qwen3.6-35B-A3B EXL3 packs
 without `vision_tower_bf16.safetensors` decoded their vision tower at HALF the
 real bit width (a regression from v0.7.6's width handling), busting vision. The
 tower now decodes at its true width; verified against the pack's own bf16 q/k/v
@@ -394,13 +394,13 @@ rows and the original tower (worst cosine 0.9998 across all 27 blocks and every
 merger matrix).
 
 **Thanks to [@AbsolomBane](https://github.com/AbsolomBane)** for issue
-[#41](https://github.com/sf-stav/veloGB10/issues/41) — pooled QSA key planes were
+[#41](https://github.com/sf-stav/VeloEngine/issues/41) — pooled QSA key planes were
 allocated and copied at the CEIL lane stride while the kernels read the FLOOR
 stride, so a cross-lane prefix-pool restore shifted pooled keys. Both sides now
 agree at the kernels' lane stride.
 
 **Thanks to [@ablake4427](https://github.com/ablake4427)** for issue
-[#39](https://github.com/sf-stav/veloGB10/issues/39) — a v0.7.9 regression: the
+[#39](https://github.com/sf-stav/VeloEngine/issues/39) — a v0.7.9 regression: the
 TP head's new pack-width preflight opened every pack as an EXL3 pack, and an
 FP4-Local pack in NVIDIA's ModelOpt layout has no `quantization_config.json`,
 so v0.7.9 could not start FP4-Local at TP=2 or TP=4 at all (the stock pack
@@ -442,31 +442,31 @@ the EXL3 long-context attention path, adds a cross-lane prefix pool, and closes 
 pull requests from the community.
 
 **Thanks to [@andersc](https://github.com/andersc)** for pull requests
-[#30](https://github.com/sf-stav/veloGB10/pull/30) (per-token log probabilities),
-[#31](https://github.com/sf-stav/veloGB10/pull/31) (JSON-schema constrained decoding) and
-[#32](https://github.com/sf-stav/veloGB10/pull/32) (PLE prefill prefetch, fewer shuffles and
+[#30](https://github.com/sf-stav/VeloEngine/pull/30) (per-token log probabilities),
+[#31](https://github.com/sf-stav/VeloEngine/pull/31) (JSON-schema constrained decoding) and
+[#32](https://github.com/sf-stav/VeloEngine/pull/32) (PLE prefill prefetch, fewer shuffles and
 `ldmatrix` in the prefill MoE kernels), all ported with authorship preserved.
 
 **Thanks to [@lesserevil](https://github.com/lesserevil)** for pull request
-[#27](https://github.com/sf-stav/veloGB10/pull/27) (6–8-bit generic trellises and 6-bit expert
+[#27](https://github.com/sf-stav/VeloEngine/pull/27) (6–8-bit generic trellises and 6-bit expert
 prefill).
 
 **Thanks to [@jeffpeng3](https://github.com/jeffpeng3)** for pull request
-[#36](https://github.com/sf-stav/veloGB10/pull/36) (`--kv-cache q4k`, a 4-bit packed KV cache) and
-for issues [#33](https://github.com/sf-stav/veloGB10/issues/33),
-[#34](https://github.com/sf-stav/veloGB10/issues/34) and
-[#35](https://github.com/sf-stav/veloGB10/issues/35).
+[#36](https://github.com/sf-stav/VeloEngine/pull/36) (`--kv-cache q4k`, a 4-bit packed KV cache) and
+for issues [#33](https://github.com/sf-stav/VeloEngine/issues/33),
+[#34](https://github.com/sf-stav/VeloEngine/issues/34) and
+[#35](https://github.com/sf-stav/VeloEngine/issues/35).
 
 **Thanks to [@Gcool100](https://github.com/Gcool100)** for issue
-[#26](https://github.com/sf-stav/veloGB10/issues/26) — a detailed, reproducible TP=2 report that
+[#26](https://github.com/sf-stav/VeloEngine/issues/26) — a detailed, reproducible TP=2 report that
 found three separate defects.
 
 **Thanks to [@YulRustem](https://github.com/YulRustem)** for issue
-[#28](https://github.com/sf-stav/veloGB10/issues/28) (grammar-constrained decoding).
+[#28](https://github.com/sf-stav/VeloEngine/issues/28) (grammar-constrained decoding).
 
 **Thanks to [@liorm0505](https://github.com/liorm0505)** for issues
-[#37](https://github.com/sf-stav/veloGB10/issues/37) (the OpenAI `developer` role) and
-[#38](https://github.com/sf-stav/veloGB10/issues/38) (PLE sidecar K=8 / turboderp's ng8 packs).
+[#37](https://github.com/sf-stav/VeloEngine/issues/37) (the OpenAI `developer` role) and
+[#38](https://github.com/sf-stav/VeloEngine/issues/38) (PLE sidecar K=8 / turboderp's ng8 packs).
 
 ### What this build does NOT do for the posture
 
@@ -632,13 +632,13 @@ end-to-end on the reporter's packs. Not re-run: TP=4 lane packing under an autom
 
 ## v0.7.8 — fix: `top_k` client compatibility (PR #29 by @andersc) + the NVFP4 sampler cap made explicit
 
-Fixes the client-compatibility blocker reported in [#29](https://github.com/sf-stav/veloGB10/pull/29):
+Fixes the client-compatibility blocker reported in [#29](https://github.com/sf-stav/VeloEngine/pull/29):
 a request with `top_k: -1` — the vLLM/llama.cpp/TGI convention for "no top-k truncation" — was
 rejected with HTTP 400 (`top_k must be non-negative`), and `--cpu-sample` panicked outright on
 `top_k: 0` or `top_k` ≥ vocabulary.
 
 **Thanks to [@andersc](https://github.com/andersc)** for the original pull request
-[#29](https://github.com/sf-stav/veloGB10/pull/29).
+[#29](https://github.com/sf-stav/VeloEngine/pull/29).
 
 What changed:
 
@@ -1567,22 +1567,22 @@ The NVFP4 server does not read this flag (it has its own `--prefill-sched`).
 
 Reported by [@hatemismail](https://github.com/hatemismail) (issue #18), with a complete
 reproducer: on one 33K-token request with three tool definitions, the model's reasoning ran to
-the 8,192-token budget on veloGB10 while the reporter's reference stack finished in
+the 8,192-token budget on VeloEngine while the reporter's reference stack finished in
 564–1,147 output tokens (the reporter's figures).
 
 Result, on the reporter's request, the 4.05 bpw pack, temperature 1.0 / top_p 0.95 / top_k 20:
 
-| prompt (identical token ids on both runtimes) | veloGB10 v0.7.3 | ExLlamaV3 1.4.7, same pack |
+| prompt (identical token ids on both runtimes) | VeloEngine v0.7.3 | ExLlamaV3 1.4.7, same pack |
 |---|---|---|
-| the request as veloGB10 and Hugging Face transformers render it (33,415 tokens) | 25 of 35 requests reach the budget | 7 of 10 |
+| the request as VeloEngine and Hugging Face transformers render it (33,415 tokens) | 25 of 35 requests reach the budget | 7 of 10 |
 | the same request with the tool definitions serialised as the reference stack does (33,445 tokens, reconstructed from the reporter's description) | 0 of 15 | 0 of 10 |
 | the same three tool definitions in reverse order (33,415 tokens) | 0 of 10 | 0 of 10 |
 
-On identical token ids a second runtime on the same weights behaves as veloGB10 does, on each
+On identical token ids a second runtime on the same weights behaves as VeloEngine does, on each
 rendering. No engine setting moved the rate on the original rendering (KV cache precision,
 speculation on and off, the sampling rule, sparse against dense attention). The difference the
 reporter saw is reproduced by the difference in how the two stacks serialise the tool
-definitions; veloGB10 passes the client's tool JSON through the model's chat template
+definitions; VeloEngine passes the client's tool JSON through the model's chat template
 unchanged. Of ten renderings of the tools block tried (the original included), six reach the
 budget often (4 to 8 of 10 requests), three almost never do (0 of 15, 0 of 10, 1 of 10) and
 one is in between (3 of 10). Why these few tokens matter is not known, and no mechanism is

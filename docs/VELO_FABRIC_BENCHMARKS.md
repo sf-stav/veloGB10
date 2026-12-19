@@ -1,6 +1,6 @@
 # Velo-Fabric Multi-Node Performance Benchmarks (DGX Spark / GB10)
 
-This document collects live, end-to-end serving performance and RDMA collective micro-benchmarks for **veloGB10** running on **Velo-Fabric** across **1, 2, 3, 4, 6, and 8 NVIDIA DGX Spark (GB10)** nodes connected over dual-port 200GbE RoCEv2 Ethernet—with **no NCCL, no MPI, and no host-sync breaks inside the decode loop**.
+This document collects live, end-to-end serving performance and RDMA collective micro-benchmarks for **VeloEngine** running on **Velo-Fabric** across **1, 2, 3, 4, 6, and 8 NVIDIA DGX Spark (GB10)** nodes connected over dual-port 200GbE RoCEv2 Ethernet—with **no NCCL, no MPI, and no host-sync breaks inside the decode loop**.
 
 It covers the two flagship MoE architectures running on Velo-Fabric:
 1. **DeepSeek-V4.1-Flash** (`EXL3 2.9 bpw` + native FP8 Engram tables + 3-stage DSpark speculation) — **TP2, TP3, TP4, TP6, TP8**
@@ -16,7 +16,7 @@ It covers the two flagship MoE architectures running on Velo-Fabric:
 | --- | --- |
 | **Compute Node** | NVIDIA DGX Spark (GB10 — Blackwell GPU + ARM Grace CPU, 128 GB unified coherent LPDDR5x, ~273 GB/s/node) |
 | **Interconnect** | Dual-port 200GbE ConnectX-7 RoCEv2 (`rocep1s0f1` + `roceP2p1s0f1`, auto-detected by Velo-Fabric) |
-| **Engine Build** | `veloGB10` (`gb10_inference v0.7.10`, `master` merge `ea650efd`, kernel build `51a214cddc5395e4`) |
+| **Engine Build** | `VeloEngine` (`gb10_inference v0.7.10`, `master` merge `ea650efd`, kernel build `51a214cddc5395e4`) |
 | **Transport** | Velo-Fabric PDL zero-CPU-bounce RDMA (`GPU-validated direct NIC tail`, dual-rail split ≥ 16 KiB, canonical FP32 reduction, CUDA Graph capture) |
 | **Serving Interface** | Production OpenAI-compatible HTTP API (`/v1/chat/completions`, `stream: true`, port `9000`) |
 | **Reliability Gate** | Every run verified `0` TP aborts (`velogb10_dsv41_tp_aborts_total 0`), `0` fatal errors, and exact greedy math verification (`17 * 23 = 391`) |

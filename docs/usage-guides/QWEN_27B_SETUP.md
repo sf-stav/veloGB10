@@ -1,9 +1,9 @@
 # Qwen 3.8 27B (NVFP4, FP8 & EXL3 + DFlash 2) — step-by-step setup
 
-This guide walks through bringing up **Qwen3.8-27B** (NVFP4, stock FP8, or EXL3) paired with **DFlash 2** speculative decoding on **veloGB10** across **single node (TP=1)**, **TP=2**, and **TP=4**.
+This guide walks through bringing up **Qwen3.8-27B** (NVFP4, stock FP8, or EXL3) paired with **DFlash 2** speculative decoding on **VeloEngine** across **single node (TP=1)**, **TP=2**, and **TP=4**.
 
 - **Target model packs (choose one — all verified on Hugging Face):**
-  - **[doth4580/Qwen3.8-27B-NVFP4-FULL](https://huggingface.co/doth4580/Qwen3.8-27B-NVFP4-FULL)** *(recommended)* — `16.3 GB` (`15.2 GiB`, 2 shards). Built and tuned specifically for veloGB10's Blackwell NVFP4 kernels.
+  - **[doth4580/Qwen3.8-27B-NVFP4-FULL](https://huggingface.co/doth4580/Qwen3.8-27B-NVFP4-FULL)** *(recommended)* — `16.3 GB` (`15.2 GiB`, 2 shards). Built and tuned specifically for VeloEngine's Blackwell NVFP4 kernels.
   - **[Qwen/Qwen3.8-27B-FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8)** — `30.9 GB` (`28.8 GiB`). Official upstream FP8 checkpoint.
   - **[doth4580/Qwen3.8-27B-exl3-3.05bpw](https://huggingface.co/doth4580/Qwen3.8-27B-exl3-3.05bpw)** — `13.6 GB` (`12.7 GiB`, also available in `1.5bpw`, `2.0bpw`, `3.5bpw` under `doth4580`). Served via the EXL3 backend.
 - **Speculative drafter (strongly recommended for NVFP4 & FP8, passed with `--spec-source dflash2 --draft-dir`):**

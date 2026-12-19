@@ -1,13 +1,13 @@
 <p align="center">
-  <img src="assets/velogb10_logo.png" alt="veloGB10" width="480">
+  <img src="assets/veloengine_logo.png" alt="VeloEngine" width="480">
 </p>
 
-# veloGB10
+# VeloEngine
 
 **A GB10-specific inference engine for one, two or four GB10-based systems — NVIDIA DGX Spark and
 compatible OEM machines built around the NVIDIA GB10 chipset.**
 
-veloGB10 (`gb10_inference`) is a from-scratch Rust + CUDA inference engine for a hand-selected
+VeloEngine (`gb10_inference`) is a from-scratch Rust + CUDA inference engine for a hand-selected
 set of large language models — currently the Qwen3.5/3.6/3.8 family (including **Qwen3.8-Flash-Next,
 served from EXL3 or NVFP4 packs**) and Tencent Hy3 — with support for hybrid GatedDeltaNet + GQA
 architectures, sparse attention, dense models, and MoE models. Two weight formats are served
@@ -30,7 +30,7 @@ same binary supports all supported models through `--model-dir`; no Python runti
 serving stack is required.
 
 > **Pair it with [VeloBenchmark](https://velobenchmark.com)** — our browser-based benchmarking and
-> live-stats console, for measuring a veloGB10 server (or any OpenAI-compatible endpoint) from a
+> live-stats console, for measuring a VeloEngine server (or any OpenAI-compatible endpoint) from a
 > point-and-click UI. See the [VeloBenchmark repo](https://github.com/sf-stav/VeloBench) for
 > installation.
 
@@ -41,7 +41,7 @@ Qwen3.6 35B MoE at **~111 tok/s** on one GB10 and **~130 tok/s on two** · Qwen3
 tok/s on two** · Naive-N0.5-Flash (EXL3 3.5 bpw) at **~82 tok/s on four GB10s** (TP=4, sampled
 pure-code decode).
 
-Prebuilt binaries for GB10 systems are on the [**Releases** page](https://github.com/sf-stav/veloGB10/releases) — each release includes the
+Prebuilt binaries for GB10 systems are on the [**Releases** page](https://github.com/sf-stav/VeloEngine/releases) — each release includes the
 inference binary, the required PTX kernels, SHA-256 checksums, and build provenance notes. If you
 run an NVIDIA DGX Spark or a compatible OEM GB10 machine, you can use a release binary without
 compiling anything.
@@ -52,11 +52,11 @@ compiling anything.
 
 ### Velo-Fabric (Preview)
 
-**Velo-Fabric** is veloGB10's built-in, **NCCL-free and MPI-free** multi-node collective transport and distributed execution layer engineered specifically for **NVIDIA DGX Spark (GB10)** clusters over commodity dual-port 200GbE ConnectX-7 RoCEv2 Ethernet. Rather than bouncing activations through host memory or stalling decode loops on CPU syncs, Velo-Fabric combines GPU-validated direct-NIC-tail receives, Blackwell Programmatic Dependent Launch (PDL) overlap, lock-free dual-rail verbs, and full CUDA Graph capture to achieve **15.9 µs (TP=2)**, **21.5 µs (TP=3)**, **22.8 µs (TP=4)**, **28.5 µs (TP=6)**, and **31.4 µs (TP=8)** median all-reduce latencies—while enforcing bit-identical canonical FP32 reduction order across every rank. It supports arbitrary cluster sizes (**TP=2, TP=3, TP=4, TP=6, and TP=8**), 1-RTT dual-rail All-to-All primitives for sequence-parallel attention (**DeepSpeed-Ulysses** and **LAGA**), vocab-parallel speculative decoding (`≤ 1 KiB` acceptance exchanges), and automatic RoCEv2 bulk weight shipping with hardware SHA-256 caching so peer nodes need zero manual model copying. See [VELO_FABRIC.md](VELO_FABRIC.md) and [docs/VELO_FABRIC_BENCHMARKS.md](docs/VELO_FABRIC_BENCHMARKS.md) for architecture details and full micro-benchmarks.
+**Velo-Fabric** is VeloEngine's built-in, **NCCL-free and MPI-free** multi-node collective transport and distributed execution layer engineered specifically for **NVIDIA DGX Spark (GB10)** clusters over commodity dual-port 200GbE ConnectX-7 RoCEv2 Ethernet. Rather than bouncing activations through host memory or stalling decode loops on CPU syncs, Velo-Fabric combines GPU-validated direct-NIC-tail receives, Blackwell Programmatic Dependent Launch (PDL) overlap, lock-free dual-rail verbs, and full CUDA Graph capture to achieve **15.9 µs (TP=2)**, **21.5 µs (TP=3)**, **22.8 µs (TP=4)**, **28.5 µs (TP=6)**, and **31.4 µs (TP=8)** median all-reduce latencies—while enforcing bit-identical canonical FP32 reduction order across every rank. It supports arbitrary cluster sizes (**TP=2, TP=3, TP=4, TP=6, and TP=8**), 1-RTT dual-rail All-to-All primitives for sequence-parallel attention (**DeepSpeed-Ulysses** and **LAGA**), vocab-parallel speculative decoding (`≤ 1 KiB` acceptance exchanges), and automatic RoCEv2 bulk weight shipping with hardware SHA-256 caching so peer nodes need zero manual model copying. See [VELO_FABRIC.md](VELO_FABRIC.md) and [docs/VELO_FABRIC_BENCHMARKS.md](docs/VELO_FABRIC_BENCHMARKS.md) for architecture details and full micro-benchmarks.
 
 ### DeepSeek-V4.1-Flash Support (Preview)
 
-veloGB10 now serves **DeepSeek-V4.1-Flash-1017** end-to-end across **TP=2, TP=3, TP=4, TP=6, and TP=8** using the self-contained **[doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram](https://huggingface.co/doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram)** bundle—combining **Mia-AiLab's** EXL3 2.9 bpw EAQ weights (`210.6 GB`, 40 trunk layers + 3-stage DSpark drafter + 32-layer BF16 vision tower) with **DeepSeek-AI's** native FP8 Engram tables (`~190 GiB`, auto-detected with no extra flags) and up to **1M context** (`1,048,576` tokens). Across all multi-node topologies, the engine runs P7SP sequence-parallel prefill with mirror-zigzag causal indexer sharding, **LAGA** BF16 attention-output All-to-All (`--dsv41-sp-laga auto`, cutting total cluster collective bytes by **18.8–19.3%**), prefix caching, and lockstep DSpark speculative decoding (plus opt-in `--dsv41-wire-bf16 on` for +5–6% single-user decode speed). See [DEEPSEEK_V41_FLASH_SETUP.md](DEEPSEEK_V41_FLASH_SETUP.md) for full setup and launch instructions.
+VeloEngine now serves **DeepSeek-V4.1-Flash-1017** end-to-end across **TP=2, TP=3, TP=4, TP=6, and TP=8** using the self-contained **[doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram](https://huggingface.co/doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram)** bundle—combining **Mia-AiLab's** EXL3 2.9 bpw EAQ weights (`210.6 GB`, 40 trunk layers + 3-stage DSpark drafter + 32-layer BF16 vision tower) with **DeepSeek-AI's** native FP8 Engram tables (`~190 GiB`, auto-detected with no extra flags) and up to **1M context** (`1,048,576` tokens). Across all multi-node topologies, the engine runs P7SP sequence-parallel prefill with mirror-zigzag causal indexer sharding, **LAGA** BF16 attention-output All-to-All (`--dsv41-sp-laga auto`, cutting total cluster collective bytes by **18.8–19.3%**), prefix caching, and lockstep DSpark speculative decoding (plus opt-in `--dsv41-wire-bf16 on` for +5–6% single-user decode speed). See [DEEPSEEK_V41_FLASH_SETUP.md](DEEPSEEK_V41_FLASH_SETUP.md) for full setup and launch instructions.
 
 | Topology | Mode | Warm Boot | 4.4K–5.2K Cold Prefill (`tok/s` / TTFT) | 8.0K–14.9K Cold Prefill (`tok/s`) | Turn-2 Prefix Hit TTFT | 1-User Decode (`tok/s`) | 4-User Batch (`agg tok/s` / per-user) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -69,7 +69,7 @@ veloGB10 now serves **DeepSeek-V4.1-Flash-1017** end-to-end across **TP=2, TP=3,
 
 ### Inkling-2-Mini Support (Preview)
 
-veloGB10 now supports **[thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)**—Thinking Machines Lab's stock NVFP4/MXFP8 looped MoE (`24` layers / `48` looped visits, `128` experts top-8, `256K` context, bundled 3-layer MTP speculative drafter, and 23-layer BF16 vision tower)—from a single DGX Spark (**TP=1**) up through **TP=2, TP=3, TP=4, TP=6, and TP=8** over Velo-Fabric. Multi-node runs use balanced 64-channel MoE inner sharding, vocab-parallel MTP speculation, and arbitrary-W **DeepSpeed-Ulysses** 1-RTT All-to-All sequence-parallel attention (`TP=3/4/6/8`, adapted from [arXiv:2309.14509](https://arxiv.org/abs/2309.14509)) with localized `gate_attn` (bit-exact FP32 default, or opt-in `--inkling2-ulysses-wire bf16` for −47% Ulysses wire and up to **5,086 tok/s** cold prefill), alongside opt-in `--inkling2-expert-act native` Blackwell FP4/FP8 tensor-core expert activations. Single-user interactive decode scales to **2.07× TP=1** (**89.1 tok/s** at TP=8) and 4-user aggregate throughput reaches **194.0 tok/s (+225% vs TP=1)** over pure 200GbE Ethernet, with warm 8-node boot in **13 seconds**. See [INKLING_2_MINI_SETUP.md](INKLING_2_MINI_SETUP.md) for full setup and launch instructions.
+VeloEngine now supports **[thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)**—Thinking Machines Lab's stock NVFP4/MXFP8 looped MoE (`24` layers / `48` looped visits, `128` experts top-8, `256K` context, bundled 3-layer MTP speculative drafter, and 23-layer BF16 vision tower)—from a single DGX Spark (**TP=1**) up through **TP=2, TP=3, TP=4, TP=6, and TP=8** over Velo-Fabric. Multi-node runs use balanced 64-channel MoE inner sharding, vocab-parallel MTP speculation, and arbitrary-W **DeepSpeed-Ulysses** 1-RTT All-to-All sequence-parallel attention (`TP=3/4/6/8`, adapted from [arXiv:2309.14509](https://arxiv.org/abs/2309.14509)) with localized `gate_attn` (bit-exact FP32 default, or opt-in `--inkling2-ulysses-wire bf16` for −47% Ulysses wire and up to **5,086 tok/s** cold prefill), alongside opt-in `--inkling2-expert-act native` Blackwell FP4/FP8 tensor-core expert activations. Single-user interactive decode scales to **2.07× TP=1** (**89.1 tok/s** at TP=8) and 4-user aggregate throughput reaches **194.0 tok/s (+225% vs TP=1)** over pure 200GbE Ethernet, with warm 8-node boot in **13 seconds**. See [INKLING_2_MINI_SETUP.md](INKLING_2_MINI_SETUP.md) for full setup and launch instructions.
 
 | Topology | 4.87K–5.5K Cold SP Prefill (`tok/s`, FP32 / BF16 wire) | 16K Cold SP Prefill (`tok/s`, FP32 / BF16 wire) | Turn-2 Prefix Hit TTFT | 1-User Decode (`tok/s`) | 4-User Batch (`agg tok/s` / per-user) |
 | --- | --- | --- | --- | --- | --- |
@@ -81,12 +81,12 @@ veloGB10 now supports **[thinkingmachines/Inkling-2-Mini](https://huggingface.co
 | **TP=8** (8 Sparks, Ulysses) | **`4,436 – 4,496`** / **`4,738 – 4,805`** | **`4,478 – 4,505`** / **`4,723 – 4,737`** | **`70.0 ms`** | **`64.3 – 89.1`** (`2.07×` TP1) | **`194.0`** (`48.5`/u, `+225%`) |
 | **TP=8** (8 Sparks, `--mtp off`) | `3,603` *(pre-Ulysses)* | — | `105.0 ms` | `85.7` (`1.99×` TP1) | `120.9` (`30.2`/u) |
 
-## Update — Qwen3.8-Flash-Next support (veloGB10 v0.7.1)
+## Update — Qwen3.8-Flash-Next support (VeloEngine v0.7.1)
 
 **New in v0.7.5 — the Naive-N0.5-Flash family is served too:** TP=2/TP=4 on GB10s with
 DSpark-drafter speculation, expert-parallel MoE, lane reservation and prefix reuse.
 
-**veloGB10 now serves EXL3 (ExLlamaV3 trellis) packs directly, and the model on that path is
+**VeloEngine now serves EXL3 (ExLlamaV3 trellis) packs directly, and the model on that path is
 [Qwen3.8-Flash-Next](https://huggingface.co/doth4580/Qwen3.8-Flash-Next-EXL3-3.05bpw) — a 125B
 mixture-of-experts model with ~6B active parameters, running on one, two or four GB10s
 (TP=1/2/4) at the full 262,144-token context, and it now takes **image input**.**
@@ -359,7 +359,7 @@ a vLLM / SGLang / ExLlamaV3 recipe has, to my knowledge.
 
 ## Naive N0.5 Flash (EXL3)
 
-**veloGB10 serves Naive-N0.5-Flash from EXL3 packs at the model's full 256K context, with the S8
+**VeloEngine serves Naive-N0.5-Flash from EXL3 packs at the model's full 256K context, with the S8
 block-7 FP8 drafter for speculative decoding, at TP=4 and TP=2.**
 
 Two packs, either one works:
@@ -399,7 +399,7 @@ under-reports the topology — treat it as indicative.
 
 ## Qwen 3.8 27B NVFP4 with DFlash 2
 
-**veloGB10 fully supports the Qwen3.8 27B NVFP4 model, with native DFlash 2 speculative
+**VeloEngine fully supports the Qwen3.8 27B NVFP4 model, with native DFlash 2 speculative
 decoding, at the model's full 256K context.**
 
 The supported configuration combines our NVFP4-quantized
@@ -430,7 +430,7 @@ blend across content types (see the note below — a code-heavy run averages muc
 > Peak rates are typically reached on **code content generation**; prose and mixed content sit lower
 > in the ranges above.
 
-#### Live throughput traces (veloGB10)
+#### Live throughput traces (VeloEngine)
 
 These are `TOKENS/SECOND` traces pulled straight from the engine's live stats panel while serving
 the Qwen3.8 27B NVFP4 + DFlash 2 config. For each deployment mode there's a **peak-vs-lowest**
@@ -466,7 +466,7 @@ more than doubles the sustained average on code-heavy content (single ~70 → TP
 #### Comparison with other Qwen3.8 27B recipes
 
 Same `TOKENS/SECOND` scale and format, but these are **community SGLang recipes** running the
-Qwen3.8 27B on a single DGX Spark (not veloGB10). They are shown for side-by-side comparison only —
+Qwen3.8 27B on a single DGX Spark (not VeloEngine). They are shown for side-by-side comparison only —
 different kernels, quantization, and serving stacks, so treat the differences as informational, not
 apples-to-apples. Each pair is the same **peak-vs-lowest** / **sustained peak** split as above.
 
@@ -494,21 +494,21 @@ single-node SGLang serving.
 
 ### Recipe comparison (single-node scale)
 
-Side-by-side figures for all the recipes shown above. veloGB10's own rows are included for
+Side-by-side figures for all the recipes shown above. VeloEngine's own rows are included for
 reference. **Peaks** are the top reached; **Max sustained (code)** is the steady-state rate held on
 code-heavy content (read from the `max` traces). Averages are a representative blend across content
 types;
 
 | Recipe | Config | Average | Bottoms | Peaks | Max sustained (code) |
 |---|---|---:|---:|---:|---:|
-| **veloGB10** | Single node | **> 40 tok/s** | ~11 | ~100 | **~70** |
-| **veloGB10** | TP=2 | **~56 tok/s** | ~18 | ~105 | **~85** |
-| **veloGB10** | TP=4 | **~85 tok/s** | ~32 | ~150 | **~125** |
+| **VeloEngine** | Single node | **> 40 tok/s** | ~11 | ~100 | **~70** |
+| **VeloEngine** | TP=2 | **~56 tok/s** | ~18 | ~105 | **~85** |
+| **VeloEngine** | TP=4 | **~85 tok/s** | ~32 | ~150 | **~125** |
 | Mia AI Lab | Single node | ~27–42 tok/s | ~15 | ~58 | ~42 |
 | Mia AI Lab | TP=2 | ~21–37 tok/s | ~10–12 | ~45 | ~37 |
 | Hasso | Single node | ~27–35 tok/s | ~19 | ~66 | ~35 |
 
-> veloGB10's peaks are higher than either SGLang recipe even at **single node**, and the gap widens
+> VeloEngine's peaks are higher than either SGLang recipe even at **single node**, and the gap widens
 > with TP=2/TP=4. These are different kernels, quantization, and serving stacks — informational
 > comparison only, not a controlled benchmark.
 
@@ -560,7 +560,7 @@ This produces `target/release/gb10_inference` plus the PTX kernel artifacts in `
 so run it from a directory that has both (a build-fingerprint handshake refuses to run mismatched
 binary/PTX pairs, so the two never silently drift apart).
 
-Don't want to build? Use the prebuilt package on the [**Releases** page](https://github.com/sf-stav/veloGB10/releases) instead.
+Don't want to build? Use the prebuilt package on the [**Releases** page](https://github.com/sf-stav/VeloEngine/releases) instead.
 
 ## Running
 
@@ -891,7 +891,7 @@ caching (99% prefill skip on cache hits) and lossless speculation work on this a
 
 > **Preliminary.** All throughput and TTFT numbers below were measured with
 > **[`tool-eval-bench --perf`](https://github.com/SeraphimSerapis/tool-eval-bench/)** (OpenAI
-> server path, pp2048 + tg128, 3 runs per cell) and veloGB10's own built-in benchmarks. A full benchmark
+> server path, pp2048 + tg128, 3 runs per cell) and VeloEngine's own built-in benchmarks. A full benchmark
 > run across all models × modes × contexts is in progress; these tables will be regenerated
 > from it. Single-stream decode, greedy, NVFP4, unless noted.
 
@@ -1119,9 +1119,9 @@ packed round); a series the server does not export is reported as "NOT EXPORTED"
 - NVFP4/FP8-quantized model artifacts (offline quantizer included)
 - Rust toolchain + CUDA (sm_121a) to build; runtime is the binary plus its PTX kernel artifacts
 - To reproduce the benchmarks: [`tool-eval-bench`](https://github.com/SeraphimSerapis/tool-eval-bench/)
-  with the `--perf` flag, pointed at a running veloGB10 server
+  with the `--perf` flag, pointed at a running VeloEngine server
 
-> **Cluster scope:** veloGB10 is designed, measured, and gated on one, two and four GB10
+> **Cluster scope:** VeloEngine is designed, measured, and gated on one, two and four GB10
 > machines (TP=2 and TP=4) — that is the hardware we have. **Anything beyond four machines has not
 > been done because we have no access to more than four GB10 machines**: the weight sharding, the
 > transport, and the lockstep serving protocol are built for 2 and 4 ranks, so larger worlds are
@@ -1164,7 +1164,7 @@ Beyond new models:
 
 ## Sponsorship & support
 
-veloGB10 is a **one-man project by [Stav Katsoulis](https://github.com/sf-stav)** — kernels,
+VeloEngine is a **one-man project by [Stav Katsoulis](https://github.com/sf-stav)** — kernels,
 scheduler, transport, gates, docs, and releases are all done in one person's limited time. Bug reports and well-formed issues are always free and
 welcome. If you need something specific and soon — a model port, a feature, tuning for your
 workload, TP>4 — **special work requests are taken on at a price**: open an issue describing the

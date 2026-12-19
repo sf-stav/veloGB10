@@ -1,6 +1,6 @@
 # Managing the engine's TP model cache
 
-The veloGB10 engine copies required files — model weights, model shards, and the config files that
+The VeloEngine engine copies required files — model weights, model shards, and the config files that
 belong to those models — to node machines **automatically**. These files are saved as **blobs** in the
 engine's content-addressed cache.
 

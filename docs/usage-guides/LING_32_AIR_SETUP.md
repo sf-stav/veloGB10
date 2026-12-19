@@ -1,8 +1,8 @@
 # Ling-3.2-Air (NVFP4 & Stock FP8) — step-by-step setup
 
-> **Preview:** Ling-3.2-Air support (ModelOpt NVFP4/MXFP8 and Stock FP8-b128, bundled Layer-42 NextN/MTP v2 speculation, Helix sequence-sharded MLA KV, Hydragen shared-prefix attention, vision, and Velo-Fabric multi-node execution) is in **preview** state in veloGB10.
+> **Preview:** Ling-3.2-Air support (ModelOpt NVFP4/MXFP8 and Stock FP8-b128, bundled Layer-42 NextN/MTP v2 speculation, Helix sequence-sharded MLA KV, Hydragen shared-prefix attention, vision, and Velo-Fabric multi-node execution) is in **preview** state in VeloEngine.
 
-This guide walks through bringing up **Ling-3.2-Air** (`inclusionAI` hybrid KDA + MLA MoE with bundled Layer-42 NextN/MTP speculative drafter and ViT vision tower) on **veloGB10** across **TP=1, TP=2, TP=3, TP=4, TP=6, and TP=8** over **Velo-Fabric** (dual-rail 200GbE RoCEv2 Ethernet, no NCCL, no MPI).
+This guide walks through bringing up **Ling-3.2-Air** (`inclusionAI` hybrid KDA + MLA MoE with bundled Layer-42 NextN/MTP speculative drafter and ViT vision tower) on **VeloEngine** across **TP=1, TP=2, TP=3, TP=4, TP=6, and TP=8** over **Velo-Fabric** (dual-rail 200GbE RoCEv2 Ethernet, no NCCL, no MPI).
 
 - **Supported model packs:**
   - **[timbuksu/Ling-3.2-Air-NVFP4](https://huggingface.co/timbuksu/Ling-3.2-Air-NVFP4)** *(recommended)* — `75.3 GB` (`70.1 GiB`, 19 shards). ModelOpt `MIXED_PRECISION` checkpoint: MXFP8 dense/KDA/MLA/shared layers + stacked 3D NVFP4 routed experts + BF16 norms/head/vision + bundled Layer-42 NextN/MTP. Fits on a **single 128 GB DGX Spark (TP=1)** and scales across **TP=2, TP=3, TP=4, TP=6, and TP=8**.

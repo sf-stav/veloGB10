@@ -1,6 +1,6 @@
 # Qwen 3.8 Flash-Next FP4-Local — step-by-step setup
 
-This guide walks through bringing up **Qwen3.8-Flash-Next** from a **ModelOpt FP4-Local** checkpoint (`NVFP4` routed experts + `MXFP8` dense/attention + `BF16` head & optional bundled EXL3 MTP sidecar) on **veloGB10** across **TP=1, TP=2, TP=4, TP=6, and TP=8**.
+This guide walks through bringing up **Qwen3.8-Flash-Next** from a **ModelOpt FP4-Local** checkpoint (`NVFP4` routed experts + `MXFP8` dense/attention + `BF16` head & optional bundled EXL3 MTP sidecar) on **VeloEngine** across **TP=1, TP=2, TP=4, TP=6, and TP=8**.
 
 *(Looking for the EXL3 trellis packs instead? See [QWEN_38_FLASH_NEXT_SETUP.md](QWEN_38_FLASH_NEXT_SETUP.md).)*
 

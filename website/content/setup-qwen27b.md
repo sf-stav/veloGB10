@@ -1,7 +1,7 @@
 # Qwen 3.8 27B NVFP4 — step-by-step setup
 
 This guide walks through bringing up the **Qwen3.8 27B NVFP4** model with **DFlash 2** speculative
-decoding on veloGB10, in three deployment shapes: **single node**, **TP=2**, and **TP=4**. It covers
+decoding on VeloEngine, in three deployment shapes: **single node**, **TP=2**, and **TP=4**. It covers
 the required files on each machine, the exact launch commands, and the log lines you should expect.
 
 - **Target model:** `doth4580/Qwen3.8-27B-NVFP4-FULL` — https://huggingface.co/doth4580/Qwen3.8-27B-NVFP4-FULL
@@ -9,7 +9,7 @@ the required files on each machine, the exact launch commands, and the log lines
 - **Full context:** launch with `--max-seq-len 262144` (the model's full 256K).
 
 > **Use only our quantized models.** Our NVFP4 artifacts are built and tuned specifically for the
-> veloGB10 engine. An alternative is to run `--quantize all` on the original Qwen bf16 model and use
+> VeloEngine engine. An alternative is to run `--quantize all` on the original Qwen bf16 model and use
 > that output — the result is identical to our NVFP4 artifact.
 
 ---

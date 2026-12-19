@@ -1,8 +1,8 @@
 # Inkling-2-Mini NVFP4 (+ DotH-DWarp-v1 Drafter) — step-by-step setup
 
-> **Preview:** Inkling-2-Mini support (including the `DotH-DWarp-v1` speculative drafter and Velo-Fabric multi-node execution) is in **preview** state in veloGB10.
+> **Preview:** Inkling-2-Mini support (including the `DotH-DWarp-v1` speculative drafter and Velo-Fabric multi-node execution) is in **preview** state in VeloEngine.
 
-This guide walks through bringing up **Inkling-2-Mini** (stock `NVFP4 / MXFP8` looped MoE) with either its **bundled 3-layer stock `DSpark` (`mtp.safetensors`)** drafter or our **custom [`DotH-DWarp-v1`](https://huggingface.co/doth4580/Inkling-2-Mini-DotH-DWarp-v1)** speculative drafter on **veloGB10** over **Velo-Fabric** (dual-rail 200GbE RoCEv2 Ethernet, no NCCL, no MPI), at **TP=1, TP=2, TP=3, TP=4, TP=6, and TP=8**.
+This guide walks through bringing up **Inkling-2-Mini** (stock `NVFP4 / MXFP8` looped MoE) with either its **bundled 3-layer stock `DSpark` (`mtp.safetensors`)** drafter or our **custom [`DotH-DWarp-v1`](https://huggingface.co/doth4580/Inkling-2-Mini-DotH-DWarp-v1)** speculative drafter on **VeloEngine** over **Velo-Fabric** (dual-rail 200GbE RoCEv2 Ethernet, no NCCL, no MPI), at **TP=1, TP=2, TP=3, TP=4, TP=6, and TP=8**.
 
 *(Looking for the larger 48-layer Inkling-2-Small? See [INKLING_2_SMALL_SETUP.md](INKLING_2_SMALL_SETUP.md).)*
 

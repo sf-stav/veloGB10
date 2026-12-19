@@ -1,5 +1,5 @@
 <!-- Ported from github.com/AbsolomBane/veloGB10 branch feature/kv-pool-tp-0710 (tip 9df3b15), by
-@AbsolomBane (veloGB10 issue #43). Differences in the integrated v0.8.0 port:
+@AbsolomBane (VeloEngine issue #43). Differences in the integrated v0.8.0 port:
 - On a TP rank (--tp / --head / --node) --kv-pool is NOT refused at startup: the server boots with the standard
   per-lane KV allocation, prints one notice line and sets velogb10_kv_vmm_fallback{reason="tp"}.
   The TP groundwork (dry runs, the head's capacity gate, the lane-set agree) is in, inert until the pool runs under TP.
@@ -24,7 +24,7 @@
 > the pool recipe below uses `--fit-floor-gb 5`.
 
 Designed, directed and tested by [@AbsolomBane](https://github.com/AbsolomBane).
-Base: veloGB10 v0.7.10 by sf-stav (Apache-2.0) — this branch is the port of the `kv-pool` work from v0.7.9. Everything below is opt-in: without `--kv-pool` (default off) the engine behaves as v0.7.10.
+Base: VeloEngine v0.7.10 by sf-stav (Apache-2.0) — this branch is the port of the `kv-pool` work from v0.7.9. Everything below is opt-in: without `--kv-pool` (default off) the engine behaves as v0.7.10.
 
 ## What it does
 
@@ -176,7 +176,7 @@ pool is sized for 8 x 1M; at 8 x 131k it is mostly unused headroom.
 
 ## Side by side: fork vs official v0.7.9 (same box, same day, 2026-11-17 — measured on the v0.7.9 base, NOT re-run on v0.7.10)
 
-Fork = this branch, 8 lanes x 1M, 30 GB pool. Official = veloGB10 v0.7.9, 2 lanes x 1M (`--max-batch 2`), the
+Fork = this branch, 8 lanes x 1M, 30 GB pool. Official = VeloEngine v0.7.9, 2 lanes x 1M (`--max-batch 2`), the
 configuration we ran in production before the pool. Same model, same flags otherwise (YaRN x4, q8 KV, PLE on SSD,
 kv-spill 40, prefix cache, `--lane-order rr`), `--max-seq-len 1048571` on both.
 

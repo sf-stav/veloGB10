@@ -1,4 +1,4 @@
-# RELEASING.md — how veloGB10 public releases are cut
+# RELEASING.md — how VeloEngine public releases are cut
 
 **Rule: this public repository is updated ONLY from stable builds.** Development happens in the
 private repo. When a stable build is cut there and is green on every gate, the curated file set
@@ -30,7 +30,7 @@ never committed to git history).
 2. Sync the curated set (from the dev repo root):
 
    ```bash
-   PUB=/path/to/veloGB10   # the public repo working copy
+   PUB=/path/to/VeloEngine   # the public repo working copy
    cp Cargo.toml Cargo.lock build.rs "$PUB/"
    rsync -a --delete --exclude='ptx/' src/ "$PUB/src/"
    rsync -a src/ptx/gpu_batch.ptx src/ptx/gpu_kernels.ptx "$PUB/src/ptx/"
@@ -108,4 +108,4 @@ artifact attestations once Actions are in use.
 
 Pushes use a repo-scoped SSH **deploy key** (write access), not a personal account. The key on the
 release machine lives at `~/.ssh/velogb10_deploy` with the `github-velogb10` host alias in
-`~/.ssh/config`; the remote is `git@github-velogb10:<owner>/veloGB10.git`.
+`~/.ssh/config`; the remote is `git@github-velogb10:<owner>/VeloEngine.git`.

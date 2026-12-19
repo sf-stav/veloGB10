@@ -1,6 +1,6 @@
 # MiniCPM5-15B-A2.5B (`Asym-TFQ5-3.00bpw` & Raw `BF16` + `SealKV 512K` + `DotH-DWarp-v1`) — step-by-step setup
 
-This guide walks through bringing up **[openbmb/MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B)** (`15B` total / `2.5B` active MoE, `28` layers: `L00` dense SwiGLU + `27` routed MoE layers with `160` experts top-16 + ungated shared expert, `32Q / 2KV` `hd=128` per-head sigmoid Gated Attention, `130,560` vocab) on **veloGB10** (`gb10_inference`) across **all 6 single-cluster Velo-Fabric topologies (`TP=1, 2, 3, 4, 6, 8`) AND 8-box Elastic Pools (`DP2×TP4`, `DP4×TP2`, `DP8×TP1`)**.
+This guide walks through bringing up **[openbmb/MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B)** (`15B` total / `2.5B` active MoE, `28` layers: `L00` dense SwiGLU + `27` routed MoE layers with `160` experts top-16 + ungated shared expert, `32Q / 2KV` `hd=128` per-head sigmoid Gated Attention, `130,560` vocab) on **VeloEngine** (`gb10_inference`) across **all 6 single-cluster Velo-Fabric topologies (`TP=1, 2, 3, 4, 6, 8`) AND 8-box Elastic Pools (`DP2×TP4`, `DP4×TP2`, `DP8×TP1`)**.
 
 > **Peak Speed & Long-Context Density on GB10 (`sm_121a`):**
 > - **Fastest Single-Lane (`TP=8` `Dyn-EP` + `DotH-DWarp-v1`):** **`682.0 tok/s`** (`math T=0.7`, `AL=10.11`, `TTFT 25.6 ms`), **`621.1 tok/s`** (`math T=1.0`), **`472.9 tok/s`** (`think T=0.7`), **`368.7 tok/s`** (`code T=0.7`) — **`4.27×`** over `TP=8` AR!

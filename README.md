@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/velogb10_logo.png" alt="veloGB10" width="480">
+  <img src="assets/veloengine_logo.png" alt="VeloEngine" width="480">
 </p>
 
-# veloGB10
+# VeloEngine
 
 **A from-scratch Rust + CUDA inference engine for NVIDIA GB10 machines (DGX Spark and compatible OEM systems) — one box, or a cluster of up to eight, tensor-parallel over Velo-Fabric.**
 
@@ -17,7 +17,7 @@ One binary serves a hand-selected set of large language models — dense, MoE, h
 **One-line binary installer** (aarch64 Linux, GB10 GPU; no build, no root):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sf-stav/veloGB10/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/sf-stav/VeloEngine/main/install.sh | sh
 ```
 
 Then serve a model (self-update later with `gb10_inference --update`):
@@ -104,7 +104,7 @@ More docs in [docs/](docs/): [PERFORMANCE.md](docs/PERFORMANCE.md) (full benchma
 
 ## Sponsorship & support
 
-veloGB10 is a **one-man project by [Stav Katsoulis](https://github.com/sf-stav)** — kernels, scheduler, transport, gates, docs, and releases are all done in one person's limited time. Bug reports and well-formed issues are always free and welcome. If you need something specific and soon — a model port, a feature, tuning for your workload, TP beyond your current topology — **special work requests are taken on at a price**: open an issue describing the work and it will be quoted.
+VeloEngine is a **one-man project by [Stav Katsoulis](https://github.com/sf-stav)** — kernels, scheduler, transport, gates, docs, and releases are all done in one person's limited time. Bug reports and well-formed issues are always free and welcome. If you need something specific and soon — a model port, a feature, tuning for your workload, TP beyond your current topology — **special work requests are taken on at a price**: open an issue describing the work and it will be quoted.
 
 ## Acknowledgements
 

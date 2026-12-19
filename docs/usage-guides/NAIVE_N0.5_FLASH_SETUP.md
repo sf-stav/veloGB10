@@ -1,8 +1,8 @@
 # Naive N0.5 Flash EXL3 (+ FP8 Drafter) — step-by-step setup
 
-> **Preview:** Naive-N0.5-Flash support across **TP=2, TP=3, TP=4, TP=6, and TP=8** over **Velo-Fabric** is in **preview** state in veloGB10.
+> **Preview:** Naive-N0.5-Flash support across **TP=2, TP=3, TP=4, TP=6, and TP=8** over **Velo-Fabric** is in **preview** state in VeloEngine.
 
-This guide walks through bringing up **Naive-N0.5-Flash** (309B MoE, EXL3 trellis pack) paired with its official **FP8 block-7 speculative drafter** (`NaiveAI/Naive-N0.5-Flash-FP8-Draft`) on **veloGB10** across **TP=2, TP=3, TP=4, TP=6, and TP=8**.
+This guide walks through bringing up **Naive-N0.5-Flash** (309B MoE, EXL3 trellis pack) paired with its official **FP8 block-7 speculative drafter** (`NaiveAI/Naive-N0.5-Flash-FP8-Draft`) on **VeloEngine** across **TP=2, TP=3, TP=4, TP=6, and TP=8**.
 
 - **Target model (choose either precision — identical launch commands):**
   - **[doth4580/Naive-N0.5-Flash-EXL3-3.5bpw](https://huggingface.co/doth4580/Naive-N0.5-Flash-EXL3-3.5bpw)** *(recommended)* — `140.6 GB` (`130.9 GiB`). Best speed and fits cleanly from TP=2 up to TP=8.

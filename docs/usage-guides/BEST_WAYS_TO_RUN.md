@@ -1,6 +1,6 @@
 # Best ways to run — all supported models & recommended recipes
 
-Copy-paste launch recipes and verified Hugging Face sources for **every model family and target + drafter combination** supported on **veloGB10** (`gb10_inference`, single self-contained static binary — no external `src/ptx/` folder needed).
+Copy-paste launch recipes and verified Hugging Face sources for **every model family and target + drafter combination** supported on **VeloEngine** (`gb10_inference`, single self-contained static binary — no external `src/ptx/` folder needed).
 
 ---
 

@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash (EXL3 + Engram & Stock Native FP8/MXFP4) — step-by-step setup
 
-This guide walks through bringing up **DeepSeek-V4.1-Flash-1017** — in **both** the **EXL3 2.9 bpw + Engram** pack (`TP=2, 3, 4, 6, 8`) and the **Stock Native FP8/MXFP4 + Engram** checkpoint (`TP=3, 4, 6, 8`) — on **veloGB10** over **Velo-Fabric** (dual-rail 200GbE RoCEv2 Ethernet, no NCCL, no MPI).
+This guide walks through bringing up **DeepSeek-V4.1-Flash-1017** — in **both** the **EXL3 2.9 bpw + Engram** pack (`TP=2, 3, 4, 6, 8`) and the **Stock Native FP8/MXFP4 + Engram** checkpoint (`TP=3, 4, 6, 8`) — on **VeloEngine** over **Velo-Fabric** (dual-rail 200GbE RoCEv2 Ethernet, no NCCL, no MPI).
 
 - **Supported model packs:**
   - **Option A — EXL3 2.9 bpw + Engram *(recommended for fastest decode & TP=2 support)*:** **[doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram](https://huggingface.co/doth4580/DeepSeek-V4.1-Flash-1017-Mia-EXL3-2.9bpw-Engram)** — self-contained bundle (~386 GiB total on disk) combining:

@@ -1,6 +1,6 @@
 # Changelog
 
-High-level release notes for veloGB10. Minor bug fixes and small optimizations are grouped under
+High-level release notes for VeloEngine. Minor bug fixes and small optimizations are grouped under
 generic language where they aren't individually notable.
 
 ## v0.5.2 — vLLM-compatible tokenize / detokenize endpoints

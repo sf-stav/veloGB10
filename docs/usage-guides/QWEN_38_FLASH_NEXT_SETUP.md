@@ -1,6 +1,6 @@
 # Qwen 3.8 Flash-Next EXL3 — step-by-step setup
 
-This guide walks through bringing up **Qwen3.8-Flash-Next** (and compatible uncensored fine-tunes) from an **EXL3 trellis pack** on **veloGB10**, across **TP=1, TP=2, TP=4, TP=6, and TP=8**.
+This guide walks through bringing up **Qwen3.8-Flash-Next** (and compatible uncensored fine-tunes) from an **EXL3 trellis pack** on **VeloEngine**, across **TP=1, TP=2, TP=4, TP=6, and TP=8**.
 
 *(Looking for NVIDIA's ModelOpt FP4-Local pack instead? See [QWEN_38_FLASH_NEXT_FP4_LOCAL_SETUP.md](QWEN_38_FLASH_NEXT_FP4_LOCAL_SETUP.md).)*
 

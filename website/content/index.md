@@ -1,12 +1,12 @@
 <p align="center">
 </p>
 
-# veloGB10
+# VeloEngine
 
 **A GB10-specific inference engine for one or two GB10-based systems — NVIDIA DGX Spark and
 compatible OEM machines built around the NVIDIA GB10 chipset.**
 
-veloGB10 (`gb10_inference`) is a from-scratch Rust + CUDA inference engine for a hand-selected
+VeloEngine (`gb10_inference`) is a from-scratch Rust + CUDA inference engine for a hand-selected
 set of large language models — currently including the Qwen3.5/3.6/3.8 family and Tencent Hy3 — with
 support for hybrid GatedDeltaNet + GQA architectures, dense models, and MoE models. More model
 families are added deliberately rather than generically; each one is ported, measured, and gated
@@ -32,14 +32,14 @@ serving stack is required.
 Qwen3.6 35B MoE at **~111 tok/s** on one GB10 and **~130 tok/s on two** · Qwen3.5 122B MoE at **~39 tok/s** on one GB10 and **~57
 tok/s on two**.
 
-Prebuilt binaries for GB10 systems are on the [**Releases** page](https://github.com/sf-stav/veloGB10/releases) — each release includes the
+Prebuilt binaries for GB10 systems are on the [**Releases** page](https://github.com/sf-stav/VeloEngine/releases) — each release includes the
 inference binary, the required PTX kernels, SHA-256 checksums, and build provenance notes. If you
 run an NVIDIA DGX Spark or a compatible OEM GB10 machine, you can use a release binary without
 compiling anything.
 
 ## Update — Qwen 3.8 27B NVFP4 with DFlash 2
 
-**veloGB10 now fully supports the Qwen3.8 27B NVFP4 model, with native DFlash 2 speculative
+**VeloEngine now fully supports the Qwen3.8 27B NVFP4 model, with native DFlash 2 speculative
 decoding, at the model's full 256K context.**
 
 The supported configuration combines our NVFP4-quantized
@@ -70,7 +70,7 @@ blend across content types (see the note below — a code-heavy run averages muc
 > Peak rates are typically reached on **code content generation**; prose and mixed content sit lower
 > in the ranges above.
 
-#### Live throughput traces (veloGB10)
+#### Live throughput traces (VeloEngine)
 
 These are `TOKENS/SECOND` traces pulled straight from the engine's live stats panel while serving
 the Qwen3.8 27B NVFP4 + DFlash 2 config. For each deployment mode there's a **peak-vs-lowest**
@@ -106,7 +106,7 @@ more than doubles the sustained average on code-heavy content (single ~70 → TP
 #### Comparison with other Qwen3.8 27B recipes
 
 Same `TOKENS/SECOND` scale and format, but these are **community SGLang recipes** running the
-Qwen3.8 27B on a single DGX Spark (not veloGB10). They are shown for side-by-side comparison only —
+Qwen3.8 27B on a single DGX Spark (not VeloEngine). They are shown for side-by-side comparison only —
 different kernels, quantization, and serving stacks, so treat the differences as informational, not
 apples-to-apples. Each pair is the same **peak-vs-lowest** / **sustained peak** split as above.
 
@@ -134,21 +134,21 @@ single-node SGLang serving.
 
 ### Recipe comparison (single-node scale)
 
-Side-by-side figures for all the recipes shown above. veloGB10's own rows are included for
+Side-by-side figures for all the recipes shown above. VeloEngine's own rows are included for
 reference. **Peaks** are the top reached; **Max sustained (code)** is the steady-state rate held on
 code-heavy content (read from the `max` traces). Averages are a representative blend across content
 types;
 
 | Recipe | Config | Average | Bottoms | Peaks | Max sustained (code) |
 |---|---|---:|---:|---:|---:|
-| **veloGB10** | Single node | **> 40 tok/s** | ~11 | ~100 | **~70** |
-| **veloGB10** | TP=2 | **~56 tok/s** | ~18 | ~105 | **~85** |
-| **veloGB10** | TP=4 | **~85 tok/s** | ~32 | ~150 | **~125** |
+| **VeloEngine** | Single node | **> 40 tok/s** | ~11 | ~100 | **~70** |
+| **VeloEngine** | TP=2 | **~56 tok/s** | ~18 | ~105 | **~85** |
+| **VeloEngine** | TP=4 | **~85 tok/s** | ~32 | ~150 | **~125** |
 | Mia AI Lab | Single node | ~27–42 tok/s | ~15 | ~58 | ~42 |
 | Mia AI Lab | TP=2 | ~21–37 tok/s | ~10–12 | ~45 | ~37 |
 | Hasso | Single node | ~27–35 tok/s | ~19 | ~66 | ~35 |
 
-> veloGB10's peaks are higher than either SGLang recipe even at **single node**, and the gap widens
+> VeloEngine's peaks are higher than either SGLang recipe even at **single node**, and the gap widens
 > with TP=2/TP=4. These are different kernels, quantization, and serving stacks — informational
 > comparison only, not a controlled benchmark.
 
@@ -198,7 +198,7 @@ This produces `target/release/gb10_inference` plus the two PTX kernel artifacts 
 so run it from a directory that has both (a build-fingerprint handshake refuses to run mismatched
 binary/PTX pairs, so the two never silently drift apart).
 
-Don't want to build? Use the prebuilt package on the [**Releases** page](https://github.com/sf-stav/veloGB10/releases) instead.
+Don't want to build? Use the prebuilt package on the [**Releases** page](https://github.com/sf-stav/VeloEngine/releases) instead.
 
 ## Running
 
@@ -341,7 +341,7 @@ caching (99% prefill skip on cache hits) and lossless speculation work on this a
 
 > **Preliminary.** All throughput and TTFT numbers below were measured with
 > **[`tool-eval-bench --perf`](https://github.com/SeraphimSerapis/tool-eval-bench/)** (OpenAI
-> server path, pp2048 + tg128, 3 runs per cell) and veloGB10's own built-in benchmarks. A full benchmark
+> server path, pp2048 + tg128, 3 runs per cell) and VeloEngine's own built-in benchmarks. A full benchmark
 > run across all models × modes × contexts is in progress; these tables will be regenerated
 > from it. Single-stream decode, greedy, NVFP4, unless noted.
 
@@ -504,9 +504,9 @@ transport audit), `--sweep-gemm`.
 - NVFP4/FP8-quantized model artifacts (offline quantizer included)
 - Rust toolchain + CUDA (sm_121a) to build; runtime is the binary plus its PTX kernel artifacts
 - To reproduce the benchmarks: [`tool-eval-bench`](https://github.com/SeraphimSerapis/tool-eval-bench/)
-  with the `--perf` flag, pointed at a running veloGB10 server
+  with the `--perf` flag, pointed at a running VeloEngine server
 
-> **Cluster scope:** veloGB10 is designed, measured, and gated on exactly one and two GB10
+> **Cluster scope:** VeloEngine is designed, measured, and gated on exactly one and two GB10
 > machines — that is the hardware we have. **TP>2 work has not been done because we have no access
 > to more than two GB10 machines**: the weight sharding, the transport, and the lockstep serving
 > protocol are built for two ranks, so TP>2 is engineering work, not a configuration flag, and we
@@ -549,7 +549,7 @@ Beyond new models:
 
 ## Sponsorship & support
 
-veloGB10 is a **one-man project by [Stav Katsoulis](https://github.com/sf-stav)** — kernels,
+VeloEngine is a **one-man project by [Stav Katsoulis](https://github.com/sf-stav)** — kernels,
 scheduler, transport, gates, docs, and releases are all done in one person's limited time. Bug reports and well-formed issues are always free and
 welcome. If you need something specific and soon — a model port, a feature, tuning for your
 workload, TP>2 — **special work requests are taken on at a price**: open an issue describing the

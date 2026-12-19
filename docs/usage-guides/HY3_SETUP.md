@@ -1,8 +1,8 @@
 # Tencent Hy3 (295B-A21B MoE NVFP4) — step-by-step setup (TP=2)
 
-> **Preview:** Hy3 support is functional in **preview** state in veloGB10. This guide covers the verified two-node **TP=2** configuration.
+> **Preview:** Hy3 support is functional in **preview** state in VeloEngine. This guide covers the verified two-node **TP=2** configuration.
 
-This guide walks through bringing up **Tencent Hy3 (295B-A21B MoE)** on **veloGB10** in a **two-node TP=2** deployment.
+This guide walks through bringing up **Tencent Hy3 (295B-A21B MoE)** on **VeloEngine** in a **two-node TP=2** deployment.
 
 - **Target model:** **[doth4580/Tencent-Hy3-295B-A21B-NVFP4](https://huggingface.co/doth4580/Tencent-Hy3-295B-A21B-NVFP4)** — `169.6 GB` (`157.9 GiB`, 12 shards).
 - **Supported topology:** **TP=2** (head + 1 node; ~`80.2 GB` weights per rank).
