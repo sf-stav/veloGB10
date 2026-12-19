@@ -2,7 +2,7 @@
   <img src="assets/veloengine_logo.png" alt="VeloEngine" width="480">
 </p>
 
-# VeloEngine
+# VeloEngine (formerly known as veloGB10)
 
 **A from-scratch Rust + CUDA inference engine for NVIDIA GB10 machines (DGX Spark and compatible OEM systems) — one box, or a cluster of up to eight, tensor-parallel over Velo-Fabric.**
 
